@@ -1,44 +1,285 @@
-# Cognitive Fabric
+<div align="center">
+  <img
+    src="./assets/branding/logo.svg"
+    width="180"
+    alt="Cognitive Fabric"
+  />
+
+  <h1>Cognitive Fabric</h1>
+
+  <p>
+    <i>Intelligence through architecture, not just scale.</i>
+  </p>
+</div>
 
 [![CI](https://github.com/DrapNard/cognitive-fabric/actions/workflows/ci.yml/badge.svg?branch=develop%2Fv1.0)](https://github.com/DrapNard/cognitive-fabric/actions/workflows/ci.yml?query=branch%3Adevelop%2Fv1.0)
 [![Rust 2021](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
-Cognitive Fabric is a local, resource-bounded hybrid cognitive architecture. Its target design reserves conventional LLM use for the Language Interface; Jev+, Jev-R and cognitive experts are intended to be native, independently trainable Jev-family models. The runtime is written in Rust and uses Tokio, FlatBuffers, SQLite, and replaceable language-interface backends.
+Cognitive Fabric (CGF) is an experimental, local-first cognitive architecture and runtime written in Rust. Its functional contracts define replaceable boundaries, while Praxis/Jev+ and Noesis/Jev-R cognitive models and experts belong to the Jev architecture family. Only the Language Interface is intended to use a conventional LLM.
 
-> **Status: pre-release alpha.** The native Jev implementation is an experimental kernel, not a finished cognitive system. Existing Engine/client paths still contain LLM-backed Jev-R roles and Jev+ workflow experts, while deterministic routing and compiled solvers are algorithms rather than trained models. See the [Jev architecture audit](docs/JEV_ARCHITECTURE_AUDIT.md). General reasoning quality and the architecture's research claims are unverified.
+Rather than relying on a single increasingly large model, CGF investigates whether cooperating components can solve complex tasks effectively on consumer hardware. Its long-term vision goes beyond orchestration: the fabric should be able to identify gaps in its own reasoning and capabilities, generate specialized sub-model candidates, and integrate validated candidates to extend its cognitive repertoire.
 
-## What it does
+> **Pre-release alpha.** The target architecture reserves conventional LLM use for the Language Interface. Praxis/Jev+ and Noesis/Jev-R, their cognitive roles and experts must be native Jev-family models. The current Engine still has LLM-backed cognitive paths; the experimental native kernel is not yet integrated. See the [Jev architecture audit](docs/JEV_ARCHITECTURE_AUDIT.md). No claim of general reasoning superiority, lower energy consumption or production readiness is made.
 
-- Keeps routing, task budgets, permissions, persistence, and local IPC in the Rust runtime.
-- Uses typed FlatBuffers messages over owner-restricted Unix sockets for internal process communication.
-- Connects the Language Interface to local OpenAI-compatible inference servers through a replaceable adapter; native Jev model execution is designed to work without a provider.
-- Provides bounded FAST, STANDARD, DEEP, and RESEARCH task modes, optional expert workflows, structured checking, and task recovery.
-- Stores task state, versioned skill metadata, and reviewed knowledge in SQLite.
-- Includes operator-approved task model lifecycle, native response-instance checks, versioned typed modules, bounded Wasm experts and secondary verifiers, and immutable project profiles. See the implementation snapshot for verification evidence and remaining limits.
-- Offers an optional loopback HTTP server for OpenAI-compatible clients. It proposes client tool calls; the connected client remains responsible for executing and authorizing those tools.
+[Quick start](#quick-start) · [Architecture](#dual-cognitive-architecture) · [Modularity](#modular-and-interchangeable-by-design) · [Foundations](#architectural-foundations) · [Cognitive expansion](#cognitive-expansion--evolution-engine) · [Evaluation](#evaluation) · [Roadmap](docs/ROADMAP.md) · [Contributing](#contributing)
 
-See [typed modules](docs/TYPED_MODULES.md), [optional Wasm experts](docs/WASM_EXPERTS.md), [project profiles](docs/PROJECT_PROFILES.md), [managed residency](docs/MANAGED_RESIDENCY.md), and [verification](docs/VERIFICATION.md) for the new interfaces and trust boundaries.
+## Dual Cognitive Architecture
 
-The design retains separate language interface, Jev+, Jev-R, expert, memory/fabric, evolution, and security/evaluation responsibilities. See the [architecture](docs/ARCHITECTURE.md), [Jev audit](docs/JEV_ARCHITECTURE_AUDIT.md), and [current implementation snapshot](docs/CURRENT_IMPLEMENTATION.md) for the target design and what exists today.
+Two complementary cognitive systems form the core of the design: **Praxis** for executive coordination and **Noesis** for reasoning. Neither is conceptually subordinate to the other. They cooperate through the fabric, with concurrency subject to dependencies, runtime budgets and available resources.
+
+```mermaid
+flowchart TD
+    U[User / Agent client] <--> L[Language interface]
+    subgraph DCA[Dual Cognitive Architecture]
+        direction LR
+        P[Praxis — Executive system] <-->|Cooperation| N[Noesis — Reasoning system]
+    end
+    L <--> P
+    P <--> F[Shared cognitive fabric]
+    N <--> F
+    F <--> C[Interchangeable capability contracts]
+    C <--> E[Decision models / LLMs / Experts / Tools]
+    F <--> M[Shared memory]
+    F -.-> EV[Evolution Engine — capability gaps]
+    EV -.-> SM[Specialized sub-model candidates]
+    SM -.->|After review and validation| F
+    classDef praxis fill:#075985,stroke:#38bdf8,color:#fff
+    classDef noesis fill:#5b21b6,stroke:#a78bfa,color:#fff
+    class P praxis
+    class N noesis
+```
+
+| System | Responsibility |
+| --- | --- |
+| **Praxis** | Routing, execution coordination, resource budgets and escalation |
+| **Noesis** | Planning, solving, exploration, criticism, verification and reflection |
+| **Cognitive Fabric** | Structured communication, task state, shared knowledge and skill metadata |
+| **Evolution Engine** | Experimental generation and evaluation of specialized sub-models to extend reflection and capabilities |
+
+> [!NOTE]
+> Praxis and Noesis are the new public names for Jev+ and Jev-R respectively. Existing source identifiers, command-line flags and documentation may still use the original names. The diagram describes the intended architecture; it does not assert that every depicted interaction or parallel execution path is already implemented.
+
+<details>
+<summary><strong>Explore the detailed architecture</strong></summary>
+
+```mermaid
+flowchart TD
+    U[User / OpenCode / API client] <--> L[Language interface]
+    subgraph DCA[Dual Cognitive Architecture]
+        direction LR
+        subgraph P[Praxis — Executive system]
+            direction TB
+            PR[Router]
+            PS[Scheduler / budgets]
+            PE[Evaluator / escalation]
+            PD[Dependencies / capabilities]
+        end
+        subgraph N[Noesis — Reasoning system]
+            direction TB
+            NP[Planner]
+            NS[Solver]
+            NX[Explorer]
+            NC[Critic]
+            NV[Verifier]
+            NR[Reflector]
+        end
+    end
+    L <--> PR
+    PR <-->|Strategies / results| NP
+    subgraph F[Shared Cognitive Fabric]
+        B[Typed communication / task state]
+        M[Persistent memory / SQLite]
+        K[Reviewed knowledge / RAG]
+        S[Versioned skills / project profiles]
+    end
+    P <--> B
+    N <--> B
+    B <--> M
+    B <--> K
+    B <--> S
+    subgraph E[Expert Network]
+        W[Prompt-routed workflows]
+        T[Typed deterministic modules]
+        A[Optional Wasm experts]
+        V[Secondary verifiers]
+    end
+    B <--> E
+    subgraph CAP[Interchangeable cognitive implementations — target design]
+        CC[Capability contracts / validation]
+        DM[Jev-style typed decision models]
+        RM[Recursive reasoning models]
+        SL[Language models / shared backbones]
+        DT[Native algorithms / Wasm modules]
+    end
+    P -.-> CC
+    N -.-> CC
+    CC -.-> DM
+    CC -.-> RM
+    CC -.-> SL
+    CC -.-> DT
+    CC -.-> E
+    subgraph G[Security and Evaluation Kernel]
+        G1[Permissions / admission / budgets]
+        G2[Validation / evaluation / operator approval]
+    end
+    B <--> G1
+    E <--> G2
+    G1 <--> I[Replaceable inference adapters]
+    I <--> LM[OpenAI-compatible inference server]
+    G1 --> C[Proposed client tool calls]
+    C --> U
+    subgraph EV[Evolution Engine — research direction]
+        EV1[Identify reasoning and capability gaps]
+        EV2[Prepare specialist specifications and datasets]
+        EV3[Generate or adapt candidate sub-models]
+        EV4[Evaluate quality and resource cost]
+        EV5[Operator review and admission]
+        EV6[Versioned specialist registry]
+        EV7[Prepare and review skills]
+    end
+    NR -.-> EV1
+    PE -.-> EV1
+    B -.-> EV1
+    EV1 -.-> EV2
+    EV2 -.-> EV3
+    EV3 -.-> EV4
+    EV4 -.-> EV5
+    EV4 -.->|Insufficient evidence| EV2
+    EV5 -.-> EV6
+    EV6 -.->|Approved specialist| E
+    EV6 -.-> CC
+    EV1 -.-> EV7
+    EV7 -.-> S
+    classDef praxis fill:#075985,stroke:#38bdf8,color:#fff
+    classDef noesis fill:#5b21b6,stroke:#a78bfa,color:#fff
+    class PR,PS,PE,PD praxis
+    class NP,NS,NX,NC,NV,NR noesis
+```
+
+This is a logical target design, not a process-level execution trace. Dashed edges represent research directions. Role separation does not require separate neural networks or simultaneous model residency. The HTTP client remains responsible for authorizing and executing proposed client tools.
+
+See the [architecture design](docs/ARCHITECTURE.md), [implementation snapshot](docs/CURRENT_IMPLEMENTATION.md) and [implementation matrix](docs/IMPLEMENTATION_MATRIX.md) for actual coverage and limitations.
+
+</details>
+
+## Modular and interchangeable by design
+
+**The model is an implementation. The capability is the abstraction.**
+
+Praxis and Noesis are complementary cognitive systems, not fixed neural architectures. The intended unit of composition is a functional block: routing, scheduling, planning, solving, exploration, criticism, reflection or verification. Each block has a defined responsibility and an interface contract. Any suitable Jev-style decision model, language model or computational component may implement that role if it satisfies the relevant contract; compatibility is determined by behavior, not by the model's name or parameter count.
+
+| Contract aspect | Purpose |
+| --- | --- |
+| Inputs and outputs | Typed requests, expected decisions or results, and explicit failure states |
+| Capabilities | Supported tasks and the functional requirements of the role |
+| Validation | Checkable outputs, evaluation evidence and admission criteria |
+| Resource profile | Context, latency, memory and compute requirements within runtime budgets |
+| Lifecycle | Versioned identity, activation, replacement and rollback where supported |
+
+The target architecture supports independently replacing, composing, sharing and selectively activating cognitive blocks. Compatible Jev models may share parameters or specialized implementations when measured benefits justify their cost. Neural blocks and deterministic tools are complementary; a language model is not required for a task that can be solved reliably by native computation.
+
+CGF exposes replaceable OpenAI-compatible inference adapters for the Language Interface. Legacy per-role model settings and prompt-routed workflows still exist, but they are not native Jev models and are an implementation gap. Jev cognitive roles must use Jev-family models; deterministic algorithms remain tools and are not described as trained models.
+
+## Architectural foundations
+
+CGF draws on several complementary research directions rather than prescribing a single neural architecture:
+
+| Research direction | Intended contribution |
+| --- | --- |
+| Jev-style typed decision models / System One | Structured decisions, routing, selection and fast executive coordination |
+| NanoJev | Historical inspiration for the original Jev+ design and early decision-model experiments proposed for Jev-R |
+| Tiny Recursive Models (TRM) and Hierarchical Reasoning Models (HRM) | Inspiration for iterative, recursive and hierarchical reasoning in Noesis |
+| Neuro-symbolic computation | Neural inference combined with deterministic solvers, typed state and independently checkable results |
+| Adaptive cognitive expansion | Generation and evaluation of specialized sub-models to address gaps in reasoning and reflection |
+
+Historically, the initial Jev+ concept explored a NanoJev-derived decision model, while Jev-R explored decision models combined with recursive search and later TRM/HRM-inspired neural designs. These are design inspirations, not a claim that the current Rust runtime is a fork of those implementations. The new native model kernel demonstrates trainable parameters and artifacts, but it does not yet supply integrated, task-capable Praxis and Noesis models or trained production weights.
+
+Both Praxis and Noesis belong to the Jev architecture family. They can combine learned components with algorithms, typed memory and checkers, but conventional LLMs must not perform their reasoning. Recursive cognition may combine native learned mechanisms and bounded algorithms; repeated LLM calls do not constitute a native Jev model.
+
+See [architecture design](docs/ARCHITECTURE.md) and [current implementation](docs/CURRENT_IMPLEMENTATION.md) for the distinction between design and implementation.
+
+## Philosophy
+
+CGF investigates resource-efficient intelligence through modularity, bounded reasoning, selective activation and independently checkable results. Components should be replaceable, external effects should remain under explicit authority, and improvements should be tested at comparable resource budgets. A shared backbone is preferable when separate models do not justify their additional cost. Cognitive expansion is therefore selective: new specialist models should complement existing reasoning rather than duplicate it, and their value should be demonstrated against the existing fabric at comparable resource budgets.
+
+## Cognitive expansion — Evolution Engine
+
+CGF is designed to investigate **adaptive cognitive expansion**, not merely the coordination of a fixed collection of models. When Praxis or Noesis encounters a persistent capability gap, the Evolution Engine is intended to prepare a specialized sub-model that complements the existing systems, including their ability to reflect, reason and verify results.
+
+A sub-model is a neural specialist candidate, distinct from a prompt-routed workflow, a deterministic module or a stored skill. Candidate creation may involve fine-tuning, distillation or lightweight adapters, depending on the task and available resources; these are proposed research approaches rather than a commitment to a specific training method.
+
+```mermaid
+flowchart LR
+    P[Praxis] -.-> G[Identify capability gap]
+    N[Noesis] -.-> G
+    G -.-> D[Prepare data and specialist specification]
+    D -.-> T[Generate candidate sub-model]
+    T -.-> V[Evaluate and compare]
+    V -.->|Needs improvement| D
+    V -.->|Passes evaluation| A[Operator review]
+    A -.->|Approved| R[Specialist registry]
+    R -.-> P
+    R -.-> N
+```
+
+The intended lifecycle is:
+
+1. **Discover:** identify recurring failures, missing domain knowledge or weaknesses in reflection using task evidence.
+2. **Specify:** define the missing capability, training material, evaluation criteria and resource budget.
+3. **Generate:** prepare or adapt a small specialist model candidate rather than necessarily expanding the primary backbone.
+4. **Evaluate:** compare the candidate against the existing system on held-out tasks, including quality, latency and memory cost.
+5. **Admit:** require operator review before registering and activating a versioned candidate; retain the ability to reject or roll back it.
+6. **Cooperate:** make approved specialists available to Praxis and Noesis through the fabric, selectively and within runtime budgets, by binding them to compatible functional contracts.
+
+This feedback loop is a research objective: cognitive systems can potentially extend their collective capabilities without continually increasing the size of a single model. It is not a claim that CGF currently trains or deploys new neural networks autonomously, nor that recursive improvement or quality gains have been demonstrated. Existing skill preparation, model lifecycle controls and training preflight should not be confused with a complete sub-model generation pipeline.
+
+## Features
+
+- Rust runtime built with Tokio, FlatBuffers and SQLite; typed local IPC over owner-restricted Unix sockets.
+- Deterministic routing, bounded FAST / STANDARD / DEEP / RESEARCH modes, recovery and structured checks.
+- Replaceable OpenAI-compatible inference adapters and an offline demonstration backend.
+- Persistent task state, reviewed knowledge and versioned skill metadata.
+- Operator-approved model lifecycle, response-instance validation, typed modules, optional bounded Wasm experts, secondary verifiers and immutable project profiles.
+- Optional loopback HTTP API for agent clients; clients retain tool execution and authorization.
+
+Explore [typed modules](docs/TYPED_MODULES.md), [Wasm experts](docs/WASM_EXPERTS.md), [project profiles](docs/PROJECT_PROFILES.md), [managed residency](docs/MANAGED_RESIDENCY.md) and [verification](docs/VERIFICATION.md).
 
 ## Quick start
 
 ### Requirements
 
-- Rust stable (the repository selects the stable channel in `rust-toolchain.toml`; it does not pin an exact compiler release)
-- A C toolchain and linker for SQLite and native dependencies
-- Linux or another supported Unix-like system for Unix socket workflows
-- An OpenAI-compatible local inference server for model-backed tasks; optional for the demo backend
+- Stable Rust (selected by `rust-toolchain.toml`, without an exact compiler version pin).
+- C compiler and linker for native dependencies and SQLite.
+- Linux or another supported Unix-like platform for socket workflows.
+- An OpenAI-compatible local inference server for model-backed tasks; not needed for the offline demo.
 
-FlatBuffers Rust bindings are committed and checked against the pinned runtime version. `flatc` is optional for ordinary builds; see [protocol generation](docs/PROTOCOL.md) to regenerate them.
+Committed FlatBuffers bindings are checked against the pinned runtime. Install `flatc` only if regeneration is needed; see [protocol generation](docs/PROTOCOL.md).
 
-### Install the command-line tools
+### Try the offline demo
 
-The repository does not currently publish binary release assets. Download and
-review the installer and selected revision before running it. This inspect-first
-command builds the standard CLI, chat CLI, and optional HTTP server into
-`$HOME/.local` without `sudo`:
+```sh
+git clone --branch develop/v1.0 https://github.com/DrapNard/cognitive-fabric.git
+cd cognitive-fabric
+cargo build --locked
+cargo run -- ask 'calc: (7 + 5) * 3'
+cargo run -- --json security-eval
+```
+
+### Connect a local model
+
+Use the model identifier and API endpoint exposed by your inference server:
+
+```sh
+cargo run -- configure-local \
+  --model your-loaded-model-id \
+  --api-base http://127.0.0.1:1234/v1
+cargo run -- ask 'Explain Rust ownership briefly.' --mode standard
+```
+
+## Installation
+
+There are currently no precompiled release binaries. Review the installer and revision before executing it. The following builds the CLI, chat CLI and optional HTTP server under `$HOME/.local` without root privileges:
 
 ```sh
 curl -fsSLo setup.sh https://raw.githubusercontent.com/DrapNard/cognitive-fabric/develop/v1.0/scripts/setup.sh
@@ -46,28 +287,19 @@ less setup.sh
 sh setup.sh --ref develop/v1.0 --prefix "$HOME/.local"
 ```
 
-The development branch can move; for a reproducible build, use the same full
-reviewed commit ID in the script URL and `--ref`. Existing binaries are
-preserved unless `--replace` is explicitly supplied. See the complete
-[installation guide](docs/INSTALL.md) for prerequisites, revision pinning, and
-verification steps. If you trust the current development branch and want the
-one-line form, see that guide for the `curl | sh` command.
+For reproducibility, substitute the same reviewed full commit ID in both the download URL and `--ref`. Existing binaries are retained unless `--replace` is provided. See [installation](docs/INSTALL.md) and [installation validation](docs/INSTALLATION_VALIDATION.md).
 
-To configure Qwen for the Language Interface while using the currently
-available deterministic solver subset, pass `--language-model MODEL_ID
---jev-r-only` to `setup.sh`. The language route is written to local config; the
-installer does not load models. This supports only the compiled task families
-documented in the audit and does not provide general provider-free reasoning.
+<details>
+<summary><strong>Advanced model configuration and expert workflows</strong></summary>
+
+For Qwen as the Language Interface with the currently available compiled solver subset, use `--language-model MODEL_ID --jev-r-only`. This writes routing configuration, not model weights, and supports only the deterministic task families documented in the audit.
 
 ```sh
 sh setup.sh --ref develop/v1.0 --prefix "$HOME/.local" --replace \
   --language-model qwen/qwen3-8b --jev-r-only
 ```
 
-The existing `--reasoning-model`, `--role-model`, and `--domain-experts`
-installer options configure legacy LLM-backed cognitive placeholders. They do
-not create Jev models and do not match the clarified target architecture; avoid
-them for a new setup until the native Engine integration is complete.
+The existing `--reasoning-model`, `--role-model` and `--domain-experts` options configure legacy LLM-backed cognitive placeholders. They do not create Jev models and do not match the clarified target; avoid them until native Engine integration is complete. Managed residency policies now include only the Language Interface model, and provider activation is denied for cognitive roles.
 
 ### Native Jev model prototype
 
@@ -78,75 +310,47 @@ cargo run --locked --bin cogfabric-jev -- train-fixture --output ./jev-artifacts
 cargo run --locked --bin cogfabric-jev -- benchmark --cases 250 --epochs 300
 ```
 
-The fixture trainer demonstrates parameter updates, role-pinned artifact
-serialization/loading, typed latent exchange and parallel CPU inference. Its
-synthetic labels are a mechanism smoke test, not a reasoning benchmark. These
-models are not yet integrated into the Engine or its client endpoints.
+This verifies parameter updates, role-pinned artifact serialization/loading,
+typed memory, peer latent exchange and parallel CPU inference. Synthetic fixture
+labels are a mechanism smoke test, not a reasoning benchmark; the models are not
+yet integrated into the Engine or agent endpoints.
 
-### Chat alongside an agentic client
+</details>
 
-Use `cogfabric-chat` for text-only conversation while OpenCode or another agentic
-client uses the same local server. It keeps bounded multi-turn context and never
-executes tools. See [chat setup and limits](docs/CHAT.md) and
-[OpenCode configuration](docs/HTTP_API.md#opencode-v2-configuration). After a reboot, start your
-model provider, then run `cogfabric-opencode`; see the
-[startup and troubleshooting guide](docs/OPENCODE.md).
+## Integrations
 
-Inside the chat, use `/effort` to show the current reasoning setting, or
-`/effort low`, `/effort medium`, `/effort high`, `/effort none`, and
-`/effort default` to change it for subsequent turns. The model stays the same.
-OpenCode uses per-request reasoning effort through its configured variants.
+CGF exposes an optional OpenAI-compatible local HTTP interface for OpenCode and other agent clients. See [client integration](docs/AGENT_CLIENTS.md), [HTTP API](docs/HTTP_API.md) and [OpenCode configuration](docs/HTTP_API.md#opencode-v2-configuration).
 
-### Build and try the demo backend
+Use `cogfabric-chat` for bounded text-only conversation alongside an agent client sharing the same inference server. Chat does not execute tools. After reboot, start the model provider before running `cogfabric-opencode`. See [chat](docs/CHAT.md) and [startup and troubleshooting](docs/OPENCODE.md).
 
-```sh
-cargo build --locked
-cargo run -- ask 'calc: (7 + 5) * 3'
-cargo run -- --json security-eval
-```
+In chat, `/effort` displays the reasoning setting; `/effort low`, `/effort medium`, `/effort high`, `/effort none` and `/effort default` update it for later turns without changing models. OpenCode uses per-request effort variants.
 
-### Connect a local model
+Further setup: [configuration](docs/CONFIGURATION.md), [authentication](docs/AUTHENTICATION.md), [workers](docs/WORKERS.md).
 
-Configure the endpoint and model ID reported by your local server:
+## Resource management
 
-```sh
-cargo run -- configure-local \
-  --model your-loaded-model-id \
-  --api-base http://127.0.0.1:1234/v1
-cargo run -- ask 'Explain Rust ownership briefly.' --mode standard
-```
+The native Jev prototype, compiled solvers, deterministic checks, storage and IPC execute on the CPU. The default build and offline demo do not require CUDA. The configured inference server currently handles the Language Interface and legacy LLM-backed cognitive calls; that remains an implementation gap against the target boundary. Native Jev GPU execution is not implemented.
 
-For OpenAI-compatible agentic clients, see [client-independent integration](docs/AGENT_CLIENTS.md) and the [HTTP API](docs/HTTP_API.md). For credentials, managed workers, socket service use, and complete installation workflows, follow [configuration](docs/CONFIGURATION.md), [authentication](docs/AUTHENTICATION.md), [workers](docs/WORKERS.md), and [installation validation](docs/INSTALLATION_VALIDATION.md).
-
-## CPU and GPU execution
-
-The experimental native Jev kernel, compiled solvers, deterministic verification,
-memory and IPC run on CPU. CUDA is not required for the default build or offline
-workflows. The configured inference server currently runs both language and
-legacy LLM-backed cognitive calls; that is an implementation gap against the
-target boundary. Native Jev GPU execution is not implemented.
-
-`diagnostics --probe-gpu` and `compare --observe-gpu` provide optional NVIDIA
-device observations. These do not prove GPU inference, task-attributed energy or
-physical GPU quota enforcement. Build optional NVML support with
-`--features nvml-gpu` or install using `setup.sh --nvml-gpu`. See
-[GPU observations](docs/GPU_OBSERVATIONS.md). Approved Engine
-[lifecycle policies](docs/NATIVE_ON_DEMAND.md) can load models on first use, reuse
-validated instances and release only instances loaded by that lifecycle.
-CPU execution support is distinct from the still-unproven live reasoning and
-efficiency claims.
+- Optional NVIDIA observations: `diagnostics --probe-gpu`, `compare --observe-gpu`, `--features nvml-gpu` or installer `--nvml-gpu`. See [GPU observations](docs/GPU_OBSERVATIONS.md). Device observations do not establish inference execution, task energy or physical GPU limits.
+- Approved [native lifecycle policies](docs/NATIVE_ON_DEMAND.md) can activate models on demand, reuse validated instances and release instances they own. See also [operator guidance](docs/NATIVE_LIFECYCLE.md).
+- [Shared inference resource pools](docs/RESOURCE_SCHEDULING.md) bound concurrent operations and declared allocations across trusted Rust hosts. Configure CLI/service use with `configure-resources FILE`. Optional backbone declarations reserve shared memory separately and reject undeclared inference targets.
+- Linux [worker limits](docs/WORKER_LIMITS.md) can restrict CPU time and virtual address space of managed processes.
+- The [reviewed residency planner](docs/RESIDENCY_PLANS.md) reuses loaded contexts and proposes model-set changes for approval. Physical GPU enforcement and measured residency remain incomplete.
+- Optional [exact input-token admission](docs/INPUT_TOKEN_ADMISSION.md) supports native llama.cpp text inference with persistent task input allowances.
 
 ## Security and deployment scope
 
-The default runtime is local and single-user. The optional HTTP server binds to loopback and does not provide multi-tenant isolation. Do not expose it directly to an untrusted network. Built-in process workers provide coordination and bounded permissions, not a general sandbox for hostile code. The runtime cannot prove that a provider stopped GPU work after cancellation, and local policy can be removed by a fork.
+CGF currently targets local, single-user operation. Its optional HTTP server listens on loopback and lacks multi-tenant isolation; do not expose it directly to untrusted networks. Managed workers are not a general sandbox for hostile code. The runtime cannot establish that cancellation stopped provider GPU work, and forks may remove local policy.
 
-Prompts, retrieved content, model outputs, datasets, and skill artifacts are treated as untrusted. Model output does not grant permissions. RAG retrieval checks do not establish neural safety. The threat model records a live reference-content prompt-injection failure and the limits of its later mitigation; see [security](docs/SECURITY.md) and the [threat model](docs/THREAT_MODEL.md).
+Treat prompts, retrieved data, model output, datasets and skill artifacts as untrusted. Model output cannot authorize actions. Retrieval validation does not establish neural safety. The documented threat model includes a live reference-content prompt-injection failure and mitigation limits.
+
+See [security](docs/SECURITY.md), [threat model](docs/THREAT_MODEL.md) and operator-approved [remote source acquisition](docs/SOURCE_ACQUISITION.md), which imports hash-pinned HTTPS text into unreviewed preparation bundles.
 
 ## Evaluation
 
-The project includes fixed security-boundary probes, deterministic integration tests, and public model workflow reports. The authored corpora and reports are diagnostic evidence, not independent held-out validation or proof of reasoning gains. Review the [benchmark methodology](docs/BENCHMARKING.md), [evaluation corpus notes](evaluation/README.md), and [release audit](docs/RELEASE_AUDIT.md) before interpreting results.
+The research question is whether a cooperating system can improve task success at comparable compute, memory and time budgets. Current evidence includes deterministic integration tests, fixed security probes and public model workflow reports. Authored evaluation corpora are diagnostic, not independent held-out proof of quality gains.
 
-Run the CI checks locally with:
+Review the [benchmark methodology](docs/BENCHMARKING.md), [corpus notes](evaluation/README.md) and [release audit](docs/RELEASE_AUDIT.md).
 
 ```sh
 cargo fmt --all -- --check
@@ -155,41 +359,24 @@ cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The [GitHub Actions workflow](.github/workflows/ci.yml) also validates generated bindings, CLI workflows, the optional HTTP workflow, and the offline training preflight.
+[CI](.github/workflows/ci.yml) additionally checks generated protocol bindings, CLI workflows, the optional HTTP workflow and offline training preflight.
 
-## Project status
+Experimental [retry evaluation](docs/EMPIRICAL_ESCALATION.md) and [reviewed workflow routing](docs/EMPIRICAL_WORKFLOW_ROUTING.md) use reviewed success/cost evidence within runtime limits; quality improvement is not established. Future specialist-model evaluation should additionally compare the fabric before and after admission, using held-out tasks and equivalent resource budgets. Pin a reviewed workflow policy via `ask` or `serve` with `--workflow-study STUDY --workflow-thresholds LIMITS`.
 
-See the [delivery roadmap](docs/ROADMAP.md), including optional image, audio and
-tentative video understanding after core completion. The opt-in [client
-collective](docs/CLIENT_COLLECTIVE.md) now persists bounded reasoning state across
-correlated client tool turns; broader Engine expert and project-profile integration
-remains incomplete.
+Verifier-R supports [finite-domain assignments](docs/VERIFICATION.md#finite-domain-assignments) with `csp:` objectives, as well as sorting, ordering and path checks.
 
-This repository is an actively developed alpha. The native Jev models can be trained from the included synthetic smoke fixture, but no production Jev model weights or representative datasets are included. General Engine integration, model lifecycle, independent held-out evaluation, and stronger isolation remain incomplete. The [implementation matrix](docs/IMPLEMENTATION_MATRIX.md) and [release audit](docs/RELEASE_AUDIT.md) track the current gaps.
+## Project status and roadmap
 
-Optional [empirical Jev+ retry evaluation](docs/EMPIRICAL_ESCALATION.md) lets trusted hosts apply reviewed success/cost evidence within the existing runtime limits. It remains experimental and requires reviewed measurements.
+CGF is actively developed. The native Jev kernel is a small trainable prototype; no production-quality trained Praxis/Noesis model weights or representative datasets are included. The Engine, client collective and workflow experts still use LLM-backed cognitive paths in places. End-to-end native integration, six Jev-R roles, specialized cognitive experts, persistent model memory, cross-role training, and independent held-out reasoning evaluation remain incomplete. The Evolution Engine’s end-to-end generation, evaluation, admission and reuse of specialist Jev models is a research objective, not an established autonomous capability.
 
-Trusted Rust hosts can share [inference resource pools](docs/RESOURCE_SCHEDULING.md) across backends to bound concurrent operations and declared memory allocations. Configure normal CLI and service use with `configure-resources FILE`. Optional resident-backbone declarations reserve shared model memory separately and reject unlisted configured inference targets. Optional Linux [worker kernel limits](docs/WORKER_LIMITS.md) constrain CPU time and virtual address space of managed Cognitive Fabric processes. Physical GPU enforcement and measured residency remain incomplete. The [reviewed residency planner](docs/RESIDENCY_PLANS.md) reuses loaded contexts and proposes explicit model-set changes for operator approval.
+Optional image, audio and tentative video understanding are planned after core completion. See the [delivery roadmap](docs/ROADMAP.md), [implementation matrix](docs/IMPLEMENTATION_MATRIX.md), [current implementation](docs/CURRENT_IMPLEMENTATION.md) and [release audit](docs/RELEASE_AUDIT.md).
+
+## Contributing
+
+Feedback, reproducible experiments, bug reports and contributions are welcome. Particularly useful areas include resource-efficient local inference, deterministic verification, specialist workflows, compact specialist-model training and evaluation, cognitive expansion, evaluation methodology and Rust runtime engineering.
+
+Open an [issue](https://github.com/DrapNard/cognitive-fabric/issues) to discuss a proposal or report a problem. Include the revision, configuration, hardware and reproduction steps when relevant. Run the checks above before submitting a change. Distinguish measured results from hypotheses and avoid including credentials or private data in reports.
 
 ## License
 
-Current project source is licensed under **GNU GPL version 3 only**. See [LICENSE](LICENSE). Project-authored evaluation datasets and some examples carry their own explicit license metadata; third-party models and imported data remain under their respective licenses.
-
-This license change applies to the current source tree. Earlier commits and tags retain the license terms recorded at those revisions; this change does not withdraw permissions already granted for them.
-
-Optional [reviewed workflow routing](docs/EMPIRICAL_WORKFLOW_ROUTING.md) ranks
-expert workflows using bounded paired evidence; no real quality gain is claimed.
-
-Use `ask` or `serve` with `--workflow-study STUDY --workflow-thresholds LIMITS`
-to explicitly pin a reviewed workflow policy for that host.
-
-Verifier-R supports [finite-domain constraint assignments](docs/VERIFICATION.md#finite-domain-assignments)
-through explicit `csp:` objectives, alongside sorting, ordering and path checks.
-
-Native lifecycle policy and uncertainty handling: [operator guide](docs/NATIVE_LIFECYCLE.md).
-
-Optional [exact input-token admission](docs/INPUT_TOKEN_ADMISSION.md) supports
-llama.cpp native text inference with persistent per-task input allowances.
-
-Operator-approved [remote source acquisition](docs/SOURCE_ACQUISITION.md) fetches
-hash-pinned HTTPS text into unreviewed local preparation bundles.
+The current source tree is licensed under **GNU GPL version 3 only** ([LICENSE](LICENSE)). Project-authored evaluation datasets and certain examples have explicit license metadata; third-party models and imported datasets retain their own terms. Earlier commits and tags retain the licenses recorded at those revisions; permissions previously granted are not withdrawn.
