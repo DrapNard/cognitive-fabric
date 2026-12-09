@@ -10,7 +10,10 @@ pub struct TaskPolicy {
 
 impl TaskPolicy {
     pub(crate) fn agent(task: &str) -> Result<Self> {
-        Self::scoped(task, &[("jev-r", "llm.generate")])
+        // Client tool workflows cannot obtain a reasoning LLM grant. The
+        // Language Interface receives its own narrowly scoped grant through
+        // the Engine policy, not through an agent prompt workflow.
+        Self::scoped(task, &[])
     }
 
     /// Narrow authority for a host-created client collective. Client-declared
@@ -20,12 +23,7 @@ impl TaskPolicy {
         Self::scoped(
             task,
             &[
-                ("jev-r", "llm.generate"),
                 ("jev-plus", "knowledge.search"),
-                ("jev-plus", "expert.workflow.advice"),
-                ("jev-plus", "math.evaluate"),
-                ("jev-plus", "sql.query"),
-                ("jev-plus", "constraints.solve"),
                 ("jev-plus", "ordering.verify"),
                 ("jev-plus", "sorting.verify"),
                 ("jev-plus", "path.verify"),
@@ -45,7 +43,6 @@ impl TaskPolicy {
     fn reasoning_scoped(task: &str, finite_search: bool) -> Result<Self> {
         let mut grants = vec![
             ("interface", "llm.generate"),
-            ("jev-r", "llm.generate"),
             ("jev-plus", "knowledge.search"),
             ("jev-plus", "math.evaluate"),
             ("jev-plus", "ordering.verify"),
@@ -107,14 +104,10 @@ pub fn read_regular_bytes(path: &Path, maximum: usize) -> Result<Vec<u8>> {
 pub fn authorize(principal: &str, capability: &str) -> Result<()> {
     let allowed = match principal {
         "interface" => matches!(capability, "llm.generate"),
-        "jev-r" => matches!(
-            capability,
-            "llm.generate" | "knowledge.search" | "math.evaluate"
-        ),
+        "jev-r" => matches!(capability, "knowledge.search" | "math.evaluate"),
         "jev-plus" => matches!(
             capability,
             "knowledge.search"
-                | "expert.workflow.advice"
                 | "math.evaluate"
                 | "ordering.verify"
                 | "sorting.verify"
@@ -242,10 +235,11 @@ mod tests {
         policy
             .authorize(&task, "jev-plus", "knowledge.search")
             .unwrap();
-        policy.authorize(&task, "jev-r", "llm.generate").unwrap();
+        assert!(policy.authorize(&task, "jev-r", "llm.generate").is_err());
         for (actor, capability) in [
             ("jev-r", "knowledge.search"),
             ("jev-plus", "llm.generate"),
+            ("jev-plus", "expert.workflow.advice"),
             ("jev-plus", "sql.query"),
             ("jev-plus", "math.evaluate"),
             ("jev-plus", "constraints.solve"),

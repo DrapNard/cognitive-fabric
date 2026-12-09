@@ -630,3 +630,29 @@ architectures Jev neuronales à une étape ultérieure.
   Engine complet, les six rôles Jev-R, les experts spécialisés, les jeux de
   données d'apprentissage, ni la qualité du raisonnement prêts pour V1.0.
   L'intégration et l'évaluation indépendante restent des travaux requis.
+
+## Addendum — fondation de recherche des modèles Jev, 9 décembre 2026
+
+La famille Jev doit partager un contrat cognitif structuré, des interfaces de
+modèle, des formats d'artefacts, des protocoles mémoire et communication, ainsi
+que des méthodes de mesure. Jev+ et Jev-R gardent des spécialisations et des
+paramètres entraînables indépendants. Les représentations cognitives sont des
+graphes typés, des états, des preuves et des tenseurs latents bornés; l'inférence
+Jev ne requiert ni tokenizer, ni génération de jetons, ni fournisseur LLM.
+
+`docs/JEV_MODEL_FOUNDATION.md` formalise les représentations, l'inférence, les
+objectifs d'apprentissage, la mémoire, les messages inter-modèles, les jeux de
+données, les contrôles expérimentaux et les étapes de validation. Le réseau
+récurrent latent sur graphes typés y est proposé comme candidat expérimental à
+comparer aux approches récursives latentes (HRM/TRM) et de raisonnement
+algorithmique neuronal; ce n'est pas une architecture Jev déjà établie ni une
+revendication de nouveauté. La proposition exige des ablations et des tests de
+généralisation indépendants avant de retenir un mécanisme.
+
+Cette formalisation est un contrat de recherche, pas une implémentation. Le
+prototype actuel reste un MLP à largeur fixe, entraîné par SGD codé à la main
+sur six exemples synthétiques. Il ne fournit pas encore d'entraînement par
+autodiff, de tâches représentatives, de rôles Jev-R indépendants, d'experts
+entraînés, de mémoire durable contrôlée par le Cognitive Fabric, de coordination
+apprise, ni d'intégration Engine sans fournisseur. Aucun achèvement
+architectural ou gain de raisonnement n'est déclaré.

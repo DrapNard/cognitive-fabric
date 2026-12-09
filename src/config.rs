@@ -177,59 +177,13 @@ impl Config {
     /// This configures model identities only; it never loads or trains weights.
     pub fn language_network(
         &self,
-        language: String,
-        reasoning: String,
-        mut overrides: BTreeMap<String, String>,
-        parallelism: usize,
-        expert_parallelism: usize,
+        _language: String,
+        _reasoning: String,
+        _overrides: BTreeMap<String, String>,
+        _parallelism: usize,
+        _expert_parallelism: usize,
     ) -> Result<Self> {
-        if !(1..=4).contains(&parallelism) || !(1..=4).contains(&expert_parallelism) {
-            bail!("Network parallelism must be between 1 and 4")
-        }
-        if overrides.len() > 5
-            || overrides.keys().any(|role| {
-                !matches!(
-                    role.as_str(),
-                    "planner" | "solver" | "explorer" | "critic" | "reflector"
-                )
-            })
-        {
-            bail!("Unsupported reasoning role override; verification remains independent")
-        }
-        let mut configured = self.clone();
-        configured.backend = "openai-local".into();
-        configured.model_registration = None;
-        configured.model = reasoning;
-        configured.role_profiles.clear();
-        configured.role_profiles.insert(
-            "language".into(),
-            RoleProfile {
-                model: language,
-                temperature: self.temperature,
-            },
-        );
-        for role in ["planner", "solver", "explorer", "critic", "reflector"] {
-            let model = overrides
-                .remove(role)
-                .unwrap_or_else(|| configured.model.clone());
-            configured.role_profiles.insert(
-                role.to_owned(),
-                RoleProfile {
-                    model,
-                    temperature: self.temperature,
-                },
-            );
-        }
-        configured.interpret_goals = true;
-        configured.agent_collective = true;
-        configured.native_only_client = false;
-        configured.jev_r_only = false;
-        configured.subtask_parallelism = Some(parallelism);
-        configured.expert_parallelism = Some(expert_parallelism);
-        configured.shared_inference_parallelism =
-            Some(parallelism.saturating_add(expert_parallelism).min(4));
-        configured.validate()?;
-        Ok(configured)
+        bail!("LLM-backed Jev-R role routing is disabled. Native Jev role artifacts are not yet integrated; use compiled-only mode for the currently supported structured tasks.")
     }
 
     /// Configure Qwen as the language interface while reserving reasoning for
@@ -282,8 +236,8 @@ impl Config {
 
     pub fn require_role_model(&self, role: &str, model: &str) -> Result<()> {
         crate::fabric::protocol::actor(role)?;
-        if self.jev_r_only && !matches!(role, "interface" | "synthesizer") {
-            bail!("Jev-R-only mode forbids LLM models for reasoning roles")
+        if !matches!(role, "interface" | "synthesizer") {
+            bail!("Conventional LLM routes are restricted to the Language Interface")
         }
         if let Some(language) = self.language_model() {
             let boundary = matches!(role, "interface" | "synthesizer");
@@ -296,6 +250,9 @@ impl Config {
 
     pub fn model_settings(&self, role: &str) -> Result<(&str, f64)> {
         crate::fabric::protocol::actor(role)?;
+        if !matches!(role, "interface" | "synthesizer") {
+            bail!("Conventional LLM inference is restricted to the Language Interface")
+        }
         let profile = if matches!(role, "interface" | "synthesizer") {
             self.role_profiles
                 .get("language")
@@ -764,6 +721,39 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn conventional_inference_is_restricted_to_language_roles() {
+        let cfg = Config {
+            backend: "openai-local".into(),
+            model: "language-fixture/v1".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            cfg.model_settings("interface").unwrap().0,
+            "language-fixture/v1"
+        );
+        assert_eq!(
+            cfg.model_settings("synthesizer").unwrap().0,
+            "language-fixture/v1"
+        );
+        for role in ["planner", "solver", "explorer", "critic", "reflector"] {
+            assert!(
+                cfg.model_settings(role).is_err(),
+                "{role} must be a native Jev model"
+            );
+            assert!(cfg.require_role_model(role, "llm/v1").is_err());
+        }
+        assert!(cfg
+            .language_network(
+                "language/v1".into(),
+                "reasoning/v1".into(),
+                BTreeMap::new(),
+                1,
+                1,
+            )
+            .is_err());
     }
 
     #[test]

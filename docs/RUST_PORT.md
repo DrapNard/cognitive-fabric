@@ -20,7 +20,9 @@ repository is run in a Rust-enabled CI environment.
 
 ## Known limitations
 
-- No trained Jev+ or Jev-R model, only orchestration roles.
+- An experimental Jev+ / Jev-R prototype exists, but it is trained only on
+  synthetic action-label fixtures. No representative reasoning models, trained
+  Jev-R role/expert family, learned coordination, or Engine integration exists.
 - No hardware usage metering or energy model.
 - No neural adapter hot swap, autonomous training or self-reconstruction.
 - Local-only, one-user runtime; no hardened multi-tenant authentication.

@@ -471,7 +471,7 @@ mod tests {
         {
             let store = Store::open(&path).unwrap();
             store.lock().unwrap().execute_batch(
-                "DROP TABLE agent_session_calls; DROP TABLE agent_sessions; DROP TRIGGER project_profiles_no_update; DROP TRIGGER project_profiles_no_delete; DROP INDEX project_profiles_inventory; DROP TABLE project_profiles; PRAGMA user_version=8;",
+                "DROP TABLE agent_session_calls; DROP TABLE agent_sessions; DROP TRIGGER project_memory_records_no_update; DROP TRIGGER project_memory_records_no_delete; DROP INDEX project_memory_project_revision; DROP TABLE project_memory_records; DROP TRIGGER project_profiles_no_update; DROP TRIGGER project_profiles_no_delete; DROP INDEX project_profiles_inventory; DROP TABLE project_profiles; PRAGMA user_version=8;",
             ).unwrap();
         }
         let store = Store::open(&path).unwrap();

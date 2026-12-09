@@ -2000,6 +2000,7 @@ mod tests {
             let db = store.lock().unwrap();
             db.execute_batch(
                 "DROP TABLE agent_session_calls; DROP TABLE agent_sessions;
+                 DROP TRIGGER project_memory_records_no_update; DROP TRIGGER project_memory_records_no_delete; DROP INDEX project_memory_project_revision; DROP TABLE project_memory_records;
                  DROP TRIGGER project_profiles_no_update; DROP TRIGGER project_profiles_no_delete; DROP INDEX project_profiles_inventory; DROP TABLE project_profiles;
                  DROP INDEX native_task_lifecycle_history; DROP TABLE managed_residency_resolution_members; DROP TABLE managed_residency_resolutions; DROP TABLE managed_residency_receipt_archive; DROP TRIGGER managed_residency_hot_no_archive_duplicate; DROP TRIGGER managed_residency_identity_immutable;
                  DROP INDEX managed_residency_active_identity;

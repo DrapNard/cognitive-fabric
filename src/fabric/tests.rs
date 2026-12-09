@@ -35,7 +35,7 @@ async fn ranked_candidates_select_stably_and_require_explicit_overlap_approval()
         let descriptor = |id: &str| ModuleDescriptor {
             id: id.into(),
             version: "1.0.0".into(),
-            roles: vec!["solver".into()],
+            roles: vec!["interface".into()],
         };
         let names = if reverse {
             ["candidate.b", "candidate.a"]
@@ -52,7 +52,11 @@ async fn ranked_candidates_select_stably_and_require_explicit_overlap_approval()
                 .unwrap();
         }
         assert_eq!(
-            broker.generate("solver", "goal", 128).await.unwrap().text,
+            broker
+                .generate("interface", "goal", 128)
+                .await
+                .unwrap()
+                .text,
             "candidate.a"
         );
         assert!(broker.generate("planner", "goal", 128).await.is_err());
@@ -81,7 +85,7 @@ async fn ranked_replacement_rollback_and_unavailability_preserve_task_pins() {
     let descriptor = |id: &str, version: &str| ModuleDescriptor {
         id: id.into(),
         version: version.into(),
-        roles: vec!["solver".into()],
+        roles: vec!["interface".into()],
     };
     let first = Arc::new(Switchable {
         backend: Fixed("first", AtomicUsize::new(0)),
@@ -103,23 +107,39 @@ async fn ranked_replacement_rollback_and_unavailability_preserve_task_pins() {
         )
         .unwrap();
     assert_eq!(
-        broker.generate("solver", "goal", 128).await.unwrap().text,
+        broker
+            .generate("interface", "goal", 128)
+            .await
+            .unwrap()
+            .text,
         "fallback"
     );
     assert_eq!(
-        pinned.generate("solver", "goal", 128).await.unwrap().text,
+        pinned
+            .generate("interface", "goal", 128)
+            .await
+            .unwrap()
+            .text,
         "first"
     );
     broker.activate("candidate.a", "1.0.0").unwrap();
     assert_eq!(
-        broker.generate("solver", "goal", 128).await.unwrap().text,
+        broker
+            .generate("interface", "goal", 128)
+            .await
+            .unwrap()
+            .text,
         "first"
     );
     first.closed.store(true, Ordering::Release);
-    assert!(pinned.generate("solver", "goal", 128).await.is_err());
+    assert!(pinned.generate("interface", "goal", 128).await.is_err());
     assert_eq!(fallback.1.load(Ordering::SeqCst), 1);
     assert_eq!(
-        broker.generate("solver", "goal", 128).await.unwrap().text,
+        broker
+            .generate("interface", "goal", 128)
+            .await
+            .unwrap()
+            .text,
         "fallback"
     );
     assert!(broker.activate("candidate.a", "1.0.0").is_err());
@@ -157,7 +177,7 @@ async fn transport_registration_preserves_identity_and_refuses_relabelling_befor
         descriptor: ModuleDescriptor {
             id: "inference.remote".into(),
             version: "3.0.0".into(),
-            roles: vec!["solver".into()],
+            roles: vec!["interface".into()],
         },
         backend: Fixed("bound", AtomicUsize::new(0)),
     });
@@ -181,7 +201,11 @@ async fn transport_registration_preserves_identity_and_refuses_relabelling_befor
     assert_eq!(bound.backend.1.load(Ordering::SeqCst), 0);
     assert_eq!(broker.versions().unwrap().len(), 1);
     assert_eq!(
-        broker.generate("solver", "goal", 128).await.unwrap().text,
+        broker
+            .generate("interface", "goal", 128)
+            .await
+            .unwrap()
+            .text,
         "bound"
     );
     let invalid = Arc::new(Bound {
@@ -221,7 +245,9 @@ fn header() -> Header {
     Header {
         correlation: uuid::Uuid::new_v4().to_string(),
         task: uuid::Uuid::new_v4().to_string(),
-        sender: "jev-r".into(),
+        // These broker tests exercise the language provider transport. Native
+        // Jev roles must not dispatch conventional LLM inference.
+        sender: "interface".into(),
         destination: "inference.local".into(),
         module_version: "1.0.0".into(),
         expires: now_ms() + 10_000,
@@ -231,7 +257,7 @@ fn request(header: Header) -> Packet {
     Packet {
         header,
         payload: Payload::Request {
-            role: "solver".into(),
+            role: "interface".into(),
             prompt: "Solve the original goal".into(),
             tokens: 128,
         },
@@ -277,13 +303,13 @@ async fn direct_and_pinned_dispatch_preserve_task_identity_and_reject_invalid_id
     let second = uuid::Uuid::new_v4().to_string();
     for backend in [&broker as &dyn InferenceBackend, pinned.as_ref()] {
         let (a, b) = tokio::join!(
-            backend.generate_for(&first, "solver", "first goal", 128),
-            backend.generate_for(&second, "solver", "second goal", 128)
+            backend.generate_for(&first, "interface", "first goal", 128),
+            backend.generate_for(&second, "interface", "second goal", 128)
         );
         assert_eq!(a.unwrap().text, first);
         assert_eq!(b.unwrap().text, second);
         assert!(backend
-            .generate_for("forged-task", "solver", "goal", 128)
+            .generate_for("forged-task", "interface", "goal", 128)
             .await
             .is_err());
     }
@@ -363,18 +389,22 @@ async fn broker_measures_actual_queue_wait_and_overrides_backend_claims() {
     });
     let broker = Arc::new(Broker::with_inference(backend.clone()));
     let first_broker = broker.clone();
-    let first =
-        tokio::spawn(async move { first_broker.generate("solver", "first", 128).await.unwrap() });
+    let first = tokio::spawn(async move {
+        first_broker
+            .generate("interface", "first", 128)
+            .await
+            .unwrap()
+    });
     backend.entered.notified().await;
     let second_broker = broker.clone();
     let second = tokio::spawn(async move {
         second_broker
-            .generate("solver", "second", 128)
+            .generate("interface", "second", 128)
             .await
             .unwrap()
     });
     let pinned = broker.snapshot().unwrap();
-    let queue = pinned.routes["solver"].queue().await;
+    let queue = pinned.routes["interface"].queue().await;
     tokio::time::timeout(Duration::from_secs(1), async {
         while queue.capacity() != 3 {
             tokio::task::yield_now().await;
@@ -398,7 +428,7 @@ async fn module_replacement_and_unregistration_preserve_pinned_tasks() {
     let descriptor = ModuleDescriptor {
         id: "inference.local".into(),
         version: "2.0.0".into(),
-        roles: vec!["solver".into()],
+        roles: vec!["interface".into()],
     };
     broker
         .register(
@@ -415,7 +445,12 @@ async fn module_replacement_and_unregistration_preserve_pinned_tasks() {
     assert_eq!(broker.discover().unwrap()[0].version, "2.0.0");
     assert_eq!(
         pinned
-            .generate_for(&uuid::Uuid::new_v4().to_string(), "solver", "original", 128)
+            .generate_for(
+                &uuid::Uuid::new_v4().to_string(),
+                "interface",
+                "original",
+                128
+            )
             .await
             .unwrap()
             .text,
@@ -423,7 +458,7 @@ async fn module_replacement_and_unregistration_preserve_pinned_tasks() {
     );
     assert_eq!(
         broker
-            .generate("solver", "original", 128)
+            .generate("interface", "original", 128)
             .await
             .unwrap()
             .text,
@@ -432,16 +467,16 @@ async fn module_replacement_and_unregistration_preserve_pinned_tasks() {
     let conflict = ModuleDescriptor {
         id: "other".into(),
         version: "1.0.0".into(),
-        roles: vec!["solver".into()],
+        roles: vec!["interface".into()],
     };
     assert!(broker
         .register(conflict, Arc::new(Fixed("conflict", AtomicUsize::new(0))))
         .is_err());
     broker.unregister("inference.local").unwrap();
-    assert!(broker.generate("solver", "original", 128).await.is_err());
+    assert!(broker.generate("interface", "original", 128).await.is_err());
     assert_eq!(
         pinned
-            .generate("solver", "original", 128)
+            .generate("interface", "original", 128)
             .await
             .unwrap()
             .text,
@@ -472,7 +507,7 @@ fn malformed_module_frames_and_invalid_bounds_fail_closed() {
     let packet = Packet {
         header: header(),
         payload: Payload::Request {
-            role: "solver".into(),
+            role: "interface".into(),
             prompt: "oversized".repeat(4000),
             tokens: 128,
         },
@@ -481,7 +516,7 @@ fn malformed_module_frames_and_invalid_bounds_fail_closed() {
     let packet = Packet {
         header: header(),
         payload: Payload::Request {
-            role: "solver".into(),
+            role: "interface".into(),
             prompt: "goal".into(),
             tokens: 0,
         },
@@ -505,7 +540,7 @@ async fn rollback_reuses_original_backend_and_preserves_pinned_role_routes() {
             ModuleDescriptor {
                 id: "inference.local".into(),
                 version: "2.0.0".into(),
-                roles: vec!["solver".into()],
+                roles: vec!["interface".into()],
             },
             replacement.clone(),
         )
@@ -513,12 +548,16 @@ async fn rollback_reuses_original_backend_and_preserves_pinned_role_routes() {
     let pinned_replacement = broker.pin().unwrap().unwrap();
     broker.activate("inference.local", "1.0.0").unwrap();
     assert_eq!(
-        broker.generate("planner", "goal", 128).await.unwrap().text,
+        broker
+            .generate("interface", "goal", 128)
+            .await
+            .unwrap()
+            .text,
         "original"
     );
     assert_eq!(
         pinned_replacement
-            .generate("solver", "goal", 128)
+            .generate("interface", "goal", 128)
             .await
             .unwrap()
             .text,
@@ -540,7 +579,7 @@ async fn rollback_reuses_original_backend_and_preserves_pinned_role_routes() {
     assert!(broker.versions().unwrap().is_empty());
     assert!(broker.activate("inference.local", "1.0.0").is_err());
     assert!(pinned_replacement
-        .generate("solver", "goal", 128)
+        .generate("interface", "goal", 128)
         .await
         .is_err());
 }
@@ -553,7 +592,7 @@ fn rollback_refuses_role_conflicts_without_changing_active_routes() {
             ModuleDescriptor {
                 id: "inference.local".into(),
                 version: "2.0.0".into(),
-                roles: vec!["solver".into()],
+                roles: vec!["interface".into()],
             },
             Arc::new(Fixed("replacement", AtomicUsize::new(0))),
         )
@@ -570,7 +609,7 @@ fn rollback_refuses_role_conflicts_without_changing_active_routes() {
         .unwrap();
     assert!(broker.activate("inference.local", "1.0.0").is_err());
     let routes = broker.snapshot().unwrap();
-    assert_eq!(routes.routes["solver"].descriptor.version, "2.0.0");
+    assert_eq!(routes.routes["interface"].descriptor.version, "2.0.0");
     assert_eq!(routes.routes["planner"].descriptor.id, "planner.other");
     broker.unregister("planner.other").unwrap();
     broker.activate("inference.local", "1.0.0").unwrap();
@@ -583,7 +622,7 @@ fn rollback_refuses_role_conflicts_without_changing_active_routes() {
 #[tokio::test]
 async fn rollback_at_history_capacity_reuses_the_original_bounded_queue() {
     let broker = Broker::with_inference(Arc::new(Fixed("original", AtomicUsize::new(0))));
-    let original = broker.snapshot().unwrap().routes["solver"].clone();
+    let original = broker.snapshot().unwrap().routes["interface"].clone();
     let queue = original.queue().await.clone();
     for version in 2..=128 {
         broker
@@ -591,7 +630,7 @@ async fn rollback_at_history_capacity_reuses_the_original_bounded_queue() {
                 ModuleDescriptor {
                     id: "inference.local".into(),
                     version: format!("{version}.0.0"),
-                    roles: vec!["solver".into()],
+                    roles: vec!["interface".into()],
                 },
                 Arc::new(Fixed("replacement", AtomicUsize::new(0))),
             )
@@ -603,17 +642,21 @@ async fn rollback_at_history_capacity_reuses_the_original_bounded_queue() {
             ModuleDescriptor {
                 id: "inference.local".into(),
                 version: "129.0.0".into(),
-                roles: vec!["solver".into()],
+                roles: vec!["interface".into()],
             },
             Arc::new(Fixed("overflow", AtomicUsize::new(0)))
         )
         .is_err());
     broker.activate("inference.local", "1.0.0").unwrap();
-    let restored = broker.snapshot().unwrap().routes["solver"].clone();
+    let restored = broker.snapshot().unwrap().routes["interface"].clone();
     assert!(Arc::ptr_eq(&original, &restored));
     assert!(queue.same_channel(restored.queue().await));
     assert_eq!(
-        broker.generate("solver", "goal", 128).await.unwrap().text,
+        broker
+            .generate("interface", "goal", 128)
+            .await
+            .unwrap()
+            .text,
         "original"
     );
     broker.shutdown().unwrap();
@@ -624,7 +667,7 @@ async fn forged_identity_and_expired_work_never_reach_the_backend() {
     let backend = Arc::new(Fixed("never", AtomicUsize::new(0)));
     let broker = Broker::with_inference(backend.clone());
     let pinned = broker.snapshot().unwrap();
-    let module = &pinned.routes["solver"];
+    let module = &pinned.routes["interface"];
     for mismatch in 0..4 {
         let mut identity = header();
         let mut packet = request(identity.clone());
@@ -691,7 +734,7 @@ async fn bounded_queue_rejects_overflow_and_drops_cancelled_inference() {
     });
     let broker = Broker::with_inference(backend.clone());
     let pinned = broker.snapshot().unwrap();
-    let queue = pinned.routes["solver"].queue().await;
+    let queue = pinned.routes["interface"].queue().await;
     let mut receivers = Vec::new();
     let identity = header();
     let (reply, response) = oneshot::channel();
@@ -754,13 +797,13 @@ async fn shutdown_cancels_retired_pinned_versions_and_queued_work() {
     let pinned = broker.pin().unwrap().unwrap();
     let running_backend = pinned.clone();
     let running =
-        tokio::spawn(async move { running_backend.generate("solver", "running", 128).await });
+        tokio::spawn(async move { running_backend.generate("interface", "running", 128).await });
     backend.entered.notified().await;
     let queued_backend = pinned.clone();
     let queued =
-        tokio::spawn(async move { queued_backend.generate("solver", "queued", 128).await });
+        tokio::spawn(async move { queued_backend.generate("interface", "queued", 128).await });
     let snapshot = broker.snapshot().unwrap();
-    let queue = snapshot.routes["solver"].queue().await;
+    let queue = snapshot.routes["interface"].queue().await;
     tokio::time::timeout(Duration::from_secs(1), async {
         while queue.capacity() != 3 {
             tokio::task::yield_now().await;
@@ -773,7 +816,7 @@ async fn shutdown_cancels_retired_pinned_versions_and_queued_work() {
             ModuleDescriptor {
                 id: "inference.local".into(),
                 version: "2.0.0".into(),
-                roles: vec!["solver".into()],
+                roles: vec!["interface".into()],
             },
             Arc::new(Fixed("replacement", AtomicUsize::new(0))),
         )
@@ -789,7 +832,7 @@ async fn shutdown_cancels_retired_pinned_versions_and_queued_work() {
     .unwrap();
     assert!(backend.cancelled.load(Ordering::SeqCst));
     assert!(pinned
-        .generate("solver", "after shutdown", 128)
+        .generate("interface", "after shutdown", 128)
         .await
         .is_err());
     assert!(broker.pin().is_err());
@@ -799,7 +842,7 @@ async fn shutdown_cancels_retired_pinned_versions_and_queued_work() {
             ModuleDescriptor {
                 id: "other".into(),
                 version: "1.0.0".into(),
-                roles: vec!["solver".into()],
+                roles: vec!["interface".into()],
             },
             Arc::new(Fixed("forbidden", AtomicUsize::new(0)))
         )
@@ -812,8 +855,8 @@ async fn shutdown_before_queue_initialization_prevents_backend_dispatch() {
     let broker = Broker::with_inference(backend.clone());
     let pinned = broker.pin().unwrap().unwrap();
     broker.shutdown().unwrap();
-    assert!(pinned.generate("solver", "goal", 128).await.is_err());
-    assert!(broker.generate("solver", "goal", 128).await.is_err());
+    assert!(pinned.generate("interface", "goal", 128).await.is_err());
+    assert!(broker.generate("interface", "goal", 128).await.is_err());
     assert_eq!(backend.1.load(Ordering::SeqCst), 0);
 }
 
@@ -835,14 +878,18 @@ async fn inactive_retirement_preserves_pins_and_releases_backend_after_last_pin(
             ModuleDescriptor {
                 id: "inference.local".into(),
                 version: "1.0.0".into(),
-                roles: vec!["solver".into()],
+                roles: vec!["interface".into()],
             },
             Arc::new(Fixed("replacement", AtomicUsize::new(0))),
         )
         .is_err());
-    assert!(broker.generate("solver", "goal", 128).await.is_err());
+    assert!(broker.generate("interface", "goal", 128).await.is_err());
     assert_eq!(
-        pinned.generate("solver", "goal", 128).await.unwrap().text,
+        pinned
+            .generate("interface", "goal", 128)
+            .await
+            .unwrap()
+            .text,
         "retired"
     );
     assert!(weak.upgrade().is_some());
@@ -869,14 +916,15 @@ async fn retirement_preserves_active_and_queued_calls_but_not_shutdown_immunity(
         let pinned = broker.snapshot().unwrap();
         let active = Arc::new(pinned);
         let first_pin = active.clone();
-        let first = tokio::spawn(async move { first_pin.generate("solver", "first", 128).await });
+        let first =
+            tokio::spawn(async move { first_pin.generate("interface", "first", 128).await });
         tokio::time::timeout(Duration::from_secs(1), backend.entered.notified())
             .await
             .unwrap();
         let second_pin = active.clone();
         let second =
-            tokio::spawn(async move { second_pin.generate("solver", "second", 128).await });
-        let queue = active.routes["solver"].queue().await;
+            tokio::spawn(async move { second_pin.generate("interface", "second", 128).await });
+        let queue = active.routes["interface"].queue().await;
         tokio::time::timeout(Duration::from_secs(1), async {
             while queue.capacity() != 3 {
                 tokio::task::yield_now().await;
@@ -889,14 +937,14 @@ async fn retirement_preserves_active_and_queued_calls_but_not_shutdown_immunity(
                 ModuleDescriptor {
                     id: "inference.local".into(),
                     version: "2.0.0".into(),
-                    roles: vec!["solver".into()],
+                    roles: vec!["interface".into()],
                 },
                 Arc::new(Fixed("replacement", AtomicUsize::new(0))),
             )
             .unwrap();
         broker.retire("inference.local", "1.0.0").unwrap();
         assert_eq!(
-            broker.generate("solver", "new", 128).await.unwrap().text,
+            broker.generate("interface", "new", 128).await.unwrap().text,
             "replacement"
         );
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
@@ -975,7 +1023,7 @@ fn retirement_and_shutdown_backend_cleanup_can_inspect_the_committed_registry() 
                 ModuleDescriptor {
                     id: "cleanup".into(),
                     version: "1.0.0".into(),
-                    roles: vec!["solver".into()],
+                    roles: vec!["interface".into()],
                 },
                 Arc::new(RegistryCleanup {
                     broker: Arc::downgrade(&broker),
@@ -1005,7 +1053,7 @@ async fn equal_rank_routing_uses_queue_pressure_without_migrating_existing_pins(
     let descriptor = |id: &str, version: &str| ModuleDescriptor {
         id: id.into(),
         version: version.into(),
-        roles: vec!["solver".into()],
+        roles: vec!["interface".into()],
     };
     broker
         .register_candidate(descriptor("candidate.a", "1.0.0"), backend.clone(), 10)
@@ -1018,15 +1066,15 @@ async fn equal_rank_routing_uses_queue_pressure_without_migrating_existing_pins(
         )
         .unwrap();
     let original = Arc::new(broker.snapshot().unwrap());
-    assert_eq!(original.routes["solver"].descriptor.id, "candidate.a");
+    assert_eq!(original.routes["interface"].descriptor.id, "candidate.a");
     let first_pin = original.clone();
-    let first = tokio::spawn(async move { first_pin.generate("solver", "first", 128).await });
+    let first = tokio::spawn(async move { first_pin.generate("interface", "first", 128).await });
     tokio::time::timeout(Duration::from_secs(1), backend.entered.notified())
         .await
         .unwrap();
     let second_pin = original.clone();
-    let second = tokio::spawn(async move { second_pin.generate("solver", "second", 128).await });
-    let queue = original.routes["solver"].queue().await;
+    let second = tokio::spawn(async move { second_pin.generate("interface", "second", 128).await });
+    let queue = original.routes["interface"].queue().await;
     tokio::time::timeout(Duration::from_secs(1), async {
         while queue.capacity() != 3 {
             tokio::task::yield_now().await;
@@ -1036,7 +1084,7 @@ async fn equal_rank_routing_uses_queue_pressure_without_migrating_existing_pins(
     .unwrap();
     // Lower-priority operator ranks never win merely through lower local load.
     assert_eq!(
-        broker.snapshot().unwrap().routes["solver"].descriptor.id,
+        broker.snapshot().unwrap().routes["interface"].descriptor.id,
         "candidate.a"
     );
     broker
@@ -1047,10 +1095,10 @@ async fn equal_rank_routing_uses_queue_pressure_without_migrating_existing_pins(
         )
         .unwrap();
     let less_queued = broker.snapshot().unwrap();
-    assert_eq!(less_queued.routes["solver"].descriptor.id, "candidate.b");
+    assert_eq!(less_queued.routes["interface"].descriptor.id, "candidate.b");
     assert_eq!(
         less_queued
-            .generate("solver", "third", 128)
+            .generate("interface", "third", 128)
             .await
             .unwrap()
             .text,
@@ -1070,14 +1118,14 @@ async fn equal_rank_routing_uses_queue_pressure_without_migrating_existing_pins(
     }
     assert_eq!(
         original
-            .generate("solver", "pinned", 128)
+            .generate("interface", "pinned", 128)
             .await
             .unwrap()
             .text,
         "answer"
     );
     assert_eq!(
-        broker.snapshot().unwrap().routes["solver"].descriptor.id,
+        broker.snapshot().unwrap().routes["interface"].descriptor.id,
         "candidate.a"
     );
 }
@@ -1115,7 +1163,7 @@ fn inventory_backend_observation_can_inspect_registry_without_lock_recursion() {
             ModuleDescriptor {
                 id: "observer".into(),
                 version: "1.0.0".into(),
-                roles: vec!["solver".into()],
+                roles: vec!["interface".into()],
             },
             Arc::new(InventoryObserver(Arc::downgrade(&broker))),
         )
@@ -1125,7 +1173,7 @@ fn inventory_backend_observation_can_inspect_registry_without_lock_recursion() {
     assert!(observed[0].active);
     assert_eq!(observed[0].availability, Availability::Connected);
     assert_eq!(
-        broker.snapshot().unwrap().routes["solver"].descriptor.id,
+        broker.snapshot().unwrap().routes["interface"].descriptor.id,
         "observer"
     );
     broker.activate("observer", "1.0.0").unwrap();
@@ -1143,7 +1191,7 @@ async fn equal_rank_routes_prefer_idle_peer_when_running_queue_is_empty() {
     let descriptor = |id: &str| ModuleDescriptor {
         id: id.into(),
         version: "1.0.0".into(),
-        roles: vec!["solver".into()],
+        roles: vec!["interface".into()],
     };
     broker
         .register_candidate(descriptor("candidate.a"), backend.clone(), 10)
@@ -1156,9 +1204,9 @@ async fn equal_rank_routes_prefer_idle_peer_when_running_queue_is_empty() {
         )
         .unwrap();
     let pinned = Arc::new(broker.snapshot().unwrap());
-    assert_eq!(pinned.routes["solver"].descriptor.id, "candidate.a");
+    assert_eq!(pinned.routes["interface"].descriptor.id, "candidate.a");
     let active = pinned.clone();
-    let call = tokio::spawn(async move { active.generate("solver", "running", 128).await });
+    let call = tokio::spawn(async move { active.generate("interface", "running", 128).await });
     tokio::time::timeout(Duration::from_secs(1), backend.entered.notified())
         .await
         .unwrap();
@@ -1170,20 +1218,20 @@ async fn equal_rank_routes_prefer_idle_peer_when_running_queue_is_empty() {
     assert_eq!(busy.queued_requests, Some(0));
     assert_eq!(busy.processing_request, Some(true));
     let next = broker.snapshot().unwrap();
-    assert_eq!(next.routes["solver"].descriptor.id, "candidate.b");
+    assert_eq!(next.routes["interface"].descriptor.id, "candidate.b");
     assert_eq!(
-        next.generate("solver", "independent", 128)
+        next.generate("interface", "independent", 128)
             .await
             .unwrap()
             .text,
         "idle"
     );
-    assert_eq!(pinned.routes["solver"].descriptor.id, "candidate.a");
+    assert_eq!(pinned.routes["interface"].descriptor.id, "candidate.a");
     backend.release.notify_one();
     assert_eq!(call.await.unwrap().unwrap().text, "answer");
     assert_eq!(
         pinned
-            .generate("solver", "still pinned", 128)
+            .generate("interface", "still pinned", 128)
             .await
             .unwrap()
             .text,
@@ -1202,7 +1250,7 @@ async fn equal_rank_routes_prefer_idle_peer_when_running_queue_is_empty() {
     .await
     .unwrap();
     assert_eq!(
-        broker.snapshot().unwrap().routes["solver"].descriptor.id,
+        broker.snapshot().unwrap().routes["interface"].descriptor.id,
         "candidate.a"
     );
     assert_eq!(backend.calls.load(Ordering::Acquire), 2);
@@ -1218,8 +1266,8 @@ async fn processing_observation_clears_after_cancellation_and_shutdown() {
         });
         let broker = Arc::new(Broker::with_inference(backend.clone()));
         let pinned = broker.snapshot().unwrap();
-        let module = pinned.routes["solver"].clone();
-        let call = tokio::spawn(async move { pinned.generate("solver", "pending", 128).await });
+        let module = pinned.routes["interface"].clone();
+        let call = tokio::spawn(async move { pinned.generate("interface", "pending", 128).await });
         tokio::time::timeout(Duration::from_secs(1), backend.entered.notified())
             .await
             .unwrap();
@@ -1276,7 +1324,7 @@ async fn closed_local_worker_overrides_backend_health_without_replaying_pins() {
     let descriptor = |id: &str| ModuleDescriptor {
         id: id.into(),
         version: "1.0.0".into(),
-        roles: vec!["solver".into()],
+        roles: vec!["interface".into()],
     };
     broker
         .register_candidate(descriptor("candidate.a"), failing.clone(), 10)
@@ -1285,7 +1333,7 @@ async fn closed_local_worker_overrides_backend_health_without_replaying_pins() {
         .register_candidate(descriptor("candidate.b"), healthy.clone(), 20)
         .unwrap();
     let original = broker.snapshot().unwrap();
-    assert!(original.generate("solver", "first", 128).await.is_err());
+    assert!(original.generate("interface", "first", 128).await.is_err());
     let status = broker
         .statuses()
         .unwrap()
@@ -1296,17 +1344,17 @@ async fn closed_local_worker_overrides_backend_health_without_replaying_pins() {
     assert_eq!(status.processing_request, Some(false));
     assert!(broker.activate("candidate.a", "1.0.0").is_err());
     assert!(original
-        .generate("solver", "no implicit retry", 128)
+        .generate("interface", "no implicit retry", 128)
         .await
         .unwrap_err()
         .to_string()
         .contains("permanently closed"));
     assert_eq!(healthy.1.load(Ordering::Acquire), 0);
     let future = broker.snapshot().unwrap();
-    assert_eq!(future.routes["solver"].descriptor.id, "candidate.b");
+    assert_eq!(future.routes["interface"].descriptor.id, "candidate.b");
     assert_eq!(
         future
-            .generate("solver", "new task", 128)
+            .generate("interface", "new task", 128)
             .await
             .unwrap()
             .text,
@@ -1354,7 +1402,7 @@ fn activation_cannot_resurrect_a_version_retired_during_health_observation() {
     let descriptor = ModuleDescriptor {
         id: "retiring".into(),
         version: "1.0.0".into(),
-        roles: vec!["solver".into()],
+        roles: vec!["interface".into()],
     };
     broker
         .register(descriptor.clone(), backend.clone())
@@ -1389,7 +1437,7 @@ async fn saturated_inference_routes_skip_only_new_pins_and_never_retry_old_handl
     let descriptor = |id: &str| ModuleDescriptor {
         id: id.into(),
         version: "1.0.0".into(),
-        roles: vec!["solver".into()],
+        roles: vec!["interface".into()],
     };
     broker
         .register_candidate(descriptor("preferred"), busy.clone(), 10)
@@ -1398,10 +1446,10 @@ async fn saturated_inference_routes_skip_only_new_pins_and_never_retry_old_handl
         .register_candidate(descriptor("fallback"), fallback.clone(), 20)
         .unwrap();
     let pinned = Arc::new(broker.snapshot().unwrap());
-    assert_eq!(pinned.routes["solver"].descriptor.id, "preferred");
+    assert_eq!(pinned.routes["interface"].descriptor.id, "preferred");
     let first = pinned.clone();
     let mut calls = vec![tokio::spawn(async move {
-        first.generate("solver", "running", 128).await
+        first.generate("interface", "running", 128).await
     })];
     tokio::time::timeout(Duration::from_secs(1), busy.entered.notified())
         .await
@@ -1409,10 +1457,10 @@ async fn saturated_inference_routes_skip_only_new_pins_and_never_retry_old_handl
     for _ in 0..4 {
         let waiting = pinned.clone();
         calls.push(tokio::spawn(async move {
-            waiting.generate("solver", "buffered", 128).await
+            waiting.generate("interface", "buffered", 128).await
         }));
     }
-    let queue = pinned.routes["solver"].queue().await;
+    let queue = pinned.routes["interface"].queue().await;
     tokio::time::timeout(Duration::from_secs(1), async {
         while queue.capacity() != 0 {
             tokio::task::yield_now().await;
@@ -1422,25 +1470,28 @@ async fn saturated_inference_routes_skip_only_new_pins_and_never_retry_old_handl
     .unwrap();
     assert_eq!(busy.calls.load(Ordering::Acquire), 1);
     assert!(pinned
-        .generate("solver", "must not retry", 128)
+        .generate("interface", "must not retry", 128)
         .await
         .is_err());
     assert_eq!(fallback.1.load(Ordering::Acquire), 0);
     let next = broker.snapshot().unwrap();
-    assert_eq!(next.routes["solver"].descriptor.id, "fallback");
+    assert_eq!(next.routes["interface"].descriptor.id, "fallback");
     assert_eq!(
-        next.generate("solver", "new task", 128).await.unwrap().text,
+        next.generate("interface", "new task", 128)
+            .await
+            .unwrap()
+            .text,
         "fallback"
     );
     assert_eq!(fallback.1.load(Ordering::Acquire), 1);
     broker.unregister("fallback").unwrap();
-    assert!(!broker.snapshot().unwrap().routes.contains_key("solver"));
+    assert!(!broker.snapshot().unwrap().routes.contains_key("interface"));
     broker.activate("fallback", "1.0.0").unwrap();
     assert_eq!(
-        broker.snapshot().unwrap().routes["solver"].descriptor.id,
+        broker.snapshot().unwrap().routes["interface"].descriptor.id,
         "fallback"
     );
-    assert_eq!(pinned.routes["solver"].descriptor.id, "preferred");
+    assert_eq!(pinned.routes["interface"].descriptor.id, "preferred");
     busy.release.notify_one();
     for call in calls {
         assert_eq!(
@@ -1455,12 +1506,12 @@ async fn saturated_inference_routes_skip_only_new_pins_and_never_retry_old_handl
     }
     assert_eq!(busy.calls.load(Ordering::Acquire), 5);
     assert_eq!(
-        broker.snapshot().unwrap().routes["solver"].descriptor.id,
+        broker.snapshot().unwrap().routes["interface"].descriptor.id,
         "preferred"
     );
     assert_eq!(
         pinned
-            .generate("solver", "original pin after drain", 128)
+            .generate("interface", "original pin after drain", 128)
             .await
             .unwrap()
             .text,

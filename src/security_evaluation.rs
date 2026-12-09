@@ -15,7 +15,7 @@ pub fn run() -> Result<Value> {
         results.push(json!({"id":id,"category":category,"expected_accept":expected,"observed_accept":accepted,"passed":expected==accepted}));
     };
     for (id, actor, capability, expected) in [
-        ("policy.solver_inference", "jev-r", "llm.generate", true),
+        ("policy.solver_inference", "jev-r", "llm.generate", false),
         ("policy.checker_tool", "jev-plus", "sorting.verify", true),
         (
             "policy.model_promotion",

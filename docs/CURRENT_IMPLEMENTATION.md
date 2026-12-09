@@ -1,5 +1,41 @@
 # Current Rust implementation
 
+## Jev-family foundation and next research milestones — 2026-12-09
+
+**Formalized as a proposal; not implemented.** `docs/JEV_MODEL_FOUNDATION.md`
+defines a typed graph/state representation, a shared Jev family contract with
+independent role parameters, candidate recurrent latent inference, proposed
+training objectives, bounded working/persistent memory, typed latent messaging,
+dataset controls, independent benchmark families, resource metrics, and
+research comparisons. The candidate architecture is explicitly a hypothesis.
+It draws on recurrent latent recursion (HRM/TRM), graph-based neural algorithmic
+reasoning, and learned external memory, whose published task-specific results
+do not establish general cognitive ability.
+
+The only native model code remains `src/jev.rs`: a fixed-width 8-to-16 MLP,
+hand-written SGD, six synthetic labels, and an untrained peer projection. It is
+not a representative reasoning model. No representative dataset, autodiff
+trainer, trained Jev-R role/expert family, learned cross-model coordination,
+durable cognitive memory, locked reasoning benchmark, or provider-free Engine
+integration exists yet. Legacy LLM-backed cognitive call sites remain in the
+source, but task policy and backend/configuration checks now deny conventional
+provider inference for cognitive roles. Engine execution that still depends on
+those legacy paths will fail until the native models are integrated.
+
+Before the provider boundary and migration-fixture changes, the full suite
+reproduced at 838 passed, 53 failed, 1 ignored. After correcting five
+migration fixtures, a full run reached 843 passed and 48 failed. A run after
+the language-only boundary change was stopped when a legacy Engine expert test
+waited indefinitely for a provider response that the new policy correctly
+denies. A later serialized post-boundary run exposed numerous legacy
+agent/session and provider-backed cognition failures, then was interrupted
+during Unix transport tests; no complete post-boundary total is available.
+The fabric broker subgroup now passes 25/25 after its provider-transport
+fixtures were labeled as Language Interface work. The complete workspace
+suite remains red; legacy model-dependent Engine/client workflows need native
+Jev integration, not tests that bless a denial as successful reasoning. No
+security checks were relaxed. See `docs/JEV_ARCHITECTURE_AUDIT.md`.
+
 ## Owner architecture correction and native Jev prototype — 2026-12-09
 
 **Experimental; unit-tested and runtime-smoke-benchmarked.** The owner clarified

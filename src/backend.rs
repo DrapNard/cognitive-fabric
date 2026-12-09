@@ -313,11 +313,14 @@ pub(crate) fn configured_target(
 ) -> Result<Option<InferenceTarget>> {
     if let Some(role) = role {
         crate::fabric::protocol::actor(role)?;
+        if !matches!(role, "interface" | "synthesizer") {
+            return Ok(Some(InferenceTarget::Deterministic));
+        }
     }
     match cfg.backend.as_str() {
         "demo" => Ok(Some(InferenceTarget::Deterministic)),
         "openai-local" => {
-            let (model, _) = cfg.model_settings(role.unwrap_or("solver"))?;
+            let (model, _) = cfg.model_settings(role.unwrap_or("interface"))?;
             Ok(Some(InferenceTarget::LocalHttp(
                 ModelTarget {
                     api_base: cfg.api_base.clone(),
@@ -592,18 +595,13 @@ mod tests {
             .await
             .expect("HTTP fixture requires permission to bind loopback");
         // Keep HTTP fixtures independent of operator configuration and environment.
-        let mut cfg = Config {
+        let cfg = Config {
             backend: "openai-local".into(),
             api_base: format!("http://{}/v1", listener.local_addr()?),
+            model: "fixture-role-model".into(),
+            temperature: 0.0,
             ..Config::default()
         };
-        cfg.role_profiles.insert(
-            "solver".into(),
-            crate::config::RoleProfile {
-                model: "fixture-role-model".into(),
-                temperature: 0.0,
-            },
-        );
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -636,7 +634,7 @@ mod tests {
             }
             let _ = socket.write_all(&response).await;
         });
-        let result = generate_report(&cfg, "solver", "test", 32).await;
+        let result = generate_report(&cfg, "interface", "test", 32).await;
         server.await?;
         result
     }
@@ -740,7 +738,7 @@ mod tests {
 mod target_tests {
     use super::*;
     #[test]
-    fn target_metadata_canonicalizes_endpoints_and_honors_actual_role_selection_without_io() {
+    fn provider_targets_are_exclusive_to_the_language_interface_without_io() {
         let mut cfg = Config {
             backend: "openai-local".into(),
             api_base: "http://localhost:1234/v1/".into(),
@@ -757,17 +755,21 @@ mod target_tests {
         let backend = LocalBackend(cfg.clone());
         assert_eq!(
             backend.inference_target("solver").unwrap(),
+            Some(InferenceTarget::Deterministic)
+        );
+        assert_eq!(
+            backend.inference_target("interface").unwrap(),
             Some(InferenceTarget::LocalHttp(ModelTarget {
                 api_base: "http://127.0.0.1:1234/v1".into(),
-                model: "solver-model".into()
+                model: "base-model".into()
             }))
         );
         assert_eq!(
             backend.inference_target("critic").unwrap(),
-            configured_target(&cfg, None).unwrap()
+            Some(InferenceTarget::Deterministic)
         );
         assert!(backend.inference_target("invalid-role").is_err());
-        // Native conversation HTTP does not select role-profile models.
+        // Native conversation HTTP remains on the interface model.
         let native = crate::agent::LocalChat(cfg.clone());
         assert_eq!(
             crate::agent::ChatBackend::inference_target(&native).unwrap(),

@@ -33,6 +33,24 @@ blocking workers and exchanges typed latent/action messages. The model accepts/r
 recurrent projection. The `cogfabric-jev` command trains fixture candidates, loads/runs artifacts, and reports a measured
 provider-free smoke benchmark.
 
+## Language-only provider boundary — 2026-12-09
+
+The implementation now rejects conventional provider model selection for
+planner, solver, explorer, critic, reflector, Jev+ and expert roles:
+`Config::model_settings` and `require_role_model` permit only `interface` and
+`synthesizer`; provider target discovery returns `Deterministic` for cognitive
+roles; Jev-R has no `llm.generate` capability; and the client-agent policy has
+no model-generation grant. The legacy `Config::language_network` command path
+that configured reasoning LLMs fails with an explicit unsupported message.
+Focused tests cover the denial and retain interface routing.
+
+This is a fail-closed boundary, not the native replacement. Legacy cognitive
+prompt/call code remains in `reasoning.rs`, client collective and expert
+modules, and Engine execution that still requires those paths will fail until
+the native Jev models are integrated. Compiled solvers remain available only
+for their stated narrow domains. No unrestricted provider slot or LM Studio
+residency is available to Jev inference.
+
 ## Not complete
 
 - The Engine, client collective, workflow experts and direct configured role routes
@@ -58,6 +76,12 @@ provider-free smoke benchmark.
 
 ## Measured smoke validation
 
+Latest rerun: `cargo run --locked --bin cogfabric-jev -- benchmark --cases 100
+--epochs 100` completed with 32,656 us training, 12,136 us total inference,
+111 us p50, 168 us p95, 334 us max, and 8,239.9 cases/s; provider calls: zero.
+The command's own report states that this is fixture-label correctness, not a
+general reasoning benchmark.
+
 The command `cargo run --locked --bin cogfabric-jev -- benchmark --cases 250
 --epochs 300` trained two fixture models and completed 250 paired CPU inference
 cases. It reported 98,899 microseconds training, 32,662 microseconds total paired
@@ -65,3 +89,52 @@ inference, 118 microseconds median case, 175 microseconds p95, 334 microseconds
 maximum, 7,654.2 cases/second, and zero provider calls in this run. These figures
 are specific to this machine/build and the tiny synthetic mechanism fixture;
 they are not reasoning-quality, GPU, energy, or Jev-vs-LLM results.
+
+## Broader foundation and test remediation — 2026-12-09
+
+`docs/JEV_MODEL_FOUNDATION.md` now specifies a candidate typed-graph recurrent
+latent family, role specialization, memory/coordination contracts, training
+objectives, dataset splits, independent benchmark families, and architecture
+comparisons. It explicitly labels this as a proposal. Research baselines include
+HRM/TRM, Neural Algorithmic Reasoning / CLRS, learned external memory, and
+Dreamer-style latent dynamics. These methods have task-specific published
+evidence; none establish general-purpose cognition.
+
+The full workspace test suite initially reproduced 838 passed, 53 failed, 1
+ignored. After migration fixture corrections it reached 843 passed, 48 failed,
+1 ignored. After adding the language-only provider boundary, a full run was
+post-boundary serialized run exposed numerous legacy agent/session and
+provider-backed cognition failures and was interrupted during Unix transport
+tests; no complete post-boundary total is available. The previously affected
+fabric broker subgroup passes 25/25 after retargeting its provider transport
+fixtures to the Language Interface; Unix transport and worker tests pass 18/18;
+security tests pass 11/11; and provider-role config/backend boundary tests pass
+2/2. Formatting, workspace check, and strict workspace Clippy pass on the
+current tree. The initial pre-boundary failure causes observed in the
+reproduced logs group as follows:
+
+- Agent/session mock backends return prose where the implementation now expects
+  validated structured response data; several session recovery tests fail
+  during initial fixture setup for this reason.
+- Legacy Engine, language, reasoning, and client tests expect provider-backed
+  planner/solver/critic roles or associated routing. Those semantics conflict
+  with the owner requirement and must be replaced with native-model behavior
+  tests, not restored as provider access.
+- Migration tests create current-schema databases, lower `user_version`, and
+  leave later-schema tables in place; migrations then encounter duplicate
+  `project_memory_records`. Fixtures need to model actual prior schemas, while
+  migration safety must continue to reject inconsistent states.
+- Independent failures included provider target selection (`backend.rs`),
+  resource queue-wait accounting (`resource_scheduler/tests.rs`), a
+  client-collective capability authorization expectation (`security.rs`), and
+  service cancellation coverage that currently uses a deterministic arithmetic
+  task which completes without inference.
+
+Migration fixture failures were fixed by constructing real prior schemas; the
+security grant was removed; and provider-transport role fixtures now use the
+Language Interface. The pre-boundary report numbers above refer to runs before
+the last boundary changes. These are
+classifications based on observed assertion/error text, not proof that each
+area has one root cause. Completion requires fixing genuine bugs and replacing
+forbidden-architecture assumptions with equivalent or stronger native-path,
+denial, persistence, cancellation, and malformed-input coverage.

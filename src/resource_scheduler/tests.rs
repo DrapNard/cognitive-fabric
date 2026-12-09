@@ -106,7 +106,7 @@ async fn gpu_observation_guard_denies_before_dispatch_and_releases_reserved_capa
         let result = pool
             .execute(
                 &task,
-                "solver",
+                "interface",
                 allocation(1, 0, 90),
                 || Ok(None),
                 move || async move {
@@ -138,7 +138,7 @@ async fn gpu_observation_guard_dispatches_once_when_fresh_threshold_passes() {
     let result = pool
         .execute(
             &task,
-            "solver",
+            "interface",
             allocation(1, 0, 90),
             || Ok(None),
             || async { Ok("accepted") },
@@ -235,7 +235,7 @@ async fn cancellation_during_gpu_observation_releases_unstarted_reservation() {
         run_pool
             .execute(
                 &run_task,
-                "solver",
+                "interface",
                 allocation(1, 0, 90),
                 || Ok(None),
                 move || async move {
@@ -281,7 +281,7 @@ async fn gpu_audit_failure_prevents_provider_invocation() {
     assert!(pool
         .execute(
             &task,
-            "solver",
+            "interface",
             allocation(1, 0, 90),
             || Ok(None),
             move || async move {
@@ -362,7 +362,11 @@ fn call(
     backend: Arc<dyn InferenceBackend>,
     task: String,
 ) -> tokio::task::JoinHandle<Result<Generation>> {
-    tokio::spawn(async move { backend.generate_for(&task, "solver", "fixture", 16).await })
+    tokio::spawn(async move {
+        backend
+            .generate_for(&task, "interface", "fixture", 16)
+            .await
+    })
 }
 async fn pending(pool: &ResourcePool, n: usize) {
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -448,7 +452,7 @@ fn native_targets_keep_instance_identity_while_resources_match_only_canonical_ba
         working_profiles: vec![WorkingProfile {
             id: "native.solver".into(),
             target: resource_target,
-            roles: vec!["solver".into()],
+            roles: vec!["interface".into()],
             allocation: allocation(1, 12, 8),
         }],
     };
@@ -462,7 +466,7 @@ fn native_targets_keep_instance_identity_while_resources_match_only_canonical_ba
     };
     let selected = pool
         .routing_candidate(
-            "solver",
+            "interface",
             Some(crate::backend::InferenceTarget::Native(target.clone())),
         )
         .unwrap();
@@ -487,7 +491,7 @@ fn native_targets_keep_instance_identity_while_resources_match_only_canonical_ba
     };
     let managed_selected = pool
         .routing_candidate(
-            "solver",
+            "interface",
             Some(crate::backend::InferenceTarget::ManagedNative(
                 managed.clone(),
             )),
@@ -511,7 +515,7 @@ fn native_targets_keep_instance_identity_while_resources_match_only_canonical_ba
     };
     assert!(matches!(
         pool.routing_candidate(
-            "solver",
+            "interface",
             Some(crate::backend::InferenceTarget::ManagedNative(
                 invalid_policy
             ))
@@ -525,7 +529,7 @@ fn native_targets_keep_instance_identity_while_resources_match_only_canonical_ba
     };
     let other = pool
         .routing_candidate(
-            "solver",
+            "interface",
             Some(crate::backend::InferenceTarget::Native(
                 other_instance.clone(),
             )),
@@ -543,7 +547,7 @@ fn native_targets_keep_instance_identity_while_resources_match_only_canonical_ba
     };
     assert!(matches!(
         pool.routing_candidate(
-            "solver",
+            "interface",
             Some(crate::backend::InferenceTarget::Native(wrong_model))
         ),
         Err(RoutingRejection::UnlistedProfile)
@@ -554,7 +558,7 @@ fn native_targets_keep_instance_identity_while_resources_match_only_canonical_ba
     };
     assert!(matches!(
         pool.routing_candidate(
-            "solver",
+            "interface",
             Some(crate::backend::InferenceTarget::Native(
                 openai_protocol_base
             ))
@@ -735,7 +739,7 @@ async fn queue_limit_timeout_and_shutdown_release_only_undispatched_requests() {
     assert!(third.await.unwrap().is_err());
     assert_eq!(backend.availability(), crate::fabric::Availability::Closed);
     assert!(backend
-        .generate_for(&task(&pool), "solver", "fixture", 1)
+        .generate_for(&task(&pool), "interface", "fixture", 1)
         .await
         .is_err());
     assert_eq!(pool.snapshot().unwrap().allocated.compute_slots, 1);
@@ -751,18 +755,18 @@ async fn explicit_tasks_roles_and_request_bounds_are_checked_before_any_reservat
         .wrap_backend("human-cli", gate.clone(), allocation(1, 0, 0))
         .unwrap();
     let valid = task(&pool);
-    assert!(backend.generate("solver", "fixture", 1).await.is_err());
+    assert!(backend.generate("interface", "fixture", 1).await.is_err());
     for (id, role, prompt, tokens) in [
-        ("invalid", "solver", "fixture", 1),
+        ("invalid", "interface", "fixture", 1),
         (
             "00000000-0000-0000-0000-000000000000",
-            "solver",
+            "interface",
             "fixture",
             1,
         ),
         (&valid, "unknown", "fixture", 1),
-        (&valid, "solver", "fixture", 0),
-        (&valid, "solver", "fixture", 16385),
+        (&valid, "interface", "fixture", 0),
+        (&valid, "interface", "fixture", 16385),
     ] {
         assert!(backend
             .generate_for(id, role, prompt, tokens)
@@ -770,7 +774,7 @@ async fn explicit_tasks_roles_and_request_bounds_are_checked_before_any_reservat
             .is_err());
     }
     assert!(backend
-        .generate_for(&valid, "solver", &"x".repeat(32001), 1)
+        .generate_for(&valid, "interface", &"x".repeat(32001), 1)
         .await
         .is_err());
     assert!(pool.snapshot().unwrap().reservations.is_empty());
@@ -897,7 +901,7 @@ async fn backend_pinning_preserves_transport_identity_and_shared_allocation() {
     let descriptor = crate::fabric::ModuleDescriptor {
         id: "fixture.bound".into(),
         version: "1.0.0".into(),
-        roles: vec!["solver".into()],
+        roles: vec!["interface".into()],
     };
     let backend = pool
         .wrap_backend(
@@ -919,10 +923,15 @@ async fn backend_pinning_preserves_transport_identity_and_shared_allocation() {
     pending(&pool, 1).await;
     gate.complete.add_permits(1);
     let first = first.await.unwrap().unwrap();
-    assert!(first.queue_wait_ms.unwrap() < 99999.0);
+    let first_wait_ms = first.queue_wait_ms.unwrap();
+    assert!(first_wait_ms >= 99999.0);
     gate.entered(2).await;
     gate.complete.add_permits(1);
-    second.await.unwrap().unwrap();
+    let second = second.await.unwrap().unwrap();
+    assert!(
+        second.queue_wait_ms.unwrap() > first_wait_ms,
+        "resource-pool waiting must be added to the backend wait metric"
+    );
 }
 
 #[tokio::test]
@@ -1061,7 +1070,7 @@ async fn configured_engine_clones_and_native_agent_share_one_pool_and_keep_origi
             _: usize,
         ) -> Pin<Box<dyn Future<Output = Result<crate::agent::Completion>> + Send + 'a>> {
             Box::pin(async move {
-                let report = self.0.generate("solver", "fixture", 16).await?;
+                let report = self.0.generate("interface", "fixture", 16).await?;
                 Ok(crate::agent::Completion {
                     content: Some(report.text),
                     tool_calls: vec![],

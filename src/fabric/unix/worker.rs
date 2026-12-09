@@ -381,7 +381,7 @@ mod tests {
         ModuleDescriptor {
             id: "worker".into(),
             version: "1.0.0".into(),
-            roles: vec!["solver".into()],
+            roles: vec!["interface".into()],
         }
     }
     #[test]
@@ -501,13 +501,13 @@ mod tests {
             header: Header {
                 correlation: uuid::Uuid::new_v4().to_string(),
                 task: task.into(),
-                sender: "jev-r".into(),
+                sender: "interface".into(),
                 destination: "worker".into(),
                 module_version: "1.0.0".into(),
                 expires: now_ms() + 10_000,
             },
             payload: Payload::Request {
-                role: "solver".into(),
+                role: "interface".into(),
                 prompt: "goal".into(),
                 tokens: 128,
             },
@@ -643,7 +643,7 @@ mod tests {
         let handle = tokio::spawn(serve(worker, authority, backend.clone(), receiver, audit()));
         assert_eq!(
             adapter
-                .generate_for(&task, "solver", "goal", 128)
+                .generate_for(&task, "interface", "goal", 128)
                 .await
                 .unwrap()
                 .text,

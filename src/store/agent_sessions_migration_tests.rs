@@ -21,6 +21,10 @@ fn create_schema_nine(path: &Path) -> String {
             "DROP INDEX agent_session_calls_generation;
              DROP TABLE agent_session_calls;
              DROP TABLE agent_sessions;
+             DROP TRIGGER project_memory_records_no_update;
+             DROP TRIGGER project_memory_records_no_delete;
+             DROP INDEX project_memory_project_revision;
+             DROP TABLE project_memory_records;
              PRAGMA user_version=9;",
         )
         .unwrap();
@@ -40,7 +44,16 @@ fn schema_ten_migration_preserves_existing_tasks_and_cascades_session_rows() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, CURRENT_SCHEMA_VERSION);
+    assert!(store
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_memory_records')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
     assert_eq!(store.task(&task_id).unwrap()["task"]["answer"], "preserved");
 
     let session_id = Uuid::new_v4().to_string();

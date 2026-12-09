@@ -221,7 +221,11 @@ mod tests {
         assert_eq!(broker.discover().unwrap(), vec![descriptor()]);
         assert!(broker.generate("planner", "goal", 128).await.is_err());
         assert_eq!(
-            broker.generate("solver", "goal", 128).await.unwrap().text,
+            broker
+                .generate("interface", "goal", 128)
+                .await
+                .unwrap()
+                .text,
             "worker answer"
         );
         assert!(child.wait().unwrap().success());
@@ -232,7 +236,7 @@ mod tests {
         ModuleDescriptor {
             id: "inference.worker".into(),
             version: "1.0.0".into(),
-            roles: vec!["solver".into()],
+            roles: vec!["interface".into()],
         }
     }
     fn peer(stream: UnixStream) -> UnixInference {
@@ -274,7 +278,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(
                 adapter
-                    .generate_for(&task, "solver", "goal", 128)
+                    .generate_for(&task, "interface", "goal", 128)
                     .await
                     .unwrap()
                     .text,
@@ -283,7 +287,7 @@ mod tests {
         }
         worker.await.unwrap();
         assert!(adapter
-            .generate_for("invalid", "solver", "goal", 128)
+            .generate_for("invalid", "interface", "goal", 128)
             .await
             .is_err());
         assert!(adapter
@@ -315,7 +319,7 @@ mod tests {
             request.header.task = uuid::Uuid::new_v4().to_string();
             write(&mut server, &response(request.header)).await.unwrap();
         });
-        assert!(broker.generate("solver", "goal", 128).await.is_err());
+        assert!(broker.generate("interface", "goal", 128).await.is_err());
         worker.await.unwrap();
         let statuses = broker.statuses().unwrap();
         assert_eq!(statuses.len(), 1);
@@ -326,13 +330,13 @@ mod tests {
             .activate(&descriptor().id, &descriptor().version)
             .is_err());
         assert!(broker
-            .generate("solver", "goal", 128)
+            .generate("interface", "goal", 128)
             .await
             .unwrap_err()
             .to_string()
             .contains("No registered module"));
         assert!(pinned
-            .generate("solver", "goal", 128)
+            .generate("interface", "goal", 128)
             .await
             .unwrap_err()
             .to_string()
@@ -350,11 +354,11 @@ mod tests {
             request.header.task = uuid::Uuid::new_v4().to_string();
             write(&mut server, &response(request.header)).await.unwrap();
         });
-        assert!(adapter.generate("solver", "goal", 128).await.is_err());
+        assert!(adapter.generate("interface", "goal", 128).await.is_err());
         worker.await.unwrap();
         assert!(adapter.stream.lock().await.is_none());
         assert!(adapter
-            .generate("solver", "goal", 128)
+            .generate("interface", "goal", 128)
             .await
             .unwrap_err()
             .to_string()
@@ -386,7 +390,7 @@ mod tests {
                 .await
                 .unwrap();
         });
-        assert!(adapter.generate("solver", "goal", 128).await.is_err());
+        assert!(adapter.generate("interface", "goal", 128).await.is_err());
         worker.await.unwrap();
         assert!(adapter.stream.lock().await.is_none());
     }
@@ -398,7 +402,7 @@ mod tests {
         let desc = |id: &str| ModuleDescriptor {
             id: id.into(),
             version: "2.0.0".into(),
-            roles: vec!["solver".into()],
+            roles: vec!["interface".into()],
         };
         let uid = client_a.peer_cred().unwrap().uid();
         let adapter_a = Arc::new(
@@ -446,7 +450,7 @@ mod tests {
         });
         assert_eq!(
             broker
-                .generate("solver", "new task", 128)
+                .generate("interface", "new task", 128)
                 .await
                 .unwrap()
                 .text,
@@ -454,7 +458,7 @@ mod tests {
         );
         assert_eq!(
             pinned_a
-                .generate("solver", "pinned task", 128)
+                .generate("interface", "pinned task", 128)
                 .await
                 .unwrap()
                 .text,
@@ -471,7 +475,7 @@ mod tests {
         let adapter = std::sync::Arc::new(peer(client));
         let caller_adapter = adapter.clone();
         let caller =
-            tokio::spawn(async move { caller_adapter.generate("solver", "goal", 128).await });
+            tokio::spawn(async move { caller_adapter.generate("interface", "goal", 128).await });
         read(&mut server).await.unwrap();
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());

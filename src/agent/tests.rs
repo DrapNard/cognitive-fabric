@@ -339,7 +339,7 @@ async fn cancellation_is_durable_and_agent_policy_never_grants_tools() {
         .unwrap();
     assert_eq!(status, "cancelled");
     let policy = TaskPolicy::agent(&id).unwrap();
-    assert!(policy.authorize(&id, "jev-r", "llm.generate").is_ok());
+    assert!(policy.authorize(&id, "jev-r", "llm.generate").is_err());
     for capability in ["math.evaluate", "sql.query", "shell.execute", "file.write"] {
         assert!(policy.authorize(&id, "jev-r", capability).is_err());
     }

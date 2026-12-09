@@ -295,7 +295,16 @@ can still impersonate an inference endpoint; its content remains untrusted.
 RAG promotion now binds quality/regression records to artifact and dataset hashes, validates stored dataset integrity, and rejects stale baseline versions transactionally. Held-out independence is operator-attested; same-user database modification remains outside the local trust boundary. Passing retrieval tests does not establish neural safety.
 
 ### Task-local authorization
-Every runtime task receives a non-deserializable immutable TaskPolicy. Grants narrow the global actor policy and bind to one task UUID. Jev+ can search references/evaluate arithmetic; Jev-R can generate, and interface roles can generate only. Session dispatches check the task and actor scope and persist policy decisions, including budget denials. Neither planner graphs, interpreted capabilities nor reference manifests construct grants. This is an in-process deterministic boundary, not isolation from compromised runtime code or the same OS user.
+Every runtime task receives a non-deserializable immutable TaskPolicy. Grants
+narrow the global actor policy and bind to one task UUID. Jev+ can search
+references/evaluate arithmetic; Jev-R can use bounded domain tools but cannot
+call `llm.generate`. Only Language Interface roles may use conventional LLM
+generation. Session dispatches check the task and actor scope and persist policy
+decisions, including budget denials. Neither planner graphs, interpreted
+capabilities nor reference manifests construct grants. This is an in-process
+deterministic boundary, not isolation from compromised runtime code or the same
+OS user. Native model integration remains incomplete, so legacy Engine paths
+that still require provider-backed cognition fail closed.
 
 Published task memories remain untrusted data. Only the operator can publish or
 revoke them; generic episodes retain source status, while arithmetic verification
@@ -457,10 +466,12 @@ loaded-weight attestation remains outside the guarantee.
 key, rejecting browser origins, bounding accepted connections, request bodies,
 concurrent parsing and active completions. It does not provide remote or tenant
 isolation. Native conversation roles and client tool results are preserved as
-explicit typed data; they cannot construct permissions. Only model generation is
-granted to native solver turns. Declared client tools produce proposals, not
-host execution; the connected client must enforce its own schema and action
-permissions. Fabric does not sandbox OpenCode or control tools it executes.
+explicit typed data; they cannot construct permissions. Conventional LLM
+generation is denied to native solver/client-agent turns and reserved for the
+Language Interface. Declared client tools produce proposals, not host execution;
+the connected client must enforce its own schema and action permissions. Fabric
+does not sandbox OpenCode or control tools it executes. Full provider-free native
+Jev execution for these client workflows is not integrated yet.
 Native logs retain hashes/usage rather than raw source conversations.
 
 Streaming and non-streaming disconnects drop pending local inference; provider

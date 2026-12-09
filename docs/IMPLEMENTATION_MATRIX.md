@@ -1,5 +1,38 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Jev-family model research foundation — 2026-12-09
+
+**Architecture formalization: Proposed. Native implementation: Not implemented.**
+`docs/JEV_MODEL_FOUNDATION.md` defines structured internal state, shared Jev
+interfaces with independently trained specializations, candidate recurrent
+graph-latent inference, memory and typed learned communication contracts,
+training objectives, representative benchmark families and comparison controls.
+It reviews HRM/TRM, Neural Algorithmic Reasoning, external memory models and
+world models as research baselines. This document does not establish that the
+candidate is effective or complete.
+
+**Existing prototype: Experimental only.** `src/jev.rs` is a fixed-width MLP
+with hand-written SGD on six synthetic action-label fixtures. It has no
+representative data, held-out compositional reasoning evaluation, learned
+coordination, Jev-R role/expert set, durable memory, or Engine integration.
+Provider-backed cognitive call code still exists but is denied by the new
+provider boundary. Before that boundary, the full suite was 838 passed / 53
+failed; after migration fixture fixes it was 843 passed / 48 failed. The latest
+serialized post-boundary run exposed multiple legacy provider-dependent
+agent/session failures and was interrupted during Unix transport tests, so no
+complete post-boundary total is available. The fabric broker subgroup now
+passes 25/25 after adapting its language-provider transport fixtures. Formatting,
+workspace check, and strict workspace Clippy pass on the current tree. Do not
+describe v1.0 or the Jev architecture as complete.
+
+Latest focused runs: Jev prototype tests 5/5, security tests 11/11, provider
+transport/fabric broker tests 25/25, Unix transport/worker tests 18/18, and
+provider-role config/backend boundary tests 2/2. The 100-case smoke run reported
+32,656 us training, 12,136 us total inference, p50 111 us, p95 168 us, max
+334 us, 8,239.9 fixture cases/s and zero provider calls. It reports fixture
+label correctness only; peak RAM/VRAM, general reasoning quality, and
+generalization were not measured.
+
 ## Native Jev model mechanisms and architecture audit — 2026-12-09
 
 **Experimental; implemented as an independent prototype, Engine integration not implemented.**
