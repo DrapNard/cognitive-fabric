@@ -62,8 +62,11 @@ impl NativeLifecyclePolicy {
         if cfg.backend != "openai-local" || cfg.language_model().is_none() {
             bail!("A network policy draft requires local inference and an explicit language-only model route")
         }
-        if extra_models.len() > 8 {
-            bail!("Native policy draft allows at most eight additional model keys")
+        let language_model = cfg.language_model().expect("validated language route");
+        if extra_models.len() > 8 || extra_models.iter().any(|model| model != language_model) {
+            bail!(
+                "Native provider lifecycle may manage only the configured language-interface model"
+            )
         }
         if !(1..=32768).contains(&context_length) {
             bail!("Native policy draft context length is outside the supported range")
@@ -71,46 +74,18 @@ impl NativeLifecyclePolicy {
         if url::Url::parse(&api_base)?.origin() != url::Url::parse(&cfg.api_base)?.origin() {
             bail!("Native policy endpoint must match the configured provider origin")
         }
-        let configured_models = if cfg.native_only_client {
-            vec![cfg.language_model().expect("validated language route")]
-        } else {
-            std::iter::once(cfg.model.as_str())
-                .chain(
-                    cfg.role_profiles
-                        .values()
-                        .map(|profile| profile.model.as_str()),
-                )
-                .collect::<Vec<_>>()
-        };
-        let models = configured_models
-            .into_iter()
-            .chain(extra_models.iter().map(String::as_str))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .map(|model| planning::EnsureLoaded {
-                model: model.to_owned(),
-                context_length: model_contexts.get(model).copied().unwrap_or(context_length),
-                offload_kv_cache_to_gpu: model_kv_placement
-                    .get(model)
-                    .copied()
-                    .or(offload_kv_cache_to_gpu),
-            })
-            .collect::<Vec<_>>();
-        let reasoning_slots = cfg.inference_concurrency().clamp(1, 4) as u32;
-        let language_model = cfg.language_model();
-        let mut provider_parallel_slots = models
-            .iter()
-            .map(|model| {
-                (
-                    model.model.clone(),
-                    if Some(model.model.as_str()) == language_model {
-                        1
-                    } else {
-                        reasoning_slots
-                    },
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
+        let models = vec![planning::EnsureLoaded {
+            model: language_model.to_owned(),
+            context_length: model_contexts
+                .get(language_model)
+                .copied()
+                .unwrap_or(context_length),
+            offload_kv_cache_to_gpu: model_kv_placement
+                .get(language_model)
+                .copied()
+                .or(offload_kv_cache_to_gpu),
+        }];
+        let mut provider_parallel_slots = BTreeMap::from([(language_model.to_owned(), 1)]);
         provider_parallel_slots.extend(
             model_parallel_slots
                 .iter()
@@ -171,6 +146,9 @@ impl NativeLifecyclePolicy {
             || (self.format_version == 2 && !has_gpu_choice)
         {
             bail!("Native lifecycle policy version does not match its KV-cache placement settings")
+        }
+        if self.models.len() != 1 {
+            bail!("Native provider lifecycle policy must contain exactly the language-interface model")
         }
         for model in &self.models {
             if !identity(&model.model)
@@ -1876,6 +1854,76 @@ async fn resolve_on_demand_generation(
 #[cfg(test)]
 mod generation_history_tests {
     use super::*;
+
+    #[test]
+    fn provider_policy_drafts_only_manage_the_language_model() {
+        let mut cfg = Config {
+            backend: "openai-local".into(),
+            model: "local.reasoner-placeholder".into(),
+            api_base: "http://127.0.0.1:1234/api/v1".into(),
+            ..Config::default()
+        };
+        cfg.role_profiles.insert(
+            "language".into(),
+            crate::config::RoleProfile {
+                model: "local.language-model".into(),
+                temperature: 0.0,
+            },
+        );
+        cfg.role_profiles.insert(
+            "planner".into(),
+            crate::config::RoleProfile {
+                model: "local.legacy-reasoner".into(),
+                temperature: 0.0,
+            },
+        );
+        let policy = NativeLifecyclePolicy::draft_for_config(
+            &cfg,
+            NativePolicyDraftOptions {
+                api_base: cfg.api_base.clone(),
+                extra_models: vec![],
+                context_length: 4096,
+                offload_kv_cache_to_gpu: None,
+                model_contexts: BTreeMap::new(),
+                model_kv_placement: BTreeMap::new(),
+                model_parallel_slots: BTreeMap::new(),
+                authenticate: false,
+                max_lifecycle_seconds: 60,
+            },
+        )
+        .unwrap();
+        assert_eq!(policy.models.len(), 1);
+        assert_eq!(policy.models[0].model, "local.language-model");
+        assert_eq!(policy.provider_parallel_slots.len(), 1);
+        assert_eq!(
+            policy.provider_parallel_slots.get("local.language-model"),
+            Some(&1)
+        );
+
+        let mut multi = policy.clone();
+        multi.models.push(planning::EnsureLoaded {
+            model: "local.legacy-reasoner".into(),
+            context_length: 4096,
+            offload_kv_cache_to_gpu: None,
+        });
+        assert!(multi.validate().is_err());
+
+        let rejected = NativeLifecyclePolicy::draft_for_config(
+            &cfg,
+            NativePolicyDraftOptions {
+                api_base: cfg.api_base.clone(),
+                extra_models: vec!["local.legacy-reasoner".into()],
+                context_length: 4096,
+                offload_kv_cache_to_gpu: None,
+                model_contexts: BTreeMap::new(),
+                model_kv_placement: BTreeMap::new(),
+                model_parallel_slots: BTreeMap::new(),
+                authenticate: false,
+                max_lifecycle_seconds: 60,
+            },
+        );
+        assert!(rejected.is_err());
+    }
 
     #[test]
     fn unknown_activation_root_blocks_mutation_until_explicit_stop_resolution() {

@@ -302,6 +302,9 @@ impl Coordinator {
             bail!("Native model activation belongs to another task")
         }
         crate::fabric::protocol::actor(role)?;
+        if !matches!(role, "interface" | "synthesizer") {
+            bail!("Native provider activation is reserved for Language Interface roles")
+        }
         self.ensure_generation_allowed()?;
         let ensure = self.models.get(model).ok_or_else(|| {
             anyhow::anyhow!("Native model is outside the approved lifecycle scope")
@@ -432,16 +435,16 @@ impl Coordinator {
             // are both validated and stored.
             let loaded = match bounded(self.deadline, &self.cancel, async {
                 if let Some(slots) = self.provider_parallel_slots.get(model) {
-                    managed::load_owned_with_parallel_slots(
-                        &self.store,
-                        &self.api_base,
-                        self.authenticate,
-                        model,
-                        ensure.context_length,
-                        ensure.offload_kv_cache_to_gpu,
-                        *slots,
-                        (true, Some(&self.owner)),
-                    )
+                    managed::load_owned_with_parallel_slots(managed::ManagedLoadRequest {
+                        store: &self.store,
+                        base: &self.api_base,
+                        authenticate: self.authenticate,
+                        model_key: model,
+                        context_length: ensure.context_length,
+                        offload_kv_cache_to_gpu: ensure.offload_kv_cache_to_gpu,
+                        parallel_slots: Some(*slots),
+                        approval: (true, Some(&self.owner)),
+                    })
                     .await
                 } else {
                     managed::load_owned_with_gpu(

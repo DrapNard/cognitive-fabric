@@ -51,6 +51,7 @@ pub use verification::{
 pub mod wire;
 
 pub mod gpu;
+pub mod jev;
 
 pub mod chat_client;
 pub mod credentials;

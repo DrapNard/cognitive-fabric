@@ -598,3 +598,35 @@ La stratégie de développement privilégiera donc des expériences légères, m
 - [Hugging Face PEFT](https://huggingface.co/docs/peft/)
 - [OWASP Agentic AI Security](https://genai.owasp.org/)
 - [NIST AI Risk Management Framework](https://www.nist.gov/itl/ai-risk-management-framework)
+
+---
+
+## Addendum — owner clarification, 9 décembre 2026
+
+Cette clarification de l'auteur complète et prévaut sur les passages antérieurs
+qui présentent les modèles existants comme moteurs de Jev-R ou reportent les
+architectures Jev neuronales à une étape ultérieure.
+
+- L'Interface linguistique est le seul sous-système autorisé à appeler un LLM
+  conventionnel. Elle traduit les demandes en représentations cognitives
+  structurées et présente les résultats internes. Elle ne planifie, ne résout,
+  n'évalue et ne révise pas à la place des modèles Jev.
+- Jev+, Jev-R, leurs rôles et les experts cognitifs sont des modèles de la
+  famille Jev. Chaque modèle possède une architecture native, des paramètres
+  entraînables, des représentations internes, une inférence et une mémoire
+  adaptées à son rôle. Ils peuvent combiner des mécanismes appris et
+  algorithmiques; un algorithme déterministe seul n'est pas présenté comme un
+  modèle entraînable.
+- Les modèles Jev sont entraînables, versionnés, sérialisables, chargeables et
+  exécutables sans service LLM. Leurs échanges et leur calcul parallèle ne
+  consomment pas de créneau d'inférence fournisseur. La gestion LM Studio et la
+  concurrence fournisseur relèvent uniquement de l'Interface linguistique.
+- Les outils, solveurs compilés, heuristiques et recherches bornées restent des
+  mécanismes utiles, mais leur présence ne prouve pas l'existence d'un modèle
+  Jev appris. Les artefacts de test synthétiques ne démontrent pas un
+  raisonnement général.
+- Le noyau natif livré dans `src/jev.rs` constitue un premier prototype
+  expérimental de modèles Jev entraînables. Il ne rend pas encore le runtime
+  Engine complet, les six rôles Jev-R, les experts spécialisés, les jeux de
+  données d'apprentissage, ni la qualité du raisonnement prêts pour V1.0.
+  L'intégration et l'évaluation indépendante restent des travaux requis.

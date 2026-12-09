@@ -4,15 +4,15 @@
 [![Rust 2021](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
-Cognitive Fabric is a local, resource-bounded framework for coordinating language models, deterministic tools, and versioned skills. The runtime is written in Rust and uses Tokio, FlatBuffers, SQLite, and replaceable OpenAI-compatible inference backends.
+Cognitive Fabric is a local, resource-bounded hybrid cognitive architecture. Its target design reserves conventional LLM use for the Language Interface; Jev+, Jev-R and cognitive experts are intended to be native, independently trainable Jev-family models. The runtime is written in Rust and uses Tokio, FlatBuffers, SQLite, and replaceable language-interface backends.
 
-> **Status: pre-release alpha.** The project is an orchestration framework, not a newly trained reasoning model. Jev+ is deterministic routing and Jev-R is a bounded multi-role reasoning loop. The architecture's research claims remain hypotheses; this repository does not claim general reasoning superiority or production readiness.
+> **Status: pre-release alpha.** The native Jev implementation is an experimental kernel, not a finished cognitive system. Existing Engine/client paths still contain LLM-backed Jev-R roles and Jev+ workflow experts, while deterministic routing and compiled solvers are algorithms rather than trained models. See the [Jev architecture audit](docs/JEV_ARCHITECTURE_AUDIT.md). General reasoning quality and the architecture's research claims are unverified.
 
 ## What it does
 
 - Keeps routing, task budgets, permissions, persistence, and local IPC in the Rust runtime.
 - Uses typed FlatBuffers messages over owner-restricted Unix sockets for internal process communication.
-- Connects to local OpenAI-compatible inference servers through a replaceable adapter, with an offline demonstration backend for deterministic workflows.
+- Connects the Language Interface to local OpenAI-compatible inference servers through a replaceable adapter; native Jev model execution is designed to work without a provider.
 - Provides bounded FAST, STANDARD, DEEP, and RESEARCH task modes, optional expert workflows, structured checking, and task recovery.
 - Stores task state, versioned skill metadata, and reviewed knowledge in SQLite.
 - Includes operator-approved task model lifecycle, native response-instance checks, versioned typed modules, bounded Wasm experts and secondary verifiers, and immutable project profiles. See the implementation snapshot for verification evidence and remaining limits.
@@ -20,7 +20,7 @@ Cognitive Fabric is a local, resource-bounded framework for coordinating languag
 
 See [typed modules](docs/TYPED_MODULES.md), [optional Wasm experts](docs/WASM_EXPERTS.md), [project profiles](docs/PROJECT_PROFILES.md), [managed residency](docs/MANAGED_RESIDENCY.md), and [verification](docs/VERIFICATION.md) for the new interfaces and trust boundaries.
 
-The design retains separate language interface, Jev+, Jev-R, expert, memory/fabric, evolution, and security/evaluation responsibilities. See the [architecture](docs/ARCHITECTURE.md) and the [current implementation snapshot](docs/CURRENT_IMPLEMENTATION.md) for the target design and what exists today.
+The design retains separate language interface, Jev+, Jev-R, expert, memory/fabric, evolution, and security/evaluation responsibilities. See the [architecture](docs/ARCHITECTURE.md), [Jev audit](docs/JEV_ARCHITECTURE_AUDIT.md), and [current implementation snapshot](docs/CURRENT_IMPLEMENTATION.md) for the target design and what exists today.
 
 ## Quick start
 
@@ -53,47 +53,35 @@ preserved unless `--replace` is explicitly supplied. See the complete
 verification steps. If you trust the current development branch and want the
 one-line form, see that guide for the `curl | sh` command.
 
-To install and set Qwen as the language interface while Jev-R uses only compiled
-solvers, pass `--language-model MODEL_ID --jev-r-only` to `setup.sh`. The
-language route is written to the local config after the binaries install; the
-installer does not load models.
-
-To configure Qwen as the language interface, share a local reasoning backbone
-across Jev-R roles, and register the included Jev+ domain workflows, use the
-model-assisted installer options:
+To configure Qwen for the Language Interface while using the currently
+available deterministic solver subset, pass `--language-model MODEL_ID
+--jev-r-only` to `setup.sh`. The language route is written to local config; the
+installer does not load models. This supports only the compiled task families
+documented in the audit and does not provide general provider-free reasoning.
 
 ```sh
 sh setup.sh --ref develop/v1.0 --prefix "$HOME/.local" --replace \
-  --language-model qwen/qwen3-8b \
-  --reasoning-model qwen3.6-35b-a3b \
-  --domain-experts --native-on-demand \
-  --parallelism 2 --expert-parallelism 2
+  --language-model qwen/qwen3-8b --jev-r-only
 ```
 
-Jev-R roles can also be assigned separate model IDs with repeated
-`--role-model ROLE=MODEL` options (`planner`, `solver`, `explorer`, `critic`, or
-`reflector`). Roles without an override use `--reasoning-model`; all routes use
-the configured local API base.
+The existing `--reasoning-model`, `--role-model`, and `--domain-experts`
+installer options configure legacy LLM-backed cognitive placeholders. They do
+not create Jev models and do not match the clarified target architecture; avoid
+them for a new setup until the native Engine integration is complete.
 
-The `--domain-experts` examples are prompt-routed workflows on the shared model,
-not separately trained or verified experts. This configures both the CLI and
-OpenCode homes; it does not start LM Studio, load weights, or run inference.
-To bind Jev+ workflows to a separate registered model, pass
-`--domain-expert-manifest /absolute/path/to/model-manifest.json`. The exact
-model manifest is registered in both homes, and new workflow versions bind to
-that immutable model selection. Its API base must match `--api-base`; the
-manifest must declare at least 16384 context tokens and use a model key distinct
-from the language-only model. The
-default expert workflow version is `1.1.0`, adjustable with
-`--domain-expert-workflow-version VERSION` when rebinding. With
-`--native-on-demand`, the selected expert model is included in the private
-first-use activation policy. This configures routing only; it does not load the
-model or guarantee that separate model weights fit or run concurrently.
-`--native-on-demand` saves a private, unapproved lifecycle policy draft for the
-OpenCode routes. Review that file, start LM Studio, then run
-`cogfabric-opencode-on-demand` to explicitly authorize first-use loading for
-that session. The ordinary `cogfabric-opencode` command keeps its normal startup
-behavior.
+### Native Jev model prototype
+
+Build and run the experimental provider-free model kernel from source:
+
+```sh
+cargo run --locked --bin cogfabric-jev -- train-fixture --output ./jev-artifacts
+cargo run --locked --bin cogfabric-jev -- benchmark --cases 250 --epochs 300
+```
+
+The fixture trainer demonstrates parameter updates, role-pinned artifact
+serialization/loading, typed latent exchange and parallel CPU inference. Its
+synthetic labels are a mechanism smoke test, not a reasoning benchmark. These
+models are not yet integrated into the Engine or its client endpoints.
 
 ### Chat alongside an agentic client
 
@@ -132,10 +120,11 @@ For OpenAI-compatible agentic clients, see [client-independent integration](docs
 
 ## CPU and GPU execution
 
-Jev+ coordination, Jev-R orchestration, deterministic verification, memory and IPC
-run on CPU. CUDA is not required for the default build or offline workflows.
-For model-backed reasoning, the configured inference server owns CPU/GPU
-execution and offloading; the Rust runtime does not implement CUDA inference.
+The experimental native Jev kernel, compiled solvers, deterministic verification,
+memory and IPC run on CPU. CUDA is not required for the default build or offline
+workflows. The configured inference server currently runs both language and
+legacy LLM-backed cognitive calls; that is an implementation gap against the
+target boundary. Native Jev GPU execution is not implemented.
 
 `diagnostics --probe-gpu` and `compare --observe-gpu` provide optional NVIDIA
 device observations. These do not prove GPU inference, task-attributed energy or
@@ -176,7 +165,7 @@ collective](docs/CLIENT_COLLECTIVE.md) now persists bounded reasoning state acro
 correlated client tool turns; broader Engine expert and project-profile integration
 remains incomplete.
 
-This repository is an actively developed alpha. Neural adaptation is optional and experimental; no trained Jev+ or Jev-R networks are included. General module lifecycle, model residency scheduling, independent held-out evaluation, and stronger isolation remain incomplete. The [implementation matrix](docs/IMPLEMENTATION_MATRIX.md) and [release audit](docs/RELEASE_AUDIT.md) track the current gaps.
+This repository is an actively developed alpha. The native Jev models can be trained from the included synthetic smoke fixture, but no production Jev model weights or representative datasets are included. General Engine integration, model lifecycle, independent held-out evaluation, and stronger isolation remain incomplete. The [implementation matrix](docs/IMPLEMENTATION_MATRIX.md) and [release audit](docs/RELEASE_AUDIT.md) track the current gaps.
 
 Optional [empirical Jev+ retry evaluation](docs/EMPIRICAL_ESCALATION.md) lets trusted hosts apply reviewed success/cost evidence within the existing runtime limits. It remains experimental and requires reviewed measurements.
 

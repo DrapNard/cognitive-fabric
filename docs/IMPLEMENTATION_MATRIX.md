@@ -1,5 +1,45 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Native Jev model mechanisms and architecture audit — 2026-12-09
+
+**Experimental; implemented as an independent prototype, Engine integration not implemented.**
+`src/jev.rs` contains separate trainable Jev+ and Jev-R models with a learned
+latent representation, bounded supervised training, role-pinned checksummed
+artifact save/load, and concurrent provider-free execution with typed decision
+and latent messages. `src/bin/cogfabric-jev.rs` adds fixture training, saved-model
+runtime execution, and a smoke benchmark. The French architecture has an owner
+addendum limiting conventional LLM use to the Language Interface. Managed
+residency now drafts only that model and refuses activation for cognitive roles.
+`docs/JEV_ARCHITECTURE_AUDIT.md` classifies current components and records
+remaining gaps.
+
+**Focused verification:** `cargo test --locked -p cogfabric jev:: --lib` passed 5 tests;
+`cargo test --locked -p cogfabric provider_policy_drafts_only_manage_the_language_model --lib` passed 1 test.
+`cargo check --locked --workspace --all-targets` and strict workspace Clippy passed.
+`cargo run --locked --bin cogfabric-jev -- benchmark --cases 250 --epochs 300`
+completed 250 paired CPU cases with zero provider calls: training 98,899 us,
+paired inference total 32,662 us, p50 118 us, p95 175 us, max 334 us, throughput
+7,654.2 cases/s. These are tiny synthetic fixture-mechanism measurements, not
+reasoning-quality evidence.
+
+**Full test status (before the latest native step-budget test):**
+`cargo test --locked --workspace --all-targets -- --test-threads=1` failed: 837 passed,
+53 failed, 1 ignored. Failures are in existing agent/client,
+Engine/reasoning, migration, security, service, and scheduler tests outside the
+new Jev module; the isolated failures are not yet diagnosed against a clean
+baseline.
+
+**Remaining:** legacy LLM-backed Jev-R and Jev+ call paths and provider role
+routes are still in `src/engine.rs`, `src/reasoning.rs`, `src/agent/collective.rs`,
+and workflow expert execution. The native models are not wired into the Engine
+or service; the role models do not yet include all six Jev-R functions or domain
+experts; fixtures are not representative datasets; cross-role communication has no held-out learned coordination evaluation. The prototype has no
+production trainer, provenance/signature pipeline, safetensors format, or
+independent generalization/safety benchmarks. The peer projection trains on a
+model's own latent as a recurrence fixture; cross-role coordination still needs
+training examples and held-out evaluation. This feature is not complete.
+
+
 ## Share up to four inference slots across configured Jev-R and Jev+ widths — 2026-10-31
 
 **Implemented; compile-checked, runtime unverified.** New model-assisted

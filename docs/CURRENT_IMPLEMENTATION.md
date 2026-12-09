@@ -1,5 +1,30 @@
 # Current Rust implementation
 
+## Owner architecture correction and native Jev prototype — 2026-12-09
+
+**Experimental; unit-tested and runtime-smoke-benchmarked.** The owner clarified
+that only the Language Interface may use a conventional LLM. A full inventory is
+in `docs/JEV_ARCHITECTURE_AUDIT.md`. Existing Engine Jev-R planner/solver/etc.
+calls, client collective reasoning calls, and model-backed Jev+ workflow experts
+are LLM-backed stand-ins; configured per-role provider routes are therefore
+architecturally invalid for the target. Deterministic routing, schedulers, exact
+solvers, search, and verification are useful algorithms/tools, but are not
+trainable Jev models. No genuine native Jev model existed before this slice.
+
+New `src/jev.rs` provides independently trainable Jev+ and Jev-R recurrent-state
+models with separate role/action spaces, learned latent features, checksummed
+role-pinned JSON artifacts, immutable save, load, and provider-independent
+parallel inference. `src/bin/cogfabric-jev.rs` offers fixture training, artifact
+execution, and a measured smoke benchmark. Five new model tests cover training,
+artifact round-trip/role validation, recurrent memory and provider-free parallel
+execution. A policy test covers language-only managed model residency. This
+is an experimental kernel only: synthetic one-hot training does not demonstrate
+reasoning quality. It is not yet connected to Engine, the client collective, or
+experts, and legacy LLM-backed cognitive paths remain. The architecture
+clarification and full gaps are recorded in `docs/ARCHITECTURE.md`'s addendum
+and `docs/JEV_ARCHITECTURE_AUDIT.md`.
+
+
 ## Let Jev-R and Jev+ use their bounded widths together — 2026-10-31
 
 **Implemented; compile-checked, runtime unverified.** New model-assisted

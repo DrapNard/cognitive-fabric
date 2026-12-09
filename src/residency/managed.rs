@@ -704,55 +704,51 @@ pub(crate) async fn load_owned_with_gpu(
     offload_kv_cache_to_gpu: Option<bool>,
     approval: (bool, Option<&super::lifecycle::Ownership>),
 ) -> Result<Value> {
-    load_owned_with_options(
+    load_owned_with_options(ManagedLoadRequest {
         store,
         base,
         authenticate,
         model_key,
         context_length,
         offload_kv_cache_to_gpu,
-        None,
+        parallel_slots: None,
         approval,
-    )
+    })
     .await
+}
+
+pub(crate) struct ManagedLoadRequest<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) base: &'a str,
+    pub(crate) authenticate: bool,
+    pub(crate) model_key: &'a str,
+    pub(crate) context_length: u32,
+    pub(crate) offload_kv_cache_to_gpu: Option<bool>,
+    pub(crate) parallel_slots: Option<u32>,
+    pub(crate) approval: (bool, Option<&'a super::lifecycle::Ownership>),
 }
 
 pub(crate) async fn load_owned_with_parallel_slots(
-    store: &Store,
-    base: &str,
-    authenticate: bool,
-    model_key: &str,
-    context_length: u32,
-    offload_kv_cache_to_gpu: Option<bool>,
-    parallel_slots: u32,
-    approval: (bool, Option<&super::lifecycle::Ownership>),
+    request: ManagedLoadRequest<'_>,
 ) -> Result<Value> {
+    let parallel_slots = request.parallel_slots.unwrap_or_default();
     if !(1..=4).contains(&parallel_slots) {
         bail!("Managed provider parallel slots must be between one and four")
     }
-    load_owned_with_options(
+    load_owned_with_options(request).await
+}
+
+async fn load_owned_with_options(load: ManagedLoadRequest<'_>) -> Result<Value> {
+    let ManagedLoadRequest {
         store,
         base,
         authenticate,
         model_key,
         context_length,
         offload_kv_cache_to_gpu,
-        Some(parallel_slots),
+        parallel_slots,
         approval,
-    )
-    .await
-}
-
-async fn load_owned_with_options(
-    store: &Store,
-    base: &str,
-    authenticate: bool,
-    model_key: &str,
-    context_length: u32,
-    offload_kv_cache_to_gpu: Option<bool>,
-    parallel_slots: Option<u32>,
-    approval: (bool, Option<&super::lifecycle::Ownership>),
-) -> Result<Value> {
+    } = load;
     let (human_approve, ownership) = approval;
     security::authorize("human-cli", "model.residency.change")?;
     if !human_approve {
