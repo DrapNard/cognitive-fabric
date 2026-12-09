@@ -1,4 +1,4 @@
-//! Jev+ routing and task lifecycle, separated from the bounded Jev-R role graph.
+//! Praxis routing and task lifecycle, separated from the bounded Noesis role graph.
 use crate::{
     backend::{InferenceBackend, LocalBackend},
     config::Config,
@@ -121,7 +121,7 @@ impl Engine {
         store: Arc<Store>,
         backend: Arc<dyn InferenceBackend>,
     ) -> Self {
-        // Jev-R waves and task-local Jev+ expert brokers share this admission
+        // Noesis waves and task-local Praxis expert brokers share this admission
         // gate, so independent work cannot exceed the configured total width.
         let module_concurrency = cfg.inference_concurrency();
         let inference_slots = Arc::new(tokio::sync::Semaphore::new(module_concurrency));
@@ -196,7 +196,7 @@ impl Engine {
             .role_profiles
             .values()
             .map(|profile| profile.model.as_str())
-            .chain((!self.cfg.jev_r_only).then_some(self.cfg.model.as_str()))
+            .chain((!self.cfg.noesis_only).then_some(self.cfg.model.as_str()))
             .collect::<std::collections::BTreeSet<_>>();
         let approved_models = policy
             .models
@@ -819,7 +819,7 @@ impl Engine {
                     .event(&id, "native_task_scope", "security-kernel", scope)?;
             }
             session.verification_enabled =
-                profile != ExecutionProfile::Alone || self.cfg.jev_r_only;
+                profile != ExecutionProfile::Alone || self.cfg.noesis_only;
             if !matches!(
                 profile,
                 ExecutionProfile::Alone | ExecutionProfile::Tools | ExecutionProfile::Recursive
@@ -875,8 +875,8 @@ impl Engine {
                 profile,
                 ExecutionProfile::Full | ExecutionProfile::Memory | ExecutionProfile::Experts
             );
-            let direct_compiled_request =
-                self.cfg.jev_r_only && crate::verification::Criterion::from_query(query)?.is_some();
+            let direct_compiled_request = self.cfg.noesis_only
+                && crate::verification::Criterion::from_query(query)?.is_some();
             let inline_tool = profile != ExecutionProfile::Alone
                 && (math::extract(query).is_some()
                     || query.starts_with("sql:")
@@ -886,7 +886,7 @@ impl Engine {
                 self.store.event(
                     &id,
                     "schedule",
-                    "jev-plus",
+                    "praxis",
                     json!({"decision":"skip_retrieval","reason":if self.cfg.max_tool_calls == 0 {
                         "No tool budget available"
                     } else {
@@ -954,10 +954,10 @@ impl Engine {
                 profile,
                 ExecutionProfile::Full | ExecutionProfile::Collective | ExecutionProfile::Experts
             ) {
-                self.store.event(&id,"routing_policy","jev-plus",json!({"router":self.router.descriptor(),"max_routes":crate::routing::MAX_ROUTES,"skill_count":pinned.skills.len(),"permissions_granted":false,"implementation_attested":false}))?;
+                self.store.event(&id,"routing_policy","praxis",json!({"router":self.router.descriptor(),"max_routes":crate::routing::MAX_ROUTES,"skill_count":pinned.skills.len(),"permissions_granted":false,"implementation_attested":false}))?;
                 skills = self.router.select(query, &pinned.skills)?;
             }
-            self.store.event(&id,"route","jev-plus",json!({"skills":skills,"router":self.router.descriptor(),"router_invoked":matches!(profile,ExecutionProfile::Full|ExecutionProfile::Collective|ExecutionProfile::Experts),
+            self.store.event(&id,"route","praxis",json!({"skills":skills,"router":self.router.descriptor(),"router_invoked":matches!(profile,ExecutionProfile::Full|ExecutionProfile::Collective|ExecutionProfile::Experts),
                 "versions":pinned.skills.iter().filter(|s|skills.contains(&s.id)).collect::<Vec<_>>(),
                 "manifests":pinned.manifests.iter().filter(|m|skills.contains(&m.id)).collect::<Vec<_>>(),
                 "registry_snapshot_sha256":crate::store::sha256(&serde_json::to_vec(&pinned.manifests)?)}))?;
@@ -985,7 +985,7 @@ impl Engine {
                                 })
                         });
                         if !available {
-                            self.store.event(&id,"expert_provider_unavailable","jev-plus",json!({"format_version":1,"expert_id":manifest.id,"expert_version":manifest.version,"reason":"provider_not_in_original_task_catalog","permissions_granted":false}))?;
+                            self.store.event(&id,"expert_provider_unavailable","praxis",json!({"format_version":1,"expert_id":manifest.id,"expert_version":manifest.version,"reason":"provider_not_in_original_task_catalog","permissions_granted":false}))?;
                             unavailable.push(manifest.id.clone());
                             continue;
                         }
@@ -1021,7 +1021,7 @@ impl Engine {
                         self.store.event(
                             &id,
                             "expert_checker_snapshot",
-                            "jev-plus",
+                            "praxis",
                             binding.clone(),
                         )?;
                         session.checker_binding = Some(binding);
@@ -1129,7 +1129,7 @@ impl Engine {
                     let module = arithmetic
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("No active arithmetic capability module"))?;
-                    let routed = module.evaluate(&id, "jev-plus", expression).await;
+                    let routed = module.evaluate(&id, "praxis", expression).await;
                     self.store.event(&id,"tool_dispatch","fabric",json!({"module_id":module.descriptor().id,"module_version":module.descriptor().version,"capability":"math.evaluate","response_available":routed.is_ok(),"verified":false}))?;
                     routed
                 };
@@ -1174,7 +1174,7 @@ impl Engine {
                     let module = sql
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("No active SQL capability module"))?;
-                    let routed = module.query_sql(&id, "jev-plus", raw).await;
+                    let routed = module.query_sql(&id, "praxis", raw).await;
                     self.store.event(&id,"tool_dispatch","fabric",json!({"module_id":module.descriptor().id,"module_version":module.descriptor().version,"capability":"sql.query","response_available":routed.is_ok(),"verified":false}))?;
                     routed
                 };
@@ -1208,10 +1208,10 @@ impl Engine {
                 // Delay language-model activation until deterministic routing,
                 // retrieval, and inline tool paths have had a chance to finish.
                 // The model is still required to translate natural-language goals
-                // before capability refinement and Jev-R reasoning begin.
+                // before capability refinement and Noesis reasoning begin.
                 language_reservation = Some(session.reserve_language_presentation()?);
                 if !direct_compiled_request {
-                    let translation_contract = if self.cfg.jev_r_only {
+                    let translation_contract = if self.cfg.noesis_only {
                         "Translate the request into the CGF interpretation schema. For a supported deterministic task, include `compiled_solver_request` as {\"kind\":\"arithmetic|inline_sql|dependency_order|integer_sort|shortest_path|finite_domain\",\"input\":...} using only explicit user-provided facts. Arithmetic input is an expression string. Inline SQL input is {\"tables\":[{\"name\":\"...\",\"columns\":[\"...\"],\"rows\":[...]}],\"query\":\"SELECT ...\"}. If key facts are missing, set `clarification`; if no supported deterministic task applies, set the field to null. Never solve the task, invent facts, or grant permissions."
                     } else {
                         "Translate this request into the CGF interpretation schema. Do not solve it or grant permissions."
@@ -1228,7 +1228,7 @@ impl Engine {
                             )
                         })?;
                     if let Ok(parsed) = crate::language::Interpretation::parse(&raw) {
-                        if self.cfg.jev_r_only {
+                        if self.cfg.noesis_only {
                             translated_solver_request =
                                 parsed.compiled_solver_query().unwrap_or_default();
                         }
@@ -1237,7 +1237,7 @@ impl Engine {
                 }
             }
             if initial_interpretation.is_some()
-                || (!self.cfg.jev_r_only
+                || (!self.cfg.noesis_only
                     && self.cfg.interpret_goals
                     && self.cfg.backend != "demo"
                     && mode != "fast"
@@ -1337,7 +1337,7 @@ impl Engine {
                             }
                             tokio::task::yield_now().await;
                             let missing = &resolution.missing;
-                            self.store.event(&id,"capability_resolution","jev-plus",json!({"format_version":1,"algorithm":"bounded-cover/v3","resolution":resolution,"provider_health_proven":false,"permissions_granted":false}))?;
+                            self.store.event(&id,"capability_resolution","praxis",json!({"format_version":1,"algorithm":"bounded-cover/v3","resolution":resolution,"provider_health_proven":false,"permissions_granted":false}))?;
                             skills = resolution.skills;
                             let refined_skills = skills.clone();
                             let refined_manifests = pinned
@@ -1349,7 +1349,7 @@ impl Engine {
                             self.store.event(
                                 &id,
                                 "route_refined",
-                                "jev-plus",
+                                "praxis",
                                 json!({
                                     "format_version": 1,
                                     "skills": refined_skills,
@@ -1360,7 +1360,7 @@ impl Engine {
                                 }),
                             )?;
                             self.store.event(&id,"structured_goal","interface",json!({"original":query,"interpretation":intent,"missing_capabilities":missing,"trusted_permissions":false}))?;
-                            if self.cfg.jev_r_only {
+                            if self.cfg.noesis_only {
                                 session
                                     .set_compiled_solver_request(translated_solver_request.clone());
                                 if let Some(solver_request) = &translated_solver_request {
@@ -1389,7 +1389,7 @@ impl Engine {
                                 }
                             }
                             if !missing.is_empty() {
-                                self.store.event(&id,"capability_gap","jev-plus",json!({"missing":missing,"action":"Use existing references; no permissions granted"}))?;
+                                self.store.event(&id,"capability_gap","praxis",json!({"missing":missing,"action":"Use existing references; no permissions granted"}))?;
                             }
                             if let Some(question) = intent.clarification {
                                 session.stop_reason = "clarification_requested".into();
@@ -1437,20 +1437,20 @@ impl Engine {
             let mut workflow_overlap = None;
             let mut overlap_expert_cap = 0usize;
             let global_inference_capacity = self.cfg.inference_concurrency();
-            if experts && mode != "fast" && self.cfg.jev_r_only {
+            if experts && mode != "fast" && self.cfg.noesis_only {
                 self.store.event(
                     &id,
                     "schedule",
-                    "jev-plus",
+                    "praxis",
                     json!({
                         "decision":"skip_model_backed_experts",
-                        "reason":"Jev-R-only mode forbids reasoning-role model inference",
+                        "reason":"Noesis-only mode forbids reasoning-role model inference",
                         "compiled_tool_modules_remain_available":true,
                         "permissions_granted":false
                     }),
                 )?;
             }
-            if experts && mode != "fast" && !self.cfg.jev_r_only {
+            if experts && mode != "fast" && !self.cfg.noesis_only {
                 let mut candidates = Vec::new();
                 for skill in &skills {
                     let Some(manifest) = pinned
@@ -1462,7 +1462,7 @@ impl Engine {
                     };
                     if manifest.model.is_some() && !pinned.expert_models.contains_key(&manifest.id)
                     {
-                        self.store.event(&id,"expert_dispatch","jev-plus",json!({"id":manifest.id,"version":manifest.version,"admitted":false,"reason":"Bound expert model is unavailable","model":manifest.model,"verified":false}))?;
+                        self.store.event(&id,"expert_dispatch","praxis",json!({"id":manifest.id,"version":manifest.version,"admitted":false,"reason":"Bound expert model is unavailable","model":manifest.model,"verified":false}))?;
                         continue;
                     }
                     candidates.push(crate::routing::WorkflowCandidate::from_pinned(
@@ -1476,9 +1476,9 @@ impl Engine {
                     let evidence = workflow_evidence.clone().expect("Pinned workflow evidence");
                     let request = session
                         .workflow_routing_request(query, &context, mode, candidates, evidence)?;
-                    self.store.event(&id,"workflow_routing_intent","jev-plus",json!({"router":self.router.descriptor(),"request":request,"permissions_granted":false,"implementation_attested":false}))?;
+                    self.store.event(&id,"workflow_routing_intent","praxis",json!({"router":self.router.descriptor(),"request":request,"permissions_granted":false,"implementation_attested":false}))?;
                     let order = self.router.rank_workflows(&request)?;
-                    self.store.event(&id,"workflow_routing","jev-plus",json!({"router":self.router.descriptor(),"order":order,"permissions_granted":false,"verified":false}))?;
+                    self.store.event(&id,"workflow_routing","praxis",json!({"router":self.router.descriptor(),"order":order,"permissions_granted":false,"verified":false}))?;
                     order
                 };
                 let expert_cap = self.cfg.expert_parallelism.unwrap_or(2);
@@ -1520,7 +1520,7 @@ impl Engine {
                     self.store.event(
                         &id,
                         "expert_batch_admission",
-                        "jev-plus",
+                        "praxis",
                         json!({
                             "format_version":1,
                             "admitted":false,
@@ -1580,7 +1580,7 @@ impl Engine {
                 self.store.event(
                     &id,
                     "language_evidence_snapshot",
-                    "jev-plus",
+                    "praxis",
                     crate::reasoning::language_boundary::evidence_snapshot(
                         &self.cfg, query, &context, &evidence,
                     )?,
@@ -1759,7 +1759,7 @@ impl Engine {
         }
         session.finish_subtasks(&status)?;
         self.store.finish_task(&id, &status, &answer)?;
-        self.store.event(&id,"outcome","jev-plus",json!({"status":status,"resources":session.resources,"stop_reason":session.stop_reason,"evidence":evidence}))?;
+        self.store.event(&id,"outcome","praxis",json!({"status":status,"resources":session.resources,"stop_reason":session.stop_reason,"evidence":evidence}))?;
         Ok(Outcome {
             task_id: id,
             answer,

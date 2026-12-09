@@ -95,7 +95,7 @@ fn configuration_is_optional_strict_and_fingerprint_bound() {
     cfg.validate().unwrap();
     assert_eq!(
         Handle::configured(cfg.subtask_scheduling).descriptor().id,
-        "jev-plus.critical-path"
+        "praxis.critical-path"
     );
     assert_ne!(
         crate::escalation::empirical::configuration_fingerprint(&cfg).unwrap(),
@@ -153,7 +153,7 @@ async fn configured_policy_executes_and_persists_order_before_any_step() {
     let engine = Engine::with_backend(cfg, store.clone(), backend.clone());
     assert_eq!(
         engine.subtask_scheduler_descriptor().id,
-        "jev-plus.critical-path"
+        "praxis.critical-path"
     );
     let outcome = engine.run("Original objective", "deep").await.unwrap();
     assert_eq!(outcome.status, "unverified");
@@ -221,5 +221,5 @@ fn direct_session_uses_the_same_configured_policy() {
         "deep",
     )
     .unwrap();
-    assert_eq!(session.scheduler.descriptor().id, "jev-plus.critical-path");
+    assert_eq!(session.scheduler.descriptor().id, "praxis.critical-path");
 }

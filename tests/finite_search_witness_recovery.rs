@@ -247,7 +247,7 @@ async fn malformed_or_conflicting_direct_witness_receipts_never_create_a_complet
                 [&task],
             ).unwrap(),
             "history" => db.execute(
-                "INSERT INTO events(id,task_id,kind,source,payload,created) SELECT id+1,task_id,'cycle_reservation','jev-r','{}',created FROM events WHERE task_id=?1 AND kind='finite_search'",
+                "INSERT INTO events(id,task_id,kind,source,payload,created) SELECT id+1,task_id,'cycle_reservation','noesis','{}',created FROM events WHERE task_id=?1 AND kind='finite_search'",
                 [&task],
             ).unwrap(),
             "legacy_v1" => db.execute(
@@ -342,11 +342,11 @@ async fn exhausted_original_tool_budget_refuses_a_free_verification_charge() {
     for invocation in (existing_charges + 1)..=u64::from(cfg.max_tool_calls) {
         db.execute(
             "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'policy','security-kernel',?2,unixepoch())",
-            rusqlite::params![task, json!({"task_id":task,"actor":"jev-plus","capability":"constraints.verify","allowed":true,"reason":null}).to_string()],
+            rusqlite::params![task, json!({"task_id":task,"actor":"praxis","capability":"constraints.verify","allowed":true,"reason":null}).to_string()],
         ).unwrap();
         db.execute(
             "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'tool_reservation','security-kernel',?2,unixepoch())",
-            rusqlite::params![task, json!({"format_version":1,"invocation":invocation,"actor":"jev-plus","capability":"constraints.verify"}).to_string()],
+            rusqlite::params![task, json!({"format_version":1,"invocation":invocation,"actor":"praxis","capability":"constraints.verify"}).to_string()],
         ).unwrap();
     }
     drop(db);

@@ -129,7 +129,7 @@ async fn deterministic_search_returns_checked_witness_without_model_calls() {
     assert!(payload["explored_nodes"].as_u64().unwrap() > 0);
     assert_eq!(payload["verified"], false);
     assert_eq!(payload["permissions_granted"], false);
-    assert_eq!(search["source"], "jev-r");
+    assert_eq!(search["source"], "noesis");
     assert_eq!(verification.len(), 1);
     assert_eq!(verification[0]["payload"]["verified"], true);
     assert_eq!(verification[0]["payload"]["origin"], "finite_search");

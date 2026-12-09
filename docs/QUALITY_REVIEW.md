@@ -18,7 +18,7 @@ unavailable custom or altered/spoofed policy snapshots; matching built-in and
 legacy built-in tasks remain eligible under normal admission. Native callbacks
 are trusted, nonblocking host code, not sandboxed or implementation-attested.
 See `docs/ESCALATION.md`, `src/engine.rs`, `src/reasoning.rs` and recovery tests.
-Jev+ remains Partial: measured utility, custom-policy restoration and general
+Praxis remains Partial: measured utility, custom-policy restoration and general
 resource scheduling are not established by this interface.
 
 Verification: 551 workspace tests (490 library including server, 61 integration),
@@ -644,7 +644,7 @@ and exit 1 at 127.0.0.1:1234. No live model success is claimed.
 
 ## Gap-guided reviewed candidate preparation
 
-Added operator gap inspection/preparation and RAG import from recorded Jev+ gaps.
+Added operator gap inspection/preparation and RAG import from recorded Praxis gaps.
 Reads are bounded to 64 events and 16 KB/event, capability identities are validated,
 and model advice is labeled untrusted. Reviewed artifacts use existing quarantine,
 licensing, hashes and quotas. Candidate metadata and provenance link are committed
@@ -3282,7 +3282,7 @@ cancellation. Actual CLI arithmetic metadata smoke passed with no model labels:
 `/tmp/cogfabric-bench-identities-smoke.gX4eGx`. Scoring, permissions and historical
 reports remain unchanged. No new live study or optimized install is claimed.
 
-### Trusted replaceable Jev+ router verification
+### Trusted replaceable Praxis router verification
 
 Expert selection now has an operator-trusted Rust interface with cached declared
 semantic identity. The default calls the existing tag algorithm; only two known
@@ -3467,7 +3467,7 @@ open. BENCHMARKING.md records provenance and the bounded follow-up procedure.
 
 ### Revision-chain admission verification
 
-Jev+ now admits critique only if the complete critic/reflector/revised-solver
+Praxis now admits critique only if the complete critic/reflector/revised-solver
 sequence fits remaining cycles, calls, output reservations and bounded prompt
 bytes. Per-call durable charges, policy checks, wall time and cancellation remain
 authoritative. Admission is not a precharge, time guarantee or measured utility
@@ -4411,7 +4411,7 @@ preserves scoped evidence if that directory is removed.
 
 ### Ranked workflow affordability gate
 
-`WorkflowAdvice` distinguishes NotAdmitted from Attempted, so Jev+ can consider
+`WorkflowAdvice` distinguishes NotAdmitted from Attempted, so Praxis can consider
 another already-routed candidate after a durable budget refusal. The focused
 regressions prove a four-step workflow refused under a four-call ceiling does
 not hide a one-call workflow, and a legacy prompt-byte refusal can select shorter

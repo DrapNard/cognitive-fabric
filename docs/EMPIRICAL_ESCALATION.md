@@ -1,4 +1,4 @@
-# Empirical Jev+ retry evaluation
+# Empirical Praxis retry evaluation
 
 Architecture sections 4, 5, 9 and 13 require executive decisions to account for
 observed benefit and compute cost. The optional `escalation::empirical::EmpiricalPolicy`
@@ -113,7 +113,7 @@ matching a criterion name does not establish domain generalization.
 
 ## Component status
 
-| Jev+ component | Current behavior | Remaining work |
+| Praxis component | Current behavior | Remaining work |
 |---|---|---|
 | Router | Versioned, audited skill selection with pinned snapshots and bounded routes | Cost-calibrated adaptive skill selection and independently measured routing quality |
 | Scheduler | Versioned dependency ordering, whole-goal budget reservation, capacity-aware selection and native shared FIFO compute/memory admission with declared resident bases and selected-target coverage; reviewed residency-set planning/application | Cross-workspace/device fairness, measured residency/lifecycle, provider/GPU ownership and physical memory/energy enforcement |
@@ -122,6 +122,6 @@ matching a criterion name does not establish domain generalization.
 | Dependency Manager | Validated bounded DAGs, committed execution order and supported approved continuation | General concurrent graph execution and unsupported interruption boundaries |
 | Capability Manager | Versioned declarations, pinned provider bindings and explicit gaps | Safe executable provisioning and independently established capability health |
 
-Jev+ and Jev-R remain **Partial**. Novel recurrent neural decision/reasoning
+Praxis and Noesis remain **Partial**. Novel recurrent neural decision/reasoning
 architectures remain research beyond proven v1.0 scope. This implementation closes
 a specific evaluator/escalator gap; it does not complete every architecture goal.

@@ -1,4 +1,4 @@
-//! Trusted replaceable Jev+ expert selection; decisions never grant permissions.
+//! Trusted replaceable Praxis expert selection; decisions never grant permissions.
 use crate::store::{self, Skill};
 use anyhow::{bail, Result};
 use serde::Serialize;
@@ -52,7 +52,7 @@ pub struct TagRouter;
 impl ExpertRouter for TagRouter {
     fn descriptor(&self) -> Descriptor {
         Descriptor {
-            id: "jev-plus.tags".into(),
+            id: "praxis.tags".into(),
             version: "1.0.0".into(),
         }
     }

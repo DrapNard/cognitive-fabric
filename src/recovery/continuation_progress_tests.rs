@@ -20,7 +20,7 @@ fn fixture(scores: &[i64]) -> (Store, String, Config, History) {
         let cycle = offset as u32 + 1;
         let answer = json!({"x":value}).to_string();
         let hash = sha256(answer.as_bytes());
-        store.event(&task, "reasoning", "jev-r", json!({
+        store.event(&task, "reasoning", "noesis", json!({
             "call":cycle,"node":{"id":offset,"parent":offset.checked_sub(1),"role":"solver","cycle":cycle,"model":"fixture","content_hash":hash},"text":answer
         })).unwrap();
         store.event(&task, "verification", "verifier-r", json!({
@@ -196,7 +196,7 @@ fn cycle_zero_solver_and_recheck(store: &Store, task: &str, answer: &str) {
         .event(
             task,
             "reasoning",
-            "jev-r",
+            "noesis",
             json!({
                 "call":call,
                 "node":{"id":20,"parent":null,"role":"solver","cycle":0,"model":"fixture","content_hash":hash},
@@ -297,7 +297,12 @@ fn continuation_rejects_assessments_written_after_the_selected_boundary() {
     let (store, task, cfg, history) = fixture(&[1]);
     let saved_boundary = boundary(&history);
     store
-        .event(&task, "reasoning_boundary", "jev-r", saved_boundary.clone())
+        .event(
+            &task,
+            "reasoning_boundary",
+            "noesis",
+            saved_boundary.clone(),
+        )
         .unwrap();
     let boundary_id: i64 = store
         .lock()
@@ -340,7 +345,7 @@ fn valid_pre_context_published_memory_failures_do_not_enter_solver_progress_hist
         .event(
             &task,
             "reasoning_context",
-            "jev-r",
+            "noesis",
             json!({"format_version":1}),
         )
         .unwrap();

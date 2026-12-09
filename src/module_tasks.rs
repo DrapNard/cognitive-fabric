@@ -338,7 +338,7 @@ mod tests {
         assert!(ctx.record(ctx.task(), &id, 1, Phase::Allocated).is_err());
         ctx.deadline = Instant::now();
         assert!(ctx.record(ctx.task(), &id, 1, Phase::Allocated).is_err());
-        for actor in ["interface", "jev-r", "jev-plus", "unknown"] {
+        for actor in ["interface", "noesis", "praxis", "unknown"] {
             assert!(crate::security::authorize(actor, "expert.module.evaluate").is_err());
         }
     }

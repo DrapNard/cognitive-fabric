@@ -40,7 +40,7 @@ lower score updates that best and resets the non-improvement streak. Equal or
 higher scores increment the streak against the best observed score. An
 incomparable candidate resets the streak without erasing the best score. Once
 the configured number of consecutive comparable non-improvements is reached,
-Jev-R stops with `no_progress` before buying another solver revision. Exact-hash
+Noesis stops with `no_progress` before buying another solver revision. Exact-hash
 recurrence, escalation decisions and all original budgets still apply.
 
 The full independent verifier always runs first under the original task capability
@@ -157,7 +157,7 @@ malformed-frame, policy-denial, cancellation and rollback coverage remains green
 Protocol schemas/bindings are unchanged; bundled generator/runtime checks pass.
 `flatc` remains unavailable, so fresh generation was not run. Localhost port 1234
 refused discovery. No real-model quality, GPU, latency or energy gain is asserted.
-Jev+ and Jev-R remain **Partial**: automatic ownership-aware provider lifecycle,
+Praxis and Noesis remain **Partial**: automatic ownership-aware provider lifecycle,
 broader isolated executable verification and independent live-model effectiveness
 measurements remain open. The next lifecycle step requires explicit provider
 instance identity and durable ownership, without granting models mutation rights.

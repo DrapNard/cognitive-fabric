@@ -96,8 +96,8 @@ fn versioned_lookup_follows_active_versions_without_mutating_pinned_declarations
         json!([])
     );
     assert!(lookup(&store, "domain.sort", &"x".repeat(65)).is_err());
-    assert!(security::authorize("jev-plus", "skill.inspect").is_err());
-    assert!(security::authorize("jev-plus", "shell.execute").is_err());
+    assert!(security::authorize("praxis", "skill.inspect").is_err());
+    assert!(security::authorize("praxis", "shell.execute").is_err());
 }
 #[test]
 fn recorded_gap_preparation_observes_aliases_without_creating_permissions_or_candidates() {
@@ -109,7 +109,7 @@ fn recorded_gap_preparation_observes_aliases_without_creating_permissions_or_can
         .event(
             &task,
             "capability_gap",
-            "jev-plus",
+            "praxis",
             json!({"missing":["domain.sort"]}),
         )
         .unwrap();

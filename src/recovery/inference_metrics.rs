@@ -191,7 +191,10 @@ fn load_reasoning(
         let event_id: i64 = row.get(0)?;
         let source: Option<String> = row.get(1)?;
         let raw: Option<String> = row.get(2)?;
-        if source.as_deref() != Some("jev-r") {
+        if source
+            .as_deref()
+            .is_none_or(|value| !crate::security::actor_is(value, "noesis"))
+        {
             bail!("Unexpected inference result audit source")
         }
         let raw = raw.context("Inference result audit exceeds its byte limit")?;
@@ -383,7 +386,7 @@ mod tests {
         insert(
             &db,
             "reasoning",
-            "jev-r",
+            "noesis",
             &reasoning(1, "answer").to_string(),
         );
         insert(
@@ -418,7 +421,7 @@ mod tests {
         insert(
             &db,
             "reasoning",
-            "jev-r",
+            "noesis",
             &reasoning(1, "answer").to_string(),
         );
         let mut audit = report();
@@ -435,7 +438,7 @@ mod tests {
         let variants = [
             // Duplicate call event.
             vec![
-                ("reasoning", "jev-r", valid_result.clone()),
+                ("reasoning", "noesis", valid_result.clone()),
                 (
                     "inference_provider_metrics",
                     "runtime",
@@ -454,11 +457,11 @@ mod tests {
                     "runtime",
                     valid_metric.clone(),
                 ),
-                ("reasoning", "jev-r", valid_result.clone()),
+                ("reasoning", "noesis", valid_result.clone()),
             ],
             // A different source cannot publish trusted runtime metrics.
             vec![
-                ("reasoning", "jev-r", valid_result.clone()),
+                ("reasoning", "noesis", valid_result.clone()),
                 (
                     "inference_provider_metrics",
                     "provider",
@@ -467,7 +470,7 @@ mod tests {
             ],
             // Duplicate JSON keys are rejected instead of last-value-wins.
             vec![
-                ("reasoning", "jev-r", valid_result.clone()),
+                ("reasoning", "noesis", valid_result.clone()),
                 (
                     "inference_provider_metrics",
                     "runtime",
@@ -476,7 +479,7 @@ mod tests {
             ],
             // Unknown fields are refused by the typed event schema.
             vec![
-                ("reasoning", "jev-r", valid_result.clone()),
+                ("reasoning", "noesis", valid_result.clone()),
                 (
                     "inference_provider_metrics",
                     "runtime",
@@ -485,7 +488,7 @@ mod tests {
             ],
             // Unknown source strings and non-finite JSON numbers are refused.
             vec![
-                ("reasoning", "jev-r", valid_result.clone()),
+                ("reasoning", "noesis", valid_result.clone()),
                 (
                     "inference_provider_metrics",
                     "runtime",
@@ -493,7 +496,7 @@ mod tests {
                 ),
             ],
             vec![
-                ("reasoning", "jev-r", valid_result.clone()),
+                ("reasoning", "noesis", valid_result.clone()),
                 (
                     "inference_provider_metrics",
                     "runtime",
@@ -502,7 +505,7 @@ mod tests {
             ],
             // Unmatched call identity is an orphan.
             vec![
-                ("reasoning", "jev-r", valid_result.clone()),
+                ("reasoning", "noesis", valid_result.clone()),
                 (
                     "inference_provider_metrics",
                     "runtime",
@@ -511,7 +514,7 @@ mod tests {
             ],
             // Content hash does not identify the recorded answer.
             vec![
-                ("reasoning", "jev-r", valid_result.clone()),
+                ("reasoning", "noesis", valid_result.clone()),
                 (
                     "inference_provider_metrics",
                     "runtime",
@@ -564,10 +567,10 @@ mod tests {
         insert(
             &db,
             "reasoning",
-            "jev-r",
+            "noesis",
             &reasoning(1, "answer").to_string(),
         );
-        insert(&db, "reasoning", "jev-r", r#"{"text":"legacy"}"#);
+        insert(&db, "reasoning", "noesis", r#"{"text":"legacy"}"#);
         insert(
             &db,
             "inference_provider_metrics",

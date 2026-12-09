@@ -104,7 +104,10 @@ pub(super) fn candidate(
     let context = contexts
         .first()
         .ok_or_else(|| anyhow::anyhow!("Original reasoning context is missing"))?;
-    if contexts.len() != 1 || context.id <= settings_id || context.source != "jev-r" {
+    if contexts.len() != 1
+        || context.id <= settings_id
+        || !crate::security::actor_is(&context.source, "noesis")
+    {
         bail!("Direct finite-search receipt is not anchored to the original reasoning context")
     }
     let context_fields = [
@@ -163,7 +166,7 @@ pub(super) fn candidate(
     let charge = charges[0];
     let expected_policy = json!({
         "task_id": task,
-        "actor": "jev-plus",
+        "actor": "praxis",
         "capability": "constraints.solve",
         "allowed": true,
         "reason": null
@@ -180,7 +183,10 @@ pub(super) fn candidate(
             &["format_version", "invocation", "actor", "capability"],
         )
         || charge.payload["format_version"] != 1
-        || charge.payload["actor"] != "jev-plus"
+        || !crate::security::actor_is(
+            charge.payload["actor"].as_str().unwrap_or_default(),
+            "praxis",
+        )
         || charge.payload["capability"] != "constraints.solve"
         || context.id >= policy.id
         || policy.id >= charge.id
@@ -213,7 +219,7 @@ pub(super) fn candidate(
     let max_nodes = search_settings.max_nodes as u64;
     if charge.payload["invocation"].as_u64() != Some(prior_tool_charges)
         || prior_tool_charges > (cfg.max_tool_calls as u64).saturating_sub(1)
-        || receipt.source != "jev-r"
+        || !crate::security::actor_is(&receipt.source, "noesis")
         || !exact_fields(
             &receipt.payload,
             &[
@@ -276,7 +282,10 @@ pub(super) fn candidate(
                 &["task_id", "actor", "capability", "allowed", "reason"],
             )
             || event.payload["task_id"] != task
-            || event.payload["actor"] != "jev-plus"
+            || !crate::security::actor_is(
+                event.payload["actor"].as_str().unwrap_or_default(),
+                "praxis",
+            )
             || event.payload["capability"] != "constraints.verify"
             || event.payload["allowed"] != true
             || !event.payload["reason"].is_null()
@@ -307,7 +316,10 @@ pub(super) fn candidate(
                 ) && event.payload["origin"] == "operator_recovery"))
             || event.payload["format_version"] != 1
             || event.payload["invocation"].as_u64() != Some(invocation)
-            || event.payload["actor"] != "jev-plus"
+            || !crate::security::actor_is(
+                event.payload["actor"].as_str().unwrap_or_default(),
+                "praxis",
+            )
             || event.payload["capability"] != "constraints.verify"
     }) {
         bail!("Unexpected post-search tool reservation follows a direct witness")

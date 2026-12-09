@@ -13,7 +13,7 @@ identifiers are validated before generated SQL; values use bound parameters.
 JSON cells accept null, booleans (SQLite integers), signed integers, finite reals
 and strings of at most 2,048 bytes. Unknown fields and duplicate identities fail.
 
-The engine requires task-scoped `jev-plus/sql.query` permission and charges one
+The engine requires task-scoped `praxis/sql.query` permission and charges one
 tool invocation. Models/interface actors cannot invoke this capability or replace
 the original objective. All profiles except the alone-model baseline can execute
 explicit SQL tasks. No generative model is needed. Registration of a reference

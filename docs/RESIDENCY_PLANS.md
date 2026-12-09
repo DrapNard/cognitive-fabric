@@ -1,6 +1,6 @@
 # Reviewed residency plans
 
-Architecture sections 4, 6, 9 and 12 require Jev+ to reuse loaded models and activate
+Architecture sections 4, 6, 9 and 12 require Praxis to reuse loaded models and activate
 only needed resources. `residency::planning` adds a deterministic, bounded native
 LM Studio reconciliation planner. The operator selects desired installed model
 keys/context lengths and any exact instance IDs permitted to be released. Models

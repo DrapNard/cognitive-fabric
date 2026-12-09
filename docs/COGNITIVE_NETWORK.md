@@ -1,19 +1,19 @@
 # Cognitive network implementation
 
-## Model-free Jev-R configuration — 2026-10-31
+## Model-free Noesis configuration — 2026-10-31
 
 **Partial; runtime unverified.** `configure-network --language-model MODEL
---jev-r-only` configures a language interface without a reasoning model. In this
+--noesis-only` configures a language interface without a reasoning model. In this
 mode, Qwen translates natural-language requests and can present a verified
-result; Jev-R rejects planner/solver/explorer/critic/reflector LLM calls, and
-Jev+ skips model-backed workflow experts. Compiled Jev-R solvers cover exact
+result; Noesis rejects planner/solver/explorer/critic/reflector LLM calls, and
+Praxis skips model-backed workflow experts. Compiled Noesis solvers cover exact
 arithmetic, inline SQL, dependency ordering, integer sorting, shortest paths,
 and bounded finite-domain search (default ceiling 4,096 nodes). Other reasoning
 domains return an explicit unsupported result; there is no hidden LLM fallback.
 For natural-language arithmetic, local SQL, ordering, sorting, shortest-path,
 or finite-domain tasks, the language schema can carry a bounded typed
 `compiled_solver_request`. Rust validates the expression, local table/query
-limits, or compiled criterion before Jev-R uses it. Configured typed math/SQL
+limits, or compiled criterion before Noesis uses it. Configured typed math/SQL
 modules run alongside the local Rust calculation/query, and their results
 must match the local result. The checker cannot prove that the language model
 preserved the user's intent, so translated-task outcomes remain `unverified`.
@@ -25,9 +25,9 @@ inference ran.
 
 **Implemented; runtime unverified.** `Engine` now owns a shared semaphore sized
 from `Config::inference_concurrency`. New language-network configurations pin a
-shared ceiling equal to the Jev-R subtask width plus the Jev+ expert width,
+shared ceiling equal to the Noesis subtask width plus the Praxis expert width,
 capped at four. The pinned inference route and separately constructed task-local
-Jev+ expert brokers acquire from that same gate, so both groups can use their
+Praxis expert brokers acquire from that same gate, so both groups can use their
 configured widths concurrently within the total limit. Existing configurations
 without the new field retain the historical maximum-of-widths behavior, and
 recorded overlap formats 1-4 retain their original capacity interpretation.
@@ -45,10 +45,10 @@ inference ran.
 reasoning default. Without that profile, the configured default model remains
 eligible for reasoning roles; the binary does not infer language-only routing
 from a provider or model name. The current local profile routes Qwen3-8B only to
-language roles and shares Qwen3.6-35B-A3B across Jev-R reasoning roles and the
-registered Jev+ workflow experts. An approved on-demand policy can activate
+language roles and shares Qwen3.6-35B-A3B across Noesis reasoning roles and the
+registered Praxis workflow experts. An approved on-demand policy can activate
 either configured model on first admitted use and keeps it resident afterward.
-Within one Engine task, Jev-R reasoning and independent Jev+ expert work may
+Within one Engine task, Noesis reasoning and independent Praxis expert work may
 overlap under the shared configured inference width (one to four calls) and each
 expert/provider's own limits. The service admits concurrent root tasks up to the
 same width. Dependency-ready steps still wait for their inputs, and providers may
@@ -62,7 +62,7 @@ inference ran.
 language model's request-translation call until deterministic routing, bounded
 context preparation, and exact inline arithmetic/SQL paths have run. Exact
 arithmetic and SQL tasks can therefore complete without waiting for Qwen. Natural
-language tasks still require translation before capability refinement and Jev-R
+language tasks still require translation before capability refinement and Noesis
 execution, and reserve final language presentation within the original task
 budget. This removes unnecessary language-model calls; it does not make dependent
 reasoning independent of translation or prove provider-level parallelism. No
@@ -978,7 +978,7 @@ resource unavailability defers refill while active work can free capacity; an
 unserviceable idle graph fails explicitly rather than spinning or changing limits.
 
 An overlapping planner/explorer pair occupies two slots until both settle. Both
-role results retain completion accounting even when a sibling fails. Later Jev-R
+role results retain completion accounting even when a sibling fails. Later Noesis
 uses the recorded pair without duplicate inference. Per-step completion/failure
 audits replace the whole-wave completion event; final workflow summaries retain
 their bounded structured advice, trust labels and launch-batch counts. Model
@@ -1033,7 +1033,7 @@ runtime unverified.** Evidence-mode interpretation accepts optional
 `expert_dependency: "typed_results" | "independent"`, defaulting to typed results.
 It applies only to optional model-expert advisory workflows. An independent
 workflow must use original request/context inputs rather than the pending typed
-outputs; the primary Jev-R solver still waits for both paths. This declaration
+outputs; the primary Noesis solver still waits for both paths. This declaration
 is advisory translation, not independent proof of semantic independence.
 
 `src/agent/collective.rs` can join typed execution with the selected model-expert
@@ -1081,7 +1081,7 @@ opening-catalog expert selection; `src/agent/collective/experts.rs` uses the sam
 scope when binding workflows. An explicitly empty scope skips optional model
 experts instead of invoking the legacy unqualified fallback. Versions are retained
 for included capabilities. The full original interpretation, constraints, request
-and checked evidence remain available to primary Jev-R reasoning. Scope decisions
+and checked evidence remain available to primary Noesis reasoning. Scope decisions
 are recorded with hashes and an explicit unverified-semantics label.
 
 This avoids scheduling optional model experts merely to repeat planned typed
@@ -1100,8 +1100,8 @@ whitespace checks are the validation scope. No tests, benchmarks or live calls.
 unverified.** With `typed_usage: "evidence"`, the language interface may translate
 a complete intermediate goal/batch/graph whose non-empty capability set is a
 subset of the full request. The complete original interpretation and remaining
-reasoning capability versions are retained for Jev+ expert selection and the
-Jev-R workflow. Every typed capability must still be declared in that full set;
+reasoning capability versions are retained for Praxis expert selection and the
+Noesis workflow. Every typed capability must still be declared in that full set;
 unknown selectors, clarifications and typed version requests remain refused.
 Default/final usage still requires exact complete capability coverage.
 
@@ -1162,7 +1162,7 @@ schema. Static formatting, locked workspace/all-target compilation, strict Clipp
 and whitespace checks are the validation scope. No tests, benchmarks, live
 inference, recovery execution, model activation or installation performed.
 
-## Overlap typed work with independent Jev-R advice — 2026-10-27
+## Overlap typed work with independent Noesis advice — 2026-10-27
 
 **Implemented bounded cross-kind overlap; general mixed DAG and recovery Partial,
 runtime unverified.** For translated intermediate typed evidence in RESEARCH mode,
@@ -1174,7 +1174,7 @@ remaining width (total minus two), never increased above its original admission.
 Original task deadlines, policy, provider checks and cumulative budgets remain.
 
 Both paths settle before failures propagate, and model completion accounting runs
-even if typed work fails. The recorded pair is reused by the later Jev-R phase;
+even if typed work fails. The recorded pair is reused by the later Noesis phase;
 `src/agent/collective/experts.rs` refuses to schedule another pair while it is held.
 Reasoning in the overlapping pair receives only original interpretation/context,
 not unavailable typed outputs. Expert steps and the final solver receive checked
@@ -1204,7 +1204,7 @@ reasoning roles. Raw JSON values are serialized without converting through `Valu
 so numeric spellings remain intact. Evidence includes operation and provider
 identity, criterion and result digests, and an explicit untrusted-data label.
 
-Jev-R/advisory model roles receive this evidence with their assigned input. The
+Noesis/advisory model roles receive this evidence with their assigned input. The
 language interface keeps its existing boundary. Successful operation checks do
 not establish translation meaning or verify the model's final answer; the ordinary
 conversation checker cannot promote a candidate to verified on this path. The
@@ -1230,7 +1230,7 @@ The stable public Interpretation schema is unchanged.
 `src/agent/collective.rs` executes the admitted typed phase, then supplies checked
 operation results to expert/model reasoning under the same task. Expert selection
 uses the original interpretation. Typed nodes retain their bounded parallel waves;
-model experts and eligible Jev-R advisory roles retain theirs. The bridge is an
+model experts and eligible Noesis advisory roles retain theirs. The bridge is an
 explicit phase dependency: reasoning starts after typed checks. It does not yet
 interleave independent model and typed nodes in one heterogeneous ready wave.
 
@@ -1325,7 +1325,7 @@ neural/provider graphs and interrupted graph restoration remain Partial.
 
 The target remains the seven-layer architecture in `ARCHITECTURE.md`. The network
 is **Partial**. Existing models and deterministic Rust services implement roles;
-these changes do not create newly trained Jev+ or Jev-R weights or establish speed.
+these changes do not create newly trained Praxis or Noesis weights or establish speed.
 
 ## Explicit language-only model
 
@@ -1859,7 +1859,7 @@ deadline includes both preparation and generation. Preparation failure stops
 the wave without refunding or replaying its durable reservations.
 
 `--parallelism 1..4` configures the existing `subtask_parallelism` setting. In
-addition to Jev-R advisory graph waves, dependency-ready steps in one selected
+addition to Noesis advisory graph waves, dependency-ready steps in one selected
 structured expert workflow now run in bounded waves. The pinned manifest order is
 validated before schedule publication. Each complete wave's call/token/input
 limits are checked before reservation, and permission decisions and durable
@@ -1868,7 +1868,7 @@ remain active. Dropping the parent future drops locally owned pending futures;
 it does not prove a remote model stopped. Unknown effects retain existing gates.
 
 Parallel replies remain unverified advice, never permissions or independent
-proof. If the complete independent batch is refused before dispatch, Jev+ now
+proof. If the complete independent batch is refused before dispatch, Praxis now
 tries the already-ranked experts sequentially while each remains unadmitted; a
 started, failed or timed-out call never triggers another attempt. The main
 whole-goal solver still starts after the planner/expert advisory work because
@@ -2883,7 +2883,7 @@ An OpenAI-compatible client can annotate a tool's parameter schema with
 `"x-cgf-capabilities":["file.read"]` (up to eight identifiers per tool).
 In native-only mode, when no tool is explicitly selected and multiple tools are
 available, the language interface can translate the goal into advertised
-capability identifiers. Jev+ selects a tool only when exactly one annotated tool
+capability identifiers. Praxis selects a tool only when exactly one annotated tool
 covers every required capability; ambiguity or version requirements do not select
 a tool. The opening language response can include a bounded arguments map keyed
 by tool name, so the host does not need another argument-translation call.
@@ -2901,7 +2901,7 @@ client tool proposals when every requested capability maps to exactly one tool,
 each selected client schema or operator-pinned route declares independence, the
 interpretation declares `client_tools_independent: true`, and the client allows
 parallel calls. One bounded language-interface response translates all selected
-arguments. Jev+ checks the selected names and returns the proposals together; it
+arguments. Praxis checks the selected names and returns the proposals together; it
 does not call a reasoning model for this routing path.
 
 Both independence declarations and translated arguments are untrusted and do
@@ -2971,7 +2971,7 @@ ran; runtime behavior is unverified.
 An operator-pinned client tool route may declare predecessor tool names with
 repeated `--after NAME` and result projections with repeated `--binding` JSON,
 for example `{"source_tool":"read","source_pointer":"/value","target_pointer":"/input"}`.
-Each binding source must be a declared predecessor. In native-only mode, Jev+
+Each binding source must be a declared predecessor. In native-only mode, Praxis
 can select two to four uniquely capability-routed, operator-pinned tools and
 order them by these dependencies. Every predecessor must already be included in
 the interpreted task; missing predecessors and cycles fail closed. The opening
@@ -3004,7 +3004,7 @@ or live inference ran; runtime and continuation behavior are unverified.
 
 When a capability-selected client plan uses the native-only route, the opening
 language-interface response can translate arguments for the entire bounded
-operator-declared dependency graph in one structured map. Jev+ still chooses
+operator-declared dependency graph in one structured map. Praxis still chooses
 the exact tools by a unique capability match and pins their schema digests,
 dependencies, bindings and conditions. Independent roots are proposed together
 only when the user, operator and client all permit it. Dependent tools remain
@@ -3018,12 +3018,12 @@ task memory until proposed. This reduces language calls; actual client execution
 concurrency and latency remain unverified. No tests, benchmarks or live inference
 ran.
 
-## Jev-R Explorer in the Engine planner/expert wave
+## Noesis Explorer in the Engine planner/expert wave
 
 When an Engine planner/expert overlap runs in Research mode with global
-concurrency of at least three, the first admitted wave can also include Jev-R
-Explorer: planner, explorer and at least one Jev+ workflow step are prepared and dispatched together. In other modes the slot stays available for another
-independent Jev+ workflow step. The bounded explorer portfolio is accepted
+concurrency of at least three, the first admitted wave can also include Noesis
+Explorer: planner, explorer and at least one Praxis workflow step are prepared and dispatched together. In other modes the slot stays available for another
+independent Praxis workflow step. The bounded explorer portfolio is accepted
 before plan execution and later informs the whole-goal solver. Its call, result
 hash, route role and prompt are pinned in format-version-4 overlap records;
 format-version-3 and older overlap records retain their

@@ -56,7 +56,7 @@ impl Store {
             };
             security::TaskPolicy::reasoning(task)?.authorize(
                 task,
-                "jev-plus",
+                "praxis",
                 criterion.capability(),
             )?;
             let audit = inference::audit_from(&tx, task)?;
@@ -103,7 +103,7 @@ impl Store {
                 [task],
                 |r| r.get(0),
             )?;
-            tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'tool_reservation','security-kernel',?2,unixepoch())",params![task,json!({"format_version":1,"invocation":tools+1,"actor":"jev-plus","capability":criterion.capability(),"origin":"operator_recovery"}).to_string()])?;
+            tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'tool_reservation','security-kernel',?2,unixepoch())",params![task,json!({"format_version":1,"invocation":tools+1,"actor":"praxis","capability":criterion.capability(),"origin":"operator_recovery"}).to_string()])?;
             let checked = criterion.check(&answer);
             let verified = checked.is_ok();
             let rejection = checked.as_ref().err().map(ToString::to_string);
@@ -225,11 +225,11 @@ mod tests {
             .event(
                 &task,
                 "model_dispatch",
-                "jev-r",
+                "noesis",
                 json!({"call":1,"role":"solver","allocation":384,"prompt_bytes":100}),
             )
             .unwrap();
-        store.event(&task,"reasoning","jev-r",json!({"call":1,"node":{"role":"solver","model":"fixture","content_hash":sha256(answer.as_bytes())},"text":answer,"input_tokens":null,"output_tokens":null})).unwrap();
+        store.event(&task,"reasoning","noesis",json!({"call":1,"node":{"role":"solver","model":"fixture","content_hash":sha256(answer.as_bytes())},"text":answer,"input_tokens":null,"output_tokens":null})).unwrap();
         store
             .finish_task(&task, "interrupted", "Unknown prior completion")
             .unwrap();
@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(audit["reserved_calls"], 1);
         assert_eq!(audit["remaining_inference_admission"]["tool_calls"], 3);
         assert!(store.recover_verified_result(&task).is_err());
-        assert!(security::authorize("jev-r", "task.recover").is_err());
+        assert!(security::authorize("noesis", "task.recover").is_err());
         drop(store);
         let reopened = Store::open(&root.join("state.db")).unwrap();
         assert_eq!(reopened.task(&task).unwrap()["task"]["status"], "completed");
@@ -400,7 +400,7 @@ mod tests {
                 &task,
                 "tool_reservation",
                 "security-kernel",
-                json!({"format_version":1,"invocation":1,"actor":"jev-plus","capability":"constraints.solve"}),
+                json!({"format_version":1,"invocation":1,"actor":"praxis","capability":"constraints.solve"}),
             )
             .unwrap();
 

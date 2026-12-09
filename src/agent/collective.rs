@@ -1,4 +1,4 @@
-//! Client-conversation Jev-R role graph. Client tools never execute here.
+//! Client-conversation Noesis role graph. Client tools never execute here.
 //! Durable session reservations and checkpoints are owned by the host.
 use super::*;
 use serde::Deserialize;
@@ -801,7 +801,7 @@ impl Graph<'_> {
         self.runtime.store.event(
             self.task,
             "agent_client_sequence_root_wave",
-            "jev-plus",
+            "praxis",
             json!({
                 "format_version":1,"root_count":count,"parallel_tool_proposals":count,
                 "client_results_verified":false,"permissions_granted":false,
@@ -878,7 +878,7 @@ impl Graph<'_> {
                     super::typed_experts::select_raw_output(source, &condition.source_pointer)?;
                 let value = crate::strict_json::value(selected.as_bytes(), 16_384)?;
                 let matches = value == condition.equals;
-                self.runtime.store.event(self.task, "agent_client_tool_condition", "jev-plus", json!({
+                self.runtime.store.event(self.task, "agent_client_tool_condition", "praxis", json!({
                     "format_version":1,"source_tool_sha256":sha256(condition.source_tool.as_bytes()),
                     "source_result_sha256":sha256(source.as_bytes()),"source_pointer_sha256":sha256(condition.source_pointer.as_bytes()),
                     "expected_sha256":sha256(&serde_json::to_vec(&condition.equals)?),"matched":matches,
@@ -988,7 +988,7 @@ impl Graph<'_> {
             self.runtime.store.event(
                 self.task,
                 "agent_client_tool_dataflow",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":1,"bindings":audit,"client_results_verified":false,
                     "permissions_granted":false,"client_tool_execution":false
@@ -1383,7 +1383,7 @@ impl Graph<'_> {
         self.runtime.store.event(
             self.task,
             "agent_schedule",
-            "jev-plus",
+            "praxis",
             json!({
                 "decision":decision,"admitted":admitted,"calls_before":self.calls,
                 "cycles_before":self.cycles,"reserved_output_tokens":self.reserved,
@@ -1398,7 +1398,7 @@ impl Graph<'_> {
         }
         let turn = self.turn(role, advice, allocation);
         let bytes = serde_json::to_vec(&turn)?;
-        TaskPolicy::agent(self.task)?.authorize(self.task, "jev-r", "llm.generate")?;
+        TaskPolicy::agent(self.task)?.authorize(self.task, "noesis", "llm.generate")?;
         // Commit the full reservation before entering the backend; no failure refunds it.
         self.session
             .reserve(role, allocation, &bytes, self.cycles)?;
@@ -1453,7 +1453,7 @@ impl Graph<'_> {
         self.runtime.store.event(
             self.task,
             "agent_reasoning",
-            "jev-r",
+            "noesis",
             json!({
                 "role":role,"call":call,"cycle":self.cycles,"model":completion.model,
                 "content_sha256":sha256(completion.content.as_deref().unwrap_or("").as_bytes()),
@@ -1481,7 +1481,7 @@ impl Graph<'_> {
         // failures terminate the session; reservations are never refunded/replayed.
         for (role, turn) in roles.iter().zip(&turns) {
             let bytes = serde_json::to_vec(turn)?;
-            TaskPolicy::agent(self.task)?.authorize(self.task, "jev-r", "llm.generate")?;
+            TaskPolicy::agent(self.task)?.authorize(self.task, "noesis", "llm.generate")?;
             self.session
                 .reserve(role, ADVICE_TOKENS, &bytes, self.cycles)?;
             self.calls += 1;
@@ -1816,7 +1816,7 @@ pub(super) async fn run(
                                 graph.runtime.store.event(
                                     graph.task,
                                     "agent_client_tool_dataflow",
-                                    "jev-plus",
+                                    "praxis",
                                     json!({
                                         "format_version":1,"bindings":audit,
                                         "client_results_verified":false,"permissions_granted":false,
@@ -2061,7 +2061,7 @@ pub(super) async fn run(
                 advice = graph.merge_roles(&context, &[])?.ok_or_else(|| {
                     anyhow::anyhow!("Dependent client sequence exceeds structured memory bound")
                 })?;
-                graph.runtime.store.event(task, "agent_client_sequence_planned", "jev-plus", json!({
+                graph.runtime.store.event(task, "agent_client_sequence_planned", "praxis", json!({
                     "format_version":1,"sequence_sha256":sha256(&serde_json::to_vec(&sequence)?),
                     "tool_count":sequence.tools.len(),"ordering":"operator_declared_dependencies",
                     "client_results_verified":false,"permissions_granted":false,"client_execution_authorized":false
@@ -2161,7 +2161,7 @@ pub(super) async fn run(
                                 "Native client sequence exceeds structured memory bound"
                             )
                         })?;
-                        graph.runtime.store.event(task, "agent_client_sequence_planned", "jev-plus", json!({
+                        graph.runtime.store.event(task, "agent_client_sequence_planned", "praxis", json!({
                             "format_version":1,"sequence_sha256":sha256(&serde_json::to_vec(&sequence)?),
                             "tool_count":sequence.tools.len(),"independence_semantics_verified":false,
                             "reason":"client_disallows_parallel","permissions_granted":false,
@@ -2197,7 +2197,7 @@ pub(super) async fn run(
                     advice = graph.merge_roles(&context, &[])?.ok_or_else(|| {
                         anyhow::anyhow!("Structured client plan exceeds its memory bound")
                     })?;
-                    graph.runtime.store.event(task, "agent_client_capability_route", "jev-plus", json!({
+                    graph.runtime.store.event(task, "agent_client_capability_route", "praxis", json!({
                         "format_version":1,"tool_count":indices.len(),
                         "capabilities_sha256":sha256(&serde_json::to_vec(&interpretation.required_capabilities)?),
                         "selection":"unique_capability_partition","client_declarations_untrusted":true,
@@ -2253,7 +2253,7 @@ pub(super) async fn run(
                 advice = graph.merge_roles(&context, &[])?.ok_or_else(|| {
                     anyhow::anyhow!("Structured client capability context exceeds its bound")
                 })?;
-                graph.runtime.store.event(task, "agent_client_capability_route", "jev-plus", json!({
+                graph.runtime.store.event(task, "agent_client_capability_route", "praxis", json!({
                     "format_version":1,"tool_name_sha256":sha256(tool.function.name.as_bytes()),
                     "capabilities_sha256":sha256(&serde_json::to_vec(&interpretation.required_capabilities)?),
                     "selection":"unique_declared_capability_cover","client_declarations_untrusted":true,
@@ -2331,7 +2331,7 @@ pub(super) async fn run(
                 graph.session.select_experts(runtime, &routing)?;
             }
             if use_typed_evidence {
-                runtime.store.event(task, "agent_mixed_expert_capability_scope", "jev-plus", json!({
+                runtime.store.event(task, "agent_mixed_expert_capability_scope", "praxis", json!({
                     "format_version":1,"original_interpretation_sha256":sha256(&serde_json::to_vec(&interpretation)?),
                     "expert_routing_interpretation_sha256":sha256(&serde_json::to_vec(&routing)?),
                     "additional_reasoning_capabilities":routing.required_capabilities,
@@ -2398,7 +2398,7 @@ pub(super) async fn run(
             runtime.store.event(
                 task,
                 "agent_typed_model_expert_overlap",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":2,"concurrency_limit":total_capacity,
                     "capacity_policy":"shared_owned_execution_slots",
@@ -2444,7 +2444,7 @@ pub(super) async fn run(
             runtime.store.event(
                 task,
                 "agent_typed_reasoning_overlap",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":2,"planner_call":pair.first_call,
                     "explorer_call":pair.first_call + 1,"concurrency_limit":total_capacity,

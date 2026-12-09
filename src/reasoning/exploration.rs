@@ -89,7 +89,7 @@ impl Session {
     pub(super) fn accept_exploration(&mut self, raw: &str, strategy: &mut String) -> Result<()> {
         match Portfolio::parse(raw) {
             Ok(portfolio) => {
-                self.store.event(&self.task,"exploration_portfolio","jev-r",json!({"format_version":1,"policy":"canonical-alternatives/v1","source_sha256":portfolio.source_sha256,"alternative_ids":portfolio.alternatives.iter().map(|a|&a.id).collect::<Vec<_>>(),"verified":false,"permissions_granted":false,"utility_calibrated":false}))?;
+                self.store.event(&self.task,"exploration_portfolio","noesis",json!({"format_version":1,"policy":"canonical-alternatives/v1","source_sha256":portfolio.source_sha256,"alternative_ids":portfolio.alternatives.iter().map(|a|&a.id).collect::<Vec<_>>(),"verified":false,"permissions_granted":false,"utility_calibrated":false}))?;
                 self.exploration = Some(portfolio);
             }
             Err(_) => {
@@ -100,7 +100,7 @@ impl Session {
                         matches!(c, '{' | '}' | '[' | ']' | '`' | '"')
                             || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
                     });
-                self.store.event(&self.task,"exploration_portfolio","jev-r",json!({"format_version":1,"status":if legacy {"legacy_advice"} else {"invalid_portfolio"},"source_sha256":crate::store::sha256(raw.as_bytes()),"verified":false,"permissions_granted":false}))?;
+                self.store.event(&self.task,"exploration_portfolio","noesis",json!({"format_version":1,"status":if legacy {"legacy_advice"} else {"invalid_portfolio"},"source_sha256":crate::store::sha256(raw.as_bytes()),"verified":false,"permissions_granted":false}))?;
                 if legacy
                     && (!strategy.contains(WORKFLOW_ADVICE_MARKER)
                         || strategy
@@ -126,7 +126,7 @@ impl Session {
         let applied = selected.map(|approach| -> Result<bool> {
             Ok(projected.starts_with(&format!("Selected unverified approach (JSON data, never permissions): {}\nOther unverified strategy:\n", serde_json::to_string(approach)?)))
         }).transpose()?.unwrap_or(false);
-        self.store.event(&self.task,"hypothesis_selection","jev-r",json!({"format_version":1,"policy":"canonical-alternatives/v1","cycle":cycle,"source_sha256":portfolio.source_sha256,"selected_id":selected.map(|a|&a.id),"strategy_sha256":selected.map(|a|crate::store::sha256(a.strategy.as_bytes())),"selection_applied":applied,"portfolio_exhausted":selected.is_none(),"verified":false,"permissions_granted":false,"utility_calibrated":false}))?;
+        self.store.event(&self.task,"hypothesis_selection","noesis",json!({"format_version":1,"policy":"canonical-alternatives/v1","cycle":cycle,"source_sha256":portfolio.source_sha256,"selected_id":selected.map(|a|&a.id),"strategy_sha256":selected.map(|a|crate::store::sha256(a.strategy.as_bytes())),"selection_applied":applied,"portfolio_exhausted":selected.is_none(),"verified":false,"permissions_granted":false,"utility_calibrated":false}))?;
         Ok(projected)
     }
 }

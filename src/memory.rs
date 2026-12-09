@@ -234,8 +234,8 @@ mod tests {
         store.revoke_memory(&verified.id).unwrap();
         assert!(store.search_memories("calc").unwrap().is_empty());
         assert!(store.revoke_memory(&verified.id).is_err());
-        assert!(security::authorize("jev-plus", "memory.publish").is_err());
-        assert!(security::authorize("jev-r", "memory.revoke").is_err());
+        assert!(security::authorize("praxis", "memory.publish").is_err());
+        assert!(security::authorize("noesis", "memory.revoke").is_err());
     }
     #[test]
     fn schema_three_upgrade_preserves_existing_tasks() {

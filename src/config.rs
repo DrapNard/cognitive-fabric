@@ -75,7 +75,7 @@ pub struct Config {
     /// workflow experts. Omission preserves sequential fallback behavior.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expert_parallelism: Option<usize>,
-    /// Shared Jev-R plus Jev+ inference ceiling pinned by language-network
+    /// Shared Noesis plus Praxis inference ceiling pinned by language-network
     /// setup. Omission retains the legacy maximum-of-group-widths behavior.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_inference_parallelism: Option<usize>,
@@ -100,16 +100,17 @@ pub struct Config {
     pub role_profiles: BTreeMap<String, RoleProfile>,
     pub interpret_goals: bool,
     /// Allow the client-facing `cogfabric-agent` endpoint to opt into the
-    /// bounded Jev+ / Jev-R collective path. Disabled by default for backwards
+    /// bounded Praxis / Noesis collective path. Disabled by default for backwards
     /// compatibility and conservative resource use.
     #[serde(skip_serializing_if = "is_false")]
     pub agent_collective: bool,
     /// Restrict client collective inference to interpretation and presentation.
     #[serde(skip_serializing_if = "is_false")]
     pub native_only_client: bool,
-    /// Disable reasoning-role LLM calls and use only compiled Jev-R solvers.
+    /// Disable reasoning-role LLM calls and use only compiled Noesis solvers.
     #[serde(skip_serializing_if = "is_false")]
-    pub jev_r_only: bool,
+    #[serde(alias = "jev_r_only")]
+    pub noesis_only: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub client_tool_routes: BTreeMap<String, ClientToolRoute>,
     /// Optional immutable operator-published project context applied to new
@@ -160,7 +161,7 @@ impl Default for Config {
             interpret_goals: true,
             agent_collective: false,
             native_only_client: false,
-            jev_r_only: false,
+            noesis_only: false,
             client_tool_routes: BTreeMap::new(),
             agent_project_profile: None,
             interface_tokens: 128,
@@ -183,12 +184,12 @@ impl Config {
         _parallelism: usize,
         _expert_parallelism: usize,
     ) -> Result<Self> {
-        bail!("LLM-backed Jev-R role routing is disabled. Native Jev role artifacts are not yet integrated; use compiled-only mode for the currently supported structured tasks.")
+        bail!("LLM-backed Noesis role routing is disabled. Native Jev role artifacts are not yet integrated; use compiled-only mode for the currently supported structured tasks.")
     }
 
     /// Configure Qwen as the language interface while reserving reasoning for
-    /// deterministic Jev-R implementations. No reasoning model is configured.
-    pub fn language_network_jev_r_only(
+    /// deterministic Noesis implementations. No reasoning model is configured.
+    pub fn language_network_noesis_only(
         &self,
         language: String,
         parallelism: usize,
@@ -199,12 +200,12 @@ impl Config {
             || !(1..=4).contains(&parallelism)
             || !(1..=4).contains(&expert_parallelism)
         {
-            bail!("Invalid language model or Jev-R network parallelism")
+            bail!("Invalid language model or Noesis network parallelism")
         }
         let mut configured = self.clone();
         configured.backend = "openai-local".into();
         configured.model_registration = None;
-        configured.model = "cogfabric-jev-r/deterministic".into();
+        configured.model = "cogfabric-noesis/deterministic".into();
         configured.role_profiles.clear();
         configured.role_profiles.insert(
             "language".into(),
@@ -216,7 +217,7 @@ impl Config {
         configured.interpret_goals = true;
         configured.agent_collective = true;
         configured.native_only_client = true;
-        configured.jev_r_only = true;
+        configured.noesis_only = true;
         configured.subtask_parallelism = Some(parallelism);
         configured.expert_parallelism = Some(expert_parallelism);
         if configured.finite_search.is_none() {
@@ -286,7 +287,7 @@ impl Config {
         }
     }
 
-    /// Total inference width shared by Jev-R and Jev+ work. New language-network
+    /// Total inference width shared by Noesis and Praxis work. New language-network
     /// configurations pin a capped sum of group widths; older configurations
     /// without this field retain their historical maximum-width behavior.
     pub fn inference_concurrency(&self) -> usize {
@@ -514,14 +515,17 @@ impl Config {
                 bail!("Invalid role profile")
             }
         }
-        if self.jev_r_only
+        if self.noesis_only
             && (self.language_model().is_none()
                 || !self.native_only_client
-                || self.model != "cogfabric-jev-r/deterministic"
+                || !matches!(
+                    self.model.as_str(),
+                    "cogfabric-noesis/deterministic" | "cogfabric-jev-r/deterministic"
+                )
                 || self.model_registration.is_some()
                 || self.role_profiles.keys().any(|role| role != "language"))
         {
-            bail!("Jev-R-only mode requires a language interface and no reasoning model routes")
+            bail!("Noesis-only mode requires a language interface and no reasoning model routes")
         }
         if let Some(language) = self.language_model() {
             if language == self.model {
@@ -586,6 +590,17 @@ fn is_false(value: &bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_noesis_toggle_deserializes_and_serializes_with_canonical_name() {
+        let legacy: Config = serde_json::from_value(serde_json::json!({"jev_r_only": true}))
+            .expect("historical config field should remain readable");
+        assert!(legacy.noesis_only);
+        let current = serde_json::to_value(legacy).unwrap();
+        assert_eq!(current["noesis_only"], true);
+        assert!(current.get("jev_r_only").is_none());
+    }
+
     #[test]
     fn provider_effort_is_opt_in_bounded_and_legacy_compatible() {
         let mut cfg = Config::default();

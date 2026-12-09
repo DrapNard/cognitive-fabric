@@ -55,7 +55,7 @@ impl Store {
             let (result_event,source,raw):(u64,String,String)=tx.query_row("SELECT id,CASE WHEN length(CAST(source AS BLOB))<=64 THEN source END,CASE WHEN length(CAST(payload AS BLOB))<=262144 THEN payload END FROM events WHERE task_id=?1 AND kind='reasoning' ORDER BY id DESC LIMIT 1",[task],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
             let saved = crate::strict_json::value(raw.as_bytes(), 262144)?;
             let running_event:u64=tx.query_row("SELECT id FROM events WHERE task_id=?1 AND kind='subtask' AND json_extract(payload,'$.node.step.id')=?2 ORDER BY id DESC LIMIT 1",params![task,node.step.id],|r|r.get(0))?;
-            if source != "jev-r"
+            if !crate::security::actor_is(&source, "noesis")
                 || saved["node"]["role"] != "solver"
                 || saved["node"]["cycle"] != 0
                 || saved["call"] != audit["reserved_calls"]
@@ -68,7 +68,7 @@ impl Store {
                 .ok_or_else(|| anyhow::anyhow!("Missing advisory result text"))?;
             node.state = "unverified".into();
             node.result = Some(text.chars().take(1200).collect());
-            tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'subtask','jev-plus',?2,unixepoch())",params![task,json!({"node":node,"origin":"operator_advisory_recovery"}).to_string()])?;
+            tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'subtask','praxis',?2,unixepoch())",params![task,json!({"node":node,"origin":"operator_advisory_recovery"}).to_string()])?;
             // Validate the complete prospective checkpoint before either audit row
             // commits. Failure rolls back the synthetic normal graph transition.
             continuation::validate_checkpoint(&tx, task)?;

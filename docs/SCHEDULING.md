@@ -1,6 +1,6 @@
 # Trusted subtask scheduling
 
-By default Jev+ executes bounded advisory plans sequentially, preserving dependency results
+By default Praxis executes bounded advisory plans sequentially, preserving dependency results
 and a final whole-goal solver budget. Plans contain at most four subtasks and
 remain untrusted model suggestions. The default `StableScheduler` uses stable
 topological order, retaining the previous runtime behavior.
@@ -127,7 +127,7 @@ range is 1–4. Omission preserves the existing serialized configuration and
 sequential behavior. A value of 1 also uses the sequential path. This changes
 only accepted advisory planner graphs, each still limited to four subtasks.
 
-Jev+ scans the committed scheduler order and groups currently dependency-ready
+Praxis scans the committed scheduler order and groups currently dependency-ready
 nodes into bounded waves. A blocked node does not prevent a later independent
 node joining a wave. All dependencies must have recorded results from previous
 waves. Results remain unverified advice for the final whole-goal solver.
@@ -187,7 +187,7 @@ caused by concurrent edits were fixed, followed by a full frozen rerun. Bundled
 protocol pairing/integrity checks pass; schemas/bindings are unchanged and absent
 `flatc` prevents fresh generation. Localhost port 1234 refused connections during
 approved discovery. Mock overlap is concurrency evidence, not live-model latency,
-quality or physical-resource proof. Jev+ and Jev-R remain Partial.
+quality or physical-resource proof. Praxis and Noesis remain Partial.
 
 ### Parallel continuation verification (2026-10-22)
 

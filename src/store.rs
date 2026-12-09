@@ -1337,7 +1337,7 @@ impl Store {
             if origin.capability != skill || kind != "rag" {
                 bail!("Gap preparation is limited to its declared RAG capability")
             }
-            let raw: String = db.query_row("SELECT payload FROM events WHERE id=?1 AND task_id=?2 AND kind='capability_gap' AND source='jev-plus'", params![origin.gap_event_id,origin.task_id], |r| r.get(0))?;
+            let raw: String = db.query_row("SELECT payload FROM events WHERE id=?1 AND task_id=?2 AND kind='capability_gap' AND source='praxis'", params![origin.gap_event_id,origin.task_id], |r| r.get(0))?;
             if sha256(raw.as_bytes()) != origin.gap_checksum {
                 bail!("Gap evidence changed; prepare again")
             }
@@ -2269,7 +2269,7 @@ mod tests {
         let hits = store.search("snapshot", Some("rust.s1"), 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].body, "Rust snapshot first");
-        assert!(crate::security::authorize("jev-r", "candidate.rollback").is_err());
+        assert!(crate::security::authorize("noesis", "candidate.rollback").is_err());
         let audits: i64 = store
             .lock()
             .unwrap()

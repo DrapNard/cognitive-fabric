@@ -117,7 +117,7 @@ impl History {
 
     /// Record an independently compiled witness that the optional host provider
     /// vetoed. It consumes the solver cycle without treating a solved answer as
-    /// a failed-answer score, and resets plateau accumulation so Jev-R can
+    /// a failed-answer score, and resets plateau accumulation so Noesis can
     /// produce a different candidate. Ordinary `observe` continues to reject
     /// score-zero answers.
     pub(crate) fn observe_provider_veto(

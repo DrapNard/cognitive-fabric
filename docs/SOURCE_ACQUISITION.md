@@ -17,7 +17,7 @@ cogfabric --json candidate fetch-sources \
 `PLAN_SHA256` pins the exact manifest bytes, using lowercase SHA-256. The output
 must be a new directory. This command runs before workspace/inference/database
 initialization and needs no model. Only the human CLI has `candidate.acquire`;
-Jev+, Jev-R and expert actors cannot request network acquisition.
+Praxis, Noesis and expert actors cannot request network acquisition.
 
 ## Approved manifest
 

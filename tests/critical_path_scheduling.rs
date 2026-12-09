@@ -132,7 +132,7 @@ async fn configured_cli_orders_dependencies_and_resume_keeps_original_decision_a
     assert_eq!(decisions[0]["payload"]["order"], json!([1, 2, 3, 0]));
     assert_eq!(
         decisions[0]["payload"]["scheduler"]["id"],
-        "jev-plus.critical-path"
+        "praxis.critical-path"
     );
     assert_eq!(
         events

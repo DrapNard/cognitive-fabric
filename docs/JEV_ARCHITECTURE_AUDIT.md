@@ -3,7 +3,7 @@
 ## Required boundary
 
 The owner clarification makes the Language Interface the only conventional LLM
-consumer. Jev+, Jev-R and cognitive experts must use native Jev-family models
+consumer. Praxis, Noesis and cognitive experts must use native Jev-family models
 with their own trainable parameters and internal representations. Deterministic
 algorithms remain valid tools, but are not trainable models. All native
 execution must work with the provider stopped.
@@ -13,12 +13,12 @@ execution must work with the provider stopped.
 | Area | Current mechanism | Classification | Finding |
 | --- | --- | --- | --- |
 | `src/engine.rs` interpretation and presentation | `interface` and `synthesizer` calls through the configured inference backend | LLM interface | Permitted when limited to translation and explanation. |
-| `src/reasoning.rs` planner, solver, explorer, critic, reflector | Prompt construction and `Session::call`/`InferenceBackend` generation | LLM-backed stand-ins | These roles currently ask a conventional LLM to perform Jev-R cognition. They must be replaced with native Jev inference; no model-specific learned weights are present in these call paths. |
+| `src/reasoning.rs` planner, solver, explorer, critic, reflector | Prompt construction and `Session::call`/`InferenceBackend` generation | LLM-backed stand-ins | These roles currently ask a conventional LLM to perform Noesis cognition. They must be replaced with native Jev inference; no model-specific learned weights are present in these call paths. |
 | `src/agent/collective.rs` client collective | Provider-backed role calls for translation, planning, solving, critique and synthesis | Mixed language/cognitive path | Interface/synthesis are allowed; cognitive role generation is not. Client collective is not a native Jev collective. |
 | `src/reasoning.rs` workflow advice and `src/agent/collective/experts.rs` | Registered workflow prompts executed using a selected model backend | LLM-backed expert placeholders | A pinned model registration and prompt workflow are not independently trained cognitive experts. |
 | `src/config.rs`, `src/models.rs`, `src/residency/` | Per-role model routes, provider selection, activation and LM Studio lifecycle | Provider/model management | Lifecycle policy now drafts only the configured language model and activation rejects cognitive roles. Legacy per-role configs and direct inference paths still need cutover. |
-| `src/routing.rs`, `src/planning.rs`, `src/resource_scheduler.rs`, `src/scheduling.rs` | Tag matching, graph checks, queues, budgets and deterministic resource selection | Hardcoded/algorithmic mechanisms | Useful Jev+ functions and runtime algorithms, but not trainable Jev+ models. |
-| `src/reasoning/finite_search.rs`, `src/verification.rs`, `src/math.rs`, `src/sql.rs`, typed modules | Bounded search, exact arithmetic/SQL, structural validation and checks | Compiled cognitive tools | Useful Jev-R tools and verifier mechanisms, not learned Jev-R models. |
+| `src/routing.rs`, `src/planning.rs`, `src/resource_scheduler.rs`, `src/scheduling.rs` | Tag matching, graph checks, queues, budgets and deterministic resource selection | Hardcoded/algorithmic mechanisms | Useful Praxis functions and runtime algorithms, but not trainable Praxis models. |
+| `src/reasoning/finite_search.rs`, `src/verification.rs`, `src/math.rs`, `src/sql.rs`, typed modules | Bounded search, exact arithmetic/SQL, structural validation and checks | Compiled cognitive tools | Useful Noesis tools and verifier mechanisms, not learned Noesis models. |
 | `src/evolution.rs`, `src/registry.rs` | RAG and imported artifact registration, including externally prepared LoRA metadata | Evolution/artifact plumbing | No native Jev optimizer/training pipeline or Jev parameter serialization existed before this change. Registering an artifact is not training it. |
 | `src/jev.rs` (new) | Trainable role-specific MLPs, typed latent state, bounded checksummed artifacts, provider-free parallel execution | Native Jev model prototype | Real learned parameters and independent save/load/inference exist. The supplied synthetic task set is only a mechanism smoke test. |
 
@@ -26,7 +26,7 @@ execution must work with the provider stopped.
 
 `JevModel` implements an 8-feature typed input, a 16-unit learned tanh latent
 representation, role-specific action heads, bounded typed working memory with learned
-recurrent weights, and supervised cross-entropy training with SGD. Jev+ and Jev-R are separate artifacts and action spaces. Artifacts are
+recurrent weights, and supervised cross-entropy training with SGD. Praxis and Noesis are separate artifacts and action spaces. Artifacts are
 role-pinned, bounded, checksummed, private on creation and immutable at the
 chosen path. `run_collective` schedules both model inferences on independent
 blocking workers and exchanges typed latent/action messages. The model accepts/returns bounded typed working memory through a learned
@@ -36,10 +36,10 @@ provider-free smoke benchmark.
 ## Language-only provider boundary — 2026-12-09
 
 The implementation now rejects conventional provider model selection for
-planner, solver, explorer, critic, reflector, Jev+ and expert roles:
+planner, solver, explorer, critic, reflector, Praxis and expert roles:
 `Config::model_settings` and `require_role_model` permit only `interface` and
 `synthesizer`; provider target discovery returns `Deterministic` for cognitive
-roles; Jev-R has no `llm.generate` capability; and the client-agent policy has
+roles; Noesis has no `llm.generate` capability; and the client-agent policy has
 no model-generation grant. The legacy `Config::language_network` command path
 that configured reasoning LLMs fails with an explicit unsupported message.
 Focused tests cover the denial and retain interface routing.
@@ -59,9 +59,9 @@ residency is available to Jev inference.
   requirement is complete.
 - Native training examples are synthetic identity-label fixtures. They prove
   parameter updates and executable artifacts, not planning quality or transfer.
-- The first model pair covers only a Jev+ executive action head and Jev-R action
+- The first model pair covers only a Praxis executive action head and Noesis action
   head. Typed working memory is returned per step but no durable Engine-owned
-  memory lifecycle is integrated. Jev-R's Planner, Solver, Explorer, Critic, Verifier and Reflector, plus
+  memory lifecycle is integrated. Noesis's Planner, Solver, Explorer, Critic, Verifier and Reflector, plus
   specialized experts, need suitable native representations, architectures,
   datasets and independent held-out evaluations.
 - The collective consumes peer latents in a second feed-forward update. Its

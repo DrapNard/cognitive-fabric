@@ -1,6 +1,6 @@
 # Reviewed empirical workflow routing
 
-Jev+ can rank or decline optional workflow experts using operator-reviewed paired
+Praxis can rank or decline optional workflow experts using operator-reviewed paired
 baseline/expert outcomes. This is an optional native policy, not a trained model
 or a demonstrated improvement in reasoning quality.
 

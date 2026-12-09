@@ -49,7 +49,7 @@ fn cli_configures_runs_checks_and_reconciles_resources_without_silent_restart_re
     let task = store.create_task("Interrupted fixture", "fast").unwrap();
     let id = uuid::Uuid::new_v4().to_string();
     let pool = uuid::Uuid::new_v4().to_string();
-    store.event(&task,"resource_dispatch","jev-plus",json!({"format_version":1,"pool_id":pool,"reservation_id":id,"provider_stop_proven":false})).unwrap();
+    store.event(&task,"resource_dispatch","praxis",json!({"format_version":1,"pool_id":pool,"reservation_id":id,"provider_stop_proven":false})).unwrap();
     let result = cli(&home, &["ask", "Must not start fresh", "--mode", "fast"]);
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("Unresolved prior resource dispatch"));

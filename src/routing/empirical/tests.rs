@@ -220,5 +220,5 @@ fn rejects_unreviewed_ambiguous_duplicate_or_impossible_measurements() {
         EvidenceRouter::from_json(br#"{"format_version":1,"format_version":1}"#, thresholds())
             .is_err()
     );
-    assert!(crate::security::authorize("jev-plus", "evaluation.routing").is_err());
+    assert!(crate::security::authorize("praxis", "evaluation.routing").is_err());
 }

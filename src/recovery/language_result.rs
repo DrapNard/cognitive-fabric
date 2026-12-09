@@ -86,7 +86,7 @@ impl Store {
                 })?;
                 security::TaskPolicy::reasoning(task)?.authorize(
                     task,
-                    "jev-plus",
+                    "praxis",
                     criterion.capability(),
                 )?;
                 if audit["remaining_inference_admission"]["tool_calls"]
@@ -102,7 +102,7 @@ impl Store {
                     |row| row.get(0),
                 )?;
                 tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'tool_reservation','security-kernel',?2,unixepoch())",
-                    params![task,json!({"format_version":1,"invocation":tools+1,"actor":"jev-plus",
+                    params![task,json!({"format_version":1,"invocation":tools+1,"actor":"praxis",
                         "capability":criterion.capability(),"origin":"operator_language_result_recovery"}).to_string()])?;
                 let check = criterion.check(answer);
                 verified = check.is_ok();

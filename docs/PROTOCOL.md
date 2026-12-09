@@ -270,7 +270,7 @@ and cancels active/queued futures. Four queued requests, 8 KiB frames, 120-byte
 expressions, 256-byte answers and a 30-second dispatch ceiling bound this adapter;
 the Engine's original task deadline and charged tool allowance still apply.
 
-Only `math.evaluate` from task-scoped `jev-plus` is supported. Registration is a
+Only `math.evaluate` from task-scoped `praxis` is supported. Registration is a
 trusted Rust host API, not an IPC permission grant. The Engine independently
 recomputes arithmetic before marking evidence verified; module output alone is
 never proof. This adds no inference calls. Backend errors become generic failures.
@@ -481,7 +481,7 @@ JSON Schema and function arguments remain bounded external data strings; the
 internal envelope, message vectors, enums and scalar fields are FlatBuffers.
 
 Packets carry UUID correlation/task IDs, a nonzero expiry timestamp, the fixed
-`jev-r` request initiator, `inference.native` destination and module version
+`noesis` request initiator, `inference.native` destination and module version
 `1.0.0`. Responses preserve the exchange's initiator identity; that field does
 not authenticate a responding process. Exactly one request/response/error is
 required. Requests carry a separate 1–16,384-token allocation which must agree

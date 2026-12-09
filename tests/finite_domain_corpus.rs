@@ -163,7 +163,7 @@ fn public_finite_domain_labels_match_exhaustive_i128_oracle() {
     assert!(!manifest.independent_live_study_completed);
     assert!(manifest
         .oracle_scope
-        .contains("does not measure Jev-R progress-policy benefit"));
+        .contains("does not measure Noesis progress-policy benefit"));
 
     let cases: Vec<Case> = raw
         .lines()

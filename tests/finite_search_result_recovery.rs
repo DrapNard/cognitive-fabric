@@ -491,7 +491,7 @@ async fn rejected_search_result_recovery_reconciles_progress_and_resumes_one_sol
 #[tokio::test]
 async fn progress_assessment_and_saved_proof_recovery_crash_windows_are_deduplicated() {
     // A pre-existing live assessment with no operator proof is the crash window
-    // after Jev-R recorded the plateau score but before result recovery committed.
+    // after Noesis recorded the plateau score but before result recovery committed.
     let (cfg, store, task) = run_research(true, false).await;
     let database = db(&cfg);
     let progress_id: i64 = database.query_row(

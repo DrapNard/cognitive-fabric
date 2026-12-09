@@ -30,7 +30,7 @@ enough for the requests sent to that route.
 
 This repository includes `examples/qwen_network_native_policy.json` for its
 current OpenCode workspace: Qwen3-8B is allowed a 32K language context and the
-shared Qwen3.6 Jev-R/Jev+ backbone a 16K context. The OpenCode-facing model
+shared Qwen3.6 Noesis/Praxis backbone a 16K context. The OpenCode-facing model
 limit must not exceed the smallest context in the policy; the example config
 uses 16K. The launcher now refuses an advertised context larger than any
 policy-routed model's configured context, before making a provider call. The
@@ -112,7 +112,7 @@ schemas or result bodies. Names can themselves be sensitive; avoid secrets in na
 
 This is bounded text/function Chat Completions compatibility, not support for every
 client API or multimodal MCP result. The default agent endpoint can run a single
-model turn; an explicitly configured client collective adds bounded Jev+ and Jev-R
+model turn; an explicitly configured client collective adds bounded Praxis and Noesis
 orchestration. General heterogeneous reasoning and recovery remain incomplete.
 The selected model still needs reliable tool-calling ability for client tools.
 
@@ -265,7 +265,7 @@ opencode run --model cogfabric/cogfabric-agent#high "Review this project"
 
 For a normal TUI session, choose the model once with `/models`, then press
 Ctrl+T to change its effort without switching model aliases. These choices
-control the backend's configured reasoning effort; they do not select Jev+
+control the backend's configured reasoning effort; they do not select Praxis
 workflow aliases such as `cogfabric-deep` or `cogfabric-research`.
 
 ## Start OpenCode

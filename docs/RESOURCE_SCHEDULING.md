@@ -1,6 +1,6 @@
 # Shared inference resource admission
 
-Architecture sections 4, 9 and 12 require Jev+ to coordinate compute, memory and
+Architecture sections 4, 9 and 12 require Praxis to coordinate compute, memory and
 time across modules. `resource_scheduler::ResourcePool` implements operator-set
 **logical admission within one Rust process**. Different backends and brokers can
 share the same pool. The operator chooses capacities and working allocations from hardware/workload

@@ -199,7 +199,7 @@ mod tests {
             assert!(parse(&serde_json::to_vec(&invalid).unwrap()).is_err());
         }
         assert!(parse(br#"{"models":[{"key":"small","type":"llm"}]}"#).is_err());
-        assert!(security::authorize("jev-plus", "model.residency.inspect").is_err());
+        assert!(security::authorize("praxis", "model.residency.inspect").is_err());
     }
     #[tokio::test]
     async fn native_http_inventory_rejects_duplicate_fields_before_observation() {
@@ -629,7 +629,7 @@ mod lifecycle_tests {
             .unwrap_err()
             .to_string()
             .contains("runtime execution"));
-        assert!(crate::security::authorize("jev-r", "model.residency.change").is_err());
+        assert!(crate::security::authorize("noesis", "model.residency.change").is_err());
         let count: i64 = store
             .lock()
             .unwrap()

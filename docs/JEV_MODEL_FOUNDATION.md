@@ -3,7 +3,7 @@
 **Status:** architecture proposal and experiment plan, not an implemented or validated model family.
 **Scope:** native cognitive models only. The Language Interface is the only subsystem permitted to call a conventional LLM.
 
-This document defines a testable foundation for Jev+ and Jev-R. It deliberately
+This document defines a testable foundation for Praxis and Noesis. It deliberately
 separates established mechanisms from hypotheses about the Jev family. A module
 is a Jev model only when it has learned parameters, an explicit representation,
 an executable inference rule, a training objective and data, and an evaluation
@@ -15,7 +15,7 @@ registry entry alone does not meet that definition.
 1. Cognitive inputs and outputs are typed structures, graphs, evidence handles,
    and bounded latent tensors. Jev inference has no text tokenizer and makes no
    token predictions.
-2. Jev+ and Jev-R share a model *interface and architectural family*, not a
+2. Praxis and Noesis share a model *interface and architectural family*, not a
    provider model or a requirement to share weights. Each role/expert artifact
    is independently trainable, versioned, loadable, and executable.
 3. Learned models estimate policies, state updates, values, uncertainty,
@@ -94,14 +94,14 @@ There is no requirement that all roles use one monolithic backbone.
 
 ## 4. Cognitive specialization
 
-Jev+ learns executive decisions over a task graph: capability routing,
+Praxis learns executive decisions over a task graph: capability routing,
 dependency-aware scheduling, resource allocation, expected-utility-based
 escalation, stopping, and task-level evaluation. Deterministic feasibility and
 permission checks remain outside its learned policy. Training labels include
 successful versus wasteful routes and measured resource costs, not hand-authored
 synthetic action IDs alone.
 
-Jev-R roles use the same representation and artifact contract with distinct
+Noesis roles use the same representation and artifact contract with distinct
 learned parameters and role-specific output heads/objectives:
 
 | Model | Learned output | Useful algorithmic/tool feedback |
@@ -268,13 +268,13 @@ the Rust/Tokio runtime does not inherit a tensor-library API as its IPC format.
    serialization and shape/resource validation. Passes when a trained artifact
    learns a nontrivial held-out compositional task and reloads to matching
    outputs.
-3. **Role models and datasets:** train separate Jev+ executive and at least
-   Planner/Solver/Critic Jev-R models on representative task generators. Passes
+3. **Role models and datasets:** train separate Praxis executive and at least
+   Planner/Solver/Critic Noesis models on representative task generators. Passes
    only with locked-test reasoning metrics above trivial/tool-only controls.
 4. **Coordination and memory:** train learned cross-role messages and memory
    retrieval/write mechanisms. Passes only when no-message/shuffled-message and
    no-memory ablations establish a reproducible held-out benefit.
-5. **Full roles/experts and Engine migration:** implement all Jev-R roles and
+5. **Full roles/experts and Engine migration:** implement all Noesis roles and
    evaluated expert models, integrate provider-free execution, cancellation,
    structured traces, memory, FlatBuffers and resource accounting. Remove
    cognitive provider routes; retain LLM calls only in Language Interface code.

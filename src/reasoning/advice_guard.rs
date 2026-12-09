@@ -103,7 +103,7 @@ fn history(
 ) -> Result<History> {
     // Inspect exactly a bounded tail of ALL events before filtering scope/kind.
     // Do not scan an unbounded global history seeking enough matching samples.
-    let mut stmt=db.prepare("WITH tail AS (SELECT id,kind,source,payload FROM events ORDER BY id DESC LIMIT 512) SELECT CASE WHEN source='jev-plus' THEN 'jev-plus' END,CASE WHEN length(CAST(payload AS BLOB))<=4096 THEN payload END FROM tail WHERE kind='advice_phase_observation' ORDER BY id DESC")?;
+    let mut stmt=db.prepare("WITH tail AS (SELECT id,kind,source,payload FROM events ORDER BY id DESC LIMIT 512) SELECT CASE WHEN source='praxis' THEN 'praxis' END,CASE WHEN length(CAST(payload AS BLOB))<=4096 THEN payload END FROM tail WHERE kind='advice_phase_observation' ORDER BY id DESC")?;
     let mut rows = stmt.query([])?;
     let mut result = History::default();
     while let Some(row) = rows.next()? {
@@ -111,7 +111,7 @@ fn history(
         let raw: String = row.get(1)?;
         let observation: Observation =
             serde_json::from_value(crate::strict_json::value(raw.as_bytes(), 4096)?)?;
-        if source != "jev-plus" {
+        if !crate::security::actor_is(&source, "praxis") {
             bail!("Invalid optional advice observation source")
         }
         observation.validate()?;
@@ -203,7 +203,7 @@ impl Session {
             } else {
                 (History::default(), false, "clock_unavailable")
             };
-        self.store.event(&self.task,"advice_guard_decision","jev-plus",json!({"format_version":1,"policy":"recent-advice-failures/v1","phase":phase,"scope_sha256":scope,"allow":allow,"reason":reason,"history":counts,"budget_ms":budget_ms,"permissions_granted":false,"utility_calibrated":false,"provider_stop_proven":false}))?;
+        self.store.event(&self.task,"advice_guard_decision","praxis",json!({"format_version":1,"policy":"recent-advice-failures/v1","phase":phase,"scope_sha256":scope,"allow":allow,"reason":reason,"history":counts,"budget_ms":budget_ms,"permissions_granted":false,"utility_calibrated":false,"provider_stop_proven":false}))?;
         Ok(allow.then_some(Ticket {
             phase,
             scope: Some(scope),
@@ -237,7 +237,7 @@ impl Session {
         self.store.event(
             &self.task,
             "advice_phase_observation",
-            "jev-plus",
+            "praxis",
             serde_json::to_value(observation)?,
         )?;
         Ok(())

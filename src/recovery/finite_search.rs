@@ -107,7 +107,9 @@ pub(super) fn validate(
     let original_context = contexts
         .first()
         .ok_or_else(|| anyhow::anyhow!("Original reasoning context is missing"))?;
-    if original_context.id != reasoning_context_id || original_context.source != "jev-r" {
+    if original_context.id != reasoning_context_id
+        || !crate::security::actor_is(&original_context.source, "noesis")
+    {
         bail!("Finite-search recovery is not anchored to the original reasoning context")
     }
 
@@ -151,7 +153,7 @@ pub(super) fn validate(
     let receipt_event = receipts[0];
     let expected_policy = json!({
         "task_id": task,
-        "actor": "jev-plus",
+        "actor": "praxis",
         "capability": "constraints.solve",
         "allowed": true,
         "reason": null
@@ -168,7 +170,10 @@ pub(super) fn validate(
             &["format_version", "invocation", "actor", "capability"],
         )
         || charge.payload["format_version"] != 1
-        || charge.payload["actor"] != "jev-plus"
+        || !crate::security::actor_is(
+            charge.payload["actor"].as_str().unwrap_or_default(),
+            "praxis",
+        )
         || charge.payload["capability"] != "constraints.solve"
         || policy.id >= charge.id
         || original_context.id >= policy.id
@@ -203,7 +208,7 @@ pub(super) fn validate(
         "verified": false,
         "permissions_granted": false
     });
-    if receipt_event.source != "jev-r"
+    if !crate::security::actor_is(&receipt_event.source, "noesis")
         || !exact_fields(
             &receipt_event.payload,
             &[
@@ -357,7 +362,10 @@ pub(super) fn validate_saved_solver(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let recorded = crate::strict_json::value(raw.as_bytes(), 262144)?;
-    if source != "jev-r" || recorded != *saved || solver_id <= receipt.event_id {
+    if !crate::security::actor_is(&source, "noesis")
+        || recorded != *saved
+        || solver_id <= receipt.event_id
+    {
         bail!("Saved solver result is not the recorded post-search result")
     }
     if node.cycle > 0 {
@@ -412,14 +420,14 @@ mod tests {
     }
 
     fn valid_history(db: &rusqlite::Connection) -> (i64, i64) {
-        let context_id = event(db, "reasoning_context", "jev-r", "{}");
+        let context_id = event(db, "reasoning_context", "noesis", "{}");
         event(
             db,
             "policy",
             "security-kernel",
             &json!({
                 "task_id": TASK,
-                "actor": "jev-plus",
+                "actor": "praxis",
                 "capability": "constraints.solve",
                 "allowed": true,
                 "reason": null
@@ -433,7 +441,7 @@ mod tests {
             &json!({
                 "format_version": 1,
                 "invocation": 1,
-                "actor": "jev-plus",
+                "actor": "praxis",
                 "capability": "constraints.solve"
             })
             .to_string(),
@@ -441,7 +449,7 @@ mod tests {
         event(
             db,
             "finite_search",
-            "jev-r",
+            "noesis",
             &json!({
                 "format_version": 1,
                 "criterion": "finite_domain/v1",
@@ -495,14 +503,14 @@ mod tests {
     #[test]
     fn refuses_enabled_search_without_a_completed_receipt_including_skips() {
         let db = database();
-        let context_id = event(&db, "reasoning_context", "jev-r", "{}");
+        let context_id = event(&db, "reasoning_context", "noesis", "{}");
         assert!(validate(&db, TASK, QUERY, &finite_config(1), context_id, None).is_err());
     }
 
     #[test]
     fn accepts_disabled_tasks_without_search_history_and_rejects_unexpected_history() {
         let db = database();
-        let context_id = event(&db, "reasoning_context", "jev-r", "{}");
+        let context_id = event(&db, "reasoning_context", "noesis", "{}");
         assert!(
             validate(&db, TASK, QUERY, &Config::default(), context_id, None)
                 .unwrap()
@@ -515,14 +523,14 @@ mod tests {
     #[test]
     fn rejects_duplicate_json_keys_and_unknown_receipt_fields() {
         let db = database();
-        let context_id = event(&db, "reasoning_context", "jev-r", "{}");
+        let context_id = event(&db, "reasoning_context", "noesis", "{}");
         event(
             &db,
             "policy",
             "security-kernel",
             &json!({
                 "task_id": TASK,
-                "actor": "jev-plus",
+                "actor": "praxis",
                 "capability": "constraints.solve",
                 "allowed": true,
                 "reason": null
@@ -536,7 +544,7 @@ mod tests {
             &json!({
                 "format_version": 1,
                 "invocation": 1,
-                "actor": "jev-plus",
+                "actor": "praxis",
                 "capability": "constraints.solve"
             })
             .to_string(),
@@ -545,18 +553,18 @@ mod tests {
             "{{\"format_version\":1,\"criterion\":\"finite_domain/v1\",\"objective_sha256\":\"{}\",\"max_nodes\":1,\"explored_nodes\":1,\"outcome\":\"limit_reached\",\"verified\":false,\"permissions_granted\":false,\"extra\":true}}",
             sha256(QUERY.as_bytes())
         );
-        event(&db, "finite_search", "jev-r", &raw);
+        event(&db, "finite_search", "noesis", &raw);
         assert!(validate(&db, TASK, QUERY, &finite_config(1), context_id, None).is_err());
 
         let db = database();
-        let context_id = event(&db, "reasoning_context", "jev-r", "{}");
+        let context_id = event(&db, "reasoning_context", "noesis", "{}");
         event(
             &db,
             "policy",
             "security-kernel",
             &json!({
                 "task_id": TASK,
-                "actor": "jev-plus",
+                "actor": "praxis",
                 "capability": "constraints.solve",
                 "allowed": true,
                 "reason": null
@@ -570,7 +578,7 @@ mod tests {
             &json!({
                 "format_version": 1,
                 "invocation": 1,
-                "actor": "jev-plus",
+                "actor": "praxis",
                 "capability": "constraints.solve"
             })
             .to_string(),
@@ -579,7 +587,7 @@ mod tests {
             "{{\"format_version\":1,\"criterion\":\"finite_domain/v1\",\"objective_sha256\":\"{}\",\"max_nodes\":1,\"explored_nodes\":1,\"outcome\":\"limit_reached\",\"verified\":false,\"verified\":true,\"permissions_granted\":false}}",
             sha256(QUERY.as_bytes())
         );
-        event(&db, "finite_search", "jev-r", &duplicated);
+        event(&db, "finite_search", "noesis", &duplicated);
         assert!(validate(&db, TASK, QUERY, &finite_config(1), context_id, None).is_err());
     }
 

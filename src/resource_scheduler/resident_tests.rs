@@ -161,7 +161,7 @@ fn rejects_invalid_or_oversized_resident_declarations_before_installation() {
     value["permissions_granted"] = json!(true);
     assert!(serde_json::from_value::<ResidentAllocation>(value).is_err());
     let store = Arc::new(Store::in_memory().unwrap());
-    assert!(ResourcePool::with_residents("jev-plus", store, settings(), vec![resident()]).is_err());
+    assert!(ResourcePool::with_residents("praxis", store, settings(), vec![resident()]).is_err());
 }
 #[tokio::test]
 async fn shared_backbone_is_counted_once_and_reduces_actual_working_admission() {

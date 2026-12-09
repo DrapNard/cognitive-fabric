@@ -60,7 +60,7 @@ fn operator_cli_inspects_retry_evidence_without_state_and_rejects_ambiguous_or_l
     fs::write(&study, r#"{"format_version":1,"format_version":1}"#).unwrap();
     assert!(!run(&study).status.success());
     assert!(!home.exists());
-    for actor in ["jev-plus", "jev-r", "interface"] {
+    for actor in ["praxis", "noesis", "interface"] {
         assert!(cogfabric::security::authorize(actor, "evaluation.retry").is_err());
     }
     fs::remove_dir_all(root).unwrap();

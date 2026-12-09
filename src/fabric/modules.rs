@@ -63,7 +63,7 @@ impl Capability {
     }
 
     pub(crate) const fn actor(self) -> &'static str {
-        "jev-plus"
+        "praxis"
     }
 }
 

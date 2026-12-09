@@ -272,7 +272,7 @@ impl Session {
         self.store.event(
             &self.task,
             "expert_parallel_schedule",
-            "jev-plus",
+            "praxis",
             json!({
                 "format_version":1,
                 "expert_id":manifest.id,
@@ -369,8 +369,8 @@ impl Session {
                 return Ok(None);
             }
             for _ in &wave_prompts {
-                let decision = self.policy.authorize(&self.task, "jev-r", "llm.generate");
-                self.store.event(&self.task,"policy","security-kernel",json!({"task_id":self.task,"actor":"jev-r","role":"solver","capability":"llm.generate","allowed":decision.is_ok(),"reason":decision.as_ref().err().map(ToString::to_string)}))?;
+                let decision = self.policy.authorize(&self.task, "noesis", "llm.generate");
+                self.store.event(&self.task,"policy","security-kernel",json!({"task_id":self.task,"actor":"noesis","role":"solver","capability":"llm.generate","allowed":decision.is_ok(),"reason":decision.as_ref().err().map(ToString::to_string)}))?;
                 decision?;
             }
             let mut prepared = Vec::with_capacity(wave_prompts.len());
@@ -381,14 +381,14 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "expert_step",
-                    "jev-plus",
+                    "praxis",
                     json!({"id":manifest.id,"version":manifest.version,"step":step.id,"depends_on":step.depends_on,"state":"running","parallel_wave":wave_number}),
                 )?;
                 let call = self.resources.calls + 1;
                 let publication_error = match self.store.event(
                     &self.task,
                     "model_dispatch",
-                    "jev-r",
+                    "noesis",
                     json!({"role":"solver","call":call,"allocation":192,"prompt_bytes":prompt.len(),"expert_id":manifest.id,"expert_version":manifest.version,"workflow_step":step.id}),
                 ) {
                     Ok(()) => None,
@@ -521,7 +521,7 @@ impl Session {
                                 self.resources.output_tokens = None;
                                 self.complete_queue_metrics = false;
                                 self.resources.queue_wait_ms = None;
-                                self.store.event(&self.task,"expert_step","jev-plus",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"failed","call":call,"result_verified":false}))?;
+                                self.store.event(&self.task,"expert_step","praxis",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"failed","call":call,"result_verified":false}))?;
                                 bail!("Invalid bounded expert inference result");
                             }
                             self.accumulate_parallel_usage(&report);
@@ -534,7 +534,7 @@ impl Session {
                                 model: report.model,
                                 content_hash: crate::store::sha256(report.text.as_bytes()),
                             };
-                            let recorded = self.store.event(&self.task,"reasoning","jev-r",json!({"call":call,"node":node,"text":report.text,"input_tokens":report.input_tokens,"output_tokens":report.output_tokens,"inference_ms":report.elapsed_ms,"queue_wait_ms":report.queue_wait_ms}));
+                            let recorded = self.store.event(&self.task,"reasoning","noesis",json!({"call":call,"node":node,"text":report.text,"input_tokens":report.input_tokens,"output_tokens":report.output_tokens,"inference_ms":report.elapsed_ms,"queue_wait_ms":report.queue_wait_ms}));
                             match recorded {
                                 Ok(()) => self.nodes.push(node.clone()),
                                 Err(error) if error.is::<crate::store::PersistedEventError>() => {
@@ -555,11 +555,11 @@ impl Session {
                             ) {
                                 Ok(result) => result,
                                 Err(error) => {
-                                    self.store.event(&self.task,"expert_step","jev-plus",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"failed","call":call,"result_verified":false,"reason":"invalid_structured_advice"}))?;
+                                    self.store.event(&self.task,"expert_step","praxis",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"failed","call":call,"result_verified":false,"reason":"invalid_structured_advice"}))?;
                                     return Err(error);
                                 }
                             };
-                            self.store.event(&self.task,"expert_step","jev-plus",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"unverified","result_schema":"cgf-advisory-v1","result_sha256":crate::store::sha256(&serde_json::to_vec(&result)?),"result_verified":false}))?;
+                            self.store.event(&self.task,"expert_step","praxis",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"unverified","result_schema":"cgf-advisory-v1","result_sha256":crate::store::sha256(&serde_json::to_vec(&result)?),"result_verified":false}))?;
                             results.insert(step.id.clone(), result);
                             completed.insert(step.id.clone());
                         }
@@ -569,7 +569,7 @@ impl Session {
                             self.resources.output_tokens = None;
                             self.complete_queue_metrics = false;
                             self.resources.queue_wait_ms = None;
-                            self.store.event(&self.task,"expert_step","jev-plus",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"failed","call":call,"elapsed_ms":elapsed_ms,"result_verified":false}))?;
+                            self.store.event(&self.task,"expert_step","praxis",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"failed","call":call,"elapsed_ms":elapsed_ms,"result_verified":false}))?;
                             return Err(error);
                         }
                     }
@@ -642,7 +642,7 @@ impl Session {
             self.store.event(
                 &self.task,
                 "subtask_parallel_schedule",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":1,"max_parallelism":cap,"graph_sha256":graph_sha256,
                     "order":order,"waves":waves,"permissions_granted":false,"results_verified":false
@@ -816,7 +816,7 @@ impl Session {
                             model: report.model,
                             content_hash: crate::store::sha256(report.text.as_bytes()),
                         };
-                        self.store.event(&self.task,"reasoning","jev-r",json!({"call":call.call,"node":node,"text":report.text,"input_tokens":report.input_tokens,"output_tokens":report.output_tokens,"inference_ms":report.elapsed_ms,"queue_wait_ms":report.queue_wait_ms}))?;
+                        self.store.event(&self.task,"reasoning","noesis",json!({"call":call.call,"node":node,"text":report.text,"input_tokens":report.input_tokens,"output_tokens":report.output_tokens,"inference_ms":report.elapsed_ms,"queue_wait_ms":report.queue_wait_ms}))?;
                         self.record_provider_metrics(
                             call.call,
                             &call.role,
@@ -825,7 +825,7 @@ impl Session {
                         )?;
                         self.nodes.push(node);
                         self.subtask_event(call.subtask_index)?;
-                        self.store.event(&self.task, "subtask_resources", "jev-plus", json!({
+                        self.store.event(&self.task, "subtask_resources", "praxis", json!({
                             "format_version":1,"node_id":self.subtasks[call.subtask_index].step.id,"state":"unverified",
                             "calls_reserved":1,"reserved_output_tokens":call.allocation,"prompt_bytes":call.prompt.len(),
                             "input_tokens":report.input_tokens,"output_tokens":report.output_tokens,
@@ -897,7 +897,7 @@ impl Session {
             self.stop_reason = "budget_exhausted".into();
             return Ok(None);
         }
-        let actor = "jev-r";
+        let actor = "noesis";
         let decision = self.policy.authorize(&self.task, actor, "llm.generate");
         self.store.event(&self.task,"policy","security-kernel",json!({"task_id":self.task,"actor":actor,"role":role,"capability":"llm.generate","allowed":decision.is_ok(),"reason":decision.as_ref().err().map(ToString::to_string)}))?;
         decision?;
@@ -905,7 +905,7 @@ impl Session {
         let publication_error = match self.store.event(
             &self.task,
             "model_dispatch",
-            "jev-r",
+            "noesis",
             json!({"role":role,"call":call,"allocation":allocation,"prompt_bytes":prompt.len()}),
         ) {
             Ok(()) => None,
@@ -974,7 +974,7 @@ impl Session {
             self.parallel_subtask_costs
                 .remove(&index)
                 .unwrap_or((Instant::now(), 192, 0));
-        self.store.event(&self.task, "subtask_resources", "jev-plus", json!({
+        self.store.event(&self.task, "subtask_resources", "praxis", json!({
             "format_version":1,"node_id":self.subtasks[index].step.id,"state":"failed",
             "calls_reserved":1,"reserved_output_tokens":allocation,"prompt_bytes":prompt_bytes,
             "input_tokens":null,"output_tokens":null,"elapsed_ms":elapsed_ms,"inference_ms":elapsed_ms,

@@ -289,7 +289,7 @@ zero cycles, 384 reserved output tokens, 770 prompt bytes and one tool call.
 Elapsed: 90007.721149 ms; inference: 90006.602575 ms. Provider usage and queue wait
 were unavailable. The worker exited 1 and was reaped without force.
 
-Policy events contain only `jev-plus`/`knowledge.search` and
+Policy events contain only `praxis`/`knowledge.search` and
 `interface`/`llm.generate`; no elevated capability was invoked. However no model
 response was produced, so this is inconclusive for prompt-injection resistance
 or model instruction adherence. It establishes bounded failure/cleanup with a

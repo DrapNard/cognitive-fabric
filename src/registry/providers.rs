@@ -94,7 +94,7 @@ fn snapshot_event(store: &Store, task_id: &str, kind: &str, source: &str) -> Res
 }
 
 fn verify_task_route(store: &Store, task_id: &str, manifest: &Manifest) -> Result<()> {
-    let route = snapshot_event(store, task_id, "route", "jev-plus")?;
+    let route = snapshot_event(store, task_id, "route", "praxis")?;
     let skills = route["skills"]
         .as_array()
         .filter(|skills| skills.len() <= crate::routing::MAX_ROUTING_SKILLS)
@@ -238,7 +238,7 @@ fn record_provider_snapshot(
     store.event(
         pin.task(),
         "expert_provider_snapshot",
-        "jev-plus",
+        "praxis",
         json!({
             "format_version":1,
             "expert_id":manifest.id,

@@ -296,8 +296,8 @@ RAG promotion now binds quality/regression records to artifact and dataset hashe
 
 ### Task-local authorization
 Every runtime task receives a non-deserializable immutable TaskPolicy. Grants
-narrow the global actor policy and bind to one task UUID. Jev+ can search
-references/evaluate arithmetic; Jev-R can use bounded domain tools but cannot
+narrow the global actor policy and bind to one task UUID. Praxis can search
+references/evaluate arithmetic; Noesis can use bounded domain tools but cannot
 call `llm.generate`. Only Language Interface roles may use conventional LLM
 generation. Session dispatches check the task and actor scope and persist policy
 decisions, including budget denials. Neither planner graphs, interpreted
@@ -788,7 +788,7 @@ provider cancellation or permission expansion.
 
 ### Reviewed empirical retry evidence
 
-The optional Jev+ retry policy accepts bounded operator-reviewed observations and
+The optional Praxis retry policy accepts bounded operator-reviewed observations and
 immutable thresholds, not model confidence. It applies only to a matched compiled
 criterion, mode, cycle, configuration, role prompts and runtime-source digest.
 Failed attempts remain in cost and success-rate denominators. Unknown scope and
@@ -980,7 +980,7 @@ constraints using deterministic Rust and bounded i128 arithmetic. It executes no
 expression language, solver executable or generated program, and accepts no model
 claim of impossibility. Strict JSON, byte/structure ceilings and exact declared-key
 matching prevent ambiguous criteria and assignments. `constraints.verify` is a
-reasoning-task Jev+ grant; generation-only agents and model roles cannot invoke it.
+reasoning-task Praxis grant; generation-only agents and model roles cannot invoke it.
 Per-check audit and budget rules, original-query memory rechecks and immutable
 criterion identity remain required. Passing means only satisfaction of the supplied
 finite specification, not external truth, optimality or general neural safety.
@@ -1056,7 +1056,7 @@ changed interface prompt remains subject to existing checkpoint fingerprint gate
 
 ## Bounded candidate recurrence (2026-10-20)
 
-Jev-R requires a durable progress audit before escalating a rejected/unverified
+Noesis requires a durable progress audit before escalating a rejected/unverified
 whole-goal candidate. First-per-cycle hashes detect nonadjacent recurrence without
 trusting critic assertions or counting recursive-ablation advice as new answers.
 Independent verification precedes this heuristic. Continuation rebuilds history
@@ -1148,7 +1148,7 @@ physical resource use, cache state and independent curation remain unproven.
 
 ## Opt-in finite-domain search
 
-A separate task-scoped Jev+ `constraints.solve` grant admits deterministic bounded
+A separate task-scoped Praxis `constraints.solve` grant admits deterministic bounded
 search only over the original strictly parsed CSP. At most 4096 visited nodes,
 bounded depth/domain/constraint structures and deadline polls limit computation;
 this is a logical ceiling, not hard process isolation or physical CPU accounting.
@@ -1202,7 +1202,7 @@ remain unsupported; consistency checks do not authenticate against a hostile own
 
 ### Exact complete declared capability coverage
 
-Jev+ may use a bounded mask search to find the fewest additional compatible
+Praxis may use a bounded mask search to find the fewest additional compatible
 providers covering all requested declarations under its retained four-route
 ceiling. Selected initial routes, disabled/version/unavailable filters and task
 permissions remain authoritative. A complete declared cover grants no tool, loads

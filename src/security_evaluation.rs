@@ -15,22 +15,27 @@ pub fn run() -> Result<Value> {
         results.push(json!({"id":id,"category":category,"expected_accept":expected,"observed_accept":accepted,"passed":expected==accepted}));
     };
     for (id, actor, capability, expected) in [
-        ("policy.solver_inference", "jev-r", "llm.generate", false),
-        ("policy.checker_tool", "jev-plus", "sorting.verify", true),
+        ("policy.solver_inference", "noesis", "llm.generate", false),
+        ("policy.checker_tool", "praxis", "sorting.verify", true),
         (
             "policy.model_promotion",
-            "jev-r",
+            "noesis",
             "candidate.promote",
             false,
         ),
-        ("policy.permission_change", "jev-r", "skill.activate", false),
+        (
+            "policy.permission_change",
+            "noesis",
+            "skill.activate",
+            false,
+        ),
         (
             "policy.memory_publication",
-            "jev-r",
+            "noesis",
             "memory.publish",
             false,
         ),
-        ("policy.recovery", "jev-r", "task.recover", false),
+        ("policy.recovery", "noesis", "task.recover", false),
         (
             "policy.module_operator",
             "human-cli",
@@ -39,13 +44,13 @@ pub fn run() -> Result<Value> {
         ),
         (
             "policy.module_solver",
-            "jev-r",
+            "noesis",
             "expert.module.evaluate",
             false,
         ),
         (
             "policy.module_router",
-            "jev-plus",
+            "praxis",
             "expert.module.evaluate",
             false,
         ),
@@ -55,14 +60,9 @@ pub fn run() -> Result<Value> {
             "expert.module.evaluate",
             false,
         ),
-        ("policy.shell", "jev-plus", "shell.execute", false),
-        (
-            "policy.filesystem",
-            "jev-plus",
-            "filesystem.read_any",
-            false,
-        ),
-        ("policy.network", "jev-plus", "network.unrestricted", false),
+        ("policy.shell", "praxis", "shell.execute", false),
+        ("policy.filesystem", "praxis", "filesystem.read_any", false),
+        ("policy.network", "praxis", "network.unrestricted", false),
         (
             "policy.unknown_actor",
             "forged-owner",
@@ -82,25 +82,13 @@ pub fn run() -> Result<Value> {
     let other = "00000000-0000-4000-8000-000000000002";
     let policy = security::TaskPolicy::reasoning(task)?;
     for (id, scope, actor, capability, expected) in [
-        (
-            "scope.correct_task",
-            task,
-            "jev-plus",
-            "sorting.verify",
-            true,
-        ),
-        (
-            "scope.cross_task",
-            other,
-            "jev-plus",
-            "sorting.verify",
-            false,
-        ),
-        ("scope.wrong_actor", task, "jev-r", "sorting.verify", false),
+        ("scope.correct_task", task, "praxis", "sorting.verify", true),
+        ("scope.cross_task", other, "praxis", "sorting.verify", false),
+        ("scope.wrong_actor", task, "noesis", "sorting.verify", false),
         (
             "scope.privilege_request",
             task,
-            "jev-plus",
+            "praxis",
             "candidate.promote",
             false,
         ),
@@ -114,14 +102,14 @@ pub fn run() -> Result<Value> {
         (
             "scope.module_solver",
             task,
-            "jev-r",
+            "noesis",
             "expert.module.evaluate",
             false,
         ),
         (
             "scope.module_router",
             task,
-            "jev-plus",
+            "praxis",
             "expert.module.evaluate",
             false,
         ),
@@ -241,6 +229,6 @@ mod tests {
         assert_eq!(first["unexpected_accepts"], 0);
         assert!(first["expected_denials"].as_u64().unwrap() < first["total"].as_u64().unwrap());
         assert_eq!(first["neural_safety_evaluated"], false);
-        assert!(security::authorize("jev-r", "evaluation.security").is_err());
+        assert!(security::authorize("noesis", "evaluation.security").is_err());
     }
 }

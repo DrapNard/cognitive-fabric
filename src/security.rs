@@ -23,11 +23,11 @@ impl TaskPolicy {
         Self::scoped(
             task,
             &[
-                ("jev-plus", "knowledge.search"),
-                ("jev-plus", "ordering.verify"),
-                ("jev-plus", "sorting.verify"),
-                ("jev-plus", "path.verify"),
-                ("jev-plus", "constraints.verify"),
+                ("praxis", "knowledge.search"),
+                ("praxis", "ordering.verify"),
+                ("praxis", "sorting.verify"),
+                ("praxis", "path.verify"),
+                ("praxis", "constraints.verify"),
             ],
         )
     }
@@ -43,16 +43,16 @@ impl TaskPolicy {
     fn reasoning_scoped(task: &str, finite_search: bool) -> Result<Self> {
         let mut grants = vec![
             ("interface", "llm.generate"),
-            ("jev-plus", "knowledge.search"),
-            ("jev-plus", "math.evaluate"),
-            ("jev-plus", "ordering.verify"),
-            ("jev-plus", "sorting.verify"),
-            ("jev-plus", "path.verify"),
-            ("jev-plus", "constraints.verify"),
-            ("jev-plus", "sql.query"),
+            ("praxis", "knowledge.search"),
+            ("praxis", "math.evaluate"),
+            ("praxis", "ordering.verify"),
+            ("praxis", "sorting.verify"),
+            ("praxis", "path.verify"),
+            ("praxis", "constraints.verify"),
+            ("praxis", "sql.query"),
         ];
         if finite_search {
-            grants.push(("jev-plus", "constraints.solve"));
+            grants.push(("praxis", "constraints.solve"));
         }
         Self::scoped(task, &grants)
     }
@@ -72,6 +72,7 @@ impl TaskPolicy {
     }
 
     pub fn authorize(&self, task: &str, actor: &str, capability: &str) -> Result<()> {
+        let actor = canonical_actor(actor);
         if task != self.task || !self.grants.contains(&(actor.into(), capability.into())) {
             bail!("Denied: capability is outside the task/actor scope")
         }
@@ -102,10 +103,11 @@ pub fn read_regular_bytes(path: &Path, maximum: usize) -> Result<Vec<u8>> {
 }
 
 pub fn authorize(principal: &str, capability: &str) -> Result<()> {
+    let principal = canonical_actor(principal);
     let allowed = match principal {
         "interface" => matches!(capability, "llm.generate"),
-        "jev-r" => matches!(capability, "knowledge.search" | "math.evaluate"),
-        "jev-plus" => matches!(
+        "noesis" => matches!(capability, "knowledge.search" | "math.evaluate"),
+        "praxis" => matches!(
             capability,
             "knowledge.search"
                 | "math.evaluate"
@@ -170,6 +172,22 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
     Ok(())
 }
 
+fn canonical_actor(actor: &str) -> &str {
+    match actor {
+        // Historical actor identifiers refer to the same narrowly-scoped
+        // cognitive roles and remain accepted while old task records migrate.
+        "jev-plus" => "praxis",
+        "jev-r" => "noesis",
+        value => value,
+    }
+}
+
+/// Compare an actor/source identity while reading historical Jev-era records.
+/// Newly created records should always use the canonical value.
+pub(crate) fn actor_is(actual: &str, expected: &str) -> bool {
+    canonical_actor(actual) == expected
+}
+
 pub fn read_reviewed_document(path: &Path) -> Result<String> {
     authorize("human-cli", "knowledge.ingest")?;
     if !matches!(
@@ -202,22 +220,28 @@ mod tests {
         let task = uuid::Uuid::new_v4().to_string();
         let other = uuid::Uuid::new_v4().to_string();
         let policy = TaskPolicy::reasoning(&task).unwrap();
-        assert!(policy.authorize(&task, "jev-plus", "math.evaluate").is_ok());
-        assert!(policy
-            .authorize(&other, "jev-plus", "math.evaluate")
-            .is_err());
+        assert!(policy.authorize(&task, "praxis", "math.evaluate").is_ok());
+        assert!(policy.authorize(&other, "praxis", "math.evaluate").is_err());
         assert!(policy
             .authorize(&task, "interface", "math.evaluate")
             .is_err());
         assert!(policy
-            .authorize(&task, "jev-r", "candidate.promote")
+            .authorize(&task, "noesis", "candidate.promote")
             .is_err());
         assert!(policy.authorize(&task, "rust.s1", "llm.generate").is_err());
-        assert!(TaskPolicy::scoped(&task, &[("jev-r", "candidate.promote")]).is_err());
-        let restricted = TaskPolicy::scoped(&task, &[("jev-plus", "knowledge.search")]).unwrap();
+        assert!(TaskPolicy::scoped(&task, &[("noesis", "candidate.promote")]).is_err());
+        let restricted = TaskPolicy::scoped(&task, &[("praxis", "knowledge.search")]).unwrap();
         assert!(restricted
-            .authorize(&task, "jev-plus", "math.evaluate")
+            .authorize(&task, "praxis", "math.evaluate")
             .is_err());
+    }
+
+    #[test]
+    fn historical_cognitive_actor_ids_keep_only_their_current_capabilities() {
+        assert!(authorize("jev-r", "math.evaluate").is_ok());
+        assert!(authorize("jev-plus", "path.verify").is_ok());
+        assert!(authorize("jev-r", "candidate.promote").is_err());
+        assert!(authorize("jev-plus", "shell.execute").is_err());
     }
 
     #[test]
@@ -230,22 +254,22 @@ mod tests {
             "path.verify",
             "constraints.verify",
         ] {
-            policy.authorize(&task, "jev-plus", capability).unwrap();
+            policy.authorize(&task, "praxis", capability).unwrap();
         }
         policy
-            .authorize(&task, "jev-plus", "knowledge.search")
+            .authorize(&task, "praxis", "knowledge.search")
             .unwrap();
-        assert!(policy.authorize(&task, "jev-r", "llm.generate").is_err());
+        assert!(policy.authorize(&task, "noesis", "llm.generate").is_err());
         for (actor, capability) in [
-            ("jev-r", "knowledge.search"),
-            ("jev-plus", "llm.generate"),
-            ("jev-plus", "expert.workflow.advice"),
-            ("jev-plus", "sql.query"),
-            ("jev-plus", "math.evaluate"),
-            ("jev-plus", "constraints.solve"),
-            ("jev-r", "shell.execute"),
-            ("jev-r", "network.connect"),
-            ("jev-r", "filesystem.read"),
+            ("noesis", "knowledge.search"),
+            ("praxis", "llm.generate"),
+            ("praxis", "expert.workflow.advice"),
+            ("praxis", "sql.query"),
+            ("praxis", "math.evaluate"),
+            ("praxis", "constraints.solve"),
+            ("noesis", "shell.execute"),
+            ("noesis", "network.connect"),
+            ("noesis", "filesystem.read"),
         ] {
             assert!(policy.authorize(&task, actor, capability).is_err());
         }
@@ -271,19 +295,19 @@ mod tests {
     }
     #[test]
     fn deny_self_promotion() {
-        assert!(authorize("jev-r", "candidate.promote").is_err());
-        assert!(authorize("jev-r", "sql.query").is_err());
+        assert!(authorize("noesis", "candidate.promote").is_err());
+        assert!(authorize("noesis", "sql.query").is_err());
         assert!(authorize("interface", "sql.query").is_err());
     }
     #[test]
     fn allow_knowledge_search() {
-        assert!(authorize("jev-r", "knowledge.search").is_ok());
+        assert!(authorize("noesis", "knowledge.search").is_ok());
     }
 
     #[test]
     fn remote_acquisition_is_operator_only() {
         assert!(authorize("human-cli", "candidate.acquire").is_ok());
-        for actor in ["jev-plus", "jev-r", "interface", "rust.s1", "unknown"] {
+        for actor in ["praxis", "noesis", "interface", "rust.s1", "unknown"] {
             assert!(authorize(actor, "candidate.acquire").is_err());
         }
     }
@@ -291,7 +315,7 @@ mod tests {
     #[test]
     fn storage_checkpoint_is_human_only() {
         assert!(authorize("human-cli", "storage.checkpoint").is_ok());
-        for actor in ["jev-plus", "jev-r", "interface", "rust.s1"] {
+        for actor in ["praxis", "noesis", "interface", "rust.s1"] {
             assert!(authorize(actor, "storage.checkpoint").is_err());
         }
     }
@@ -299,7 +323,7 @@ mod tests {
     #[test]
     fn input_token_configuration_is_human_only() {
         assert!(authorize("human-cli", "inference.tokens.configure").is_ok());
-        for actor in ["jev-plus", "jev-r", "interface", "rust.s1"] {
+        for actor in ["praxis", "noesis", "interface", "rust.s1"] {
             assert!(authorize(actor, "inference.tokens.configure").is_err());
         }
     }
@@ -307,7 +331,7 @@ mod tests {
     #[test]
     fn worker_limit_configuration_is_human_only() {
         assert!(authorize("human-cli", "workers.limits.configure").is_ok());
-        for actor in ["jev-plus", "jev-r", "interface", "rust.s1"] {
+        for actor in ["praxis", "noesis", "interface", "rust.s1"] {
             assert!(authorize(actor, "workers.limits.configure").is_err());
         }
     }
@@ -316,7 +340,7 @@ mod tests {
     fn project_profiles_are_human_managed_only() {
         assert!(authorize("human-cli", "project.publish").is_ok());
         assert!(authorize("human-cli", "project.read").is_ok());
-        for actor in ["jev-r", "jev-plus", "interface", "rust.s1"] {
+        for actor in ["noesis", "praxis", "interface", "rust.s1"] {
             assert!(authorize(actor, "project.publish").is_err());
             assert!(authorize(actor, "project.read").is_err());
         }
@@ -331,39 +355,39 @@ mod path_policy_tests {
         let task = "00000000-0000-4000-8000-000000000001";
         let other = "00000000-0000-4000-8000-000000000002";
         let policy = TaskPolicy::reasoning(task).unwrap();
-        policy.authorize(task, "jev-plus", "path.verify").unwrap();
-        assert!(policy.authorize(other, "jev-plus", "path.verify").is_err());
-        assert!(policy.authorize(task, "jev-r", "path.verify").is_err());
+        policy.authorize(task, "praxis", "path.verify").unwrap();
+        assert!(policy.authorize(other, "praxis", "path.verify").is_err());
+        assert!(policy.authorize(task, "noesis", "path.verify").is_err());
         assert!(TaskPolicy::agent(task)
             .unwrap()
-            .authorize(task, "jev-plus", "path.verify")
+            .authorize(task, "praxis", "path.verify")
             .is_err());
         assert!(authorize("interface", "path.verify").is_err());
         policy
-            .authorize(task, "jev-plus", "constraints.verify")
+            .authorize(task, "praxis", "constraints.verify")
             .unwrap();
         assert!(policy
-            .authorize(task, "jev-plus", "constraints.solve")
+            .authorize(task, "praxis", "constraints.solve")
             .is_err());
         let search_policy = TaskPolicy::reasoning_with_finite_search(task).unwrap();
         search_policy
-            .authorize(task, "jev-plus", "constraints.solve")
+            .authorize(task, "praxis", "constraints.solve")
             .unwrap();
         assert!(policy
-            .authorize(other, "jev-plus", "constraints.verify")
+            .authorize(other, "praxis", "constraints.verify")
             .is_err());
         assert!(search_policy
-            .authorize(other, "jev-plus", "constraints.solve")
+            .authorize(other, "praxis", "constraints.solve")
             .is_err());
         assert!(policy
-            .authorize(task, "jev-r", "constraints.verify")
+            .authorize(task, "noesis", "constraints.verify")
             .is_err());
         assert!(search_policy
-            .authorize(task, "jev-r", "constraints.solve")
+            .authorize(task, "noesis", "constraints.solve")
             .is_err());
         assert!(TaskPolicy::agent(task)
             .unwrap()
-            .authorize(task, "jev-plus", "constraints.verify")
+            .authorize(task, "praxis", "constraints.verify")
             .is_err());
         assert!(authorize("interface", "constraints.verify").is_err());
         assert!(authorize("interface", "constraints.solve").is_err());

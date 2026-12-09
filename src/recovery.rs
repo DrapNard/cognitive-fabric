@@ -553,7 +553,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(security::authorize("jev-r", "worker.recover").is_err());
+        assert!(security::authorize("noesis", "worker.recover").is_err());
         assert!(Store::in_memory().unwrap().recover_workers().is_err());
         drop(store);
         let reopened = Store::open(&root.join("state.db")).unwrap();
@@ -778,7 +778,7 @@ mod tests {
         assert_eq!(store.task(&completed).unwrap()["task"]["answer"], "5");
         assert!(store.recover_tasks().unwrap().is_empty());
         assert!(store.execution_lease().is_ok());
-        assert!(security::authorize("jev-plus", "task.recover").is_err());
+        assert!(security::authorize("praxis", "task.recover").is_err());
         assert!(Store::in_memory().unwrap().recover_tasks().is_err());
         drop(other);
         drop(store);

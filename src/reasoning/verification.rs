@@ -180,7 +180,7 @@ impl Session {
             let (claim_accepted, claim_reason) = match claim_result {
                 Ok(claim) => (claim.accepted, claim.reason_code),
                 // Provider error text may contain secrets or instructions. Keep
-                // only a fixed rejection code and never send it to Jev-R.
+                // only a fixed rejection code and never send it to Noesis.
                 Err(_) => (
                     false,
                     Some(if Instant::now() >= self.deadline {

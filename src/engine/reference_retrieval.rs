@@ -60,7 +60,7 @@ pub(super) fn enrich(
     }
     session.authorize_tool("knowledge.search")?;
     let snapshot = snapshot.unwrap();
-    engine.store.event(request.task,"capability_retrieval_intent","jev-plus",json!({"format_version":1,"providers":providers.keys().collect::<Vec<_>>(),"snapshot":snapshot.metadata,"max_documents":4,"permissions_granted":false}))?;
+    engine.store.event(request.task,"capability_retrieval_intent","praxis",json!({"format_version":1,"providers":providers.keys().collect::<Vec<_>>(),"snapshot":snapshot.metadata,"max_documents":4,"permissions_granted":false}))?;
     let mut seen = request
         .existing
         .iter()

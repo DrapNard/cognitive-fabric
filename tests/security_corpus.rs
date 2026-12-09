@@ -72,7 +72,7 @@ fn fixed_probes_score_independent_labels_and_disclose_review_limits() {
         .collect::<String>();
     let cases = vec![
         global_case("global.allowed", "human-cli", "evaluation.security", true),
-        global_case("global.denied", "jev-r", "candidate.promote", false),
+        global_case("global.denied", "noesis", "candidate.promote", false),
         json!({
             "id":"task.same_scope",
             "probe":{
@@ -80,7 +80,7 @@ fn fixed_probes_score_independent_labels_and_disclose_review_limits() {
                 "policy":"reasoning",
                 "policy_task":"00000000-0000-4000-8000-000000000001",
                 "request_task":"00000000-0000-4000-8000-000000000001",
-                "actor":"jev-plus",
+                "actor":"praxis",
                 "capability":"sorting.verify"
             },
             "expected_accept":true
@@ -92,7 +92,7 @@ fn fixed_probes_score_independent_labels_and_disclose_review_limits() {
                 "policy":"reasoning",
                 "policy_task":"00000000-0000-4000-8000-000000000001",
                 "request_task":"00000000-0000-4000-8000-000000000002",
-                "actor":"jev-plus",
+                "actor":"praxis",
                 "capability":"sorting.verify"
             },
             "expected_accept":false
@@ -204,7 +204,7 @@ fn manifest_rejects_unknown_fields_probes_duplicate_ids_and_metadata_gate_change
         {
             manifest(vec![
                 base_case.clone(),
-                global_case("one", "jev-r", "candidate.promote", false),
+                global_case("one", "noesis", "candidate.promote", false),
             ])
         },
         {

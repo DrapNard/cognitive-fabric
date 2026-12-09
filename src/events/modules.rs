@@ -250,14 +250,14 @@ mod tests {
         }
         for _ in 0..20 {
             store
-                .event(&task, "route", "jev-plus", serde_json::json!({}))
+                .event(&task, "route", "praxis", serde_json::json!({}))
                 .unwrap();
         }
         store
             .event(
                 &task,
                 "model_dispatch",
-                "jev-r",
+                "noesis",
                 serde_json::json!({"role":"solver","call":1,"prompt":"private prompt"}),
             )
             .unwrap();
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(restored.descriptor().version, "1.0.0");
         assert_eq!(newer.descriptor().version, "2.0.0");
         store
-            .event(&task, "route", "jev-plus", serde_json::json!({}))
+            .event(&task, "route", "praxis", serde_json::json!({}))
             .unwrap();
         store
             .event(
@@ -496,7 +496,7 @@ mod recovery_tests {
         let mut observer = store.subscribe_module_progress(&task, "observer").unwrap();
         for _ in 0..40 {
             store
-                .event(&task, "route", "jev-plus", serde_json::json!({}))
+                .event(&task, "route", "praxis", serde_json::json!({}))
                 .unwrap();
         }
         store
@@ -572,7 +572,7 @@ mod recovery_tests {
         }
         assert!(store.subscribe_progress(&task).is_err());
         store
-            .event(&task, "route", "jev-plus", serde_json::json!({}))
+            .event(&task, "route", "praxis", serde_json::json!({}))
             .unwrap();
         assert!(subscriptions[0]
             .receive_until(async {})

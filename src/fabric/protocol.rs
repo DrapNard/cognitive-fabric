@@ -54,7 +54,7 @@ pub(super) fn now_ms() -> u64 {
 pub(crate) fn actor(role: &str) -> Result<&'static str> {
     match role {
         "interface" | "synthesizer" => Ok("interface"),
-        "planner" | "solver" | "explorer" | "critic" | "reflector" => Ok("jev-r"),
+        "planner" | "solver" | "explorer" | "critic" | "reflector" => Ok("noesis"),
         _ => bail!("Unknown module inference role"),
     }
 }

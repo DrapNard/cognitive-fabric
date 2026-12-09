@@ -14,7 +14,7 @@ reasoning_model=''
 role_models=''
 role_model_count=0
 api_base='http://127.0.0.1:1234/v1'
-jev_r_only=0
+noesis_only=0
 domain_experts=0
 domain_expert_manifest=''
 domain_expert_workflow_version=''
@@ -27,7 +27,7 @@ expert_parallelism=2
 usage() {
     cat <<'USAGE'
 Usage: setup.sh [--prefix PATH] [--ref GIT_REF_OR_COMMIT] [--source PATH] [--replace] [--nvml-gpu]
-                [--language-model MODEL --reasoning-model MODEL | --jev-r-only]
+                [--language-model MODEL --reasoning-model MODEL | --noesis-only]
                 [--role-model ROLE=MODEL ...]
                 [--api-base URL] [--domain-experts]
                 [--domain-expert-manifest MODEL_MANIFEST]
@@ -42,10 +42,10 @@ The default prefix is $HOME/.local and the default source ref is develop/v1.0.
 --replace allows replacing existing binaries with the same package version.
 --nvml-gpu builds the CLI and HTTP server with optional NVML observation support.
 Supplying --language-model with --reasoning-model configures Qwen as a
-language-only route and shares the selected reasoning backbone across Jev-R
+language-only route and shares the selected reasoning backbone across Noesis
 roles in the CLI and OpenCode state directories. --domain-experts additionally
 registers the included workflow manifests; by default their separately pinned
-expert model is qwen3.6-35b-a3b at the standard LM Studio API base. Jev-R may
+expert model is qwen3.6-35b-a3b at the standard LM Studio API base. Noesis may
 use a different --reasoning-model. An optional
 --domain-expert-manifest registers an exact operator-provided model manifest
 and binds new workflow versions to that model. Its API base must match
@@ -60,7 +60,7 @@ OpenCode home and installs cogfabric-opencode-on-demand. Running that explicit
 command approves model activation on first admitted use; it does not preload.
 The draft assigns 16384 tokens to all routes by default. Set
 --language-context TOKENS to override only the language model context (1-32768).
-Supplying --language-model with --jev-r-only instead disables reasoning-role
+Supplying --language-model with --noesis-only instead disables reasoning-role
 model calls. Configuration and registration do not load models or run inference.
 Width defaults are 2 and 2.
 USAGE
@@ -119,8 +119,8 @@ $2"
             api_base=$2
             shift 2
             ;;
-        --jev-r-only)
-            jev_r_only=1
+        --noesis-only)
+            noesis_only=1
             shift
             ;;
         --domain-experts)
@@ -181,32 +181,32 @@ if [ "$language_context" -lt 1 ] || [ "$language_context" -gt 32768 ]; then
     exit 2
 fi
 
-if [ "$jev_r_only" -eq 1 ] || [ -n "$language_model" ] || [ -n "$reasoning_model" ] || [ "$domain_experts" -eq 1 ] || [ -n "$domain_expert_manifest" ] || [ -n "$domain_expert_workflow_version" ] || [ "$role_model_count" -gt 0 ] || [ "$native_on_demand" -eq 1 ]; then
+if [ "$noesis_only" -eq 1 ] || [ -n "$language_model" ] || [ -n "$reasoning_model" ] || [ "$domain_experts" -eq 1 ] || [ -n "$domain_expert_manifest" ] || [ -n "$domain_expert_workflow_version" ] || [ "$role_model_count" -gt 0 ] || [ "$native_on_demand" -eq 1 ]; then
     if [ -z "$language_model" ]; then
         echo 'A configured network requires --language-model MODEL.' >&2
         exit 2
     fi
-    if [ "$jev_r_only" -eq 1 ] && [ -n "$reasoning_model" ]; then
-        echo '--jev-r-only conflicts with --reasoning-model.' >&2
+    if [ "$noesis_only" -eq 1 ] && [ -n "$reasoning_model" ]; then
+        echo '--noesis-only conflicts with --reasoning-model.' >&2
         exit 2
     fi
-    if [ "$jev_r_only" -eq 1 ] && [ "$role_model_count" -gt 0 ]; then
-        echo '--jev-r-only conflicts with --role-model.' >&2
+    if [ "$noesis_only" -eq 1 ] && [ "$role_model_count" -gt 0 ]; then
+        echo '--noesis-only conflicts with --role-model.' >&2
         exit 2
     fi
-    if [ "$jev_r_only" -ne 1 ] && [ -z "$reasoning_model" ]; then
-        echo 'Model-assisted routing requires --reasoning-model MODEL; use --jev-r-only for compiled solvers.' >&2
+    if [ "$noesis_only" -ne 1 ] && [ -z "$reasoning_model" ]; then
+        echo 'Model-assisted routing requires --reasoning-model MODEL; use --noesis-only for compiled solvers.' >&2
         exit 2
     fi
-    if [ "$jev_r_only" -eq 1 ] && [ "$api_base" != 'http://127.0.0.1:1234/v1' ]; then
+    if [ "$noesis_only" -eq 1 ] && [ "$api_base" != 'http://127.0.0.1:1234/v1' ]; then
         echo '--api-base applies only to model-assisted routing.' >&2
         exit 2
     fi
-    if [ "$native_on_demand" -eq 1 ] && { [ "$jev_r_only" -eq 1 ] || [ "$api_base" != 'http://127.0.0.1:1234/v1' ]; }; then
+    if [ "$native_on_demand" -eq 1 ] && { [ "$noesis_only" -eq 1 ] || [ "$api_base" != 'http://127.0.0.1:1234/v1' ]; }; then
         echo '--native-on-demand requires model-assisted routing with the standard loopback LM Studio API base.' >&2
         exit 2
     fi
-    if [ "$domain_experts" -eq 1 ] && { [ "$jev_r_only" -eq 1 ] || [ "$api_base" != 'http://127.0.0.1:1234/v1' ]; }; then
+    if [ "$domain_experts" -eq 1 ] && { [ "$noesis_only" -eq 1 ] || [ "$api_base" != 'http://127.0.0.1:1234/v1' ]; }; then
         echo '--domain-experts requires model-assisted routing with the standard LM Studio API base.' >&2
         exit 2
     fi
@@ -249,7 +249,7 @@ if [ "$jev_r_only" -eq 1 ] || [ -n "$language_model" ] || [ -n "$reasoning_model
             exit 2
         }
         if [ "$domain_expert_manifest_model" = "$language_model" ]; then
-            echo 'The Jev+ expert model must differ from the language-only model.' >&2
+            echo 'The Praxis expert model must differ from the language-only model.' >&2
             exit 2
         fi
     fi
@@ -392,9 +392,9 @@ fi
 
 configure_network_for_home() {
     config_home=$1
-    if [ "$jev_r_only" -eq 1 ]; then
+    if [ "$noesis_only" -eq 1 ]; then
         "$prefix/bin/cogfabric" --home "$config_home" configure-network \
-            --language-model "$language_model" --jev-r-only \
+            --language-model "$language_model" --noesis-only \
             --parallelism "$parallelism" --expert-parallelism "$expert_parallelism"
         return
     fi
@@ -460,7 +460,7 @@ prepare_domain_expert_model() {
     expert_model_key=$(printf '%s\n' "$expert_registration" | jq -er '.model')
     expert_model_api_base=$(printf '%s\n' "$expert_registration" | jq -er '.api_base')
     if [ "$expert_model_key" = "$language_model" ]; then
-        echo 'The Jev+ expert model must differ from the language-only model.' >&2
+        echo 'The Praxis expert model must differ from the language-only model.' >&2
         exit 1
     fi
     if [ "$expert_model_api_base" != "$api_base" ]; then
@@ -483,7 +483,7 @@ if [ -n "$language_model" ]; then
     fi
     for config_home in "$cli_home" "$opencode_home"; do
         configure_network_for_home "$config_home"
-        if [ "$jev_r_only" -ne 1 ]; then
+        if [ "$noesis_only" -ne 1 ]; then
             "$prefix/bin/cogfabric" --home "$config_home" configure-local \
                 --model "$reasoning_model" \
                 --api-base "$api_base" \

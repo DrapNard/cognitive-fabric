@@ -141,7 +141,7 @@ impl SqlBackend for UnixSql {
             let identity = Identity {
                 correlation: uuid::Uuid::new_v4().to_string(),
                 task: task.into(),
-                actor: "jev-plus".into(),
+                actor: "praxis".into(),
                 module: self.grant.descriptor.id.clone(),
                 version: self.grant.descriptor.version.clone(),
                 expires: crate::fabric::protocol::now_ms().saturating_add(30000),
@@ -276,7 +276,7 @@ mod tests {
         Identity {
             correlation: uuid::Uuid::new_v4().to_string(),
             task: grant.task.clone(),
-            actor: "jev-plus".into(),
+            actor: "praxis".into(),
             module: grant.descriptor.id.clone(),
             version: grant.descriptor.version.clone(),
             expires: crate::fabric::protocol::now_ms() + 30000,
@@ -316,7 +316,7 @@ mod tests {
         let handle = broker.pin_capability("sql.query").unwrap().unwrap();
         for _ in 0..2 {
             let result = handle
-                .query_sql(&grant.task, "jev-plus", INPUT)
+                .query_sql(&grant.task, "praxis", INPUT)
                 .await
                 .unwrap();
             assert_eq!(
@@ -325,7 +325,7 @@ mod tests {
             );
         }
         assert!(handle
-            .query_sql(&grant.task, "jev-plus", INPUT)
+            .query_sql(&grant.task, "praxis", INPUT)
             .await
             .is_err());
         assert_eq!(adapter.connection.lock().await.calls, 2);
@@ -460,7 +460,7 @@ mod tests {
                 .activate(&grant.descriptor.id, &grant.descriptor.version)
                 .is_err());
             assert!(pinned
-                .query_sql(&grant.task, "jev-plus", INPUT)
+                .query_sql(&grant.task, "praxis", INPUT)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -561,7 +561,7 @@ mod tests {
             .activate(&grant.descriptor.id, &grant.descriptor.version)
             .is_err());
         assert!(pinned
-            .query_sql(&grant.task, "jev-plus", INPUT)
+            .query_sql(&grant.task, "praxis", INPUT)
             .await
             .is_err());
         assert_eq!(adapter.connection.lock().await.calls, 0);

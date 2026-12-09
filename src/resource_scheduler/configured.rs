@@ -152,7 +152,8 @@ impl ResourcePool {
             }
             match kind.as_str() {
                 "resource_dispatch"
-                    if source == "jev-plus" && value["provider_stop_proven"] == false =>
+                    if crate::security::actor_is(&source, "praxis")
+                        && value["provider_stop_proven"] == false =>
                 {
                     if !seen.insert(id.to_string()) {
                         bail!("Duplicate resource dispatch")
@@ -160,7 +161,8 @@ impl ResourcePool {
                     records.insert(id.to_string(), (task, pool.to_string()));
                 }
                 "resource_completed"
-                    if source == "jev-plus" && value["provider_request_completed"] == true =>
+                    if crate::security::actor_is(&source, "praxis")
+                        && value["provider_request_completed"] == true =>
                 {
                     if records.remove(id) != Some((task.clone(), pool.to_string())) {
                         bail!("Unmatched resource completion")

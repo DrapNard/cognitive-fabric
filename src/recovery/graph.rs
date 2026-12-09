@@ -73,7 +73,7 @@ pub(super) fn graph_from(
                     .collect();
                 graph = Some(plan);
             } else {
-                if source != "jev-plus" {
+                if !crate::security::actor_is(&source, "praxis") {
                     bail!("Invalid subtask audit source")
                 }
                 let node: Subtask = serde_json::from_value(payload["node"].clone())?;
@@ -203,8 +203,8 @@ pub(crate) fn order_from(db: &rusqlite::Connection, task: &str, plan: &Plan) -> 
     if records.len() != 3
         || records[1].1 != "subtask_schedule_intent"
         || records[2].1 != "subtask_schedule"
-        || records[1].2 != "jev-plus"
-        || records[2].2 != "jev-plus"
+        || records[1].2 != "praxis"
+        || records[2].2 != "praxis"
     {
         bail!("Missing or inconsistent committed scheduler decision")
     }
@@ -242,7 +242,7 @@ mod tests {
         store.event(task,"plan","planner-r",json!({"graph":{"steps":[{"id":"a","objective":"private objective","depends_on":[]},{"id":"b","objective":"combine","depends_on":["a"]}]},"trusted_permissions":false})).unwrap();
     }
     fn node(store: &Store, task: &str, id: &str, state: &str, result: Option<&str>) {
-        store.event(task,"subtask","jev-plus",json!({"node":{"step":{"id":id,"objective":if id=="a" {"private objective"} else {"combine"},"depends_on":if id=="a" {vec![]} else {vec!["a"]}},"state":state,"result":result}})).unwrap();
+        store.event(task,"subtask","praxis",json!({"node":{"step":{"id":id,"objective":if id=="a" {"private objective"} else {"combine"},"depends_on":if id=="a" {vec![]} else {vec!["a"]}},"state":state,"result":result}})).unwrap();
     }
     #[test]
     fn reconstructs_partial_graph_without_claiming_verified_results_or_replay() {
@@ -282,7 +282,7 @@ mod tests {
                 }
                 4 => plan(&store, &task),
                 _ => {
-                    store.event(&task,"subtask","jev-plus",json!({"node":{"step":{"id":"a","objective":"changed","depends_on":[]},"state":"running","result":null}})).unwrap();
+                    store.event(&task,"subtask","praxis",json!({"node":{"step":{"id":"a","objective":"changed","depends_on":[]},"state":"running","result":null}})).unwrap();
                 }
             }
             assert!(store.graph_audit(&task).is_err(), "variant {variant}");

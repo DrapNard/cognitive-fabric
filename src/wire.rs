@@ -1281,7 +1281,7 @@ mod tests {
             7,
             &task,
             "model_dispatch",
-            "jev-r",
+            "noesis",
             &serde_json::json!({"role":"solver","call":1}),
         )
         .unwrap()

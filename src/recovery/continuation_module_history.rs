@@ -93,7 +93,7 @@ pub(super) fn validate(
                 .ok_or_else(|| anyhow!("Invalid original tool reservation"))?;
             if source != "security-kernel"
                 || value["format_version"] != 1
-                || value["actor"] != "jev-plus"
+                || !crate::security::actor_is(value["actor"].as_str().unwrap_or_default(), "praxis")
                 || reservations.iter().any(|r| r.0 == invocation)
             {
                 bail!("Invalid or duplicate original tool reservation")
@@ -147,7 +147,7 @@ pub(super) fn validate(
                 .iter()
                 .map(|cap| Value::String(cap.as_str().into()))
                 .collect::<Vec<_>>();
-            if source != "jev-plus"
+            if !crate::security::actor_is(&source, "praxis")
                 || value["format_version"] != 1
                 || value["broker_id"] != broker
                 || value["module_id"] != descriptor.id
@@ -167,7 +167,7 @@ pub(super) fn validate(
         let expected_source = if kind == "module_process_launch" {
             "security-kernel"
         } else {
-            "jev-plus"
+            "praxis"
         };
         if source != expected_source {
             bail!("Typed dispatch audit has an invalid actor")

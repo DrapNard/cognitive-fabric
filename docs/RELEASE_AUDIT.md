@@ -18,7 +18,7 @@ unavailable custom or altered/spoofed policy snapshots; matching built-in and
 legacy built-in tasks remain eligible under normal admission. Native callbacks
 are trusted, nonblocking host code, not sandboxed or implementation-attested.
 See `docs/ESCALATION.md`, `src/engine.rs`, `src/reasoning.rs` and recovery tests.
-Jev+ remains Partial: measured utility, custom-policy restoration and general
+Praxis remains Partial: measured utility, custom-policy restoration and general
 resource scheduling are not established by this interface.
 
 Verification: 551 workspace tests (490 library including server, 61 integration),
@@ -256,8 +256,8 @@ revalidated for the new optional load observations.
 | 4. FlatBuffers IPC | `protocol/`, `src/wire.rs`, `src/fabric/`, malformed/compatibility/socket tests | Implemented for present transports; authenticated process event delivery/replay is now tested; broader module compatibility remains partial. |
 | 5. CLI/service communication | `src/service.rs`, socket tests, `tests/process_worker.rs`, `crates/cogfabric-server/tests/` | Tested typed local transport, progress, cancellation and optional HTTP client interoperability; native and collective ownership drains cover dropped request futures. No general independent plugin service is claimed. |
 | 6. Compatible local LLM | `src/backend.rs`, `tests/inference_auth.rs`, `LIVE_INFERENCE.md` | Passed for Ollama and LM Studio Qwen3 8B compatible endpoints, including managed verified sorting. Native inventory and one operator-approved embedding load/unload passed; authenticated native access and generative switching remain unverified. |
-| 7. Jev+ routes real tasks | `src/engine.rs`, registry/routing tests, built-in SQL execution | Deterministic tools, registered advice routing, versioned escalation decisions and trusted replaceable dependency ordering work; general module/GPU scheduling and independently established expert usefulness remain incomplete. |
-| 8. Bounded Jev-R revision | `src/reasoning.rs`, scripted revision and budget tests | Enforced calls/cycles/tools/time and measured public Qwen graph/Rust workflows; broader independent effectiveness remains unverified. |
+| 7. Praxis routes real tasks | `src/engine.rs`, registry/routing tests, built-in SQL execution | Deterministic tools, registered advice routing, versioned escalation decisions and trusted replaceable dependency ordering work; general module/GPU scheduling and independently established expert usefulness remain incomplete. |
+| 8. Bounded Noesis revision | `src/reasoning.rs`, scripted revision and budget tests | Enforced calls/cycles/tools/time and measured public Qwen graph/Rust workflows; broader independent effectiveness remains unverified. |
 | 9. Skill registration/discovery | `src/registry.rs`, `EXPERTS.md` | Versioned RAG/workflow/compiled-checker registrations work; arbitrary executable loading is absent. |
 | 10. Persistent memory | `src/store.rs`, migrations, retrieval/reopen/rollback tests | Implemented bounded persistence and fresh structured-answer checks; general fact verification and physical disk bounds remain partial. |
 | 11. Budgets/cancellation | Session/broker/worker tests, `RECOVERY.md` | Current execution ceilings and approved recovery of pinned custom dependency orders tested; exact tokenizer/GPU ceilings and general automatic/within-call interrupted execution remain incomplete. |
@@ -1369,7 +1369,7 @@ cancellation. Actual CLI arithmetic metadata smoke passed with no model labels:
 `/tmp/cogfabric-bench-identities-smoke.gX4eGx`. Scoring, permissions and historical
 reports remain unchanged. No new live study or optimized install is claimed.
 
-### Trusted replaceable Jev+ router verification
+### Trusted replaceable Praxis router verification
 
 Expert selection now has an operator-trusted Rust interface with cached declared
 semantic identity. The default calls the existing tag algorithm; only two known
@@ -1554,7 +1554,7 @@ open. BENCHMARKING.md records provenance and the bounded follow-up procedure.
 
 ### Revision-chain admission verification
 
-Jev+ now admits critique only if the complete critic/reflector/revised-solver
+Praxis now admits critique only if the complete critic/reflector/revised-solver
 sequence fits remaining cycles, calls, output reservations and bounded prompt
 bytes. Per-call durable charges, policy checks, wall time and cancellation remain
 authoritative. Admission is not a precharge, time guarantee or measured utility

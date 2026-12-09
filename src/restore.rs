@@ -862,7 +862,7 @@ mod tests {
         let link = root.join("snapshot-link");
         std::os::unix::fs::symlink(&backup.path, &link).unwrap();
         assert!(database(&cfg, &link, &backup.checksum, &root.join("linked")).is_err());
-        assert!(security::authorize("jev-r", "storage.restore").is_err());
+        assert!(security::authorize("noesis", "storage.restore").is_err());
         drop(restored);
         drop(store);
         fs::remove_dir_all(root).unwrap();

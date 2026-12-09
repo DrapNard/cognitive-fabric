@@ -138,4 +138,4 @@ uncertainty without converting the original outcome to success. See
 Authentication, when enabled, uses the dedicated
 `COGFABRIC_RESIDENCY_API_KEY`. Redirects and proxy discovery are disabled. Native
 lifecycle adapters remain replaceable inference integrations; they are not newly
-trained Jev+ or Jev-R networks.
+trained Praxis or Noesis networks.

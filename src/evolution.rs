@@ -204,7 +204,7 @@ mod tests {
             .event(
                 &task,
                 "capability_gap",
-                "jev-plus",
+                "praxis",
                 serde_json::json!({"missing":["rust.s1"]}),
             )
             .unwrap();

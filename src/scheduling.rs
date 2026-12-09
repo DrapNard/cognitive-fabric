@@ -41,7 +41,7 @@ pub struct CriticalPathScheduler;
 impl SubtaskScheduler for CriticalPathScheduler {
     fn descriptor(&self) -> Descriptor {
         Descriptor {
-            id: "jev-plus.critical-path".into(),
+            id: "praxis.critical-path".into(),
             version: "1.0.0".into(),
         }
     }
@@ -83,7 +83,7 @@ pub struct StableScheduler;
 impl SubtaskScheduler for StableScheduler {
     fn descriptor(&self) -> Descriptor {
         Descriptor {
-            id: "jev-plus.stable".into(),
+            id: "praxis.stable".into(),
             version: "1.0.0".into(),
         }
     }
@@ -253,10 +253,7 @@ mod tests {
         let engine = base
             .with_subtask_scheduler(Arc::new(Policy(vec![1, 0])))
             .unwrap();
-        assert_eq!(
-            original.subtask_scheduler_descriptor().id,
-            "jev-plus.stable"
-        );
+        assert_eq!(original.subtask_scheduler_descriptor().id, "praxis.stable");
         let outcome = engine
             .run("Solve two independent subgoals", "deep")
             .await

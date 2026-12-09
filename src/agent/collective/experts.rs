@@ -549,8 +549,8 @@ impl Graph<'_> {
         let client_policy = TaskPolicy::client_collective(self.task)?;
         let agent_policy = TaskPolicy::agent(self.task)?;
         for _ in &turns {
-            client_policy.authorize(self.task, "jev-plus", "expert.workflow.advice")?;
-            agent_policy.authorize(self.task, "jev-r", "llm.generate")?;
+            client_policy.authorize(self.task, "praxis", "expert.workflow.advice")?;
+            agent_policy.authorize(self.task, "noesis", "llm.generate")?;
         }
         // Resolve every route and serialize every request before the first
         // irreversible reservation. Inference futures never reselect a role.
@@ -591,7 +591,7 @@ impl Graph<'_> {
         self.runtime.store.event(
             self.task,
             "expert_workflow_wave_reserved",
-            "jev-plus",
+            "praxis",
             json!({
                 "bindings":prepared.iter().map(|call|json!({"capability":plans[call.plan_index].capability,"expert_id":plans[call.plan_index].plan.id,"step_id":plans[call.plan_index].plan.steps[call.step_index].id})).collect::<Vec<_>>(),
                 "calls":prepared.iter().map(|call|call.call).collect::<Vec<_>>(),
@@ -691,7 +691,7 @@ impl Graph<'_> {
         self.runtime.store.event(
             self.task,
             "expert_workflow_step_complete",
-            "jev-plus",
+            "praxis",
             json!({
                 "expert_id":plans[call.plan_index].plan.id,
                 "step_id":step_id,
@@ -729,7 +729,7 @@ impl Graph<'_> {
         self.runtime.store.event(
             self.task,
             "expert_core_batch_scheduled",
-            "jev-plus",
+            "praxis",
             json!({
                 "expert_id":pending.expert_id,
                 "step_id":pending.step_id,
@@ -799,7 +799,7 @@ impl Graph<'_> {
         self.runtime.store.event(
             self.task,
             "expert_workflow_step_complete",
-            "jev-plus",
+            "praxis",
             json!({
                 "expert_id":plans[report.plan_index].plan.id,
                 "step_id":report.step_id,
@@ -843,7 +843,7 @@ impl Graph<'_> {
         self.runtime.store.event(
             self.task,
             "expert_workflow_step_complete",
-            "jev-plus",
+            "praxis",
             json!({
                 "expert_id":plans[pending.plan_index].plan.id,
                 "step_id":pending.step_id,
@@ -903,13 +903,13 @@ impl Graph<'_> {
             self.runtime.store.event(
                 self.task,
                 "expert_workflow_skipped",
-                "jev-plus",
+                "praxis",
                 json!({"selection":skipped,"permissions_granted":false}),
             )?;
         }
         let plans = selection.plans;
         if plans.is_empty() {
-            self.runtime.store.event(self.task, "expert_workflow_skipped", "jev-plus",
+            self.runtime.store.event(self.task, "expert_workflow_skipped", "praxis",
                 json!({"reason":"no_complete_pinned_workflow_selection","permissions_granted":false}))?;
             return Ok(None);
         }
@@ -929,7 +929,7 @@ impl Graph<'_> {
                 self.runtime.store.event(
                     self.task,
                     "expert_workflow_skipped",
-                    "jev-plus",
+                    "praxis",
                     json!({"expert_id":bound.plan.id,"version":bound.plan.version,"reason":"language_only_model_is_not_an_expert_reasoning_route","permissions_granted":false}),
                 )?;
                 continue;
@@ -948,7 +948,7 @@ impl Graph<'_> {
                 self.runtime.store.event(
                     self.task,
                     "expert_workflow_skipped",
-                    "jev-plus",
+                    "praxis",
                     json!({"expert_id":bound.plan.id,"version":bound.plan.version,"reason":"backend_does_not_support_exact_registered_model_selection","permissions_granted":false}),
                 )?;
                 continue;
@@ -987,7 +987,7 @@ impl Graph<'_> {
                 .collect::<Vec<std::collections::BTreeSet<String>>>()
         });
         if dependency_graph && plans.len() != selected_plan_count {
-            self.runtime.store.event(self.task, "expert_workflow_skipped", "jev-plus",
+            self.runtime.store.event(self.task, "expert_workflow_skipped", "praxis",
                 json!({"reason":"complete_dependency_graph_route_unavailable","permissions_granted":false}))?;
             return Ok(None);
         }
@@ -1050,7 +1050,7 @@ impl Graph<'_> {
             self.runtime.store.event(
                 self.task,
                 "expert_workflow_skipped",
-                "jev-plus",
+                "praxis",
                 json!({"expert_ids":plans.iter().map(|bound|bound.plan.id.as_str()).collect::<Vec<_>>(),"reason":"first_exact_expert_route_does_not_fit_resource_admission","permissions_granted":false}),
             )?;
             return Ok(None);
@@ -1086,7 +1086,7 @@ impl Graph<'_> {
             self.runtime.store.event(
                 self.task,
                 "expert_workflow_skipped",
-                "jev-plus",
+                "praxis",
                 json!({
                     "reason":"structured_advice_minimum_exceeds_shared_summary_budget",
                     "step_count":step_count,
@@ -1221,7 +1221,7 @@ impl Graph<'_> {
             self.runtime.store.event(
                 self.task,
                 "expert_workflow_skipped",
-                "jev-plus",
+                "praxis",
                 json!({"expert_id":plans[0].plan.id,"version":plans[0].plan.version,"reason":"shared_budget_or_tool_reservation_unavailable","permissions_granted":false}),
             )?;
             return Ok(None);
@@ -1308,13 +1308,13 @@ impl Graph<'_> {
             self.runtime.store.event(
                 self.task,
                 "expert_workflow_skipped",
-                "jev-plus",
+                "praxis",
                 json!({"expert_ids":plans.iter().map(|bound|bound.plan.id.as_str()).collect::<Vec<_>>(),"reason":"shared_budget_or_tool_reservation_unavailable","permissions_granted":false}),
             )?;
             return Ok(None);
         }
         self.session.reserve_internal_tool(
-            "jev-plus",
+            "praxis",
             "expert.workflow.advice",
             json!({
                 "bindings":plans.iter().map(|bound|json!({
@@ -1414,7 +1414,7 @@ impl Graph<'_> {
             self.runtime.store.event(
                 self.task,
                 "agent_overlap_wave",
-                "jev-plus",
+                "praxis",
                 json!({
                     "planner_call":pair.first_call,
                     "explorer_call":pair.first_call + 1,
@@ -1678,7 +1678,7 @@ impl Graph<'_> {
                             Ok(Some(core)) => pending_core.push(core),
                             Ok(None) => {}
                             Err(error) => {
-                                let _ = self.runtime.store.event(self.task, "expert_workflow_step_failed", "jev-plus", json!({"call":call_id,"result_state":"failed_or_unknown","retry_attempted":false,"permissions_granted":false}));
+                                let _ = self.runtime.store.event(self.task, "expert_workflow_step_failed", "praxis", json!({"call":call_id,"result_state":"failed_or_unknown","retry_attempted":false,"permissions_granted":false}));
                                 if failure.is_none() {
                                     failure = Some(error);
                                 }
@@ -1689,7 +1689,7 @@ impl Graph<'_> {
                         let (pair, result) = *report;
                         match result {
                             Ok(_) if failure.is_some() => {
-                                let _ = self.runtime.store.event(self.task, "agent_overlap_wave_failed", "jev-plus", json!({"result_state":"workflow_stopped_before_advisory_dispatch","retry_attempted":false,"permissions_granted":false}));
+                                let _ = self.runtime.store.event(self.task, "agent_overlap_wave_failed", "praxis", json!({"result_state":"workflow_stopped_before_advisory_dispatch","retry_attempted":false,"permissions_granted":false}));
                             }
                             Ok(routes) if routes.len() == 2 => {
                                 for (index, route) in routes.into_iter().enumerate() {
@@ -1713,7 +1713,7 @@ impl Graph<'_> {
                                 });
                             }
                             Err(error) => {
-                                let _ = self.runtime.store.event(self.task, "agent_overlap_wave_failed", "jev-plus", json!({"result_state":"failed_or_unknown","retry_attempted":false,"permissions_granted":false}));
+                                let _ = self.runtime.store.event(self.task, "agent_overlap_wave_failed", "praxis", json!({"result_state":"failed_or_unknown","retry_attempted":false,"permissions_granted":false}));
                                 failure.get_or_insert(error);
                             }
                         }
@@ -1739,7 +1739,7 @@ impl Graph<'_> {
                                 });
                             }
                             Err(error) => {
-                                let _ = self.runtime.store.event(self.task, "agent_overlap_wave_failed", "jev-plus", json!({"result_state":"failed_or_unknown","retry_attempted":false,"permissions_granted":false}));
+                                let _ = self.runtime.store.event(self.task, "agent_overlap_wave_failed", "praxis", json!({"result_state":"failed_or_unknown","retry_attempted":false,"permissions_granted":false}));
                                 failure.get_or_insert(error);
                             }
                         }
@@ -1767,10 +1767,10 @@ impl Graph<'_> {
                             active_core_batches.remove(&key);
                         }
                         if let Err(error) = source_completed {
-                            let _ = self.runtime.store.event(self.task, "expert_workflow_step_failed", "jev-plus", json!({"call":call_id,"result_state":"failed_or_unknown","retry_attempted":false,"permissions_granted":false}));
+                            let _ = self.runtime.store.event(self.task, "expert_workflow_step_failed", "praxis", json!({"call":call_id,"result_state":"failed_or_unknown","retry_attempted":false,"permissions_granted":false}));
                             if let Some(waiters) = core_waiters.remove(&call_id) {
                                 for waiter in waiters {
-                                    let _ = self.runtime.store.event(self.task, "expert_workflow_step_failed", "jev-plus", json!({"call":waiter.call,"coalesced_source_call":call_id,"result_state":"source_failed_or_unknown","retry_attempted":false,"permissions_granted":false}));
+                                    let _ = self.runtime.store.event(self.task, "expert_workflow_step_failed", "praxis", json!({"call":waiter.call,"coalesced_source_call":call_id,"result_state":"source_failed_or_unknown","retry_attempted":false,"permissions_granted":false}));
                                 }
                             }
                             if failure.is_none() {
@@ -1810,7 +1810,7 @@ impl Graph<'_> {
                             }
                         } else if let Some(waiters) = core_waiters.remove(&call_id) {
                             for waiter in waiters {
-                                let _ = self.runtime.store.event(self.task, "expert_workflow_step_failed", "jev-plus", json!({"call":waiter.call,"coalesced_source_call":call_id,"result_state":"workflow_stopped_before_reuse","retry_attempted":false,"permissions_granted":false}));
+                                let _ = self.runtime.store.event(self.task, "expert_workflow_step_failed", "praxis", json!({"call":waiter.call,"coalesced_source_call":call_id,"result_state":"workflow_stopped_before_reuse","retry_attempted":false,"permissions_granted":false}));
                             }
                         }
                     }
@@ -1821,7 +1821,7 @@ impl Graph<'_> {
                     running.extend(pending_advisory);
                 } else {
                     pending_pair = None;
-                    let _ = self.runtime.store.event(self.task, "agent_overlap_wave_failed", "jev-plus", json!({"result_state":"workflow_stopped_before_advisory_dispatch","retry_attempted":false,"permissions_granted":false}));
+                    let _ = self.runtime.store.event(self.task, "agent_overlap_wave_failed", "praxis", json!({"result_state":"workflow_stopped_before_advisory_dispatch","retry_attempted":false,"permissions_granted":false}));
                 }
             }
             if failure.is_none()
@@ -1948,7 +1948,7 @@ impl Graph<'_> {
                                         let _ = self.runtime.store.event(
                                             self.task,
                                             "expert_core_batch_coalesced",
-                                            "jev-plus",
+                                            "praxis",
                                             json!({"source_call":source_call,"coalesced_call":pending.call,"operation_count":pending.proposals.len(),"permissions_granted":false}),
                                         );
                                         waiters.push(pending);
@@ -1956,7 +1956,7 @@ impl Graph<'_> {
                                             let _ = self.runtime.store.event(
                                                 self.task,
                                                 "expert_core_batch_coalesced",
-                                                "jev-plus",
+                                                "praxis",
                                                 json!({"source_call":source_call,"coalesced_call":alias.call,"operation_count":alias.proposals.len(),"permissions_granted":false}),
                                             );
                                             waiters.push(alias);
@@ -2015,7 +2015,7 @@ impl Graph<'_> {
                                         let _ = self.runtime.store.event(
                                             self.task,
                                             "expert_core_batch_coalesced",
-                                            "jev-plus",
+                                            "praxis",
                                             json!({"source_call":owner_call,"coalesced_call":alias.call,"operation_count":alias.proposals.len(),"permissions_granted":false}),
                                         );
                                     }
@@ -2069,7 +2069,7 @@ impl Graph<'_> {
         self.runtime.store.event(
             self.task,
             "expert_workflow_completed",
-            "jev-plus",
+            "praxis",
             json!({
                 "expert_ids":plans.iter().map(|bound|bound.plan.id.as_str()).collect::<Vec<_>>(),
                 "steps":step_count,

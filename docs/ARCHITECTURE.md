@@ -1,4 +1,4 @@
-# Architecture Cognitive Modulaire — Jev+ / Jev-R
+# Architecture Cognitive Modulaire — Praxis / Noesis
 
 **Document de conception — v0.1**
 
@@ -39,8 +39,8 @@ Le système comporte sept grands sous-systèmes.
 | Sous-système                 | Responsabilité                                                |
 | ---------------------------- | ------------------------------------------------------------- |
 | Interface linguistique       | Communication entre humain et système                         |
-| Jev+ Collective              | Coordination, décisions et allocation du calcul               |
-| Jev-R Collective             | Raisonnement, planification et résolution de problèmes        |
+| Praxis Collective              | Coordination, décisions et allocation du calcul               |
+| Noesis Collective             | Raisonnement, planification et résolution de problèmes        |
 | Expert Network               | Exécution des tâches spécialisées                             |
 | Cognitive Fabric             | Communication, mémoire et partage des connaissances           |
 | Evolution Engine             | Acquisition et amélioration des compétences                   |
@@ -48,11 +48,11 @@ Le système comporte sept grands sous-systèmes.
 
 ### Organisation logique
 
-**Humain ↔ Interface LLM ↔ Jev+**
+**Humain ↔ Interface LLM ↔ Praxis**
 
-Jev+ communique avec Jev-R, le réseau d'experts et les services de mémoire par l'intermédiaire de la Cognitive Fabric.
+Praxis communique avec Noesis, le réseau d'experts et les services de mémoire par l'intermédiaire de la Cognitive Fabric.
 
-Jev-R peut consulter les experts, solliciter des vérifications et transmettre de nouvelles stratégies à Jev+.
+Noesis peut consulter les experts, solliciter des vérifications et transmettre de nouvelles stratégies à Praxis.
 
 L'Evolution Engine observe les lacunes identifiées et prépare de nouvelles compétences.
 
@@ -91,17 +91,17 @@ Plusieurs profils peuvent utiliser le même backbone : compréhension, reformula
 
 ---
 
-## 4. Jev+ Collective — Coordination et décisions
+## 4. Praxis Collective — Coordination et décisions
 
 ### Mission
 
 Assurer la gestion exécutive de l'ensemble du système.
 
-Jev+ doit décider des modules à solliciter, de l'ordre des opérations, des priorités et du budget de calcul.
+Praxis doit décider des modules à solliciter, de l'ordre des opérations, des priorités et du budget de calcul.
 
 ### Organisation interne
 
-Jev+ peut être composé de plusieurs petits modules décisionnels :
+Praxis peut être composé de plusieurs petits modules décisionnels :
 
 | Module             | Fonction                                            |
 | ------------------ | --------------------------------------------------- |
@@ -124,17 +124,17 @@ Ces fonctions peuvent être réalisées par un modèle commun avec plusieurs tê
 - Prise en compte des ressources disponibles.
 - Robustesse aux changements d'ordre et de structure des données.
 
-**Attention :** le moteur Jev original ne constitue pas directement cette architecture. Jev+ serait une nouvelle implémentation, éventuellement inspirée de NanoJev.
+**Attention :** le moteur Jev original ne constitue pas directement cette architecture. Praxis serait une nouvelle implémentation, éventuellement inspirée de NanoJev.
 
 ---
 
-## 5. Jev-R Collective — Réseau de raisonnement
+## 5. Noesis Collective — Réseau de raisonnement
 
 ### Mission
 
 Produire des stratégies, résoudre les problèmes complexes et réviser les hypothèses lorsqu'elles échouent.
 
-Contrairement à un Jev-like purement décisionnel, Jev-R doit pouvoir construire progressivement de nouvelles solutions.
+Contrairement à un Jev-like purement décisionnel, Noesis doit pouvoir construire progressivement de nouvelles solutions.
 
 ### Modules logiques
 
@@ -177,7 +177,7 @@ La première version utilisera donc des algorithmes de recherche et des modèles
 
 ### Mission
 
-Effectuer les tâches techniques, documentaires et opérationnelles demandées par Jev+ et Jev-R.
+Effectuer les tâches techniques, documentaires et opérationnelles demandées par Praxis et Noesis.
 
 ### Experts initiaux envisagés
 
@@ -342,7 +342,7 @@ Chaque tâche reçoit un plafond portant sur :
 - Énergie, si mesurable.
 - Nombre d'essais et d'appels d'outils.
 
-Jev+ peut modifier l'allocation à l'intérieur de limites définies, mais ne peut pas lever seul les plafonds imposés.
+Praxis peut modifier l'allocation à l'intérieur de limites définies, mais ne peut pas lever seul les plafonds imposés.
 
 ### Politique de calcul
 
@@ -456,8 +456,8 @@ La stratégie doit s'appuyer sur l'évaluation des capacités avant diffusion, e
 | Communication         | FlatBuffers                                              |
 | IPC local             | Unix Domain Sockets                                      |
 | Interface LLM         | Petit modèle open-weight quantifié                       |
-| Décisions Jev+        | Modèle existant ou routeur déterministe                  |
-| Raisonnement Jev-R    | Recherche récursive + modèles existants                  |
+| Décisions Praxis        | Modèle existant ou routeur déterministe                  |
+| Raisonnement Noesis    | Recherche récursive + modèles existants                  |
 | Exécution des modèles | llama.cpp ou backend spécialisé                          |
 | Fine-tuning ultérieur | PyTorch + PEFT                                           |
 | Mémoire               | SQLite et stockage de fichiers                           |
@@ -494,7 +494,7 @@ Comparer :
 - Un petit LLM seul.
 - Le même LLM avec des outils.
 - Le même LLM avec recherche récursive.
-- Le collectif Jev+ / Jev-R.
+- Le collectif Praxis / Noesis.
 - Le collectif avec mémoire.
 - Le collectif avec experts spécialisés.
 - Un modèle plus volumineux de référence.
@@ -530,8 +530,8 @@ L'égalité ou la supériorité sur GPT Terra n'est pas considérée comme acqui
 | Version | Fonctionnalité                          | Critère de réussite                                   |
 | ------- | --------------------------------------- | ----------------------------------------------------- |
 | V0.1    | Cognitive Fabric et registre de modules | Communication typée et remplaçabilité                 |
-| V0.2    | Interface LLM + Jev+ initial            | Routage et gestion d'objectifs                        |
-| V0.3    | Jev-R récursif                          | Résolution de problèmes avec traces vérifiables       |
+| V0.2    | Interface LLM + Praxis initial            | Routage et gestion d'objectifs                        |
+| V0.3    | Noesis récursif                          | Résolution de problèmes avec traces vérifiables       |
 | V0.4    | Collaboration multi-rôles               | Gain démontré à budget égal                           |
 | V0.5    | Experts dynamiques                      | Chargement et partage des compétences                 |
 | V0.6    | Mémoire persistante et RAG              | Réutilisation de solutions validées                   |
@@ -578,7 +578,7 @@ La performance proviendrait de cinq mécanismes complémentaires :
 
 **Spécialisation + routage + raisonnement récursif + mémoire + vérification.**
 
-Le modèle linguistique sert d'interface, Jev+ organise l'activité, Jev-R construit les stratégies et les experts effectuent le travail spécialisé.
+Le modèle linguistique sert d'interface, Praxis organise l'activité, Noesis construit les stratégies et les experts effectuent le travail spécialisé.
 
 L'ensemble peut évoluer sans que chaque amélioration nécessite de reconstruire tous les modèles.
 
@@ -604,14 +604,14 @@ La stratégie de développement privilégiera donc des expériences légères, m
 ## Addendum — owner clarification, 9 décembre 2026
 
 Cette clarification de l'auteur complète et prévaut sur les passages antérieurs
-qui présentent les modèles existants comme moteurs de Jev-R ou reportent les
+qui présentent les modèles existants comme moteurs de Noesis ou reportent les
 architectures Jev neuronales à une étape ultérieure.
 
 - L'Interface linguistique est le seul sous-système autorisé à appeler un LLM
   conventionnel. Elle traduit les demandes en représentations cognitives
   structurées et présente les résultats internes. Elle ne planifie, ne résout,
   n'évalue et ne révise pas à la place des modèles Jev.
-- Jev+, Jev-R, leurs rôles et les experts cognitifs sont des modèles de la
+- Praxis, Noesis, leurs rôles et les experts cognitifs sont des modèles de la
   famille Jev. Chaque modèle possède une architecture native, des paramètres
   entraînables, des représentations internes, une inférence et une mémoire
   adaptées à son rôle. Ils peuvent combiner des mécanismes appris et
@@ -627,7 +627,7 @@ architectures Jev neuronales à une étape ultérieure.
   raisonnement général.
 - Le noyau natif livré dans `src/jev.rs` constitue un premier prototype
   expérimental de modèles Jev entraînables. Il ne rend pas encore le runtime
-  Engine complet, les six rôles Jev-R, les experts spécialisés, les jeux de
+  Engine complet, les six rôles Noesis, les experts spécialisés, les jeux de
   données d'apprentissage, ni la qualité du raisonnement prêts pour V1.0.
   L'intégration et l'évaluation indépendante restent des travaux requis.
 
@@ -635,7 +635,7 @@ architectures Jev neuronales à une étape ultérieure.
 
 La famille Jev doit partager un contrat cognitif structuré, des interfaces de
 modèle, des formats d'artefacts, des protocoles mémoire et communication, ainsi
-que des méthodes de mesure. Jev+ et Jev-R gardent des spécialisations et des
+que des méthodes de mesure. Praxis et Noesis gardent des spécialisations et des
 paramètres entraînables indépendants. Les représentations cognitives sont des
 graphes typés, des états, des preuves et des tenseurs latents bornés; l'inférence
 Jev ne requiert ni tokenizer, ni génération de jetons, ni fournisseur LLM.
@@ -652,7 +652,16 @@ généralisation indépendants avant de retenir un mécanisme.
 Cette formalisation est un contrat de recherche, pas une implémentation. Le
 prototype actuel reste un MLP à largeur fixe, entraîné par SGD codé à la main
 sur six exemples synthétiques. Il ne fournit pas encore d'entraînement par
-autodiff, de tâches représentatives, de rôles Jev-R indépendants, d'experts
+autodiff, de tâches représentatives, de rôles Noesis indépendants, d'experts
 entraînés, de mémoire durable contrôlée par le Cognitive Fabric, de coordination
 apprise, ni d'intégration Engine sans fournisseur. Aucun achèvement
 architectural ou gain de raisonnement n'est déclaré.
+
+État expérimental actualisé le 9 décembre 2026 : l'espace isolé
+`research/jev-lab` entraîne un modèle Noesis de 386 paramètres avec autodiff
+sur une tâche de plus court chemin. Il importe le jeu officiel CLRS-30 DAG
+shortest paths et obtient 14/32 résultats exacts sur le test à 64 sommets,
+contre 32/32 pour le solveur exact. Cette expérience reste trop limitée pour
+l'intégration Engine et ne démontre ni réflexion apprise, ni mémoire cognitive,
+ni coordination Praxis–Noesis. Voir `docs/JEV_RESEARCH.md` pour les métriques,
+les empreintes des données et les limites.

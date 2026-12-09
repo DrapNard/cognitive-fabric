@@ -1,9 +1,9 @@
-# Replaceable Jev+ expert routing
+# Replaceable Praxis expert routing
 
 `routing::ExpertRouter` is a trusted Rust extension point for executive expert
 selection. The default `TagRouter` preserves the existing deterministic tag-score
 and ID tie-break behavior. It calls no model, starts no process and selects at
-most two skills. Jev-R reasoning and the independent security kernel remain
+most two skills. Noesis reasoning and the independent security kernel remain
 separate; selection never grants tool permissions or expands a task's budgets.
 
 ## Trusted host API

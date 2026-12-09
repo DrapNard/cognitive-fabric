@@ -94,7 +94,7 @@ and verify original custom escalation prompt-byte coverage. They also cover
 reconstruction without the new advisory acceptance event.
 
 This implements bounded alternative-strategy use with existing models. It does
-not train a Jev-R neural model, guarantee genuinely different approaches, prove
+not train a Noesis neural model, guarantee genuinely different approaches, prove
 semantic progress, establish calibrated utility, or demonstrate a quality/latency
 improvement. Real-model effectiveness and comparisons under equal budgets remain
 separate evaluation work. Native backend callbacks remain trusted host code.

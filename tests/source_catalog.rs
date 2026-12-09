@@ -34,7 +34,7 @@ impl Fixture {
             .event(
                 &task,
                 "capability_gap",
-                "jev-plus",
+                "praxis",
                 json!({"missing":["rust.async.s1"]}),
             )
             .unwrap();
@@ -158,7 +158,7 @@ fn changed_gap_or_newly_available_skill_refuses_publication() {
                 .event(
                     &f.task,
                     "capability_gap",
-                    "jev-plus",
+                    "praxis",
                     json!({"missing":["rust.async.s1"],"revision":1}),
                 )
                 .unwrap(),

@@ -1,4 +1,4 @@
-//! Versioned, task-bound Jev-R solver handoffs.
+//! Versioned, task-bound Noesis solver handoffs.
 //!
 //! Planner results, expert envelopes, exploration selections and deterministic
 //! feedback remain typed records. Model-produced result text is retained only
@@ -8,7 +8,8 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const FORMAT: &str = "cgf-jev-r-solver-handoff-v1";
+const FORMAT: &str = "cgf-noesis-solver-handoff-v1";
+const LEGACY_FORMAT: &str = "cgf-jev-r-solver-handoff-v1";
 const TRUST: &str = "unverified_advice_never_evidence_or_permissions";
 const MAX_TEXT_BYTES: usize = 16_000;
 const MAX_TEXT_CHARS: usize = 4_000;
@@ -86,14 +87,14 @@ pub(crate) fn encode(
     advice: &str,
 ) -> Result<Value> {
     if objective.is_empty() || objective.len() > 12_000 || advice.len() > MAX_TEXT_BYTES {
-        bail!("Jev-R solver handoff exceeds its byte bound")
+        bail!("Noesis solver handoff exceeds its byte bound")
     }
     if advice.chars().count() > MAX_TEXT_CHARS {
-        bail!("Jev-R solver advice exceeds its character bound")
+        bail!("Noesis solver advice exceeds its character bound")
     }
     let mut segments = parse_segments(advice, 0)?;
     if segments.len() > MAX_SEGMENTS {
-        bail!("Jev-R solver handoff contains too many records")
+        bail!("Noesis solver handoff contains too many records")
     }
     externalize_text_sources(store, task, objective, &mut segments, 0)?;
     let handoff = SolverHandoff {
@@ -105,11 +106,11 @@ pub(crate) fn encode(
     };
     let value = serde_json::to_value(handoff)?;
     if serde_json::to_vec(&value)?.len() > MAX_TEXT_BYTES + 4096 {
-        bail!("Encoded Jev-R solver handoff exceeds its bound")
+        bail!("Encoded Noesis solver handoff exceeds its bound")
     }
     let rendered = decode_with_store(store, task, &value, objective)?;
     if rendered != advice {
-        bail!("Jev-R solver handoff projection changed the original strategy")
+        bail!("Noesis solver handoff projection changed the original strategy")
     }
     Ok(value)
 }
@@ -118,7 +119,7 @@ pub(crate) fn encode(
 #[cfg(test)]
 pub(crate) fn decode(value: &Value, objective: &str) -> Result<String> {
     decode_with_resolver(value, objective, &mut |_, _, _| {
-        bail!("Jev-R handoff source reference requires its task store")
+        bail!("Noesis handoff source reference requires its task store")
     })
 }
 
@@ -167,31 +168,31 @@ fn decode_with_resolver(
     let handoff: SolverHandoff = serde_json::from_value(value.clone())?;
     if objective.is_empty()
         || objective.len() > 12_000
-        || handoff.format != FORMAT
+        || !matches!(handoff.format.as_str(), FORMAT | LEGACY_FORMAT)
         || handoff.version != 1
         || handoff.trust != TRUST
         || handoff.objective_sha256 != crate::store::sha256(objective.as_bytes())
         || handoff.segments.len() > MAX_SEGMENTS
     {
-        bail!("Jev-R solver handoff identity or schema is invalid")
+        bail!("Noesis solver handoff identity or schema is invalid")
     }
     let rendered = render_segments(&handoff.segments, 0, resolve)?;
     if rendered.len() > MAX_TEXT_BYTES || rendered.chars().count() > MAX_TEXT_CHARS {
-        bail!("Jev-R solver handoff projection exceeds its bound")
+        bail!("Noesis solver handoff projection exceeds its bound")
     }
     Ok(rendered)
 }
 
 fn parse_segments(raw: &str, depth: usize) -> Result<Vec<Segment>> {
     if depth > MAX_DEPTH {
-        bail!("Jev-R handoff composition is too deeply nested")
+        bail!("Noesis handoff composition is too deeply nested")
     }
     if raw.is_empty() {
         return Ok(Vec::new());
     }
     if let Some(message) = raw.strip_prefix("Independent checker rejected the candidate: ") {
         if message.trim().is_empty() || message.chars().count() > MAX_TEXT_CHARS {
-            bail!("Jev-R checker feedback exceeds its schema bound")
+            bail!("Noesis checker feedback exceeds its schema bound")
         }
         return Ok(vec![Segment::CompiledCheckerFeedback {
             code: "compiled_checker_rejection".into(),
@@ -237,7 +238,7 @@ fn parse_segments(raw: &str, depth: usize) -> Result<Vec<Segment>> {
     }
     let content = raw.to_owned();
     Ok(vec![Segment::UnverifiedText {
-        source: "legacy_or_unclassified_jev_r_advice".into(),
+        source: "legacy_or_unclassified_noesis_advice".into(),
         content_sha256: crate::store::sha256(content.as_bytes()),
         content,
     }])
@@ -251,7 +252,7 @@ fn externalize_text_sources(
     depth: usize,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
-        bail!("Jev-R handoff composition is too deeply nested")
+        bail!("Noesis handoff composition is too deeply nested")
     }
     for segment in segments {
         match segment {
@@ -263,25 +264,27 @@ fn externalize_text_sources(
                 content,
                 content_sha256,
             } => {
-                if source != "legacy_or_unclassified_jev_r_advice"
-                    || content.is_empty()
+                if !matches!(
+                    source.as_str(),
+                    "legacy_or_unclassified_noesis_advice" | "legacy_or_unclassified_jev_r_advice"
+                ) || content.is_empty()
                     || content.len() > MAX_TEXT_BYTES
                     || content.chars().count() > MAX_TEXT_CHARS
                     || *content_sha256 != crate::store::sha256(content.as_bytes())
                 {
-                    bail!("Unclassified Jev-R advice source is invalid")
+                    bail!("Unclassified Noesis advice source is invalid")
                 }
                 let payload = serde_json::json!({
                     "format_version":1,
-                    "kind":"jev_r_unclassified_advice_source",
+                    "kind":"noesis_unclassified_advice_source",
                     "objective_sha256":crate::store::sha256(objective.as_bytes()),
-                    "source":"jev-r_strategy_projection",
+                    "source":"noesis_strategy_projection",
                     "content":content,
                     "content_sha256":content_sha256,
                     "trust":"unverified_advice_never_evidence_or_permissions"
                 });
                 let event_id =
-                    store.event_with_id(task, "reasoning_handoff_source", "jev-r", payload)?;
+                    store.event_with_id(task, "reasoning_handoff_source", "noesis", payload)?;
                 *segment = Segment::UnverifiedSourceRef {
                     event_id,
                     content_bytes: content.len(),
@@ -300,7 +303,7 @@ fn render_segments(
     resolve: &mut dyn FnMut(u64, usize, &str) -> Result<String>,
 ) -> Result<String> {
     if depth > MAX_DEPTH || segments.len() > MAX_SEGMENTS {
-        bail!("Jev-R handoff composition exceeds its structural bound")
+        bail!("Noesis handoff composition exceeds its structural bound")
     }
     let mut output = String::new();
     for segment in segments {
@@ -311,7 +314,7 @@ fn render_segments(
             } => {
                 validate_plan_results(records)?;
                 if *records_sha256 != crate::store::sha256(&serde_json::to_vec(records)?) {
-                    bail!("Jev-R plan result record digest mismatch")
+                    bail!("Noesis plan result record digest mismatch")
                 }
                 format!("{PLAN_PREFIX}{}", serde_json::to_string(records)?)
             }
@@ -321,7 +324,7 @@ fn render_segments(
             } => {
                 validate_workflow_envelope(envelope)?;
                 if *envelope_sha256 != crate::store::sha256(&serde_json::to_vec(envelope)?) {
-                    bail!("Jev-R expert advice record digest mismatch")
+                    bail!("Noesis expert advice record digest mismatch")
                 }
                 format!("\n{WORKFLOW_MARKER}{}", serde_json::to_string(envelope)?)
             }
@@ -332,7 +335,7 @@ fn render_segments(
             } => {
                 validate_alternative(alternative)?;
                 if *alternative_sha256 != crate::store::sha256(&serde_json::to_vec(alternative)?) {
-                    bail!("Jev-R exploration record digest mismatch")
+                    bail!("Noesis exploration record digest mismatch")
                 }
                 format!(
                     "{EXPLORATION_PREFIX}{}{EXPLORATION_SEPARATOR}{}",
@@ -350,7 +353,7 @@ fn render_segments(
                     || message.chars().count() > MAX_TEXT_CHARS
                     || *message_sha256 != crate::store::sha256(message.as_bytes())
                 {
-                    bail!("Jev-R checker feedback is invalid")
+                    bail!("Noesis checker feedback is invalid")
                 }
                 format!("Independent checker rejected the candidate: {message}")
             }
@@ -359,13 +362,15 @@ fn render_segments(
                 content,
                 content_sha256,
             } => {
-                if source != "legacy_or_unclassified_jev_r_advice"
-                    || content.is_empty()
+                if !matches!(
+                    source.as_str(),
+                    "legacy_or_unclassified_noesis_advice" | "legacy_or_unclassified_jev_r_advice"
+                ) || content.is_empty()
                     || content.len() > MAX_TEXT_BYTES
                     || content.chars().count() > MAX_TEXT_CHARS
                     || *content_sha256 != crate::store::sha256(content.as_bytes())
                 {
-                    bail!("Jev-R legacy advisory record is invalid")
+                    bail!("Noesis legacy advisory record is invalid")
                 }
                 content.clone()
             }
@@ -416,18 +421,18 @@ fn read_source_from_db(
         )
         .optional()?;
     let (source, raw) = source.ok_or_else(|| {
-        anyhow::anyhow!("Jev-R handoff source event is missing or exceeds its bound")
+        anyhow::anyhow!("Noesis handoff source event is missing or exceeds its bound")
     })?;
-    if source != "jev-r" {
-        bail!("Jev-R handoff source event has an invalid owner")
+    if !matches!(source.as_str(), "noesis" | "jev-r") {
+        bail!("Noesis handoff source event has an invalid owner")
     }
     let value = crate::strict_json::value(raw.as_bytes(), 20_000)?;
     let object = value
         .as_object()
-        .ok_or_else(|| anyhow::anyhow!("Jev-R handoff source payload is not an object"))?;
+        .ok_or_else(|| anyhow::anyhow!("Noesis handoff source payload is not an object"))?;
     let content = value["content"]
         .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Jev-R handoff source content is missing"))?;
+        .ok_or_else(|| anyhow::anyhow!("Noesis handoff source content is missing"))?;
     if object.len() != 7
         || ![
             "format_version",
@@ -441,23 +446,29 @@ fn read_source_from_db(
         .iter()
         .all(|key| object.contains_key(*key))
         || value["format_version"] != 1
-        || value["kind"] != "jev_r_unclassified_advice_source"
+        || !matches!(
+            value["kind"].as_str(),
+            Some("noesis_unclassified_advice_source") | Some("jev_r_unclassified_advice_source")
+        )
         || value["objective_sha256"] != crate::store::sha256(objective.as_bytes())
-        || value["source"] != "jev-r_strategy_projection"
+        || !matches!(
+            value["source"].as_str(),
+            Some("noesis_strategy_projection") | Some("jev-r_strategy_projection")
+        )
         || value["trust"] != "unverified_advice_never_evidence_or_permissions"
         || content.len() != content_bytes
         || content.chars().count() > MAX_TEXT_CHARS
         || content_sha256 != crate::store::sha256(content.as_bytes())
         || value["content_sha256"] != content_sha256
     {
-        bail!("Jev-R handoff source event differs from its pinned reference")
+        bail!("Noesis handoff source event differs from its pinned reference")
     }
     Ok(content.to_owned())
 }
 
 fn validate_plan_results(records: &[PlanResult]) -> Result<()> {
     if records.is_empty() || records.len() > 16 {
-        bail!("Jev-R planner result list has an invalid size")
+        bail!("Noesis planner result list has an invalid size")
     }
     let mut ids = std::collections::BTreeSet::new();
     for record in records {
@@ -471,7 +482,7 @@ fn validate_plan_results(records: &[PlanResult]) -> Result<()> {
             || record.result.len() > 1200
             || record.result.trim().is_empty()
         {
-            bail!("Jev-R planner result record is invalid")
+            bail!("Noesis planner result record is invalid")
         }
     }
     Ok(())
@@ -489,7 +500,7 @@ fn validate_alternative(alternative: &Alternative) -> Result<()> {
         || alternative.limitations.trim().is_empty()
         || alternative.limitations.len() > 160
     {
-        bail!("Jev-R exploration selection record is invalid")
+        bail!("Noesis exploration selection record is invalid")
     }
     Ok(())
 }
@@ -497,7 +508,7 @@ fn validate_alternative(alternative: &Alternative) -> Result<()> {
 fn validate_workflow_envelope(envelope: &Value) -> Result<()> {
     let object = envelope
         .as_object()
-        .ok_or_else(|| anyhow::anyhow!("Jev-R workflow advice envelope is not an object"))?;
+        .ok_or_else(|| anyhow::anyhow!("Noesis workflow advice envelope is not an object"))?;
     if object.len() != 5
         || !["format", "source_sha256", "entries", "omitted", "trust"]
             .iter()
@@ -510,12 +521,12 @@ fn validate_workflow_envelope(envelope: &Value) -> Result<()> {
             .is_none_or(|entries| entries.len() > 16)
         || envelope["omitted"].as_u64().is_none()
     {
-        bail!("Jev-R workflow advice envelope is invalid")
+        bail!("Noesis workflow advice envelope is invalid")
     }
     for entry in envelope["entries"].as_array().unwrap() {
         let record = entry
             .as_object()
-            .ok_or_else(|| anyhow::anyhow!("Jev-R expert advice entry is not an object"))?;
+            .ok_or_else(|| anyhow::anyhow!("Noesis expert advice entry is not an object"))?;
         match (
             record.len(),
             record.get("advice"),
@@ -539,7 +550,7 @@ fn validate_workflow_envelope(envelope: &Value) -> Result<()> {
             {
                 let encoded = serde_json::to_string(advice)?;
                 if crate::agent::advisory_record::parse(&encoded, 600)? != *advice {
-                    bail!("Jev-R expert advice record is not canonical")
+                    bail!("Noesis expert advice record is not canonical")
                 }
             }
             (2, None, Some(legacy))
@@ -552,7 +563,7 @@ fn validate_workflow_envelope(envelope: &Value) -> Result<()> {
                     && legacy
                         .as_str()
                         .is_some_and(|text| !text.trim().is_empty() && text.len() <= 16_384) => {}
-            _ => bail!("Jev-R expert advice entry does not match its schema"),
+            _ => bail!("Noesis expert advice entry does not match its schema"),
         }
     }
     Ok(())
@@ -617,5 +628,30 @@ fn from_boundary_with(
             decode_handoff(&boundary["solver_handoff"], objective)
         }
         _ => bail!("Unsupported solver boundary format"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_handoff_identifiers_remain_readable() {
+        let objective = "legacy task";
+        let advice = "inspect the route";
+        let digest = crate::store::sha256(advice.as_bytes());
+        let value = serde_json::json!({
+            "format": LEGACY_FORMAT,
+            "version": 1,
+            "objective_sha256": crate::store::sha256(objective.as_bytes()),
+            "trust": TRUST,
+            "segments": [{
+                "kind": "unverified_text",
+                "source": "legacy_or_unclassified_jev_r_advice",
+                "content": advice,
+                "content_sha256": digest
+            }]
+        });
+        assert_eq!(decode(&value, objective).unwrap(), advice);
     }
 }

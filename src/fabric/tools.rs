@@ -114,7 +114,10 @@ fn decode(bytes: &[u8]) -> Result<Packet> {
         bail!("Invalid capability frame")
     }
     let p = fb::root_as_packet(bytes)?;
-    if p.version() != 1 || p.actor() != "jev-plus" || p.capability() != "math.evaluate" {
+    if p.version() != 1
+        || !crate::security::actor_is(p.actor(), "praxis")
+        || p.capability() != "math.evaluate"
+    {
         bail!("Invalid capability protocol or actor")
     }
     uuid::Uuid::parse_str(p.task_id())?;
@@ -827,7 +830,7 @@ mod tests {
             .is_err());
         let task = uuid::Uuid::new_v4().to_string();
         assert_eq!(
-            math_pin.evaluate(&task, "jev-plus", "6*7").await.unwrap(),
+            math_pin.evaluate(&task, "praxis", "6*7").await.unwrap(),
             "42"
         );
         assert!(sql_pin
@@ -837,7 +840,7 @@ mod tests {
         let answer = sql_pin
             .query_sql(
                 &task,
-                "jev-plus",
+                "praxis",
                 r#"{"tables":[],"query":"SELECT 2 + 3 AS total"}"#,
             )
             .await
@@ -1045,12 +1048,12 @@ mod tests {
             handle
                 .query_sql(
                     &task,
-                    "jev-plus",
+                    "praxis",
                     r#"{"tables":[],"query":"SELECT 42 AS answer"}"#,
                 )
                 .await
         } else {
-            handle.evaluate(&task, "jev-plus", "6*7").await
+            handle.evaluate(&task, "praxis", "6*7").await
         }
     }
     #[tokio::test]
@@ -1398,16 +1401,13 @@ mod tests {
                 .pin()
                 .unwrap()
                 .unwrap()
-                .evaluate(&task, "jev-plus", "1+1")
+                .evaluate(&task, "praxis", "1+1")
                 .await
                 .unwrap(),
             "b"
         );
-        assert_eq!(
-            pinned.evaluate(&task, "jev-plus", "1+1").await.unwrap(),
-            "a"
-        );
-        assert!(pinned.evaluate(&task, "jev-r", "1+1").await.is_err());
+        assert_eq!(pinned.evaluate(&task, "praxis", "1+1").await.unwrap(), "a");
+        assert!(pinned.evaluate(&task, "noesis", "1+1").await.is_err());
         broker.activate("math.a", "2.0.0").unwrap();
         assert_eq!(broker.pin().unwrap().unwrap().descriptor().id, "math.a");
         broker.unregister("math.a").unwrap();
@@ -1476,7 +1476,7 @@ mod tests {
         let answer = handle
             .query_sql(
                 &task,
-                "jev-plus",
+                "praxis",
                 r#"{"tables":[],"query":"SELECT 42 AS answer"}"#,
             )
             .await
@@ -1486,7 +1486,7 @@ mod tests {
             42
         );
         assert!(handle
-            .query_sql(&task, "jev-r", r#"{"tables":[],"query":"SELECT 42"}"#)
+            .query_sql(&task, "noesis", r#"{"tables":[],"query":"SELECT 42"}"#)
             .await
             .is_err());
         assert!(broker
@@ -1515,17 +1515,11 @@ mod tests {
         broker.activate("arithmetic.local", "1.0.0").unwrap();
         let rolled_back = broker.pin().unwrap().unwrap();
         assert_eq!(
-            rolled_back
-                .evaluate(&task, "jev-plus", "6*7")
-                .await
-                .unwrap(),
+            rolled_back.evaluate(&task, "praxis", "6*7").await.unwrap(),
             "42"
         );
         assert_eq!(
-            replacement
-                .evaluate(&task, "jev-plus", "6*7")
-                .await
-                .unwrap(),
+            replacement.evaluate(&task, "praxis", "6*7").await.unwrap(),
             "replacement"
         );
         assert_eq!(broker.versions().unwrap().len(), 3);
@@ -1539,14 +1533,8 @@ mod tests {
         broker.shutdown().unwrap();
         assert!(broker.versions().unwrap().is_empty());
         assert!(broker.activate("arithmetic.local", "1.0.0").is_err());
-        assert!(rolled_back
-            .evaluate(&task, "jev-plus", "6*7")
-            .await
-            .is_err());
-        assert!(replacement
-            .evaluate(&task, "jev-plus", "6*7")
-            .await
-            .is_err());
+        assert!(rolled_back.evaluate(&task, "praxis", "6*7").await.is_err());
+        assert!(replacement.evaluate(&task, "praxis", "6*7").await.is_err());
     }
     #[tokio::test]
     async fn rollback_refuses_cross_module_capability_conflicts() {
@@ -1576,14 +1564,14 @@ mod tests {
             .register(descriptor("2.0.0"), Arc::new(Fixed("new answer")))
             .unwrap();
         let new = broker.pin().unwrap().unwrap();
-        assert_eq!(old.evaluate(&task, "jev-plus", "6*7").await.unwrap(), "42");
+        assert_eq!(old.evaluate(&task, "praxis", "6*7").await.unwrap(), "42");
         assert_eq!(
-            new.evaluate(&task, "jev-plus", "6*7").await.unwrap(),
+            new.evaluate(&task, "praxis", "6*7").await.unwrap(),
             "new answer"
         );
-        assert!(old.evaluate(&task, "jev-r", "6*7").await.is_err());
+        assert!(old.evaluate(&task, "noesis", "6*7").await.is_err());
         assert!(old
-            .evaluate(&task, "jev-plus", &"1".repeat(121))
+            .evaluate(&task, "praxis", &"1".repeat(121))
             .await
             .is_err());
         broker.unregister("arithmetic.local").unwrap();
@@ -1592,8 +1580,8 @@ mod tests {
             .register(descriptor("1.0.0"), Arc::new(Fixed("42")))
             .is_err());
         broker.shutdown().unwrap();
-        assert!(old.evaluate(&task, "jev-plus", "1+1").await.is_err());
-        assert!(new.evaluate(&task, "jev-plus", "1+1").await.is_err());
+        assert!(old.evaluate(&task, "praxis", "1+1").await.is_err());
+        assert!(new.evaluate(&task, "praxis", "1+1").await.is_err());
     }
     #[test]
     fn full_version_history_still_allows_rollback_but_never_redefinition() {
@@ -1676,7 +1664,7 @@ mod tests {
         let identity = Identity {
             correlation: uuid::Uuid::new_v4().to_string(),
             task: uuid::Uuid::new_v4().to_string(),
-            actor: "jev-plus".into(),
+            actor: "praxis".into(),
             module: "arithmetic.local".into(),
             version: "1.0.0".into(),
             expires: super::super::protocol::now_ms() + 1000,
@@ -1692,9 +1680,9 @@ mod tests {
         packet.answer = Some("2".into());
         assert!(encode(&packet).is_err());
         packet.answer = None;
-        packet.identity.actor = "jev-r".into();
+        packet.identity.actor = "noesis".into();
         assert!(encode(&packet).is_err());
-        packet.identity.actor = "jev-plus".into();
+        packet.identity.actor = "praxis".into();
         packet.identity.task = "forged".into();
         assert!(encode(&packet).is_err());
     }
@@ -1721,9 +1709,9 @@ mod tests {
         let active = handle.clone();
         let task = uuid::Uuid::new_v4().to_string();
         let t = task.clone();
-        let first = tokio::spawn(async move { active.evaluate(&t, "jev-plus", "1+1").await });
+        let first = tokio::spawn(async move { active.evaluate(&t, "praxis", "1+1").await });
         entered.notified().await;
-        let second = tokio::spawn(async move { handle.evaluate(&task, "jev-plus", "2+2").await });
+        let second = tokio::spawn(async move { handle.evaluate(&task, "praxis", "2+2").await });
         broker.shutdown().unwrap();
         assert!(first.await.unwrap().is_err());
         assert!(second.await.unwrap().is_err());
@@ -1793,13 +1781,13 @@ mod tests {
                 assert!(original
                     .query_sql(
                         &task,
-                        "jev-plus",
+                        "praxis",
                         r#"{"tables":[],"query":"SELECT 42 AS answer"}"#
                     )
                     .await
                     .is_err());
             } else {
-                assert!(original.evaluate(&task, "jev-plus", "6*7").await.is_err());
+                assert!(original.evaluate(&task, "praxis", "6*7").await.is_err());
             }
             assert_eq!(
                 broker
@@ -1817,13 +1805,13 @@ mod tests {
                 assert!(original
                     .query_sql(
                         &task,
-                        "jev-plus",
+                        "praxis",
                         r#"{"tables":[],"query":"SELECT 42 AS answer"}"#
                     )
                     .await
                     .is_err());
             } else {
-                assert!(original.evaluate(&task, "jev-plus", "6*7").await.is_err());
+                assert!(original.evaluate(&task, "praxis", "6*7").await.is_err());
             }
             assert_eq!(failed.0.load(std::sync::atomic::Ordering::Acquire), 1);
             let future = broker.pin_capability(capability).unwrap().unwrap();
@@ -1834,7 +1822,7 @@ mod tests {
                         &future
                             .query_sql(
                                 &task,
-                                "jev-plus",
+                                "praxis",
                                 r#"{"tables":[],"query":"SELECT 42 AS answer"}"#
                             )
                             .await
@@ -1844,10 +1832,7 @@ mod tests {
                     serde_json::json!([[42]])
                 );
             } else {
-                assert_eq!(
-                    future.evaluate(&task, "jev-plus", "6*7").await.unwrap(),
-                    "42"
-                );
+                assert_eq!(future.evaluate(&task, "praxis", "6*7").await.unwrap(), "42");
             }
         }
     }

@@ -26,7 +26,7 @@ fn insert(store: &Store, task: &str, observation: Observation) {
         .event(
             task,
             "advice_phase_observation",
-            "jev-plus",
+            "praxis",
             serde_json::to_value(observation).unwrap(),
         )
         .unwrap();
@@ -220,7 +220,7 @@ fn settings_defaults_serialization_and_bad_history_fail_closed() {
         .event(
             &task,
             "advice_phase_observation",
-            "jev-plus",
+            "praxis",
             json!({"private":"x".repeat(5000)}),
         )
         .unwrap();

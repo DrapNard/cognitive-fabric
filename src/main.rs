@@ -468,15 +468,15 @@ enum Command {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=4))]
         expert_parallelism: Option<u64>,
     },
-    /// Configure a language interface with model-assisted or compiled Jev-R routes.
+    /// Configure a language interface with model-assisted or compiled Noesis routes.
     ConfigureNetwork {
         #[arg(long)]
         language_model: String,
         #[arg(long)]
         reasoning_model: Option<String>,
-        /// Run compiled Jev-R solvers without any reasoning-role LLM model.
-        #[arg(long, conflicts_with = "reasoning_model")]
-        jev_r_only: bool,
+        /// Run compiled Noesis solvers without any reasoning-role LLM model.
+        #[arg(long, visible_alias = "jev-r-only", conflicts_with = "reasoning_model")]
+        noesis_only: bool,
         /// Restrict client inference to language roles and complete native typed tasks.
         #[arg(long)]
         native_only_client: bool,
@@ -560,7 +560,7 @@ enum Command {
         #[arg(long, action = clap::ArgAction::Set)]
         enabled: bool,
     },
-    /// Opt the client-facing cogfabric-agent endpoint into bounded Jev+ / Jev-R orchestration.
+    /// Opt the client-facing cogfabric-agent endpoint into bounded Praxis / Noesis orchestration.
     ConfigureAgentCollective {
         #[arg(long, action = clap::ArgAction::Set)]
         enabled: bool,
@@ -2116,7 +2116,7 @@ async fn run_cli() -> Result<()> {
         Command::ConfigureNetwork {
             language_model,
             reasoning_model,
-            jev_r_only,
+            noesis_only,
             native_only_client,
             roles,
             parallelism,
@@ -2134,14 +2134,14 @@ async fn run_cli() -> Result<()> {
                     bail!("Duplicate reasoning role binding")
                 }
             }
-            let settings = if jev_r_only {
+            let settings = if noesis_only {
                 if !bindings.is_empty() {
-                    bail!("Jev-R-only mode does not accept reasoning-role model overrides")
+                    bail!("Noesis-only mode does not accept reasoning-role model overrides")
                 }
                 if reasoning_model.is_some() {
-                    bail!("Jev-R-only mode cannot configure a reasoning model")
+                    bail!("Noesis-only mode cannot configure a reasoning model")
                 }
-                cfg.language_network_jev_r_only(
+                cfg.language_network_noesis_only(
                     language_model,
                     parallelism as usize,
                     expert_parallelism as usize,
@@ -2193,7 +2193,7 @@ async fn run_cli() -> Result<()> {
             .collect::<Result<Vec<_>>>()?;
             json!({"saved":true,"routes":routes,"parallelism":parallelism,
                 "native_only_client":settings.native_only_client,
-                "reasoning_mode":if jev_r_only {"jev_r_only"} else {"model_assisted"},
+                "reasoning_mode":if noesis_only {"noesis_only"} else {"model_assisted"},
                 "expert_parallelism":expert_parallelism,"client_collective":true,
                 "models_loaded":false,"trained_weights_created":false,
                 "verification":"Independent compiled kernel; no verifier-model override",

@@ -376,27 +376,27 @@ mod tests {
             ("exploration_phase_budget", "exploration_failure"),
         ] {
             store
-                .event(&task, budget, "jev-plus", json!({"max_milliseconds":1000}))
+                .event(&task, budget, "praxis", json!({"max_milliseconds":1000}))
                 .unwrap();
-            store.event(&task, failure, "jev-plus", json!({"failure_kind":"inference_timeout","private":"private_strategy_not_for_reports"})).unwrap();
+            store.event(&task, failure, "praxis", json!({"failure_kind":"inference_timeout","private":"private_strategy_not_for_reports"})).unwrap();
             store
                 .event(
                     &task,
                     failure,
-                    "jev-plus",
+                    "praxis",
                     json!({"reason":"Inference timeout"}),
                 )
                 .unwrap();
             if budget == "planning_phase_budget" {
                 store
-                    .event(&task, budget, "jev-plus", json!({"max_milliseconds":500}))
+                    .event(&task, budget, "praxis", json!({"max_milliseconds":500}))
                     .unwrap();
             }
             store
                 .event(
                     &other,
                     failure,
-                    "jev-plus",
+                    "praxis",
                     json!({"failure_kind":"inference_timeout"}),
                 )
                 .unwrap();
@@ -420,12 +420,7 @@ mod tests {
         for budget in ["planning_phase_budget", "exploration_phase_budget"] {
             let task = store.create_task("Oversized phase", "research").unwrap();
             store
-                .event(
-                    &task,
-                    budget,
-                    "jev-plus",
-                    json!({"extra":"x".repeat(17000)}),
-                )
+                .event(&task, budget, "praxis", json!({"extra":"x".repeat(17000)}))
                 .unwrap();
             assert!(read(&store, &task).is_err());
         }
@@ -439,7 +434,7 @@ mod tests {
             .event(
                 &task,
                 "expert_phase_budget",
-                "jev-plus",
+                "praxis",
                 json!({"max_milliseconds":1000}),
             )
             .unwrap();
@@ -447,7 +442,7 @@ mod tests {
             .event(
                 &task,
                 "expert_failure",
-                "jev-plus",
+                "praxis",
                 json!({"failure_kind":"inference_timeout","reason":"private provider error"}),
             )
             .unwrap();
@@ -456,7 +451,7 @@ mod tests {
             .event(
                 &task,
                 "expert_failure",
-                "jev-plus",
+                "praxis",
                 json!({"reason":"Inference timeout"}),
             )
             .unwrap();
@@ -464,7 +459,7 @@ mod tests {
             .event(
                 &task,
                 "expert_failure",
-                "jev-plus",
+                "praxis",
                 json!({"failure_kind":"future_failure"}),
             )
             .unwrap();
@@ -483,14 +478,14 @@ mod tests {
                     .event(
                         &task,
                         "expert_failure",
-                        "jev-plus",
+                        "praxis",
                         json!({"reason":"x".repeat(17000)}),
                     )
                     .unwrap();
             } else {
                 for _ in 0..129 {
                     store
-                        .event(&task, "expert_phase_budget", "jev-plus", json!({}))
+                        .event(&task, "expert_phase_budget", "praxis", json!({}))
                         .unwrap();
                 }
             }
@@ -502,14 +497,14 @@ mod tests {
     fn identity_projection_excludes_large_reasoning_and_retains_registration_snapshots() {
         let store = Store::in_memory().unwrap();
         let task = store.create_task("Metadata projection", "fast").unwrap();
-        store.event(&task,"reasoning","jev-r",json!({"node":{"model":"provider.fixture"},"text":"reasoning_body_not_for_identity_report".repeat(5000)})).unwrap();
+        store.event(&task,"reasoning","noesis",json!({"node":{"model":"provider.fixture"},"text":"reasoning_body_not_for_identity_report".repeat(5000)})).unwrap();
         let primary = json!({"registration":null,"weight_identity_verified":false});
         let expert = json!({"expert":"rust.fixture","requested_model":"expert.fixture","weights_attested":false});
         store
             .event(&task, "model_registration", "runtime", primary.clone())
             .unwrap();
         store
-            .event(&task, "expert_model_snapshot", "jev-plus", expert.clone())
+            .event(&task, "expert_model_snapshot", "praxis", expert.clone())
             .unwrap();
         let metadata = read(&store, &task).unwrap();
         assert_eq!(metadata.reported_models, vec!["provider.fixture"]);
@@ -530,7 +525,12 @@ mod tests {
                         _ => json!(["not-a-label"]),
                     };
                     store
-                        .event(&task, "reasoning", "jev-r", json!({"node":{"model":model}}))
+                        .event(
+                            &task,
+                            "reasoning",
+                            "noesis",
+                            json!({"node":{"model":model}}),
+                        )
                         .unwrap();
                 }
                 4 => {
@@ -538,7 +538,7 @@ mod tests {
                         .event(
                             &task,
                             "expert_model_snapshot",
-                            "jev-plus",
+                            "praxis",
                             json!({"extra":"x".repeat(17000)}),
                         )
                         .unwrap();
@@ -561,7 +561,7 @@ mod tests {
                             .event(
                                 &task,
                                 "reasoning",
-                                "jev-r",
+                                "noesis",
                                 json!({"node":{"model":"fixture"}}),
                             )
                             .unwrap();
@@ -573,7 +573,7 @@ mod tests {
                             .event(
                                 &task,
                                 "expert_model_snapshot",
-                                "jev-plus",
+                                "praxis",
                                 json!({"extra":"x".repeat(15000)}),
                             )
                             .unwrap();

@@ -56,7 +56,7 @@ pub(super) fn prepare(
     let source: String = row.get(1)?;
     let raw: String = row.get(2)?;
     let snapshot = crate::strict_json::value(raw.as_bytes(), 65792)?;
-    if source != "jev-plus" || rows.next()?.is_some() {
+    if !crate::security::actor_is(&source, "praxis") || rows.next()?.is_some() {
         bail!("Invalid or repeated language evidence snapshot")
     }
     let context_id: i64 = db.query_row(

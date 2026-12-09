@@ -60,7 +60,7 @@ pub(crate) fn prepare_before(
     }
     inspect(store, deadline, |connection| {
         let db = connection.transaction()?;
-        let mut statement = db.prepare("SELECT id,substr(payload,1,16001) FROM events WHERE task_id=?1 AND EXISTS(SELECT 1 FROM tasks WHERE id=?1) AND kind='capability_gap' AND source='jev-plus' ORDER BY id DESC LIMIT 65")?;
+        let mut statement = db.prepare("SELECT id,substr(payload,1,16001) FROM events WHERE task_id=?1 AND EXISTS(SELECT 1 FROM tasks WHERE id=?1) AND kind='capability_gap' AND source='praxis' ORDER BY id DESC LIMIT 65")?;
         let rows = statement
             .query_map([task], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -116,7 +116,7 @@ pub fn recorded(store: &Store, task: &str) -> Result<Value> {
         store,
         std::time::Instant::now() + std::time::Duration::from_secs(5),
         |db| {
-            let mut statement = db.prepare("SELECT id,substr(payload,1,16001) FROM events WHERE task_id=?1 AND EXISTS(SELECT 1 FROM tasks WHERE id=?1) AND kind='capability_gap' AND source='jev-plus' ORDER BY id LIMIT 65")?;
+            let mut statement = db.prepare("SELECT id,substr(payload,1,16001) FROM events WHERE task_id=?1 AND EXISTS(SELECT 1 FROM tasks WHERE id=?1) AND kind='capability_gap' AND source='praxis' ORDER BY id LIMIT 65")?;
             let rows = statement
                 .query_map([task], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -151,7 +151,7 @@ mod tests {
             .event(
                 &task,
                 "capability_gap",
-                "jev-plus",
+                "praxis",
                 json!({"missing":["rust.s1"]}),
             )
             .unwrap();
@@ -197,7 +197,7 @@ mod tests {
             .event(
                 &task,
                 "capability_gap",
-                "jev-plus",
+                "praxis",
                 json!({"missing":["rust.async.s1"],"action":"untrusted advice"}),
             )
             .unwrap();
@@ -216,12 +216,12 @@ mod tests {
                 .unwrap()
                 .available_now
         );
-        assert!(security::authorize("jev-r", "candidate.prepare").is_err());
+        assert!(security::authorize("noesis", "candidate.prepare").is_err());
         store
             .event(
                 &task,
                 "capability_gap",
-                "jev-plus",
+                "praxis",
                 json!({"missing":["../../escape"]}),
             )
             .unwrap();

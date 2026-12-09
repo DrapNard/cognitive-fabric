@@ -344,7 +344,7 @@ mod tests {
         assert_eq!(devices[0].power_watts, Some(40.5));
         assert!(devices[1].memory_total_bytes.is_none());
         assert!(devices[1].utilization_percent.is_none());
-        assert!(crate::security::authorize("jev-r", "telemetry.gpu").is_err());
+        assert!(crate::security::authorize("noesis", "telemetry.gpu").is_err());
     }
     #[test]
     #[cfg(target_os = "linux")]

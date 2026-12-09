@@ -41,7 +41,7 @@ pub(super) fn validate_from_task(db: &Connection, task: &str) -> Result<History>
         .ok_or_else(|| anyhow::anyhow!("Overlap has no original reasoning context"))?;
     let source: String = row.get(0)?;
     let raw: String = row.get(1)?;
-    if source != "jev-r" {
+    if !crate::security::actor_is(&source, "noesis") {
         bail!("Overlap original reasoning context source is invalid")
     }
     let context = crate::strict_json::value(raw.as_bytes(), 262144)?;
@@ -136,8 +136,8 @@ pub(super) fn validate(
     let context_hash = crate::store::sha256(context.as_bytes());
     let objective_hash = crate::store::sha256(objective.as_bytes());
     let format_version = intent["format_version"].as_u64().unwrap_or(0);
-    if intent_source != "jev-plus"
-        || completion_source != "jev-plus"
+    if !crate::security::actor_is(intent_source, "praxis")
+        || !crate::security::actor_is(completion_source, "praxis")
         || !matches!(format_version, 1..=5)
         || completion["format_version"] != format_version
         || completion["overlap_id"] != overlap_id
@@ -247,7 +247,7 @@ pub(super) fn validate(
     };
     let (context_event_id, context_source, context_raw) = first_context
         .ok_or_else(|| anyhow::anyhow!("Planner/expert overlap has no reasoning context"))?;
-    if context_source != "jev-r" {
+    if !crate::security::actor_is(&context_source, "noesis") {
         bail!("Planner/expert overlap requires a valid original reasoning context")
     }
     let context_payload = crate::strict_json::value(context_raw.as_bytes(), 262144)?;
@@ -305,7 +305,7 @@ pub(super) fn validate(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let route_payload = crate::strict_json::value(route_row.1.as_bytes(), 262144)?;
-    if route_row.0 != "jev-plus" {
+    if route_row.0 != "praxis" {
         bail!("Original expert route source is invalid")
     }
     let initial_manifests = route_payload["manifests"]
@@ -321,7 +321,7 @@ pub(super) fn validate(
         let raw: String = row.get(2)?;
         let value = crate::strict_json::value(raw.as_bytes(), 262144)?;
         if refined_rows.next()?.is_some()
-            || source != "jev-plus"
+            || !crate::security::actor_is(&source, "praxis")
             || value["format_version"] != 1
             || !has_exact_keys(
                 &value,
@@ -680,7 +680,7 @@ pub(super) fn validate(
             2 => has_exact_keys(&wave, &wave_keys_v2),
             _ => false,
         };
-        if source != "jev-plus"
+        if !crate::security::actor_is(&source, "praxis")
             || !wave_shape_valid
             || wave["overlap_id"] != overlap_id
             || wave["policy"] != "stable_round_robin_ready_steps/v1"
@@ -1098,7 +1098,7 @@ pub(super) fn validate(
         bail!("Overlap planner result event is repeated")
     }
     let planner_result_event = crate::strict_json::value(planner_result_raw.as_bytes(), 4096)?;
-    if planner_result_source != "jev-plus"
+    if !crate::security::actor_is(&planner_result_source, "praxis")
         || !has_exact_keys(
             &planner_result_event,
             &["overlap_id", "call", "result_sha256", "permissions_granted"],
@@ -1125,7 +1125,7 @@ pub(super) fn validate(
         let raw: String = row.get(2)?;
         let event = crate::strict_json::value(raw.as_bytes(), 4096)?;
         if explorer_rows.next()?.is_some()
-            || source != "jev-r"
+            || !crate::security::actor_is(&source, "noesis")
             || !has_exact_keys(
                 &event,
                 &["overlap_id", "call", "result_sha256", "permissions_granted"],
@@ -1242,7 +1242,7 @@ pub(super) fn validate(
         }
         None
     } else {
-        if snapshots.len() != 1 || snapshots[0].2 != "jev-plus" || snapshots[0].0 <= completion_id {
+        if snapshots.len() != 1 || snapshots[0].2 != "praxis" || snapshots[0].0 <= completion_id {
             bail!("Overlap advice snapshot is missing or repeated")
         }
         let snapshot = &snapshots[0].3;

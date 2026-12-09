@@ -2,7 +2,7 @@
 
 Architecture sections 5 and 9 call for algorithmic search and a low cost per
 verified solution. Optional operator configuration enables a deterministic Rust
-search before fresh whole-goal Jev-R inference:
+search before fresh whole-goal Noesis inference:
 
 ```json
 {"finite_search":{"max_nodes":4096}}
@@ -50,7 +50,7 @@ not a general SAT/SMT engine, an optimality proof or a trained neural solver.
 
 ## Permissions, resources and durable evidence
 
-Search requires its own Jev+ `constraints.solve` permission and one tool charge.
+Search requires its own Praxis `constraints.solve` permission and one tool charge.
 Admission preserves a second tool slot for the original independent witness
 checker or the fallback solver's check. Search never creates calls, tokens,
 cycles or additional wall time. Generation-only agents and model roles receive
@@ -163,7 +163,7 @@ contradictions, cancellation hooks and deterministic witness checking. Runtime
 regressions cover witness/contradiction/fallback paths, profile exclusions and
 tool accounting, alongside the public diagnostic corpus. These are functional
 checks; no live-model efficiency improvement, held-out quality, physical resource
-bound or general Jev-R intelligence follows from them. Jev+ and Jev-R remain
+bound or general Noesis intelligence follows from them. Praxis and Noesis remain
 Partial.
 
 Final workspace checks pass: formatting, all-target build, 763 tests across 43

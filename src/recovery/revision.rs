@@ -38,7 +38,7 @@ pub(super) fn validate_revision_boundary(
     let mut saved = Vec::new();
     for row in rows {
         let (source, raw) = row?;
-        if source != "jev-r" {
+        if !crate::security::actor_is(&source, "noesis") {
             bail!("Invalid reflector boundary source")
         };
         saved.push(crate::strict_json::value(raw.as_bytes(), 262144)?);
@@ -119,7 +119,7 @@ impl Store {
             let mut results = Vec::new();
             for row in rows {
                 let (id, source, raw) = row?;
-                if source != "jev-r" {
+                if !crate::security::actor_is(&source, "noesis") {
                     bail!("Invalid revision result source")
                 };
                 results.push((id, crate::strict_json::value(raw.as_bytes(), 262144)?));
@@ -221,7 +221,7 @@ impl Store {
             } else {
                 boundary_id < results[0].0
             };
-            if boundary_source != "jev-r"
+            if !crate::security::actor_is(&boundary_source, "noesis")
                 || !boundary_before_result
                 || !(boundary["format_version"] == 1
                     || (boundary["format_version"] == 2 && boundary["phase"] == "ready_solver"))
@@ -263,7 +263,7 @@ impl Store {
             if encoded.len() > 262144 {
                 bail!("Recovered revision checkpoint exceeds bounds")
             }
-            tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'reasoning_boundary','jev-r',?2,unixepoch())",params![task,encoded])?;
+            tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'reasoning_boundary','noesis',?2,unixepoch())",params![task,encoded])?;
             continuation::validate_checkpoint(&tx, task)?;
             let report = json!({"format_version":1,"task_id":task,"cycle":cycles,"call":last,"strategy_sha256":sha256(strategy.as_bytes()),"previous_answer_sha256":sha256(previous.as_bytes()),"revision_ready":true,"phase":boundary["phase"],"inference_replayed":false,"original_budget_preserved":true,"result_verified":false,"resume_authorized":false});
             tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'revision_recovery','human-cli',?2,unixepoch())",params![task,report.to_string()])?;

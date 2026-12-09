@@ -165,7 +165,7 @@ impl Session {
         self.store.event(
             &self.task,
             "language_boundary_reservation",
-            "jev-plus",
+            "praxis",
             reservation_payload(&self.cfg, self.call_limit)?,
         )?;
         // Every existing solver/expert admission path sees the reduced ceilings.
@@ -205,7 +205,7 @@ impl Session {
         self.store.event(
             &self.task,
             "language_presentation_ready",
-            "jev-plus",
+            "praxis",
             serde_json::to_value(checkpoint)?,
         )?;
         let presented = self

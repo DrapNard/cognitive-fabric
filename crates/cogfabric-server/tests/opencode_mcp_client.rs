@@ -561,15 +561,15 @@ async fn run_installed_opencode_workflow(collective: bool) {
     if collective {
         assert!(
             observed_roles.contains(&"planner"),
-            "Jev-R planner role was not observed: {observed_roles:?}"
+            "Noesis planner role was not observed: {observed_roles:?}"
         );
         assert!(
             observed_roles.contains(&"explorer"),
-            "Jev-R explorer role was not observed: {observed_roles:?}"
+            "Noesis explorer role was not observed: {observed_roles:?}"
         );
         assert!(
             observed_roles.contains(&"solver"),
-            "Jev-R solver role was not observed: {observed_roles:?}"
+            "Noesis solver role was not observed: {observed_roles:?}"
         );
     }
     assert!(

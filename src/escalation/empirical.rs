@@ -225,7 +225,7 @@ impl EmpiricalPolicy {
         };
         // Preserve all 256 digest bits within the bounded logical descriptor.
         let descriptor = Descriptor {
-            id: format!("jev-plus.empirical.{}", &evidence_sha256[..8]),
+            id: format!("praxis.empirical.{}", &evidence_sha256[..8]),
             version: format!("1.0.0+{}", &evidence_sha256[8..]),
         };
         descriptor.validate()?;

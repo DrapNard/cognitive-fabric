@@ -330,7 +330,7 @@ impl ResourcePool {
             "physical_limits_enforced":false,
         });
         self.store
-            .event(task, "routing_resource_intent", "jev-plus", intent.clone())?;
+            .event(task, "routing_resource_intent", "praxis", intent.clone())?;
         Ok(intent)
     }
 
@@ -343,7 +343,7 @@ impl ResourcePool {
         let mut selection = selection.clone();
         selection["eligible"] = json!(eligible);
         self.store
-            .event(task, "routing_resource_selection", "jev-plus", selection)
+            .event(task, "routing_resource_selection", "praxis", selection)
     }
 
     fn configuration_binding_from_pool(&self) -> Result<Value> {

@@ -62,8 +62,8 @@ async fn reviewed_cleanup_is_audited_and_idempotent() {
         .map(|e| e["payload"]["state"].as_str().unwrap())
         .collect();
     assert_eq!(states, ["intent", "removed"]);
-    assert!(security::authorize("jev-plus", "worker.cleanup").is_err());
-    assert!(security::authorize("jev-r", "worker.cleanup").is_err());
+    assert!(security::authorize("praxis", "worker.cleanup").is_err());
+    assert!(security::authorize("noesis", "worker.cleanup").is_err());
 }
 #[tokio::test]
 async fn leases_cross_workspace_and_tampered_plans_prevent_deletion() {

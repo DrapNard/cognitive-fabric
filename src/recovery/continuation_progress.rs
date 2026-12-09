@@ -157,7 +157,7 @@ pub(super) fn validate_before(
                     if payload["node"]["role"] == "solver"
                         && payload["node"]["cycle"].as_u64().unwrap_or(0) > 0 =>
                 {
-                    if source != "jev-r" {
+                    if !crate::security::actor_is(&source, "noesis") {
                         bail!("Invalid future whole-goal solver source")
                     }
                     bail!("Future whole-goal solver result follows the saved boundary")
@@ -201,7 +201,7 @@ pub(super) fn validate_before(
         let payload = crate::strict_json::value(raw.as_bytes(), 262144)?;
         match kind.as_str() {
             "reasoning" => {
-                if source != "jev-r" {
+                if !crate::security::actor_is(&source, "noesis") {
                     bail!("Invalid progress solver source")
                 }
                 if payload["node"]["role"] != "solver" {
@@ -345,7 +345,7 @@ pub(super) fn validate_before(
                 }
             }
             "reasoning_context" => {
-                if source != "jev-r" {
+                if !crate::security::actor_is(&source, "noesis") {
                     bail!("Invalid progress context anchor source")
                 }
             }

@@ -43,7 +43,7 @@ connectors without hard-coded tool-name routing. A client can add or remove tool
 definitions between turns. Removed functions may remain in historical calls and
 results; new proposals must use currently advertised functions.
 
-## Durable Jev-R tool-loop sessions
+## Durable Noesis tool-loop sessions
 
 The opt-in [client collective](CLIENT_COLLECTIVE.md) keeps one root task while a
 client executes proposed tools and returns standard correlated tool-result
@@ -74,7 +74,7 @@ answer and adds a new user message. If the client compacts, splits or omits the
 required history, or the task was interrupted during an uncertain inference call,
 it must start a new conversation. The same-boot deadline restore currently works
 on Linux. A one-call FAST budget cannot continue after returning a tool proposal;
-select at least STANDARD for a client workflow that may need Jev-R to reason again
+select at least STANDARD for a client workflow that may need Noesis to reason again
 after tool execution.
 
 ## Bounds and trust

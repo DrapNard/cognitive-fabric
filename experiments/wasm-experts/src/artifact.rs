@@ -277,7 +277,7 @@ mod tests {
         let artifact = import("1.0.0", &bytes("local.get 0 i64.const 2 i64.mul"));
         let mut grant = artifact.operator_grant(TASK, 21).unwrap();
         assert!(artifact.invoke(&mut grant, OTHER, "human-cli", 21).is_err());
-        assert!(artifact.invoke(&mut grant, TASK, "jev-r", 21).is_err());
+        assert!(artifact.invoke(&mut grant, TASK, "noesis", 21).is_err());
         assert!(artifact.invoke(&mut grant, TASK, "human-cli", 22).is_err());
         assert_eq!(
             artifact.invoke(&mut grant, TASK, "human-cli", 21).unwrap(),

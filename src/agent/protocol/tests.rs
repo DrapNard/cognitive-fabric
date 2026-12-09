@@ -221,7 +221,7 @@ fn shared_message_strings_are_bounded_before_owned_copying() {
     let identity = identity();
     let correlation = b.create_string(&identity.correlation);
     let task = b.create_string(&identity.task);
-    let sender = b.create_string("jev-r");
+    let sender = b.create_string("noesis");
     let destination = b.create_string("inference.native");
     let version = b.create_string("1.0.0");
     let packet = fb::Packet::create(
@@ -261,7 +261,7 @@ fn native_responses_reject_unknown_finish_and_malformed_or_duplicate_calls() {
             version: 1,
             correlation_id: uuid::Uuid::new_v4().to_string(),
             task_id: uuid::Uuid::new_v4().to_string(),
-            sender: "jev-r".into(),
+            sender: "noesis".into(),
             destination: "inference.native".into(),
             module_version: "1.0.0".into(),
             expires_at_ms: 1,

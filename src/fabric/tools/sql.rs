@@ -259,7 +259,7 @@ fn decode(bytes: &[u8]) -> Result<Decoded> {
         ..Default::default()
     };
     let p = fb::root_as_packet_with_opts(&options, bytes)?;
-    if p.version() != 1 || p.actor() != "jev-plus" {
+    if p.version() != 1 || !crate::security::actor_is(p.actor(), "praxis") {
         bail!("SQL protocol or actor denied")
     }
     uuid::Uuid::parse_str(p.task_id())?;
@@ -386,7 +386,7 @@ mod tests {
         Identity {
             correlation: uuid::Uuid::new_v4().to_string(),
             task: uuid::Uuid::new_v4().to_string(),
-            actor: "jev-plus".into(),
+            actor: "praxis".into(),
             module: "sql.local".into(),
             version: "1.0.0".into(),
             expires: crate::fabric::protocol::now_ms() + 30000,
@@ -426,7 +426,7 @@ mod tests {
         )
         .is_err());
         let mut wrong = identity.clone();
-        wrong.actor = "jev-r".into();
+        wrong.actor = "noesis".into();
         assert!(request(&wrong, &raw).is_err());
         let response_bytes = encode(
             &identity,
@@ -492,23 +492,23 @@ mod tests {
             )
             .unwrap();
         let new = broker.pin_capability("sql.query").unwrap().unwrap();
-        let answer = old.query_sql(&task, "jev-plus", &input()).await.unwrap();
+        let answer = old.query_sql(&task, "praxis", &input()).await.unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&answer).unwrap()["rows"][0][0],
             5
         );
         assert!(new
-            .query_sql(&task, "jev-plus", &input())
+            .query_sql(&task, "praxis", &input())
             .await
             .unwrap()
             .contains("99"));
-        assert!(new.query_sql(&task, "jev-r", &input()).await.is_err());
-        assert!(new.evaluate(&task, "jev-plus", "6*7").await.is_err());
+        assert!(new.query_sql(&task, "noesis", &input()).await.is_err());
+        assert!(new.evaluate(&task, "praxis", "6*7").await.is_err());
         assert!(broker
             .pin()
             .unwrap()
             .unwrap()
-            .query_sql(&task, "jev-plus", &input())
+            .query_sql(&task, "praxis", &input())
             .await
             .is_err());
         let mut conflict = descriptor("3.0.0");
@@ -530,22 +530,19 @@ mod tests {
         assert_eq!(restored.descriptor().version, "1.0.0");
         assert_eq!(
             serde_json::from_str::<Value>(
-                &restored
-                    .query_sql(&task, "jev-plus", &input())
-                    .await
-                    .unwrap()
+                &restored.query_sql(&task, "praxis", &input()).await.unwrap()
             )
             .unwrap()["rows"][0][0],
             5
         );
         assert!(new
-            .query_sql(&task, "jev-plus", &input())
+            .query_sql(&task, "praxis", &input())
             .await
             .unwrap()
             .contains("99"));
         broker.shutdown().unwrap();
-        assert!(old.query_sql(&task, "jev-plus", &input()).await.is_err());
-        assert!(new.query_sql(&task, "jev-plus", &input()).await.is_err());
+        assert!(old.query_sql(&task, "praxis", &input()).await.is_err());
+        assert!(new.query_sql(&task, "praxis", &input()).await.is_err());
     }
     #[tokio::test]
     async fn engine_rejects_wrong_and_malformed_sql_backend_answers_without_proof() {
@@ -629,11 +626,10 @@ mod tests {
         let second = first.clone();
         let task = uuid::Uuid::new_v4().to_string();
         let task2 = task.clone();
-        let active =
-            tokio::spawn(async move { first.query_sql(&task, "jev-plus", &input()).await });
+        let active = tokio::spawn(async move { first.query_sql(&task, "praxis", &input()).await });
         entered.notified().await;
         let queued =
-            tokio::spawn(async move { second.query_sql(&task2, "jev-plus", &input()).await });
+            tokio::spawn(async move { second.query_sql(&task2, "praxis", &input()).await });
         broker.shutdown().unwrap();
         assert!(active.await.unwrap().is_err());
         assert!(queued.await.unwrap().is_err());

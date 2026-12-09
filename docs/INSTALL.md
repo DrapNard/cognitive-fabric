@@ -67,8 +67,8 @@ sh setup.sh --ref COMMIT_ID --prefix "$HOME/.local"
 The installer accepts `--prefix PATH`, `--ref BRANCH_OR_COMMIT`, `--replace`,
 and `--nvml-gpu`. To configure Qwen as the language interface with no reasoning
 LLM during installation, pass `--language-model MODEL_ID`
-and `--jev-r-only`; setup then runs `cogfabric configure-network` after
-installing. Jev-R uses compiled solver paths for exact arithmetic, SQL,
+and `--noesis-only`; setup then runs `cogfabric configure-network` after
+installing. Noesis uses compiled solver paths for exact arithmetic, SQL,
 dependency ordering, integer sorting, shortest paths, and bounded finite-domain
 search; it reports unsupported for other domains. No reasoning LLM is configured
 or dispatched in this mode. The language model supplies routing metadata; it
@@ -77,12 +77,12 @@ does not yet translate arbitrary requests into solver input formats. Optional
 and expert widths (both default to 2). These are exact provider model IDs; setup
 records the language route but does not contact LM Studio or load model weights.
 
-For model-assisted Jev-R with Qwen reserved for language roles, pass both
-`--language-model MODEL_ID` and `--reasoning-model MODEL_ID`. Jev-R roles share
+For model-assisted Noesis with Qwen reserved for language roles, pass both
+`--language-model MODEL_ID` and `--reasoning-model MODEL_ID`. Noesis roles share
 the selected reasoning backbone. `--domain-experts` additionally registers
 prompt-routed workflows for the eight built-in skills; it currently requires
 the built-in expert model `qwen3.6-35b-a3b` and the standard loopback LM Studio
-endpoint. This expert model is pinned separately from Jev-R, so the
+endpoint. This expert model is pinned separately from Noesis, so the
 `--reasoning-model` and individual `--role-model` choices can use other models.
 These workflows are advisory, not independently trained or verified.
 Configuration is written to both CLI and OpenCode homes; model weights remain
@@ -96,7 +96,7 @@ sh setup.sh --ref develop/v1.0 --prefix "$HOME/.local" --replace \
   --parallelism 2 --expert-parallelism 2
 ```
 
-To override an individual Jev-R role model, repeat `--role-model ROLE=MODEL`,
+To override an individual Noesis role model, repeat `--role-model ROLE=MODEL`,
 for example `--role-model planner=planner-model --role-model solver=solver-model`.
 Supported role names are `planner`, `solver`, `explorer`, `critic`, and
 `reflector`; unassigned roles use the shared `--reasoning-model`. The values
@@ -105,7 +105,7 @@ not verify that the provider has those models available.
 `jq` is required when using `--domain-experts` for exact immutable registry
 checks.
 
-To bind Jev+ domain workflows to a different model, pass an exact model
+To bind Praxis domain workflows to a different model, pass an exact model
 manifest with `--domain-expert-manifest /absolute/path/to/model.json`. The
 manifest's API base must exactly match `--api-base`; its provenance and license
 are validated by the model registry, and it must declare at least 16384 context
@@ -119,11 +119,11 @@ private activation policy. Routing does not load weights or prove that the
 expert and reasoning models fit or execute concurrently.
 
 `--native-on-demand` writes a private, **unapproved** policy draft to the
-OpenCode home for every configured language and Jev-R model route. It contacts
+OpenCode home for every configured language and Noesis model route. It contacts
 no provider and loads no model. Context defaults to 16384 for every route;
 `--language-context TOKENS` overrides only the language model from 1 to 32768.
 For example, `--language-context 32768` gives Qwen3-8B a 32K context while
-keeping Jev-R at the 16K default. Review the exact model keys and context lengths
+keeping Noesis at the 16K default. Review the exact model keys and context lengths
 in `native-policy.json`, start LM Studio, then run
 `cogfabric-opencode-on-demand`. Invoking that named command is the explicit
 approval to activate only models in the selected policy on first admitted use;

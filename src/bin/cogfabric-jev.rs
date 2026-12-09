@@ -17,7 +17,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Train independent smoke-test Jev+ and Jev-R models and save their artifacts.
+    /// Train independent smoke-test Praxis and Noesis models and save their artifacts.
     TrainFixture {
         #[arg(long)]
         output: PathBuf,
@@ -27,9 +27,9 @@ enum Command {
     /// Run a pair of saved Jev models on a bounded structured cognitive state.
     Run {
         #[arg(long)]
-        jev_plus: PathBuf,
+        praxis: PathBuf,
         #[arg(long)]
-        jev_r: PathBuf,
+        noesis: PathBuf,
         #[arg(long)]
         state: PathBuf,
     },
@@ -68,33 +68,35 @@ async fn main() {
 async fn run() -> Result<()> {
     match Args::parse().command {
         Command::TrainFixture { output, epochs } => {
-            let (plus, r, _) = train_pair(epochs)?;
+            let (praxis, noesis, _) = train_pair(epochs)?;
             fs::create_dir_all(&output)?;
-            plus.save(&output.join("jev-plus.jev.json"))?;
-            r.save(&output.join("jev-r.jev.json"))?;
+            praxis.save(&output.join("praxis.jev.json"))?;
+            noesis.save(&output.join("noesis.jev.json"))?;
             println!(
-                "Saved independent native Jev+ and Jev-R model artifacts to {}",
+                "Saved independent native Praxis and Noesis model artifacts to {}",
                 output.display()
             );
         }
         Command::Run {
-            jev_plus,
-            jev_r,
+            praxis,
+            noesis,
             state,
         } => {
-            let plus = JevModel::load(&jev_plus, Role::JevPlus)?;
-            let r = JevModel::load(&jev_r, Role::JevR)?;
+            let praxis_model = JevModel::load(&praxis, Role::Praxis)?;
+            let noesis_model = JevModel::load(&noesis, Role::Noesis)?;
             let state: CognitiveState = serde_json::from_slice(&fs::read(state)?)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&jev::run_collective(plus, r, state).await?)?
+                serde_json::to_string_pretty(
+                    &jev::run_collective(praxis_model, noesis_model, state).await?
+                )?
             );
         }
         Command::Benchmark { cases, epochs } => {
             if !(1..=100_000).contains(&cases) {
                 bail!("Benchmark case count must be between 1 and 100000")
             }
-            let (plus, r, training_micros) = train_pair(epochs)?;
+            let (praxis, noesis, training_micros) = train_pair(epochs)?;
             let mut timings = Vec::with_capacity(cases);
             let all = Instant::now();
             for index in 0..cases {
@@ -110,7 +112,7 @@ async fn run() -> Result<()> {
                     remaining_steps: 8,
                 };
                 let started = Instant::now();
-                let result = jev::run_collective(plus.clone(), r.clone(), state).await?;
+                let result = jev::run_collective(praxis.clone(), noesis.clone(), state).await?;
                 timings.push(started.elapsed().as_micros());
                 if result.decisions[0].action_index != case
                     || result.decisions[1].action_index != case
@@ -148,9 +150,9 @@ fn train_pair(epochs: usize) -> Result<(JevModel, JevModel, u128)> {
         bail!("Training epochs must be between 1 and 1000")
     }
     let started = Instant::now();
-    let mut plus = JevModel::initialize(Role::JevPlus, "jev-plus.router.v1", 0x4a455650)?;
-    plus.train(&jev::smoke_training_set(Role::JevPlus), epochs, 0.08)?;
-    let mut r = JevModel::initialize(Role::JevR, "jev-r.planner.v1", 0x4a455652)?;
-    r.train(&jev::smoke_training_set(Role::JevR), epochs, 0.08)?;
-    Ok((plus, r, started.elapsed().as_micros()))
+    let mut praxis = JevModel::initialize(Role::Praxis, "praxis.router.v1", 0x4a455650)?;
+    praxis.train(&jev::smoke_training_set(Role::Praxis), epochs, 0.08)?;
+    let mut noesis = JevModel::initialize(Role::Noesis, "noesis.planner.v1", 0x4a455652)?;
+    noesis.train(&jev::smoke_training_set(Role::Noesis), epochs, 0.08)?;
+    Ok((praxis, noesis, started.elapsed().as_micros()))
 }

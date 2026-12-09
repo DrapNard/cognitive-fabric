@@ -296,6 +296,6 @@ mod tests {
         std::os::unix::fs::symlink("/tmp", home.join("backups")).unwrap();
         assert!(create(&cfg, &Store::in_memory().unwrap()).is_err());
         fs::remove_dir_all(home).unwrap();
-        assert!(security::authorize("jev-r", "storage.backup").is_err());
+        assert!(security::authorize("noesis", "storage.backup").is_err());
     }
 }

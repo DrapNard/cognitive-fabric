@@ -292,7 +292,7 @@ mod tests {
         assert!(store.apply_retention(&plan, true).is_err());
         assert!(store.retention_preview(u64::MAX, 100).is_err());
         assert!(store.retention_preview(1, 1001).is_err());
-        assert!(security::authorize("jev-plus", "storage.retention").is_err());
+        assert!(security::authorize("praxis", "storage.retention").is_err());
     }
 
     #[test]

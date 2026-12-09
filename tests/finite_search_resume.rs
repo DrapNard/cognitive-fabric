@@ -387,7 +387,7 @@ fn tamper_checkpoint(db: &rusqlite::Connection, task: &str, tamper: &str) {
             ).unwrap();
             db.execute(
                 "INSERT INTO events(id,task_id,kind,source,payload,created) VALUES(?1,?2,'tool_reservation','security-kernel',?3,unixepoch())",
-                rusqlite::params![inserted_id,task,json!({"format_version":1,"invocation":invocation,"actor":"jev-plus","capability":"knowledge.search"}).to_string()]
+                rusqlite::params![inserted_id,task,json!({"format_version":1,"invocation":invocation,"actor":"praxis","capability":"knowledge.search"}).to_string()]
             ).unwrap();
             let solve_invocation = invocation + 1;
             db.execute(

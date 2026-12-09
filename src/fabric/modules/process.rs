@@ -927,14 +927,13 @@ mod ownership_tests {
             .unwrap();
         let pin = broker.pin(&task, "builtin.typed", "1.0.0").unwrap();
         let policy = crate::security::TaskPolicy::reasoning(&task).unwrap();
-        let grant =
-            Grant::narrow(&task, "jev-plus", [Capability::MathEvaluate], 1, &policy).unwrap();
+        let grant = Grant::narrow(&task, "praxis", [Capability::MathEvaluate], 1, &policy).unwrap();
         assert!(broker
             .dispatch(
                 &pin,
                 &grant,
                 &policy,
-                "jev-plus",
+                "praxis",
                 Request::Arithmetic {
                     expression: "6*7".into()
                 },

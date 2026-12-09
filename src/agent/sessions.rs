@@ -412,7 +412,7 @@ impl PreparedTypedWork {
                                                 }),
                                             );
                                         }
-                                        self.store.event(&self.task, "agent_typed_graph_binding", "jev-plus", json!({
+                                        self.store.event(&self.task, "agent_typed_graph_binding", "praxis", json!({
                                             "format_version":1, "operation_id":entry.id,
                                             "root_query_sha256":self.identity.query_digest(), "snapshot_sha256":self.snapshot.digest(),
                                             "resolved_criterion_sha256":entry.work.criterion_digest(),
@@ -487,7 +487,7 @@ impl PreparedTypedWork {
                         )
                     });
                 }
-                let event_result = self.store.event(&self.task, "agent_typed_expert_result", "jev-plus", json!({
+                let event_result = self.store.event(&self.task, "agent_typed_expert_result", "praxis", json!({
                     "operation_id":entry.id, "root_query_sha256":self.identity.query_digest(),
                     "capability":entry.work.capability().as_str(),
                     "snapshot_sha256":self.snapshot.digest(),
@@ -819,7 +819,7 @@ fn audit(
     if raw.len() > 8192 {
         bail!("Session audit exceeds metadata bounds")
     }
-    db.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES (?1,?2,'jev-r',?3,unixepoch())", params![task,kind,raw])?;
+    db.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES (?1,?2,'noesis',?3,unixepoch())", params![task,kind,raw])?;
     Ok(())
 }
 
@@ -1241,11 +1241,7 @@ impl Lease {
         }
         let include_retrieval = runtime.cfg.max_tool_calls > 0;
         if include_retrieval {
-            TaskPolicy::client_collective(&task)?.authorize(
-                &task,
-                "jev-plus",
-                "knowledge.search",
-            )?;
+            TaskPolicy::client_collective(&task)?.authorize(&task, "praxis", "knowledge.search")?;
         }
         let (references, reference_pins, expert_catalog) =
             super::session_context::capture_network_context(
@@ -1431,7 +1427,7 @@ impl Lease {
         }
         let policy = TaskPolicy::client_collective(&self.task)?;
         for work in plan.works() {
-            policy.authorize(&self.task, "jev-plus", work.capability().as_str())?;
+            policy.authorize(&self.task, "praxis", work.capability().as_str())?;
         }
         Ok(true)
     }
@@ -1569,9 +1565,9 @@ impl Lease {
         .filter(|capability| {
             let verifier = core_verifier_capability(*capability);
             policy
-                .authorize(&self.task, "jev-plus", capability.as_str())
+                .authorize(&self.task, "praxis", capability.as_str())
                 .is_ok()
-                && policy.authorize(&self.task, "jev-plus", verifier).is_ok()
+                && policy.authorize(&self.task, "praxis", verifier).is_ok()
         })
         .collect::<Vec<_>>();
         super::core_tools::Catalog::new(&capabilities, request)
@@ -1650,7 +1646,7 @@ impl Lease {
                 bail!("Expert core receipt history exceeds its row bound")
             }
             let (kind, source, payload) = row?;
-            if source != "jev-r" {
+            if !crate::security::actor_is(&source, "noesis") {
                 continue;
             }
             let value = crate::strict_json::value(payload.as_bytes(), 8192)?;
@@ -1720,10 +1716,10 @@ impl Lease {
         }
         let policy = TaskPolicy::client_collective(&self.task)?;
         for proposal in proposals {
-            policy.authorize(&self.task, "jev-plus", proposal.capability.as_str())?;
+            policy.authorize(&self.task, "praxis", proposal.capability.as_str())?;
             policy.authorize(
                 &self.task,
-                "jev-plus",
+                "praxis",
                 core_verifier_capability(proposal.capability),
             )?;
         }
@@ -1985,8 +1981,8 @@ impl Lease {
         for (index, (proposal, entry)) in proposals.iter().zip(plan.entries()).enumerate() {
             let capability = proposal.capability.as_str();
             let verifier = core_verifier_capability(proposal.capability);
-            policy.authorize(&self.task, "jev-plus", capability)?;
-            policy.authorize(&self.task, "jev-plus", verifier)?;
+            policy.authorize(&self.task, "praxis", capability)?;
+            policy.authorize(&self.task, "praxis", verifier)?;
             let details = json!({
                 "operation_id":entry.id,
                 "proposal_id":proposal.call_id,
@@ -2001,8 +1997,8 @@ impl Lease {
                 "original_goal_semantics_verified":false,
                 "permissions_granted":false
             });
-            self.reserve_internal_tool("jev-plus", capability, details.clone())?;
-            self.reserve_internal_tool("jev-plus", verifier, details)?;
+            self.reserve_internal_tool("praxis", capability, details.clone())?;
+            self.reserve_internal_tool("praxis", verifier, details)?;
         }
         let (identity, entries) = plan.into_parts();
         Ok(PreparedTypedWork {
@@ -2285,7 +2281,7 @@ impl Lease {
         let translated = plan.translated();
         let (identity, entries) = plan.into_parts();
         for entry in &entries {
-            self.reserve_internal_tool("jev-plus",entry.work.capability().as_str(),json!({
+            self.reserve_internal_tool("praxis",entry.work.capability().as_str(),json!({
                 "operation_id":entry.id,"root_query_sha256":identity.query_digest(),
                 "snapshot_sha256":snapshot.digest(),"module_count":snapshot.module_count(),
                 "original_query_sha256":entry.work.query_digest(),"criterion_sha256":entry.work.criterion_digest(),
@@ -2370,7 +2366,7 @@ impl Lease {
                 crate::fabric::modules::Capability::ConstraintsSolve => "constraints.verify",
                 capability => capability.as_str(),
             };
-            policy.authorize(&self.task, "jev-plus", capability)?;
+            policy.authorize(&self.task, "praxis", capability)?;
             let value = serde_json::value::RawValue::from_string(part.value.trim().to_owned())?;
             evidence.push(OperationEvidence {
                 operation_id: &part.id,
@@ -2418,7 +2414,7 @@ impl Lease {
                 capability => capability.as_str(),
             };
             self.reserve_internal_tool(
-                "jev-plus",
+                "praxis",
                 capability,
                 json!({
                     "operation_id": part.id,
@@ -2481,7 +2477,7 @@ impl Lease {
         );
         let scan_deadline = SessionSqlProgressReset(&db);
         let mut statement = db.prepare(
-            "SELECT CASE WHEN length(CAST(payload AS BLOB))<=8192 THEN payload END FROM events WHERE task_id=?1 AND kind='agent_typed_evidence_admitted' AND source='jev-r' ORDER BY id LIMIT 2"
+            "SELECT CASE WHEN length(CAST(payload AS BLOB))<=8192 THEN payload END FROM events WHERE task_id=?1 AND kind='agent_typed_evidence_admitted' AND source='noesis' ORDER BY id LIMIT 2"
         )?;
         let records = statement
             .query_map([&self.task], |row| row.get::<_, String>(0))?
@@ -2570,7 +2566,7 @@ impl Lease {
         );
         let scan_deadline = SessionSqlProgressReset(&db);
         let mut statement = db.prepare(
-            "SELECT CASE WHEN length(CAST(payload AS BLOB))<=8192 THEN payload END FROM events WHERE task_id=?1 AND kind='agent_expert_advice_saved' AND source='jev-r' ORDER BY id LIMIT 2"
+            "SELECT CASE WHEN length(CAST(payload AS BLOB))<=8192 THEN payload END FROM events WHERE task_id=?1 AND kind='agent_expert_advice_saved' AND source='noesis' ORDER BY id LIMIT 2"
         )?;
         let records = statement
             .query_map([&self.task], |row| row.get::<_, String>(0))?
@@ -2596,7 +2592,7 @@ impl Lease {
         self.store.event(
             &self.task,
             "agent_expert_advice_restored",
-            "jev-plus",
+            "praxis",
             json!({
                 "format_version":1,"summary_sha256":record.digest(),"generation":self.generation,
                 "model_calls_replayed":false,"permissions_granted":false,"verified":false
@@ -2626,7 +2622,7 @@ impl Lease {
                 crate::fabric::modules::Capability::ConstraintsSolve => "constraints.verify",
                 capability => capability.as_str(),
             };
-            self.reserve_internal_tool("jev-plus",capability,json!({
+            self.reserve_internal_tool("praxis",capability,json!({
                 "operation_id":part.id,"root_query_sha256":result.identity.query_digest(),
                 "original_query_sha256":part.work.query_digest(),"criterion_sha256":part.work.criterion_digest(),
                 "result_sha256":sha256(part.value.as_bytes()),"answer_sha256":sha256(answer.as_bytes()),
@@ -2690,7 +2686,7 @@ impl Lease {
         remaining(&self.state.clock)?;
         TaskPolicy::client_collective(&self.task)?.authorize(
             &self.task,
-            "jev-plus",
+            "praxis",
             "knowledge.search",
         )?;
         let selected = super::session_context::select_from_catalog(
@@ -2837,7 +2833,7 @@ impl Lease {
         }
         TaskPolicy::client_collective(&self.task)?.authorize(
             &self.task,
-            "jev-plus",
+            "praxis",
             criterion.capability(),
         )?;
         let mut next = self.state.clone();
@@ -3053,8 +3049,8 @@ pub(super) async fn run(
         }
 
         runtime.store.event(&task,"model_registration","runtime",json!({"registration":registration,"weight_identity_verified":false}))?;
-        runtime.store.event(&task,"agent_admission","jev-plus",json!({"collective":true,"mode":session.state.mode,"calls":session.state.call_limit,"cycles":session.state.cycle_limit,"reserved_output_tokens":tokens,"session_budget_scope":"tool_loop","session_output_limit":session.state.output_limit,"model":runtime.cfg.model,"client_tools_executed":false,"verification":"unverified"}))?;
-        runtime.store.event(&task,"agent_client_capabilities","jev-plus",client_capability_audit(&request)?)?;
+        runtime.store.event(&task,"agent_admission","praxis",json!({"collective":true,"mode":session.state.mode,"calls":session.state.call_limit,"cycles":session.state.cycle_limit,"reserved_output_tokens":tokens,"session_budget_scope":"tool_loop","session_output_limit":session.state.output_limit,"model":runtime.cfg.model,"client_tools_executed":false,"verification":"unverified"}))?;
+        runtime.store.event(&task,"agent_client_capabilities","praxis",client_capability_audit(&request)?)?;
         let outcome=tokio::select! {
             biased;
             _=&mut cancel => {session.fail("cancelled")?; bail!("Agent collective session cancelled")},

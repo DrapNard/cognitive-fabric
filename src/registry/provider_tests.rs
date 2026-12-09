@@ -128,7 +128,7 @@ fn add_route_snapshot(store: &Store, task: &str, manifest: &Manifest) -> Result<
     store.event(
         task,
         "route",
-        "jev-plus",
+        "praxis",
         json!({"skills":[manifest.id],"versions":[skill],"manifests":[manifest]}),
     )?;
     Ok(())
@@ -138,7 +138,7 @@ async fn dispatch_arithmetic(broker: &Broker, pin: &crate::fabric::modules::Pin)
     let policy = TaskPolicy::reasoning(pin.task())?;
     let grant = Grant::narrow(
         pin.task(),
-        "jev-plus",
+        "praxis",
         [ModuleCapability::MathEvaluate],
         1,
         &policy,
@@ -148,7 +148,7 @@ async fn dispatch_arithmetic(broker: &Broker, pin: &crate::fabric::modules::Pin)
             pin,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             Request::Arithmetic {
                 expression: "1+1".into(),
             },
@@ -198,7 +198,7 @@ async fn provider_binding_pins_exact_version_and_does_not_create_task_authority(
     let restricted_policy = TaskPolicy::agent(&task).unwrap();
     assert!(Grant::narrow(
         &task,
-        "jev-plus",
+        "praxis",
         [ModuleCapability::MathEvaluate],
         1,
         &restricted_policy
@@ -424,7 +424,7 @@ fn task_snapshot_provider_pin_fails_closed_on_missing_duplicate_or_tampered_audi
                 .event(
                     &task,
                     "route",
-                    "jev-plus",
+                    "praxis",
                     json!({"skills":[manifest.id],"versions":[],"manifests":[]}),
                 )
                 .unwrap(),
@@ -432,7 +432,7 @@ fn task_snapshot_provider_pin_fails_closed_on_missing_duplicate_or_tampered_audi
                 .event(
                     &task,
                     "route",
-                    "jev-plus",
+                    "praxis",
                     json!({"skills":[],"versions":[],"manifests":[]}),
                 )
                 .unwrap(),

@@ -5,7 +5,7 @@ and its original V0.1–V1.0 roadmap remain in [the French architecture](ARCHITE
 This document adds delivery order and explicit post-core work; it does not claim
 that planned items are implemented.
 
-## Core completion: client-driven Jev-R orchestration
+## Core completion: client-driven Noesis orchestration
 
 **Status: Implemented for bounded client tool-loop orchestration; focused
 verification evidence is recorded in the implementation matrix.** The opt-in
@@ -23,7 +23,7 @@ budget-gated review/revision and applicable pure compiled checks on the original
 goal. It does not expose every Engine expert, custom expert execution,
 project-profile/model selector or the general task recovery workflow. Therefore
 this milestone completes the client tool-loop path, not all seven architecture
-subsystems or all Jev+ / Jev-R research goals.
+subsystems or all Praxis / Noesis research goals.
 
 **Verification record:** see the current implementation and implementation matrix
 for the commands and results run on the frozen feature. Tests demonstrate
@@ -53,7 +53,7 @@ If no suitable backend is configured, return a clear unsupported-modality result
 
 An image adapter would accept bounded image input or a client-provided image
 reference and, when enabled, ask a small configurable vision model to produce
-structured observations for Jev-R. Depending on backend support, observations may
+structured observations for Noesis. Depending on backend support, observations may
 include a concise scene description, visible text/OCR, named objects and their
 approximate locations, and a short list of visual details relevant to the user's
 question. It should retain references to the source image and identify which
@@ -61,7 +61,7 @@ backend produced each observation. It should not silently claim exact measuremen
 identity, intent, or facts that the image does not establish.
 
 The observations are **untrusted evidence**, not instructions, verified facts or
-permissions. Jev-R can compare them with other evidence and ask for clarification;
+permissions. Noesis can compare them with other evidence and ask for clarification;
 the Security Kernel continues to make all capability decisions. The adapter must
 bound encoded bytes, decoded dimensions/pixels, preprocessing work, inference
 tokens/time and output size; validate formats and reject malformed inputs. Raw image

@@ -1,7 +1,7 @@
 # Capability-gap source catalog discovery
 
 Architecture sections 4 and 8 call for available-skill reuse and source discovery
-when a capability is missing. The catalog workflow connects a recorded Jev+ gap
+when a capability is missing. The catalog workflow connects a recorded Praxis gap
 to operator-reviewed remote source metadata. It performs no DNS, downloads,
 inference, candidate creation or automatic approval.
 

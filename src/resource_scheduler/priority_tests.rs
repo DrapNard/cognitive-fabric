@@ -234,7 +234,7 @@ fn validates_operator_policy_preserves_fifo_bytes_and_binds_recovery_audits() {
     assert!(fifo
         .validate_queue_audit("solver", &json!({"queue_priority":null}), true)
         .is_err());
-    assert!(ResourcePool::new("jev-plus", p.store.clone(), settings).is_err());
+    assert!(ResourcePool::new("praxis", p.store.clone(), settings).is_err());
 }
 #[tokio::test]
 async fn actual_role_dispatch_records_priority_before_provider_and_validates_live_policy_identity()

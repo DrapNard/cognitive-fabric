@@ -546,7 +546,7 @@ fn record_admission(reservation: Reservation<'_>) -> Result<u64> {
             let raw: Option<String> = row.get(0)?;
             let raw = raw.context("Token-admission event exceeds its byte limit")?;
             let source: String = row.get(1)?;
-            if source != "jev-r" {
+            if !crate::security::actor_is(&source, "noesis") {
                 bail!("Token-admission event has an unexpected source")
             }
             let event: AdmissionEvent =
@@ -624,7 +624,7 @@ fn record_admission(reservation: Reservation<'_>) -> Result<u64> {
             bail!("Token admission deadline exhausted before audit commit")
         }
         tx.execute(
-            "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'input_token_admission','jev-r',?2,unixepoch())",
+            "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'input_token_admission','noesis',?2,unixepoch())",
             rusqlite::params![task, raw],
         )?;
         tx.commit()?;

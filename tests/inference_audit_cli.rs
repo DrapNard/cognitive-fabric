@@ -52,11 +52,11 @@ async fn audit_reports_correlated_metrics_without_runtime_bootstrap_or_answers()
         .event(
             &task,
             "model_dispatch",
-            "jev-r",
+            "noesis",
             json!({"call":1,"role":"solver","allocation":384,"prompt_bytes":123}),
         )
         .unwrap();
-    store.event(&task,"reasoning","jev-r",json!({"call":1,"node":{"role":"solver","model":"fixture","content_hash":sha256(b"private answer")},"text":"private answer","input_tokens":7,"output_tokens":3})).unwrap();
+    store.event(&task,"reasoning","noesis",json!({"call":1,"node":{"role":"solver","model":"fixture","content_hash":sha256(b"private answer")},"text":"private answer","input_tokens":7,"output_tokens":3})).unwrap();
     store.event(&task,"inference_provider_metrics","runtime",json!({"format_version":1,"call":1,"role":"solver","answer_sha256":sha256(b"private answer"),"provider_reported":true,"physical_resource_measurement":false,"result_verified":false,"metrics":{"format_version":1,"source":"lm_studio_native","model_load_ms":100.0}})).unwrap();
     drop(store);
     {

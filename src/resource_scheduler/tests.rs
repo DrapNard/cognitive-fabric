@@ -391,7 +391,7 @@ fn configuration_is_bounded_and_never_model_authority() {
         max_execution_ms: 1000,
         scheduling: None,
     };
-    for actor in ["jev-plus", "jev-r", "interface", "unknown"] {
+    for actor in ["praxis", "noesis", "interface", "unknown"] {
         assert!(ResourcePool::new(actor, store.clone(), settings.clone()).is_err());
         assert!(security::authorize(actor, "resources.resolve").is_err());
     }
@@ -420,7 +420,7 @@ fn configuration_is_bounded_and_never_model_authority() {
         assert!(pool.wrap_backend("human-cli", Gate::new(false), a).is_err());
     }
     assert!(pool
-        .wrap_backend("jev-plus", Gate::new(false), allocation(1, 0, 0))
+        .wrap_backend("praxis", Gate::new(false), allocation(1, 0, 0))
         .is_err());
 }
 
@@ -645,7 +645,7 @@ async fn dropped_dispatched_request_quarantines_until_audited_operator_resolutio
     assert_eq!(snapshot.allocated, allocation(1, 20, 30));
     let next = call(backend, task(&pool));
     pending(&pool, 1).await;
-    assert!(pool.acknowledge_stopped("jev-plus", &id, true).is_err());
+    assert!(pool.acknowledge_stopped("praxis", &id, true).is_err());
     assert!(pool.acknowledge_stopped("human-cli", &id, false).is_err());
     pool.store.lock().unwrap().execute_batch("CREATE TRIGGER refuse_release BEFORE INSERT ON events WHEN NEW.kind='resource_release' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;").unwrap();
     assert!(pool.acknowledge_stopped("human-cli", &id, true).is_err());
@@ -734,7 +734,7 @@ async fn queue_limit_timeout_and_shutdown_release_only_undispatched_requests() {
     pending(&pool, 0).await;
     let third = call(backend.clone(), task(&pool));
     pending(&pool, 1).await;
-    assert!(pool.shutdown("jev-plus").is_err());
+    assert!(pool.shutdown("praxis").is_err());
     pool.shutdown("human-cli").unwrap();
     assert!(third.await.unwrap().is_err());
     assert_eq!(backend.availability(), crate::fabric::Availability::Closed);
@@ -1181,11 +1181,11 @@ fn configured_startup_and_offline_reconciliation_validate_original_audit_identit
         let pool = uuid::Uuid::new_v4().to_string();
         let dispatch = json!({"format_version":1,"pool_id":pool,"reservation_id":id,"provider_stop_proven":false});
         store
-            .event(&task, "resource_dispatch", "jev-plus", dispatch.clone())
+            .event(&task, "resource_dispatch", "praxis", dispatch.clone())
             .unwrap();
         assert!(ResourcePool::configured(store.clone(), &configured()).is_err());
         let before = store.task(&task).unwrap();
-        assert!(ResourcePool::release_abandoned("jev-plus", &store, &id, true).is_err());
+        assert!(ResourcePool::release_abandoned("praxis", &store, &id, true).is_err());
         assert!(ResourcePool::release_abandoned("human-cli", &store, &id, false).is_err());
         assert_eq!(store.task(&task).unwrap(), before);
         match mutation {
@@ -1199,13 +1199,13 @@ fn configured_startup_and_offline_reconciliation_validate_original_audit_identit
                 complete["provider_request_completed"] = json!(true);
                 complete["pool_id"] = json!(uuid::Uuid::new_v4().to_string());
                 store
-                    .event(&task, "resource_completed", "jev-plus", complete)
+                    .event(&task, "resource_completed", "praxis", complete)
                     .unwrap();
                 assert!(ResourcePool::abandoned_status("human-cli", &store).is_err());
             }
             2 => {
                 store
-                    .event(&task, "resource_dispatch", "jev-plus", dispatch.clone())
+                    .event(&task, "resource_dispatch", "praxis", dispatch.clone())
                     .unwrap();
                 assert!(ResourcePool::abandoned_status("human-cli", &store).is_err());
             }
@@ -1249,7 +1249,7 @@ fn retention_preserves_uncertain_resources_until_reviewed_release() {
     let task = task_for_store(&store);
     let id = uuid::Uuid::new_v4().to_string();
     let pool = uuid::Uuid::new_v4().to_string();
-    store.event(&task,"resource_dispatch","jev-plus",json!({"format_version":1,"reservation_id":id,"pool_id":pool,"provider_stop_proven":false})).unwrap();
+    store.event(&task,"resource_dispatch","praxis",json!({"format_version":1,"reservation_id":id,"pool_id":pool,"provider_stop_proven":false})).unwrap();
     store.finish_task(&task, "failed", "").unwrap();
     store
         .lock()

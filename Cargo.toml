@@ -57,5 +57,6 @@ strip = "symbols"
 
 [workspace]
 members = ["crates/cogfabric-server"]
+exclude = ["research/jev-lab"]
 default-members = [".", "crates/cogfabric-server"]
 resolver = "2"

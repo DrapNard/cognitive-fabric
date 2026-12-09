@@ -91,7 +91,7 @@ async fn interpreted_alias_routes_its_pinned_provider_without_granting_capabilit
     assert!(events.iter().any(|e| e["kind"] == "expert_dispatch"
         && e["payload"]["version"] == "1.0.0"
         && e["payload"]["admitted"] == true));
-    assert!(crate::security::authorize("jev-plus", "shell.execute").is_err());
+    assert!(crate::security::authorize("praxis", "shell.execute").is_err());
     assert!(!events
         .iter()
         .any(|e| e["kind"] == "tool_dispatch" && e["payload"]["capability"] == "shell.execute"));

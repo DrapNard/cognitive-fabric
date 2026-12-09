@@ -925,7 +925,7 @@ All notable changes are documented here in English.
 - Unix socket service and standalone CLI with English messages.
 - SQLite event traces, FTS5 memory and dynamically registerable text skills.
 - Pluggable deterministic demo and localhost OpenAI-compatible inference adapters.
-- Resource-bounded Jev+-inspired routing and Jev-R logical cooperative roles.
+- Resource-bounded Praxis-inspired routing and Noesis logical cooperative roles.
 - Retrieval candidate isolation, reproducible held-out retrieval evaluations,
   checksum verification and explicit human-gated RAG promotion.
 - Optional, manually invoked offline LoRA/QLoRA experimental trainer.
@@ -946,7 +946,7 @@ not part of this release. See `docs/IMPLEMENTATION_MATRIX.md`.
 - Ported the cognitive runtime to Rust 2021 with Tokio.
 - Replaced MessagePack IPC with a typed, bounded FlatBuffers schema.
 - Added Rust CLI, SQLite-backed task/skill/RAG candidate lifecycle, local model
-  adapter, bounded Jev-R roles and independent capability gating.
+  adapter, bounded Noesis roles and independent capability gating.
 - Preserved the original Python runtime in Git history on the `main` branch.
 - Retained Python only for the optional offline LoRA experiment.
 
@@ -974,7 +974,7 @@ not part of this release. See `docs/IMPLEMENTATION_MATRIX.md`.
   socket handlers before cleanup, authenticate peer UID and preserve replaced
   socket paths. Count dispatched inference calls and return failed CLI outcomes
   with nonzero exit codes. Add Unix socket and cancellation integration tests.
-- Add bounded Jev-R critique/reflect/re-solve cycles with persisted role dependency
+- Add bounded Noesis critique/reflect/re-solve cycles with persisted role dependency
   nodes, replaceable inference backends and no-progress stopping. Keep generated
   results unverified without executable evidence. Measure optional token usage,
   runtime inference duration, prompt bytes, output reservations and tool counts;
@@ -1223,7 +1223,7 @@ not part of this release. See `docs/IMPLEMENTATION_MATRIX.md`.
 ### Independent integer sorting verification
 
 - Add bounded `sort:` goals with deterministic ordering and multiplicity checks.
-- Route checker failures through existing bounded Jev-R revision and charge each
+- Route checker failures through existing bounded Noesis revision and charge each
   verification under an explicit task-scoped capability.
 - Record the actual successful criterion in Engine evidence instead of assuming
   every structured verifier is dependency ordering.

@@ -93,7 +93,9 @@ pub(crate) fn validate(
     let (selection_id, selection_source, selection_payload) =
         selection.ok_or_else(|| anyhow!("Missing original resource routing selection"))?;
     let snapshot_id = snapshot_id.ok_or_else(|| anyhow!("Missing original module snapshot"))?;
-    if intent_source != "jev-plus" || selection_source != "jev-plus" {
+    if !crate::security::actor_is(&intent_source, "praxis")
+        || !crate::security::actor_is(&selection_source, "praxis")
+    {
         bail!("Invalid resource routing audit source")
     }
     if !(intent_id < selection_id && selection_id < snapshot_id)
@@ -534,8 +536,8 @@ mod tests {
             "CREATE TABLE events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, source TEXT, payload TEXT);",
         )
         .unwrap();
-        insert_event(&db, 1, "routing_resource_intent", "jev-plus", &intent);
-        insert_event(&db, 2, "routing_resource_selection", "jev-plus", &selection);
+        insert_event(&db, 1, "routing_resource_intent", "praxis", &intent);
+        insert_event(&db, 2, "routing_resource_selection", "praxis", &selection);
         insert_event(&db, 3, "module_snapshot", "fabric", &snapshot);
 
         let cfg = Config {
@@ -640,8 +642,8 @@ mod tests {
             "CREATE TABLE events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, source TEXT, payload TEXT);",
         )
         .unwrap();
-        insert_event(&db, 1, "routing_resource_intent", "jev-plus", &intent);
-        insert_event(&db, 2, "routing_resource_selection", "jev-plus", &selection);
+        insert_event(&db, 1, "routing_resource_intent", "praxis", &intent);
+        insert_event(&db, 2, "routing_resource_selection", "praxis", &selection);
         insert_event(&db, 3, "module_snapshot", "fabric", &snapshot);
         let cfg = Config {
             backend: "host-native".into(),
@@ -902,7 +904,7 @@ mod tests {
     #[test]
     fn rejects_empty_selection_if_any_model_dispatch_was_recorded() {
         let fixture = fixture();
-        insert_event(&fixture.db, 4, "model_dispatch", "jev-r", &json!({}));
+        insert_event(&fixture.db, 4, "model_dispatch", "noesis", &json!({}));
         assert!(validate(
             &fixture.db,
             TASK,

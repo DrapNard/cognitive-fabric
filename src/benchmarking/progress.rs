@@ -1,8 +1,8 @@
 //! Controlled public ablation of independently scored structured progress stopping.
 //!
-//! Both arms execute the same Jev+ collective profile with one Engine, backend,
+//! Both arms execute the same Praxis collective profile with one Engine, backend,
 //! frozen corpus, and configured resource pool. The treatment changes only the
-//! opt-in Jev-R progress setting.
+//! opt-in Noesis progress setting.
 
 use crate::{
     config::Config,
@@ -196,7 +196,7 @@ fn bounded_answer(answer: &str) -> (Option<String>, bool) {
     (Some(answer[..end].to_owned()), true)
 }
 
-/// Compare the same Jev+ Collective workflow with structured Jev-R progress
+/// Compare the same Praxis Collective workflow with structured Noesis progress
 /// stopping disabled and enabled. The independently compiled original criterion scores
 /// every returned answer; the heuristic never certifies unsatisfiability.
 pub async fn compare_progress_until<F>(

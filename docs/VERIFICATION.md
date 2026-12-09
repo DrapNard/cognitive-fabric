@@ -124,7 +124,7 @@ path:{"nodes":["a","b","c"],"edges":[["a","b"],["b","c"],["a","c"]],"start":"a",
 ```
 
 The solver returns `["a","c"]`. Each check consumes a tool invocation and requires
-`path.verify` for the original reasoning task's Jev+ actor. Failed checks feed the
+`path.verify` for the original reasoning task's Praxis actor. Failed checks feed the
 existing bounded revision loop; checked answers retain hashes and cannot be
 rewritten by optional synthesis. Criteria originate from the original objective;
 model output, retrieved text and checker manifests cannot alter them or grant
@@ -167,8 +167,8 @@ objects fail. Object and variable declaration order do not determine acceptance.
   numeric values fail closed. Work is bounded by the declared structures rather
   than the number of possible assignments.
 
-Each check requires the original task's Jev+ `constraints.verify` grant and costs
-one tool invocation. Interface, Jev-R and generation-only agent actors have no
+Each check requires the original task's Praxis `constraints.verify` grant and costs
+one tool invocation. Interface, Noesis and generation-only agent actors have no
 such task grant. Rejections feed the existing capped revision loop; stagnation,
 original resource ceilings, audit failure and cancellation rules are unchanged.
 Accepted answers retain their exact bytes and hashes; optional synthesis cannot

@@ -30,7 +30,7 @@ WITH bounded AS (
 )
 SELECT CASE
  WHEN data IS NULL OR NOT json_valid(data) THEN NULL
- WHEN source IS NOT 'jev-r'
+ WHEN source IS NOT 'noesis'
    OR json_type(data,'$.format_version') IS NOT 'integer'
    OR json_extract(data,'$.format_version')!=1
    OR json_type(data,'$.verified') IS NOT 'false'

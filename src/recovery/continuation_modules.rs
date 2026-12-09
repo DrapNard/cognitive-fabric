@@ -637,7 +637,7 @@ mod tests {
             }
             if scenario == 8 {
                 store
-                    .event(&task, "module_dispatch_intent", "jev-plus", json!({}))
+                    .event(&task, "module_dispatch_intent", "praxis", json!({}))
                     .unwrap();
             }
             if scenario == 9 {
@@ -711,7 +711,7 @@ mod tests {
                     .event(
                         &task,
                         "module_dispatch_intent",
-                        "jev-plus",
+                        "praxis",
                         json!({"outcome":"unknown"}),
                     )
                     .unwrap();

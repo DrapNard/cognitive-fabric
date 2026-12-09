@@ -137,7 +137,7 @@ pub fn encode(packet: &Packet) -> Result<Vec<u8>> {
         version: 1,
         correlation_id: packet.identity.correlation.clone(),
         task_id: packet.identity.task.clone(),
-        sender: "jev-r".into(),
+        sender: "noesis".into(),
         destination: "inference.native".into(),
         module_version: "1.0.0".into(),
         expires_at_ms: packet.identity.expires_at_ms,
@@ -233,7 +233,7 @@ pub fn decode(bytes: &[u8]) -> Result<Packet> {
     };
     let root = flatbuffers::root_with_opts::<fb::Packet>(&options, bytes)?;
     if root.version() != 1
-        || root.sender() != "jev-r"
+        || !crate::security::actor_is(root.sender(), "noesis")
         || root.destination() != "inference.native"
         || root.module_version() != "1.0.0"
         || root.expires_at_ms() == 0

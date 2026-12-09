@@ -151,7 +151,7 @@ pub(super) fn reconcile_unpublished(
     for (node_index, (dispatch_id, dispatch_source, raw_dispatch)) in
         dispatched_nodes.iter().zip(&dispatch_rows)
     {
-        if dispatch_source != "jev-r" || raw_dispatch.len() > 16384 {
+        if !crate::security::actor_is(dispatch_source, "noesis") || raw_dispatch.len() > 16384 {
             bail!("Parallel dispatch has an invalid source or exceeds bounds")
         }
         let dispatch: Value = crate::strict_json::value(raw_dispatch.as_bytes(), 16384)?;
@@ -175,7 +175,7 @@ pub(super) fn reconcile_unpublished(
             bail!("Parallel dispatch differs from its original solver charge")
         }
         let reasoning = events_by_call(db, task, "reasoning", call)?;
-        if reasoning.len() != 1 || reasoning[0].1 != "jev-r" {
+        if reasoning.len() != 1 || reasoning[0].1 != "noesis" {
             bail!("Every dispatched parallel solver must have one recorded response")
         }
         let (reasoning_id, _, response) = &reasoning[0];
@@ -185,13 +185,13 @@ pub(super) fn reconcile_unpublished(
             .ok_or_else(|| anyhow::anyhow!("Recorded parallel response has no text"))?;
         let subtask = &original[*node_index];
         let running = subtask_state_events(db, task, &subtask.step.id, "running")?;
-        if running.len() != 1 || running[0].1 != "jev-plus" {
+        if running.len() != 1 || running[0].1 != "praxis" {
             bail!("Parallel result has no unique prior subtask admission")
         }
         let completion = subtask_result_events(db, task, &subtask.step.id)?;
         let resource_events = subtask_resource_events(db, task, &subtask.step.id)?;
         let completed_origin = if subtask.state == "unverified" {
-            if completion.len() != 1 || completion[0].1 != "jev-plus" {
+            if completion.len() != 1 || completion[0].1 != "praxis" {
                 bail!("Published parallel result has no unique state transition")
             }
             let event = crate::strict_json::value(completion[0].2.as_bytes(), 262144)?;
@@ -252,7 +252,8 @@ pub(super) fn reconcile_unpublished(
             || (*dispatch_id >= *reasoning_id)
             || (subtask.state == "unverified"
                 && completed_origin.is_none()
-                && (resource_events.len() != 1 || resource_events[0].1 != "jev-plus"))
+                && (resource_events.len() != 1
+                    || !crate::security::actor_is(&resource_events[0].1, "praxis")))
             || (subtask.state == "unverified"
                 && completed_origin.is_some()
                 && !resource_events.is_empty())
@@ -442,14 +443,14 @@ pub(super) fn validate(
             }
             let dispatches = events_by_call(db, task, "model_dispatch", call_id)?;
             if dispatches.len() != 1
-                || dispatches[0].1 != "jev-r"
+                || dispatches[0].1 != "noesis"
                 || dispatches[0].2["role"] != "solver"
             {
                 bail!("Parallel solver reservation is ambiguous or malformed")
             }
             let reasonings = events_by_call(db, task, "reasoning", call_id)?;
-            if reasonings.len() != 1 || reasonings[0].1 != "jev-r" {
-                bail!("Parallel solver call has no unique Jev-R reasoning result")
+            if reasonings.len() != 1 || reasonings[0].1 != "noesis" {
+                bail!("Parallel solver call has no unique Noesis reasoning result")
             }
             let (reasoning_id, _, payload) = &reasonings[0];
             let node: Node = serde_json::from_value(payload["node"].clone())?;
@@ -461,7 +462,7 @@ pub(super) fn validate(
                 .get(*index)
                 .ok_or_else(|| anyhow::anyhow!("Parallel wave references an unknown node"))?;
             let running_events = subtask_state_events(db, task, &subtask.step.id, "running")?;
-            if running_events.len() != 1 || running_events[0].1 != "jev-plus" {
+            if running_events.len() != 1 || running_events[0].1 != "praxis" {
                 bail!("Completed parallel node has no unique durable admission")
             }
             let truncated: String = text.chars().take(1200).collect();
@@ -472,7 +473,7 @@ pub(super) fn validate(
                     bail!("Reconciled parallel result already has a published transition")
                 }
             } else {
-                if completed_events.len() != 1 || completed_events[0].1 != "jev-plus" {
+                if completed_events.len() != 1 || completed_events[0].1 != "praxis" {
                     bail!("Completed parallel node has no unique durable result transition")
                 }
                 let completed_payload =
@@ -570,9 +571,9 @@ pub(super) fn validate(
     let rows = retained_rows;
     if rows.len() != completed_indices.len()
         || rows.len() > 32
-        || rows
-            .iter()
-            .any(|(_, source, raw)| source != "jev-r" || raw.len() > 262144)
+        || rows.iter().any(|(_, source, raw)| {
+            !crate::security::actor_is(source, "noesis") || raw.len() > 262144
+        })
     {
         bail!("Cycle-zero solver history does not match completed parallel waves")
     }

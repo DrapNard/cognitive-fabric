@@ -183,14 +183,14 @@ fn prepare_with_native(
         let payload = crate::strict_json::value(raw.as_bytes(), 262144)?;
         if kind == "escalation_policy" {
             let expected = json!({"format_version":1,"policy":escalator.descriptor(),"permissions_granted":false,"implementation_attested":false});
-            if source != "jev-plus" || payload != expected {
+            if !crate::security::actor_is(&source, "praxis") || payload != expected {
                 bail!("Original escalation policy is unavailable or changed")
             }
             policy_snapshots += 1;
             continue;
         }
         if kind == "reasoning" {
-            if source != "jev-r" {
+            if !crate::security::actor_is(&source, "noesis") {
                 bail!("Invalid saved reasoning source")
             }
             let node: Node = serde_json::from_value(payload["node"].clone())?;
@@ -251,7 +251,7 @@ fn prepare_with_native(
             let expected = match kind.as_str() {
                 "module_snapshot" => "fabric",
                 "project_profile_snapshot" => "interface",
-                "reasoning_context" => "jev-r",
+                "reasoning_context" => "noesis",
                 _ => "runtime",
             };
             if kind == "reasoning_context" {
@@ -494,7 +494,7 @@ fn prepare_with_native(
     let boundary_row: Option<(u64,String,String)> = db.query_row("SELECT id,CASE WHEN length(CAST(source AS BLOB))<=64 THEN source END,CASE WHEN length(CAST(payload AS BLOB))<=262144 THEN payload END FROM events WHERE task_id=?1 AND kind='reasoning_boundary' ORDER BY id DESC LIMIT 1",[task],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let boundary_id = boundary_row.as_ref().map(|(id, _, _)| *id as i64);
     let boundary = boundary_row.map(|(id,source,raw)| -> Result<Value> {
-        if source != "jev-r" { bail!("Invalid reasoning boundary source") }
+        if !crate::security::actor_is(&source, "noesis") { bail!("Invalid reasoning boundary source") }
         let v: Value = crate::strict_json::value(raw.as_bytes(), 262144)?;
         let later: u64 = db.query_row("SELECT count(*) FROM events WHERE task_id=?1 AND id>?2 AND kind IN ('model_dispatch','cycle_reservation','tool_reservation')",rusqlite::params![task,id],|r|r.get(0))?;
         let admission=&audit["remaining_inference_admission"];
@@ -724,7 +724,7 @@ fn prepare_with_native(
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| anyhow::anyhow!("Original execution deadline is expired or unavailable"))?;
-    security::TaskPolicy::reasoning(task)?.authorize(task, "jev-r", "llm.generate")?;
+    security::TaskPolicy::reasoning(task)?.authorize(task, "noesis", "llm.generate")?;
     let used_cycles =
         settings["cycle_limit"].as_u64().unwrap() - admission["cycles"].as_u64().unwrap();
     if nodes.iter().any(|n| n.cycle as u64 > used_cycles) {
@@ -898,7 +898,7 @@ fn reconstruct_completed_overlap(db: &rusqlite::Connection, task: &str) -> Resul
             )?;
             if !has_fallback {
                 db.execute(
-                    "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'plan_fallback','jev-plus',?2,unixepoch())",
+                    "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'plan_fallback','praxis',?2,unixepoch())",
                     rusqlite::params![task, json!({"reason":error.to_string(),"action":"Solve original objective","overlap_outcome_bound":true,"origin":"operator_completed_overlap_recovery"}).to_string()],
                 )?;
             }
@@ -940,7 +940,7 @@ fn reconstruct_completed_overlap(db: &rusqlite::Connection, task: &str) -> Resul
                 bail!("Recovered overlap solver boundary exceeds its bound")
             }
             db.execute(
-                "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'reasoning_boundary','jev-r',?2,unixepoch())",
+                "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'reasoning_boundary','noesis',?2,unixepoch())",
                 rusqlite::params![task, raw],
             )?;
         }
@@ -1174,7 +1174,7 @@ pub(super) fn record_failed_revision(
         bail!("Recovered revision checkpoint exceeds bounds")
     }
     db.execute_batch("SAVEPOINT recovered_revision")?;
-    db.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'reasoning_boundary','jev-r',?2,unixepoch())",rusqlite::params![task,raw])?;
+    db.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'reasoning_boundary','noesis',?2,unixepoch())",rusqlite::params![task,raw])?;
     if prepare(db, task).is_err() {
         db.execute_batch("ROLLBACK TO recovered_revision; RELEASE recovered_revision")?;
         return Ok(false);
@@ -1730,7 +1730,7 @@ async fn resume_with_runtime_handles(
             for node in &mut checkpoint.subtasks {
                 if node.state == "not_recorded" {
                     node.state = "pending".into();
-                    tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'subtask','jev-plus',?2,unixepoch())",rusqlite::params![task,json!({"node":node,"origin":"operator_initial_graph_recovery"}).to_string()])?;
+                    tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'subtask','praxis',?2,unixepoch())",rusqlite::params![task,json!({"node":node,"origin":"operator_initial_graph_recovery"}).to_string()])?;
                 }
             }
             for node in &checkpoint.reconciled_parallel_subtasks {
@@ -1738,7 +1738,7 @@ async fn resume_with_runtime_handles(
                     bail!("Parallel reconciliation produced an invalid advisory state")
                 }
                 tx.execute(
-                    "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'subtask','jev-plus',?2,unixepoch())",
+                    "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'subtask','praxis',?2,unixepoch())",
                     rusqlite::params![task,json!({"node":node,"origin":"operator_parallel_result_reconciliation"}).to_string()],
                 )?;
             }
@@ -1958,12 +1958,12 @@ async fn resume_with_runtime_handles(
     }
     tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'continuation','human-cli',?2,unixepoch())",rusqlite::params![task,serde_json::to_string(&report)?])?;
     let outcome = json!({"status":status,"resources":session.resources,"verified":session.verified,"origin":"operator_continuation","timing_scope":"continuation_only","evidence":evidence});
-    tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'outcome','jev-plus',?2,unixepoch())",rusqlite::params![task,outcome.to_string()])?;
+    tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'outcome','praxis',?2,unixepoch())",rusqlite::params![task,outcome.to_string()])?;
     let progress = crate::events::Progress::from_audit(
         tx.last_insert_rowid() as u64,
         task,
         "outcome",
-        "jev-plus",
+        "praxis",
         &outcome,
     )?
     .expect("Outcome has a typed event");
@@ -2050,7 +2050,7 @@ mod tests {
         )));
         let mut session = Session::new(cfg, store.clone(), backend, task.clone(), "deep").unwrap();
         if let Some(policy) = policy {
-            store.event(&task, "escalation_policy", "jev-plus", json!({"format_version":1,"policy":policy,"permissions_granted":false,"implementation_attested":false})).unwrap();
+            store.event(&task, "escalation_policy", "praxis", json!({"format_version":1,"policy":policy,"permissions_granted":false,"implementation_attested":false})).unwrap();
         }
         let project_profile_sha256 = if let Some(profile) = &project_profile {
             let profile_sha256 = sha256(&serde_json::to_vec(profile).unwrap());
@@ -2083,7 +2083,7 @@ mod tests {
             context_event["project_profile_sha256"] = json!(project_profile_sha256.as_deref());
         }
         store
-            .event(&task, "reasoning_context", "jev-r", context_event)
+            .event(&task, "reasoning_context", "noesis", context_event)
             .unwrap();
         session
             .call("planner", "planning", 256)
@@ -2101,8 +2101,8 @@ mod tests {
             .unwrap();
         if custom_order {
             let descriptor = json!({"id":"fixture.reverse","version":"1.0.0"});
-            store.event(&task,"subtask_schedule_intent","jev-plus",json!({"scheduler":descriptor,"permissions_granted":false,"implementation_attested":false})).unwrap();
-            store.event(&task,"subtask_schedule","jev-plus",json!({"format_version":1,"scheduler":descriptor,"graph_sha256":sha256(&serde_json::to_vec(&plan).unwrap()),"order":[1,0],"permissions_granted":false})).unwrap();
+            store.event(&task,"subtask_schedule_intent","praxis",json!({"scheduler":descriptor,"permissions_granted":false,"implementation_attested":false})).unwrap();
+            store.event(&task,"subtask_schedule","praxis",json!({"format_version":1,"scheduler":descriptor,"graph_sha256":sha256(&serde_json::to_vec(&plan).unwrap()),"order":[1,0],"permissions_granted":false})).unwrap();
         }
         let mut nodes = plan
             .steps
@@ -2115,12 +2115,12 @@ mod tests {
             .collect::<Vec<_>>();
         for node in &nodes {
             store
-                .event(&task, "subtask", "jev-plus", json!({"node":node}))
+                .event(&task, "subtask", "praxis", json!({"node":node}))
                 .unwrap();
         }
         nodes[first].state = "running".into();
         store
-            .event(&task, "subtask", "jev-plus", json!({"node":nodes[first]}))
+            .event(&task, "subtask", "praxis", json!({"node":nodes[first]}))
             .unwrap();
         session
             .call("solver", "advisory", 192)
@@ -2130,7 +2130,7 @@ mod tests {
         nodes[first].state = "unverified".into();
         nodes[first].result = Some("original advice".into());
         store
-            .event(&task, "subtask", "jev-plus", json!({"node":nodes[first]}))
+            .event(&task, "subtask", "praxis", json!({"node":nodes[first]}))
             .unwrap();
         store.finish_task(&task, "interrupted", "").unwrap();
         (store, task)
@@ -2261,7 +2261,7 @@ mod tests {
         let mut session = Session::new(cfg, store.clone(), backend, task.clone(), "deep").unwrap();
         store.event(&task,"execution_options","runtime",json!({"format_version":1,"profile":"full","explain":false,"conversation_ref":null})).unwrap();
         store.event(&task,"module_snapshot","fabric",json!({"modules":[{"id":"inference.local","version":"1.0.0","roles":crate::fabric::protocol::ROLES}]})).unwrap();
-        store.event(&task,"reasoning_context","jev-r",json!({"format_version":1,"objective":QUERY,"context":"","objective_hash":sha256(QUERY.as_bytes()),"context_hash":sha256(b""),"prompt_base_hash":sha256(Session::prompt_base(QUERY,"",true).unwrap().as_bytes()),"calls_before":0,"cycles_before":0,"untrusted_data":true,"permissions_restorable":false})).unwrap();
+        store.event(&task,"reasoning_context","noesis",json!({"format_version":1,"objective":QUERY,"context":"","objective_hash":sha256(QUERY.as_bytes()),"context_hash":sha256(b""),"prompt_base_hash":sha256(Session::prompt_base(QUERY,"",true).unwrap().as_bytes()),"calls_before":0,"cycles_before":0,"untrusted_data":true,"permissions_restorable":false})).unwrap();
         session
             .call("planner", "planning", 256)
             .await
@@ -2277,8 +2277,8 @@ mod tests {
             .unwrap();
         let scheduler = crate::scheduling::StableScheduler.descriptor();
         let order = crate::scheduling::StableScheduler.order(&plan).unwrap();
-        store.event(&task,"subtask_schedule_intent","jev-plus",json!({"scheduler":scheduler,"permissions_granted":false,"implementation_attested":false})).unwrap();
-        store.event(&task,"subtask_schedule","jev-plus",json!({"format_version":1,"scheduler":scheduler,"graph_sha256":sha256(&serde_json::to_vec(&plan).unwrap()),"order":order,"permissions_granted":false})).unwrap();
+        store.event(&task,"subtask_schedule_intent","praxis",json!({"scheduler":scheduler,"permissions_granted":false,"implementation_attested":false})).unwrap();
+        store.event(&task,"subtask_schedule","praxis",json!({"format_version":1,"scheduler":scheduler,"graph_sha256":sha256(&serde_json::to_vec(&plan).unwrap()),"order":order,"permissions_granted":false})).unwrap();
         let nodes = plan
             .steps
             .iter()
@@ -2291,7 +2291,7 @@ mod tests {
             .collect::<Vec<_>>();
         for node in &nodes {
             store
-                .event(&task, "subtask", "jev-plus", json!({"node":node}))
+                .event(&task, "subtask", "praxis", json!({"node":node}))
                 .unwrap();
         }
         store.lock().unwrap().execute_batch("CREATE TRIGGER reject_second_parallel_publication BEFORE INSERT ON events WHEN NEW.kind='subtask' AND json_extract(NEW.payload,'$.node.state')='unverified' AND json_extract(NEW.payload,'$.node.step.id')='b' BEGIN SELECT RAISE(ABORT,'fixture publication failure'); END;").unwrap();
@@ -2648,7 +2648,7 @@ mod tests {
             let (store, task) = fixture().await;
             let mut payload = json!({"format_version":1,"policy":crate::escalation::BudgetPolicy.descriptor(),"permissions_granted":false,"implementation_attested":false});
             store
-                .event(&task, "escalation_policy", "jev-plus", payload.clone())
+                .event(&task, "escalation_policy", "praxis", payload.clone())
                 .unwrap();
             assert!(prepare(&store.lock().unwrap(), &task).is_ok());
             if variant == 0 {
@@ -2661,7 +2661,7 @@ mod tests {
                 .event(
                     &task,
                     "escalation_policy",
-                    if variant == 2 { "foreign" } else { "jev-plus" },
+                    if variant == 2 { "foreign" } else { "praxis" },
                     payload,
                 )
                 .unwrap();
@@ -2747,7 +2747,7 @@ mod tests {
                         .event(
                             &task,
                             "model_dispatch",
-                            "jev-r",
+                            "noesis",
                             json!({"call":3,"role":"solver","allocation":192,"prompt_bytes":10}),
                         )
                         .unwrap();
@@ -3217,7 +3217,7 @@ mod tests {
             .event(
                 &task,
                 "cycle_reservation",
-                "jev-r",
+                "noesis",
                 json!({"format_version":1,"cycle":2}),
             )
             .unwrap();
@@ -3291,7 +3291,7 @@ mod tests {
                 .event(
                     &task,
                     "cycle_reservation",
-                    "jev-r",
+                    "noesis",
                     json!({"format_version":1,"cycle":2}),
                 )
                 .unwrap();
@@ -3448,12 +3448,12 @@ mod tests {
         context["cycles_before"] = json!(1);
         for _ in 0..15 {
             store
-                .event(&task, "reasoning_context", "jev-r", context.clone())
+                .event(&task, "reasoning_context", "noesis", context.clone())
                 .unwrap();
         }
         assert!(prepare(&store.lock().unwrap(), &task).is_ok());
         store
-            .event(&task, "reasoning_context", "jev-r", context)
+            .event(&task, "reasoning_context", "noesis", context)
             .unwrap();
         assert!(
             prepare(&store.lock().unwrap(), &task).is_err(),

@@ -70,7 +70,7 @@ impl Session {
         independent_rejection: bool,
     ) -> Result<bool> {
         let previous = history.observe(self.resources.cycles, hash)?;
-        self.store.event(&self.task,"candidate_progress","jev-r",json!({"format_version":1,"policy":"candidate-recurrence/v1","cycle":self.resources.cycles,"objective_hash":crate::store::sha256(query.as_bytes()),"answer_hash":hash,"previous_cycles":previous,"candidate_count":history.candidates.len(),"repeated":!previous.is_empty(),"verification_state":if independent_rejection {"rejected"} else {"unverified"},"verified":false,"permissions_granted":false}))?;
+        self.store.event(&self.task,"candidate_progress","noesis",json!({"format_version":1,"policy":"candidate-recurrence/v1","cycle":self.resources.cycles,"objective_hash":crate::store::sha256(query.as_bytes()),"answer_hash":hash,"previous_cycles":previous,"candidate_count":history.candidates.len(),"repeated":!previous.is_empty(),"verification_state":if independent_rejection {"rejected"} else {"unverified"},"verified":false,"permissions_granted":false}))?;
         Ok(previous.is_empty())
     }
 }

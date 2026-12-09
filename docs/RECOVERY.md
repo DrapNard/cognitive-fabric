@@ -1041,7 +1041,7 @@ malformed-frame, policy-denial, cancellation and rollback coverage remains green
 Protocol schemas/bindings are unchanged; bundled generator/runtime checks pass.
 `flatc` remains unavailable, so fresh generation was not run. Localhost port 1234
 refused discovery. No real-model quality, GPU, latency or energy gain is asserted.
-Jev+ and Jev-R remain **Partial**: automatic ownership-aware provider lifecycle,
+Praxis and Noesis remain **Partial**: automatic ownership-aware provider lifecycle,
 broader isolated executable verification and independent live-model effectiveness
 measurements remain open. The next lifecycle step requires explicit provider
 instance identity and durable ownership, without granting models mutation rights.
@@ -1076,7 +1076,7 @@ at a later admission. The public HTTP route is not the general `resume-task`
 workflow; the client must provide its original correlated history.
 
 The session table stores bounded, hash-checked checkpoints and a small private
-derived advice/context string so Jev-R can continue its role graph. It does not
+derived advice/context string so Noesis can continue its role graph. It does not
 store the full client transcript or tool outputs. Local SQLite checkpoint data is
 not encrypted by this feature, and terminal clearing is not secure erasure of WAL
 history. Session rows follow task retention. These hashes and IDs protect against

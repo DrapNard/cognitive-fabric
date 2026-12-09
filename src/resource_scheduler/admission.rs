@@ -101,7 +101,7 @@ impl ResourcePool {
             self.store.event(
                 task,
                 "resource_preparation_intent",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":1,"pool_id":self.id,"reservation_id":reservation_id,
                     "role":role,"operation":"backend_preparation","permissions_granted":false,
@@ -117,7 +117,7 @@ impl ResourcePool {
             self.store.event(
                 task,
                 "resource_profile_intent",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":1,"pool_id":self.id,"reservation_id":reservation_id,
                     "role":role,"working_profiles_sha256":digest,"permissions_granted":false,
@@ -128,7 +128,7 @@ impl ResourcePool {
             None
         };
         if !profiled && !self.residents.is_empty() {
-            self.store.event(task,"resource_target_intent","jev-plus",json!({
+            self.store.event(task,"resource_target_intent","praxis",json!({
                 "format_version":1,"pool_id":self.id,"reservation_id":reservation_id,"role":role,
                 "resident_catalog_sha256":self.resident_catalog_sha256,"permissions_granted":false,
             }))?;
@@ -203,7 +203,7 @@ impl ResourcePool {
             self.store.event(
                 task,
                 "resource_profile",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":1,"pool_id":self.id,"reservation_id":reservation_id,
                     "role":role,"working_profiles_sha256":profile_digest,"target":target,
@@ -221,7 +221,7 @@ impl ResourcePool {
         };
         if !self.residents.is_empty() {
             if profiled {
-                self.store.event(task,"resource_target_intent","jev-plus",json!({
+                self.store.event(task,"resource_target_intent","praxis",json!({
                     "format_version":1,"pool_id":self.id,"reservation_id":reservation_id,"role":role,
                     "resident_catalog_sha256":self.resident_catalog_sha256,"permissions_granted":false,
                 }))?;
@@ -238,7 +238,7 @@ impl ResourcePool {
                 }
             };
             let coverage = target.and_then(|target| self.resident_coverage(target));
-            self.store.event(task,"resource_target","jev-plus",json!({
+            self.store.event(task,"resource_target","praxis",json!({
                 "format_version":1,"pool_id":self.id,"reservation_id":reservation_id,"role":role,
                 "resident_catalog_sha256":self.resident_catalog_sha256,"allowed":coverage.is_ok(),
                 "coverage":coverage.as_ref().ok(),"reason_code":if coverage.is_ok(){"configured_target_covered"}else{"unavailable_or_unlisted_target"},
@@ -260,7 +260,7 @@ impl ResourcePool {
             intent["gpu_observation"] = serde_json::to_value(observation)?;
         }
         self.store
-            .event(task, "resource_intent", "jev-plus", intent)?;
+            .event(task, "resource_intent", "praxis", intent)?;
         let start = Instant::now();
         let lease = match self
             .acquire_priority(
@@ -273,7 +273,7 @@ impl ResourcePool {
         {
             Ok(lease) => lease,
             Err(error) => {
-                self.store.event(task,"resource_refused","jev-plus",json!({
+                self.store.event(task,"resource_refused","praxis",json!({
                         "format_version":1,"pool_id":self.id,"role":role,"reservation_id":reservation_id,
                         "wait_ms":start.elapsed().as_secs_f64()*1000.0,"provider_dispatched":false,
                     }))?;
@@ -301,7 +301,7 @@ impl ResourcePool {
                     self.store.event(
                         task,
                         "resource_gpu_observation",
-                        "jev-plus",
+                        "praxis",
                         json!({
                             "format_version":1,"pool_id":self.id,"reservation_id":lease.id,
                             "role":role,"sensor":observation.sensor.name(),"device_uuid":observation.device_uuid,
@@ -319,7 +319,7 @@ impl ResourcePool {
                     self.store.event(
                         task,
                         "resource_refused",
-                        "jev-plus",
+                        "praxis",
                         json!({
                             "format_version":1,"pool_id":self.id,"reservation_id":lease.id,
                             "role":role,"reason_code":reason_code,"provider_dispatched":false,
@@ -345,12 +345,12 @@ impl ResourcePool {
             admitted["queue_bypasses"] = json!(bypasses);
         }
         self.store
-            .event(task, "resource_admitted", "jev-plus", admitted)?;
+            .event(task, "resource_admitted", "praxis", admitted)?;
         if self.require_running(task).is_err() {
             self.store.event(
                 task,
                 "resource_refused",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":1,"pool_id":self.id,"reservation_id":lease.id,
                     "role":role,"reason_code":"task_not_running","provider_dispatched":false,
@@ -368,7 +368,7 @@ impl ResourcePool {
                 json!(sampled_at.elapsed().as_secs_f64() * 1000.0);
         }
         self.store
-            .event(task, "resource_dispatch", "jev-plus", dispatch)?;
+            .event(task, "resource_dispatch", "praxis", dispatch)?;
         lease.dispatched()?;
         let dispatch_refusal = if gpu_sampled_at
             .is_some_and(|sampled_at| sampled_at.elapsed() > Duration::from_secs(2))
@@ -383,7 +383,7 @@ impl ResourcePool {
             self.store.event(
                 task,
                 "resource_outcome_unknown",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":1,"pool_id":self.id,"reservation_id":lease.id,
                     "provider_stop_proven":false,"reservation_retained":true,
@@ -406,7 +406,7 @@ impl ResourcePool {
                 self.store.event(
                     task,
                     "resource_completed",
-                    "jev-plus",
+                    "praxis",
                     json!({
                         "format_version":1,"pool_id":self.id,"reservation_id":lease.id,
                         "provider_request_completed":true,"physical_limits_enforced":false,
@@ -419,7 +419,7 @@ impl ResourcePool {
                 self.store.event(
                     task,
                     "resource_outcome_unknown",
-                    "jev-plus",
+                    "praxis",
                     json!({
                         "format_version":1,"pool_id":self.id,"reservation_id":lease.id,
                         "provider_stop_proven":false,"reservation_retained":true,

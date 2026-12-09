@@ -142,7 +142,7 @@ unverified review advice. A selected Rust workflow invokes the model only after
 admission; managed first-use weight loading additionally requires an approved
 native lifecycle policy. Manifest registration does not load weights or prove
 that the local provider serves the declared key. The same Qwen3.6 model is
-shared with Jev-R roles to reduce resident weight copies.
+shared with Noesis roles to reduce resident weight copies.
 
 The same shared model is also bound to `data.sql.s1`, `git.s1`, `linux.s1`,
 `reverse.s1`, `security.s1`, `trainer.s1`, and `unity.s1` using the corresponding
@@ -372,7 +372,7 @@ path:{"nodes":["a","b","c"],"edges":[["a","b"],["b","c"],["a","c"]],"start":"a",
 ```
 
 The solver returns `["a","c"]`. Each check consumes a tool invocation and requires
-`path.verify` for the original reasoning task's Jev+ actor. Failed checks feed the
+`path.verify` for the original reasoning task's Praxis actor. Failed checks feed the
 existing bounded revision loop; checked answers retain hashes and cannot be
 rewritten by optional synthesis. Criteria originate from the original objective;
 model output, retrieved text and checker manifests cannot alter them or grant
@@ -543,7 +543,7 @@ this change remains unmeasured. Earlier graph measurements remain frozen.
 
 ## Ranked admission under shared budgets
 
-Jev+ can consider the next already-routed workflow when the first is refused
+Praxis can consider the next already-routed workflow when the first is refused
 before admission. For example, a four-step workflow needs six remaining calls
 (its four advice calls plus planner and final solver); under a four-call ceiling,
 a one-call workflow can still fit instead. Legacy workflows also fall through

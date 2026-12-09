@@ -2,7 +2,7 @@
 
 **Status: Implemented for bounded client tool-loop sessions; broader framework
 integration remains Partial.** When enabled, the client-facing agent endpoint runs
-a durable Jev+ / Jev-R role graph across ordinary tool-call requests. Opaque CGF
+a durable Praxis / Noesis role graph across ordinary tool-call requests. Opaque CGF
 tool-call IDs link client-returned history to one root task and its persisted
 budget/checkpoint. CGF does not execute client tools. This is deterministic
 orchestration over the configured model, not a newly trained model or a claim of

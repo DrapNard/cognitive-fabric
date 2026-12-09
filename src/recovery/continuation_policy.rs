@@ -31,7 +31,7 @@ pub(super) fn validate_saved_decision(
             &payload["cycle"]
         };
         if cycle == &boundary["cycles_before"] {
-            if source != "jev-plus"
+            if !crate::security::actor_is(&source, "praxis")
                 || payload["format_version"] != 1
                 || payload["policy"] != serde_json::to_value(policy.descriptor())?
                 || payload["permissions_granted"] != false

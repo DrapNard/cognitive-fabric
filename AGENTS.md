@@ -33,14 +33,14 @@ The architecture has **seven replaceable layers**; do not collapse them into a g
 | Subsystem | Required responsibility |
 | --- | --- |
 | Language Interface | Parse human goals and constraints; explain structured results using a small local LLM |
-| Jev+ Collective | Route work, schedule tasks, allocate budgets, discover capabilities, decide escalation |
-| Jev-R Collective | Planner, Solver, Explorer, Critic, Verifier, Reflector; bounded multi-step reasoning |
+| Praxis (formerly Jev+) | Cognitive orchestration, decision-making, specialized expertise and action |
+| Noesis (formerly Jev-R) | Planner, Solver, Explorer, Critic, Verifier, Reflector; bounded multi-step reasoning |
 | Expert Network | Versioned, dynamically discoverable skills and domain-specialized backends |
 | Cognitive Fabric | Typed messaging, task state, shared evidence, persistent memory, traces |
 | Evolution Engine | Discover gaps; build and evaluate candidate RAG skills; optional offline neural adaptation |
 | Security & Evaluation Kernel | Independent tool permissions, isolation, limits, review gates, reproducible evaluations |
 
-Jev+ and Jev-R are **conceptually separate** even when early implementations reuse one inference backend. Their roles, interfaces, and measurements must stay distinct.
+Jev is the shared family of trainable cognitive architectures underlying Praxis and Noesis. Praxis and Noesis have distinct specializations, trainable parameters, state, objectives, inference and evaluation. Conventional LLM use is restricted to the Language Interface; do not route cognitive work through LLM prediction slots.
 
 Do not claim these modules are new trained neural networks when they are heuristics, tools, or repeated LLM calls. Future TRM/HRM-inspired or structure-agnostic neural modules are **research goals**, not v1.0 proof obligations.
 
@@ -59,7 +59,7 @@ Do not claim these modules are new trained neural networks when they are heurist
 
 - Implement **FAST**, **STANDARD**, **DEEP**, and **RESEARCH** modes with explicit, enforced limits.
 - Each task has bounded model calls, tokens, recursive iterations, tool invocations, wall time, and queue capacity; track resource metrics where supported.
-- Jev-R may revise a failed answer, but every recursion must have an evidence-aware stopping rule and a hard cap.
+- Noesis may revise a failed answer, but every recursion must have an evidence-aware stopping rule and a hard cap.
 - An additional solver or critic is invoked only when its expected utility justifies its actual inference and coordination cost.
 - Share backbones, configurations, and caches when feasible. Hot-swap skills without breaking in-flight tasks; pin each task to the versions it started with.
 - Compare performance with a **single small LLM baseline**, the same model with tools, recursive reasoning, and larger models under comparable budgets. Never invent benchmark results or equivalence to GPT Terra.
@@ -122,7 +122,7 @@ A passing mock test suite does **not** imply GPU integration, neural reasoning q
 
 Only mark v1.0 as complete when the Rust workspace builds, mandatory tests and quality checks pass, the CLI/service run end-to-end, typed transport is verified, bounded reasoning and skill registry work, persistence is reliable, and permission checks have negative tests. Provide reproducible documentation and honest benchmarks.
 
-Optional offline LoRA integration may remain experimental if it is clearly separated and not misrepresented as automatic secure model training. Novel Jev-R neural architectures, self-rebuilding weights, and general superiority to large LLMs are **research beyond proven v1.0 functionality**.
+Optional offline LoRA integration may remain experimental if it is clearly separated and not misrepresented as automatic secure model training. Novel Jev-family neural architectures and self-rebuilding weights remain research until independent training and evaluation establish their capabilities; do not claim general superiority to large LLMs.
 
 If a requirement is incomplete: **do not fake it, stub it as success, or tag it as complete**. State what works, what is untested, what is blocked, and what remains to build.
 

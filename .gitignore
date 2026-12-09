@@ -1,4 +1,5 @@
 /target/
+/research/jev-lab/target/
 /.local/
 /.venv/
 /.pytest_cache/

@@ -737,7 +737,7 @@ mod tests {
             kind: fb::MessageKind::Request,
             correlation_id: uuid::Uuid::new_v4().to_string(),
             task_id: uuid::Uuid::new_v4().to_string(),
-            actor: "jev-plus".into(),
+            actor: "praxis".into(),
             module_id: "fixture.module".into(),
             module_version: "1.0.0".into(),
             capability: fb::Capability(255),

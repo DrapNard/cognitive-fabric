@@ -48,6 +48,8 @@ impl Progress {
             || !matches!(
                 self.source.as_str(),
                 "interface"
+                    | "praxis"
+                    | "noesis"
                     | "jev-plus"
                     | "jev-r"
                     | "verifier-r"
@@ -71,6 +73,7 @@ impl Progress {
                     | "needs_clarification"
                     | "interrupted"
                     | "skipped"
+                    | "unsupported"
             )
             || self.role.as_ref().is_some_and(|role| {
                 !matches!(
@@ -92,7 +95,14 @@ impl Progress {
                         .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
             })
         {
-            bail!("Invalid typed progress event")
+            bail!(
+                "Invalid typed progress event (sequence={}, source={}, state={}, role={:?}, subtask_id={:?})",
+                self.sequence,
+                self.source,
+                self.state,
+                self.role,
+                self.subtask_id
+            )
         }
         Ok(())
     }
@@ -397,7 +407,7 @@ mod tests {
             task_id: task.into(),
             sequence,
             stage: Stage::ModelDispatched,
-            source: "jev-r".into(),
+            source: "noesis".into(),
             state: "running".into(),
             role: Some("solver".into()),
             subtask_id: None,
@@ -430,7 +440,7 @@ mod tests {
         assert!(invalid.encode().is_err());
         let mut builder = flatbuffers::FlatBufferBuilder::new();
         let task = builder.create_string(&task);
-        let source = builder.create_string("jev-r");
+        let source = builder.create_string("noesis");
         let state = builder.create_string("running");
         let root = fb::Progress::create(
             &mut builder,
@@ -480,7 +490,7 @@ mod tests {
             .event(
                 &task,
                 "model_dispatch",
-                "jev-r",
+                "noesis",
                 serde_json::json!({"role":"solver","call":1,"prompt":"secret prompt"}),
             )
             .unwrap();
@@ -507,7 +517,7 @@ mod tests {
         assert!(store
             .subscribe_progress(&uuid::Uuid::new_v4().to_string())
             .is_err());
-        assert!(crate::security::authorize("jev-r", "task.observe").is_err());
+        assert!(crate::security::authorize("noesis", "task.observe").is_err());
     }
     #[tokio::test]
     async fn engine_outcomes_produce_typed_progress_with_actual_counters() {

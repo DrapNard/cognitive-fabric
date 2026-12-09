@@ -33,11 +33,11 @@ fn cli_recovers_a_checked_saved_answer_without_inference() {
         .event(
             &task,
             "model_dispatch",
-            "jev-r",
+            "noesis",
             json!({"call":1,"role":"solver","allocation":384,"prompt_bytes":100}),
         )
         .unwrap();
-    store.event(&task,"reasoning","jev-r",json!({"call":1,"node":{"role":"solver","model":"fixture","content_hash":sha256(b"[1,3,3]")},"text":"[1,3,3]","input_tokens":null,"output_tokens":null})).unwrap();
+    store.event(&task,"reasoning","noesis",json!({"call":1,"node":{"role":"solver","model":"fixture","content_hash":sha256(b"[1,3,3]")},"text":"[1,3,3]","input_tokens":null,"output_tokens":null})).unwrap();
     store
         .finish_task(&task, "interrupted", "No durable verified result")
         .unwrap();

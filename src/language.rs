@@ -16,7 +16,7 @@ pub struct Interpretation {
     pub compiled_solver_request: Option<CompiledSolverRequest>,
 }
 
-/// Optional typed input for an existing deterministic Jev-R solver. It is
+/// Optional typed input for an existing deterministic Noesis solver. It is
 /// untrusted task data; parsing it grants no capability and proves no intent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "input", deny_unknown_fields)]
@@ -57,7 +57,7 @@ impl CompiledSolverRequest {
         }
         let (prefix, expected_criterion, input) = match self {
             Self::ArithmeticExpression(_) | Self::InlineSql(_) => {
-                bail!("Compiled Jev-R solver kind was not handled")
+                bail!("Compiled Noesis solver kind was not handled")
             }
             Self::DependencyOrder(input) => ("order", "dependency_order/v1", input),
             Self::IntegerSort(input) => ("sort", "integer_sort/v1", input),
@@ -65,16 +65,16 @@ impl CompiledSolverRequest {
             Self::FiniteDomain(input) => ("csp", "finite_domain/v1", input),
         };
         if !input.is_object() {
-            bail!("Compiled Jev-R solver input must be a JSON object")
+            bail!("Compiled Noesis solver input must be a JSON object")
         }
         let query = format!("{prefix}:{}", serde_json::to_string(input)?);
         if query.len() > 12_000 {
-            bail!("Compiled Jev-R solver input exceeds its byte limit")
+            bail!("Compiled Noesis solver input exceeds its byte limit")
         }
         let criterion = crate::verification::Criterion::from_query(&query)?
-            .ok_or_else(|| anyhow::anyhow!("Compiled Jev-R solver input has no criterion"))?;
+            .ok_or_else(|| anyhow::anyhow!("Compiled Noesis solver input has no criterion"))?;
         if criterion.name() != expected_criterion {
-            bail!("Compiled Jev-R solver input does not match its declared kind")
+            bail!("Compiled Noesis solver input does not match its declared kind")
         }
         Ok(query)
     }
@@ -533,14 +533,20 @@ mod integration_tests {
     #[tokio::test]
     async fn historical_task_content_is_used_only_with_an_explicit_reference() {
         const INTENT: &str = r#"{"objective":"Explain borrowing","constraints":[],"required_capabilities":["rust.s1"],"clarification":null}"#;
-        let (path, engine, script) = setup(vec![
-            ("interface", INTENT),
-            ("planner", "Plan"),
-            ("solver", "Answer"),
-            ("interface", INTENT),
-            ("planner", "Plan"),
-            ("solver", "Answer"),
-        ]);
+        let path =
+            std::env::temp_dir().join(format!("fabric-language-{}.db", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::open(&path).unwrap());
+        store::bootstrap(&store).unwrap();
+        let base = Config::default();
+        let cfg = base
+            .language_network_noesis_only("language-fixture/v1".into(), 1, 1)
+            .unwrap();
+        let script = Arc::new(Script {
+            queue: Mutex::new(vec![("interface", INTENT), ("interface", INTENT)].into()),
+            prompts: Mutex::new(Vec::new()),
+            allocations: Mutex::new(Vec::new()),
+        });
+        let engine = Engine::with_backend(cfg, store, script.clone());
         let prior = engine
             .store
             .create_task("private-reference-canary", "fast")
@@ -549,12 +555,12 @@ mod integration_tests {
             .store
             .finish_task(&prior, "unverified", "Historical answer")
             .unwrap();
-        engine
+        let referenced = engine
             .run_with_options(
                 "Explain borrowing",
                 "standard",
                 TaskOptions {
-                    conversation_ref: Some(prior),
+                    conversation_ref: Some(prior.clone()),
                     project_ref: None,
                     explain: false,
                 },
@@ -562,12 +568,25 @@ mod integration_tests {
             )
             .await
             .unwrap();
-        engine.run("Explain borrowing", "standard").await.unwrap();
-        let prompts = script.prompts.lock().unwrap();
-        assert!(prompts[0].contains("private-reference-canary"));
-        assert!(prompts[3..]
+        let unreferenced = engine.run("Explain borrowing", "standard").await.unwrap();
+        let referenced_events = engine.store.task(&referenced.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let unreferenced_events = engine.store.task(&unreferenced.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(referenced_events.iter().any(|event| {
+            event["kind"] == "conversation_reference" && event["payload"]["task_id"] == prior
+        }));
+        assert!(unreferenced_events
             .iter()
-            .all(|p| !p.contains("private-reference-canary")));
+            .all(|event| event["kind"] != "conversation_reference"));
+        let prompts = script.prompts.lock().unwrap();
+        assert!(prompts
+            .iter()
+            .all(|prompt| !prompt.contains("private-reference-canary")));
         drop(prompts);
         drop(engine);
         std::fs::remove_file(path).unwrap();

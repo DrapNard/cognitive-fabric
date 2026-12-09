@@ -130,7 +130,7 @@ fn append_unresolved_verifier_intent(
             serde_json::json!({
                 "format_version":1,
                 "invocation":1,
-                "actor":"jev-plus",
+                "actor":"praxis",
                 "capability":criterion.capability()
             }),
         )
@@ -262,7 +262,7 @@ async fn custom_policy_preview_matches_all_snapshots_and_is_read_only() {
         }
         if mutation == 6 {
             use crate::escalation::BudgetPolicy;
-            store.event(&task,"escalation_policy","jev-plus",json!({"format_version":1,"policy":BudgetPolicy.descriptor(),"permissions_granted":false,"implementation_attested":false})).unwrap();
+            store.event(&task,"escalation_policy","praxis",json!({"format_version":1,"policy":BudgetPolicy.descriptor(),"permissions_granted":false,"implementation_attested":false})).unwrap();
         }
         let before = store.task(&task).unwrap();
         assert!(
@@ -846,7 +846,7 @@ async fn continuation_never_silently_discards_an_original_shared_resource_pool()
         .event(
             &task,
             "resource_intent",
-            "jev-plus",
+            "praxis",
             json!({"format_version":1,"pool_id":uuid::Uuid::new_v4().to_string()}),
         )
         .unwrap();

@@ -295,7 +295,7 @@ mod tests {
                 .unwrap(),
             0
         );
-        assert!(security::authorize("jev-r", "inference.diagnose").is_err());
+        assert!(security::authorize("noesis", "inference.diagnose").is_err());
     }
     #[tokio::test]
     async fn model_discovery_is_bounded_and_never_follows_redirects() {

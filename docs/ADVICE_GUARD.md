@@ -1,6 +1,6 @@
 # Recent optional-advice cost guard
 
-Architecture sections 4 and 9 require Jev+ to avoid unnecessary inference cost.
+Architecture sections 4 and 9 require Praxis to avoid unnecessary inference cost.
 The public portfolio diagnostics showed repeated planning/exploration timeouts.
 The optional `advice_guard` uses recent recorded phase failures and elapsed costs
 to decline those stages while retaining the original whole-goal solver path.
@@ -66,7 +66,7 @@ failure if its measured elapsed time exceeds the current phase budget. Otherwise
 `completed` means the phase future finished, not that its advice was valid, useful
 or independently verified. Invalid but quickly returned plans can be completed.
 
-Once the minimum sample count exists, Jev+ skips the phase when the failure fraction
+Once the minimum sample count exists, Praxis skips the phase when the failure fraction
 is **at least** the configured threshold. Integer arithmetic avoids rounded-rate
 admission. Insufficient history allows ordinary bounded probing. After expiration,
 reboot, configuration/source/profile changes or tail displacement, probing may

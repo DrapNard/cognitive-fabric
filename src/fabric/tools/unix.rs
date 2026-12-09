@@ -151,7 +151,7 @@ impl ArithmeticBackend for UnixArithmetic {
             let identity = Identity {
                 correlation: uuid::Uuid::new_v4().to_string(),
                 task: task.into(),
-                actor: "jev-plus".into(),
+                actor: "praxis".into(),
                 module: self.grant.descriptor.id.clone(),
                 version: self.grant.descriptor.version.clone(),
                 expires: crate::fabric::protocol::now_ms().saturating_add(30_000),
@@ -308,7 +308,7 @@ mod tests {
             identity: Identity {
                 correlation: uuid::Uuid::new_v4().to_string(),
                 task: grant.task.clone(),
-                actor: "jev-plus".into(),
+                actor: "praxis".into(),
                 module: grant.descriptor.id.clone(),
                 version: grant.descriptor.version.clone(),
                 expires: crate::fabric::protocol::now_ms() + 30_000,
@@ -442,17 +442,11 @@ mod tests {
         let handle = broker.pin().unwrap().unwrap();
         for _ in 0..2 {
             assert_eq!(
-                handle
-                    .evaluate(&grant.task, "jev-plus", "6*7")
-                    .await
-                    .unwrap(),
+                handle.evaluate(&grant.task, "praxis", "6*7").await.unwrap(),
                 "42"
             );
         }
-        assert!(handle
-            .evaluate(&grant.task, "jev-plus", "6*7")
-            .await
-            .is_err());
+        assert!(handle.evaluate(&grant.task, "praxis", "6*7").await.is_err());
         assert_eq!(adapter.connection.lock().await.calls, 2);
         assert_eq!(
             adapter.availability(),
@@ -579,7 +573,7 @@ mod tests {
                 .activate(&grant.descriptor.id, &grant.descriptor.version)
                 .is_err());
             assert!(pinned
-                .evaluate(&grant.task, "jev-plus", "6*7")
+                .evaluate(&grant.task, "praxis", "6*7")
                 .await
                 .unwrap_err()
                 .to_string()
@@ -722,10 +716,7 @@ mod tests {
         assert!(broker
             .activate(&grant.descriptor.id, &grant.descriptor.version)
             .is_err());
-        assert!(pinned
-            .evaluate(&grant.task, "jev-plus", "6*7")
-            .await
-            .is_err());
+        assert!(pinned.evaluate(&grant.task, "praxis", "6*7").await.is_err());
         assert_eq!(adapter.connection.lock().await.calls, 0);
     }
 

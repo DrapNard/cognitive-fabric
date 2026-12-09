@@ -64,7 +64,7 @@ pub struct BudgetPolicy;
 impl EscalationPolicy for BudgetPolicy {
     fn descriptor(&self) -> Descriptor {
         Descriptor {
-            id: "jev-plus.budget".into(),
+            id: "praxis.budget".into(),
             version: "1.0.0".into(),
         }
     }
@@ -333,10 +333,7 @@ mod tests {
                 .clone()
                 .with_escalation_policy(policy.clone())
                 .unwrap();
-            assert_eq!(
-                original.escalation_policy_descriptor().id,
-                "jev-plus.budget"
-            );
+            assert_eq!(original.escalation_policy_descriptor().id, "praxis.budget");
             assert_eq!(
                 configured.escalation_policy_descriptor().id,
                 "fixture.escalator"
@@ -415,7 +412,7 @@ mod tests {
                     .unwrap()
                     .iter()
                     .any(|e| e["kind"] == "escalation_policy"
-                        && e["payload"]["policy"]["id"] == "jev-plus.budget"));
+                        && e["payload"]["policy"]["id"] == "praxis.budget"));
             }
         }
     }

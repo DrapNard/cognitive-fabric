@@ -86,16 +86,16 @@ fn snapshot(store: &Store, task: &str, broker: &Broker) {
     })).unwrap();
 }
 async fn completed_dispatch(store: &Store, task: &str, broker: &Broker) {
-    store.event(task, "tool_reservation", "security-kernel", json!({"format_version":1,"invocation":1,"actor":"jev-plus","capability":"sorting.verify"})).unwrap();
+    store.event(task, "tool_reservation", "security-kernel", json!({"format_version":1,"invocation":1,"actor":"praxis","capability":"sorting.verify"})).unwrap();
     let pin = broker.pin(task, "fixture.sorting", "1.0.0").unwrap();
     let policy = TaskPolicy::reasoning(task).unwrap();
-    let grant = Grant::narrow(task, "jev-plus", [Capability::SortingVerify], 1, &policy).unwrap();
+    let grant = Grant::narrow(task, "praxis", [Capability::SortingVerify], 1, &policy).unwrap();
     broker
         .dispatch(
             &pin,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             Request::Sort {
                 values: vec![3, 1, 2],
                 candidate: vec![1, 2, 3],
@@ -339,7 +339,7 @@ async fn v5_restores_closed_candidate_and_reserves_healthy_original_alternate() 
     let policy = TaskPolicy::reasoning(&crash_task).unwrap();
     let grant = Grant::narrow(
         &crash_task,
-        "jev-plus",
+        "praxis",
         [Capability::SortingVerify],
         1,
         &policy,
@@ -350,7 +350,7 @@ async fn v5_restores_closed_candidate_and_reserves_healthy_original_alternate() 
             &pin,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             Request::Sort {
                 values: vec![3, 1, 2],
                 candidate: vec![1, 2, 3],
@@ -511,13 +511,13 @@ fn recorded_process_completion_requires_every_launch_owned_pid_and_result_link()
         let identity = json!({"format_version":1,"correlation_id":correlation,
             "module_id":"fixture.sorting","module_version":"1.0.0","capability":"sorting.verify",
             "request_sha256":request_hash});
-        store.event(&task,"tool_reservation","security-kernel",json!({"format_version":1,"invocation":1,"actor":"jev-plus","capability":"sorting.verify"})).unwrap();
+        store.event(&task,"tool_reservation","security-kernel",json!({"format_version":1,"invocation":1,"actor":"praxis","capability":"sorting.verify"})).unwrap();
         let mut intent = identity.clone();
         intent["request_bytes"] = json!(12);
         intent["deadline_ms"] = json!(1000);
         intent["module_granted_permissions"] = json!(false);
         store
-            .event(&task, "module_dispatch_intent", "jev-plus", intent)
+            .event(&task, "module_dispatch_intent", "praxis", intent)
             .unwrap();
         let mut process_intent = identity.clone();
         process_intent["request_bytes"] = json!(12);
@@ -526,7 +526,7 @@ fn recorded_process_completion_requires_every_launch_owned_pid_and_result_link()
             .event(
                 &task,
                 "module_process_dispatch_intent",
-                "jev-plus",
+                "praxis",
                 process_intent,
             )
             .unwrap();
@@ -560,7 +560,7 @@ fn recorded_process_completion_requires_every_launch_owned_pid_and_result_link()
                 response_hash.clone()
             });
             store
-                .event(&task, "module_process_dispatch_outcome", "jev-plus", result)
+                .event(&task, "module_process_dispatch_outcome", "praxis", result)
                 .unwrap();
         }
         let mut outcome = identity;
@@ -569,7 +569,7 @@ fn recorded_process_completion_requires_every_launch_owned_pid_and_result_link()
         outcome["response_sha256"] = json!(response_hash);
         outcome["response_bytes"] = json!(1);
         store
-            .event(&task, "module_dispatch_outcome", "jev-plus", outcome)
+            .event(&task, "module_dispatch_outcome", "praxis", outcome)
             .unwrap();
         let before = store.task(&task).unwrap();
         let result = module_history::restore(&store.lock().unwrap(), &task, Some(broker));

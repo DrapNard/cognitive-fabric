@@ -1,7 +1,7 @@
 # Bounded reasoning and verification
 
-Jev+ owns task lifecycle, routing, capability selection and operator ceilings in
-`src/engine.rs`. Jev-R owns the replaceable inference session and role graph in
+Praxis owns task lifecycle, routing, capability selection and operator ceilings in
+`src/engine.rs`. Noesis owns the replaceable inference session and role graph in
 `src/reasoning.rs`. Existing models and deterministic algorithms implement these
 roles; no new neural architecture is claimed.
 
@@ -35,7 +35,7 @@ That does not change the runtime's verification status.
 
 Each completed model role produces a typed node with parent, cycle, model label
 and content hash, persisted with its output and usage in task events. Planner JSON is validated by `src/planning.rs`: one to four bounded subgoals,
-unique IDs, existing dependencies and an acyclic graph. Jev+ executes ready nodes
+unique IDs, existing dependencies and an acyclic graph. Praxis executes ready nodes
 in stable topological order, sequentially to avoid redundant GPU residency.
 Each subtask receives only its predecessor results and the original objective
 with pinned references. Outputs remain unverified advice. A final whole-goal
@@ -89,7 +89,7 @@ compiled prompts, runtime-source bytes, mode, cycle and criterion. Failed sample
 remain counted and unverified prose cannot borrow structured-task evidence.
 Inspection is available through `retry-study-evaluate` without creating state.
 See [empirical escalation](EMPIRICAL_ESCALATION.md) for bounds, host installation,
-operator-attested provenance and the remaining Jev+ components. This does not
+operator-attested provenance and the remaining Praxis components. This does not
 establish calibrated expected utility or a live improvement in model quality.
 
 Verifier-R also checks explicit `csp:` finite-domain assignments with bounded

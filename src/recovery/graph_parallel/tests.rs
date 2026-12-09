@@ -29,8 +29,8 @@ fn fixture() -> (Store, String, Plan) {
         )
         .unwrap();
     let scheduler = StableScheduler.descriptor();
-    store.event(&task,"subtask_schedule_intent","jev-plus",json!({"scheduler":scheduler,"permissions_granted":false,"implementation_attested":false})).unwrap();
-    store.event(&task,"subtask_schedule","jev-plus",json!({"format_version":1,"scheduler":scheduler,"graph_sha256":sha256(&serde_json::to_vec(&plan).unwrap()),"order":[0,1,2,3],"permissions_granted":false})).unwrap();
+    store.event(&task,"subtask_schedule_intent","praxis",json!({"scheduler":scheduler,"permissions_granted":false,"implementation_attested":false})).unwrap();
+    store.event(&task,"subtask_schedule","praxis",json!({"format_version":1,"scheduler":scheduler,"graph_sha256":sha256(&serde_json::to_vec(&plan).unwrap()),"order":[0,1,2,3],"permissions_granted":false})).unwrap();
     for index in 0..4 {
         node(&store, &task, &plan, index, "pending");
     }
@@ -38,10 +38,10 @@ fn fixture() -> (Store, String, Plan) {
     (store, task, plan)
 }
 fn node(store: &Store, task: &str, plan: &Plan, index: usize, state: &str) {
-    store.event(task,"subtask","jev-plus",json!({"node":Subtask{step:plan.steps[index].clone(),state:state.into(),result:(state=="unverified").then(||"private result".into())}})).unwrap();
+    store.event(task,"subtask","praxis",json!({"node":Subtask{step:plan.steps[index].clone(),state:state.into(),result:(state=="unverified").then(||"private result".into())}})).unwrap();
 }
 fn marker(store: &Store, task: &str, plan: &Plan) {
-    store.event(task,"subtask_parallel_schedule","jev-plus",json!({"format_version":1,"max_parallelism":2,"graph_sha256":sha256(&serde_json::to_vec(plan).unwrap()),"order":[0,1,2,3],"waves":[[0,1],[2,3]],"permissions_granted":false,"results_verified":false})).unwrap();
+    store.event(task,"subtask_parallel_schedule","praxis",json!({"format_version":1,"max_parallelism":2,"graph_sha256":sha256(&serde_json::to_vec(plan).unwrap()),"order":[0,1,2,3],"waves":[[0,1],[2,3]],"permissions_granted":false,"results_verified":false})).unwrap();
 }
 
 #[test]

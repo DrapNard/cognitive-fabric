@@ -129,7 +129,7 @@ pub(super) fn audit_from(db: &rusqlite::Connection, task: &str) -> Result<Value>
                     expected["format_version"] = json!(1);
                     expected["continuation_supported"] = json!(false);
                 }
-                if source != "jev-plus"
+                if !crate::security::actor_is(&source, "praxis")
                     || language_boundary.is_some()
                     || !calls.is_empty()
                     || tools != 0
@@ -152,7 +152,7 @@ pub(super) fn audit_from(db: &rusqlite::Connection, task: &str) -> Result<Value>
                     "SELECT CASE WHEN length(CAST(query AS BLOB))<=12000 THEN query END FROM tasks WHERE id=?1",
                     [task], |row| row.get(0))?;
                 checkpoint.validate(cfg, &query)?;
-                if source != "jev-plus"
+                if !crate::security::actor_is(&source, "praxis")
                     || language_boundary.is_none()
                     || presentation_checkpoint.is_some()
                     || presentation_dispatched
@@ -247,7 +247,10 @@ pub(super) fn audit_from(db: &rusqlite::Connection, task: &str) -> Result<Value>
                 }
                 if kind == "tool_reservation" {
                     if source != "security-kernel"
-                        || payload["actor"] != "jev-plus"
+                        || !crate::security::actor_is(
+                            payload["actor"].as_str().unwrap_or_default(),
+                            "praxis",
+                        )
                         || payload["invocation"].as_u64() != Some(tools + 1)
                         || tools >= cfg.max_tool_calls as u64
                         || !matches!(
@@ -268,7 +271,7 @@ pub(super) fn audit_from(db: &rusqlite::Connection, task: &str) -> Result<Value>
                     }
                     tools += 1;
                 } else {
-                    if source != "jev-r"
+                    if !crate::security::actor_is(&source, "noesis")
                         || payload["cycle"].as_u64() != Some(cycles + 1)
                         || cycles >= *cycle_limit
                     {
@@ -282,7 +285,7 @@ pub(super) fn audit_from(db: &rusqlite::Connection, task: &str) -> Result<Value>
             if inference_count > 128 {
                 bail!("Inference audit exceeds bounded call history")
             }
-            if source != "jev-r" {
+            if !crate::security::actor_is(&source, "noesis") {
                 bail!("Unexpected inference audit source")
             }
             if kind == "model_dispatch" {
@@ -488,7 +491,7 @@ mod tests {
             .event(
                 task,
                 "model_dispatch",
-                "jev-r",
+                "noesis",
                 json!({"call":call,"role":"solver","allocation":384,"prompt_bytes":123}),
             )
             .unwrap();
@@ -502,7 +505,7 @@ mod tests {
         let task = store.create_task("private goal", "fast").unwrap();
         dispatch(&store, &task, 1);
         store
-            .event(&task, "reasoning", "jev-r", response(1))
+            .event(&task, "reasoning", "noesis", response(1))
             .unwrap();
         store
             .event(
@@ -534,7 +537,7 @@ mod tests {
         let task = store.create_task("private goal", "fast").unwrap();
         dispatch(&store, &task, 1);
         store
-            .event(&task, "reasoning", "jev-r", response(1))
+            .event(&task, "reasoning", "noesis", response(1))
             .unwrap();
         let report = store.inference_audit(&task).unwrap();
         assert_eq!(report["reported_usage_complete"], true);
@@ -548,7 +551,7 @@ mod tests {
         assert_eq!(report["reserved_output_tokens"], 768);
         let mut legacy = response(2);
         legacy.as_object_mut().unwrap().remove("call");
-        store.event(&task, "reasoning", "jev-r", legacy).unwrap();
+        store.event(&task, "reasoning", "noesis", legacy).unwrap();
         let report = store.inference_audit(&task).unwrap();
         assert_eq!(report["legacy_results_without_call_identity"], 1);
         assert_eq!(report["results_not_recorded"], 1);
@@ -591,12 +594,12 @@ mod tests {
             store
                 .event(&task, "execution_settings", "runtime", snapshot)
                 .unwrap();
-            store.event(&task,"tool_reservation",if variant == 2 {"jev-r"} else {"security-kernel"},json!({"format_version":1,"actor":"jev-plus","capability":if variant == 3 {"candidate.promote"} else {"knowledge.search"},"invocation":if variant == 4 {2} else {1}})).unwrap();
+            store.event(&task,"tool_reservation",if variant == 2 {"noesis"} else {"security-kernel"},json!({"format_version":1,"actor":"praxis","capability":if variant == 3 {"candidate.promote"} else {"knowledge.search"},"invocation":if variant == 4 {2} else {1}})).unwrap();
             store
                 .event(
                     &task,
                     "cycle_reservation",
-                    "jev-r",
+                    "noesis",
                     json!({"format_version":1,"cycle":1}),
                 )
                 .unwrap();
@@ -605,7 +608,7 @@ mod tests {
                     .event(
                         &task,
                         "cycle_reservation",
-                        "jev-r",
+                        "noesis",
                         json!({"format_version":1,"cycle":2}),
                     )
                     .unwrap();
@@ -653,7 +656,7 @@ mod tests {
             if variant == 6 {
                 let mut old = response(1);
                 old.as_object_mut().unwrap().remove("call");
-                store.event(&task, "reasoning", "jev-r", old).unwrap();
+                store.event(&task, "reasoning", "noesis", old).unwrap();
             }
             assert!(store.inference_audit(&task).is_err(), "variant {variant}");
         }
@@ -674,10 +677,10 @@ mod tests {
             if variant == 3 {
                 result["call"] = json!("forged");
             }
-            store.event(&task, "reasoning", "jev-r", result).unwrap();
+            store.event(&task, "reasoning", "noesis", result).unwrap();
             if variant == 4 {
                 store
-                    .event(&task, "reasoning", "jev-r", response(1))
+                    .event(&task, "reasoning", "noesis", response(1))
                     .unwrap();
             }
             assert!(store.inference_audit(&task).is_err());

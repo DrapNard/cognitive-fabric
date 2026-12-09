@@ -58,7 +58,7 @@ pub(super) fn validate_before(
         let source =
             source.ok_or_else(|| anyhow::anyhow!("Reasoning context source exceeds bounds"))?;
         let raw = raw.ok_or_else(|| anyhow::anyhow!("Reasoning context exceeds bounds"))?;
-        if source != "jev-r" {
+        if !crate::security::actor_is(&source, "noesis") {
             bail!("Invalid shortest-path progress context source")
         }
         let payload = crate::strict_json::value(raw.as_bytes(), MAX_EVENT_BYTES)?;
@@ -166,7 +166,10 @@ pub(super) fn validate_before(
                     if payload["node"]["role"] == "solver"
                         && payload["node"]["cycle"].as_u64().unwrap_or(0) > 0 =>
                 {
-                    if source.as_deref() != Some("jev-r") {
+                    if source
+                        .as_deref()
+                        .is_none_or(|value| !crate::security::actor_is(value, "noesis"))
+                    {
                         bail!("Invalid future shortest-path solver source")
                     }
                     bail!("Future whole-goal solver result follows the saved boundary")
@@ -214,7 +217,7 @@ pub(super) fn validate_before(
         let payload = crate::strict_json::value(raw.as_bytes(), MAX_EVENT_BYTES)?;
         match kind.as_str() {
             "reasoning" => {
-                if source != "jev-r" {
+                if !crate::security::actor_is(&source, "noesis") {
                     bail!("Invalid shortest-path solver source")
                 }
                 if payload["node"]["role"] != "solver" {
@@ -785,7 +788,7 @@ mod tests {
             context["progress_policy"] = json!(POLICY);
         }
         store
-            .event(&task, "reasoning_context", "jev-r", context)
+            .event(&task, "reasoning_context", "noesis", context)
             .unwrap();
         (store, task, cfg)
     }
@@ -805,7 +808,7 @@ mod tests {
             .event(
                 &task,
                 "reasoning",
-                "jev-r",
+                "noesis",
                 json!({
                     "call":1,
                     "node":{"id":0,"parent":null,"role":"solver","cycle":0,"model":"fixture","content_hash":answer_hash},

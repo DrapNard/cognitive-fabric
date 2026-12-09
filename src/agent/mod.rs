@@ -819,15 +819,15 @@ impl AgentRuntime {
         let result = async {
             self.store.event(&task,"model_registration","runtime",json!({"registration":model_registration,"weight_identity_verified":false}))?;
             let policy = TaskPolicy::agent(&task)?;
-            policy.authorize(&task,"jev-r","llm.generate")?;
-            self.store.event(&task,"agent_admission","jev-plus",json!({"format_version":1,"request_hash":sha256(&bytes),"prompt_bytes":bytes.len(),"reserved_output_tokens":tokens,"calls":if self.cfg.agent_collective { crate::reasoning::mode_limits(mode)?.0.min(self.cfg.max_calls) } else { 1 },"cycles":if self.cfg.agent_collective { crate::reasoning::mode_limits(mode)?.1.min(self.cfg.max_cycles) } else { 1 },"collective":self.cfg.agent_collective,"mode":mode,"session_budget_scope":"request","max_wall_seconds":self.cfg.max_wall_seconds,"model":self.cfg.model,"client_tools_executed":false,"verification":"unverified"}))?;
+            policy.authorize(&task,"noesis","llm.generate")?;
+            self.store.event(&task,"agent_admission","praxis",json!({"format_version":1,"request_hash":sha256(&bytes),"prompt_bytes":bytes.len(),"reserved_output_tokens":tokens,"calls":if self.cfg.agent_collective { crate::reasoning::mode_limits(mode)?.0.min(self.cfg.max_calls) } else { 1 },"cycles":if self.cfg.agent_collective { crate::reasoning::mode_limits(mode)?.1.min(self.cfg.max_cycles) } else { 1 },"collective":self.cfg.agent_collective,"mode":mode,"session_budget_scope":"request","max_wall_seconds":self.cfg.max_wall_seconds,"model":self.cfg.model,"client_tools_executed":false,"verification":"unverified"}))?;
             self.store.event(
                 &task,
                 "agent_client_capabilities",
-                "jev-plus",
+                "praxis",
                 client_capability_audit(&request)?,
             )?;
-            self.store.event(&task,"policy","security-kernel",json!({"actor":"jev-r","capability":"llm.generate","allowed":true}))?;
+            self.store.event(&task,"policy","security-kernel",json!({"actor":"noesis","capability":"llm.generate","allowed":true}))?;
             if start.elapsed() >= Duration::from_secs(self.cfg.max_wall_seconds) {
                 self.store.finish_task(&task,"exhausted","")?; guard.finished=true;
                 bail!("Agent turn deadline exhausted before dispatch")

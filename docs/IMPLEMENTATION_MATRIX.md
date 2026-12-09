@@ -1,5 +1,35 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Canonical Jev names and official CLRS training slice — 2026-12-09
+
+**Naming migration: Implemented with compatibility aliases.** Source and
+ordinary documentation use Jev as the model family, Praxis (formerly Jev+) for
+orchestration, and Noesis (formerly Jev-R) for reasoning. `src/jev.rs` accepts
+legacy `jev_plus`/`jev_r` role values. `src/config.rs`, CLI parsing and
+`src/reasoning/handoff.rs` retain bounded read compatibility for the former
+configuration field, command flag, sentinel and handoff/source identifiers;
+new writes use canonical names. The four focused historical-identity tests pass.
+
+**Native training infrastructure: Experimental.** `research/jev-lab/src/lib.rs`
+uses Burn 0.22 autodiff + Adam to train a shared-weight edge-transition model;
+the CLI trains on both procedural data and a hashed import of official CLRS-30
+DAG shortest-path splits. `research/jev-lab/tools/export_clrs_dag.py` checks
+TFRecord CRC32C and bounds source records. The CPU Flex path, optional CUDA
+feature, immutable Burn checkpoints, split hash validation and provider-free
+inference are implemented. The official run used 512 of 1,000 16-node training
+graphs and official 32-graph 64-node test data. It does not evaluate reflection,
+memory, Praxis, latent cooperation or Engine integration.
+
+**Quality and runtime status:** Three lab tests and three exporter tests pass.
+On the official held-out split, locally replayed transition labels score 99.66%
+(diagnostic only), but final distance matches only 14/32 (43.75%); the exact
+solver scored 32/32. The 386-parameter CPU model used 2,969 MiB peak RSS,
+trained in 12.12 s and evaluated in 0.88 s. This result is insufficient for
+Engine integration.
+Reflection gain, Praxis training, GPU operation, broad generalization and
+release readiness are not established. Details and exact reproduction commands
+are in `docs/JEV_RESEARCH.md`.
+
 ## Jev-family model research foundation — 2026-12-09
 
 **Architecture formalization: Proposed. Native implementation: Not implemented.**
@@ -14,7 +44,7 @@ candidate is effective or complete.
 **Existing prototype: Experimental only.** `src/jev.rs` is a fixed-width MLP
 with hand-written SGD on six synthetic action-label fixtures. It has no
 representative data, held-out compositional reasoning evaluation, learned
-coordination, Jev-R role/expert set, durable memory, or Engine integration.
+coordination, Noesis role/expert set, durable memory, or Engine integration.
 Provider-backed cognitive call code still exists but is denied by the new
 provider boundary. Before that boundary, the full suite was 838 passed / 53
 failed; after migration fixture fixes it was 843 passed / 48 failed. The latest
@@ -36,7 +66,7 @@ generalization were not measured.
 ## Native Jev model mechanisms and architecture audit — 2026-12-09
 
 **Experimental; implemented as an independent prototype, Engine integration not implemented.**
-`src/jev.rs` contains separate trainable Jev+ and Jev-R models with a learned
+`src/jev.rs` contains separate trainable Praxis and Noesis models with a learned
 latent representation, bounded supervised training, role-pinned checksummed
 artifact save/load, and concurrent provider-free execution with typed decision
 and latent messages. `src/bin/cogfabric-jev.rs` adds fixture training, saved-model
@@ -62,10 +92,10 @@ Engine/reasoning, migration, security, service, and scheduler tests outside the
 new Jev module; the isolated failures are not yet diagnosed against a clean
 baseline.
 
-**Remaining:** legacy LLM-backed Jev-R and Jev+ call paths and provider role
+**Remaining:** legacy LLM-backed Noesis and Praxis call paths and provider role
 routes are still in `src/engine.rs`, `src/reasoning.rs`, `src/agent/collective.rs`,
 and workflow expert execution. The native models are not wired into the Engine
-or service; the role models do not yet include all six Jev-R functions or domain
+or service; the role models do not yet include all six Noesis functions or domain
 experts; fixtures are not representative datasets; cross-role communication has no held-out learned coordination evaluation. The prototype has no
 production trainer, provenance/signature pipeline, safetensors format, or
 independent generalization/safety benchmarks. The peer projection trains on a
@@ -73,7 +103,7 @@ model's own latent as a recurrence fixture; cross-role coordination still needs
 training examples and held-out evaluation. This feature is not complete.
 
 
-## Share up to four inference slots across configured Jev-R and Jev+ widths — 2026-10-31
+## Share up to four inference slots across configured Noesis and Praxis widths — 2026-10-31
 
 **Implemented; compile-checked, runtime unverified.** New model-assisted
 language-network profiles pin a shared inference cap of
@@ -85,18 +115,18 @@ recovery retains the old capacity calculation for event formats 1-4. This
 expands the software admission ceiling only; provider slot limits, simultaneous
 model residency, GPU behavior, and speed remain unverified. The updated release
 is installed; both local homes now persist a four-call shared ceiling, with
-Qwen3-8B routed to language roles and Qwen3.6-35B routed to Jev-R. The native
+Qwen3-8B routed to language roles and Qwen3.6-35B routed to Noesis. The native
 policy still lists these two models at 32K and 16K context. No LM Studio or
 Cognitive Fabric server process was present after installation; available host
 memory was 19.1 GB, below the previously recorded 22.68 GB Qwen3.6 weights, and
 the NVIDIA driver is unavailable. This is not live parallel-inference evidence.
 No tests, benchmarks, model loads, or inference were run.
 
-## Decouple Jev+ expert model from Jev-R models — 2026-10-31
+## Decouple Praxis expert model from Noesis models — 2026-10-31
 
 **Implemented; syntax-checked, runtime unverified.** The installer allows the
-built-in Jev+ workflows to keep their manifest-pinned `qwen3.6-35b-a3b` expert
-model while Jev-R uses its separately selected shared or per-role models. The
+built-in Praxis workflows to keep their manifest-pinned `qwen3.6-35b-a3b` expert
+model while Noesis uses its separately selected shared or per-role models. The
 standard loopback LM Studio endpoint remains required for these built-in
 workflows. No tests, benchmarks, model operations, or inference ran.
 
@@ -105,27 +135,27 @@ workflows. No tests, benchmarks, model operations, or inference ran.
 **Implemented; syntax-checked, runtime unverified.** `scripts/setup.sh` supports
 `--language-context TOKENS` for new native on-demand policy drafts, bounded to
 1-32768 and requiring `--native-on-demand`. It overrides only the language
-route; the Jev-R/Jev+ context keeps the existing 16K default. The install guide
+route; the Noesis/Praxis context keeps the existing 16K default. The install guide
 documents Qwen3-8B at 32K and Qwen3.6 at 16K. No tests, benchmarks, model loads,
 or inference ran.
 
-## Pin every Jev-R role to an explicit configured model — 2026-10-31
+## Pin every Noesis role to an explicit configured model — 2026-10-31
 
 **Implemented; compile-checked, runtime unverified.** `config.rs` now writes
 model profiles for planner, solver, explorer, critic, and reflector when a
 language network is configured. Per-role overrides remain independent; roles
-without overrides explicitly pin the selected Jev-R model. Existing route
+without overrides explicitly pin the selected Noesis model. Existing route
 validation reserves the language-only model for interface and synthesizer.
 Model selection does not activate weights; lifecycle activation remains on
 demand. No tests, benchmarks, live inference, or model operations ran.
 
-## Structure Jev-R handoff records and bind them to the objective — 2026-10-31
+## Structure Noesis handoff records and bind them to the objective — 2026-10-31
 
 **Implemented; compile-checked, runtime unverified.** New `ready_solver`
-checkpoints use outer format 2 and a strict `cgf-jev-r-solver-handoff-v1`
+checkpoints use outer format 2 and a strict `cgf-noesis-solver-handoff-v1`
 record in `src/reasoning/handoff.rs`. It binds content to the original objective,
 checks content hashes, and marks advice unverified. It separates planner results,
-Jev+ expert envelopes, selected exploration alternatives, and deterministic
+Praxis expert envelopes, selected exploration alternatives, and deterministic
 checker feedback into distinct tagged records; only each record's actual model
 result remains text data. `Session::continue_solver`, checkpoint recovery, saved
 prompt accounting, and revision recovery understand the new shape. Historical
@@ -163,7 +193,7 @@ This avoids both duplicate-registration failures and silent manifest replacement
 `jq` is required for the comparison. Shell syntax and whitespace checks were
 run; no tests or benchmarks were performed.
 
-## Bind Jev+ workflows to a selected expert model — 2026-10-31
+## Bind Praxis workflows to a selected expert model — 2026-10-31
 
 **Implemented; runtime unverified.** `scripts/setup.sh` accepts an exact
 `--domain-expert-manifest` path, registers that immutable model manifest in both
@@ -173,7 +203,7 @@ provider; both homes are checked before network configuration changes, and the
 on-demand draft includes its model key. A version option allows
 deliberate rebinding without replacing an existing immutable workflow. Default
 Qwen3.6 workflow bindings remain unchanged. The feature selects a route but does
-not establish that the expert and Jev-R models fit or run concurrently. Shell
+not establish that the expert and Noesis models fit or run concurrently. Shell
 syntax and patch-whitespace checks passed; no tests, benchmarks, provider
 operations or model loads ran.
 
@@ -208,27 +238,27 @@ declaration but does not prove actual provider context or memory fit. Bash synta
 and patch whitespace checks were run; no tests, benchmarks or provider/model
 operations were performed.
 
-## Install explicit Jev-R role model routes — 2026-10-31
+## Install explicit Noesis role model routes — 2026-10-31
 
 **Implemented; runtime unverified.** `scripts/setup.sh` accepts repeated
 `--role-model ROLE=MODEL` values and forwards them to `configure-network` in
-both CLI and OpenCode homes. Supported Jev-R roles are planner, solver,
+both CLI and OpenCode homes. Supported Noesis roles are planner, solver,
 explorer, critic and reflector; any omitted role continues to use the shared
 reasoning model. Compiled-only setup is also applied to both homes. Invalid
 provider model IDs remain a runtime/provider concern. `sh -n scripts/setup.sh`
 and `git diff --check` were run; no tests, benchmarks, provider calls or model
 operations were performed.
 
-## Switch from compiled Jev-R to role-model routing — 2026-10-31
+## Switch from compiled Noesis to role-model routing — 2026-10-31
 
 **Implemented; runtime unverified.** `src/config.rs` clears stale
-`jev_r_only` state when `Config::language_network` replaces a compiled-only
-profile with model-assisted Jev-R role routes. This allows the CLI to switch a
+`noesis_only` state when `Config::language_network` replaces a compiled-only
+profile with model-assisted Noesis role routes. This allows the CLI to switch a
 persisted local config without hand-editing it. The installed profile now keeps
-`qwen/qwen3-8b` on language duties and shares `qwen3.6-35b-a3b` across Jev-R
-roles and the Jev+ `rust.s1@1.0.0` workflow. A stale global `none`
+`qwen/qwen3-8b` on language duties and shares `qwen3.6-35b-a3b` across Noesis
+roles and the Praxis `rust.s1@1.0.0` workflow. A stale global `none`
 reasoning-effort override was cleared; language roles still force `none`, and
-Jev-R uses the provider default. A read-only LM Studio check advertised both
+Noesis uses the provider default. A read-only LM Studio check advertised both
 configured model IDs, but reported no loaded models. The shared reasoning model
 weights are 22.68 GB while current available system memory is 11 GiB; NVIDIA
 driver access is unavailable. Model activation, simultaneous residency, and
@@ -238,15 +268,15 @@ GPU support. The workflow is registered and active for all eight existing
 domain skills, each bound to
 `local.qwen36.35b@1.0.0`; outputs remain unverified advice from prompt-routed
 workflows, not independently trained experts. `examples/qwen_network_native_policy.json`
-declares first-use loading for Qwen and the shared Jev-R/Jev+ model. The local
+declares first-use loading for Qwen and the shared Noesis/Praxis model. The local
 OpenCode policy is a private draft; activation still requires the explicit
 on-demand launcher. No model was loaded and no tests or benchmarks ran.
 
-## Qwen language boundary and no-reasoning-model Jev-R mode — 2026-10-31
+## Qwen language boundary and no-reasoning-model Noesis mode — 2026-10-31
 
 **Partial; runtime unverified.** `src/config.rs`, `src/main.rs`,
 `src/engine.rs`, and `src/reasoning.rs` add a configuration with Qwen limited to
-request interpretation/presentation roles and no reasoning LLM. Compiled Jev-R
+request interpretation/presentation roles and no reasoning LLM. Compiled Noesis
 solvers cover exact arithmetic, inline SQL, dependency ordering, integer
 sorting, shortest paths, and bounded finite-domain search. The Engine refuses
 reasoning-role model calls and skips model-backed expert workflows. Other
@@ -259,7 +289,7 @@ so translated tasks retain `unverified` status. The schema does not cover
 arbitrary objectives or establish real provider routing. No tests, benchmarks
 or live inference ran.
 
-## Shared Engine inference admission across Jev-R and Jev+ experts — 2026-10-31
+## Shared Engine inference admission across Noesis and Praxis experts — 2026-10-31
 
 **Implemented; runtime unverified.** `src/engine.rs` creates one bounded
 inference semaphore and shares it with the pinned route in `src/fabric.rs` and
@@ -279,16 +309,16 @@ protocol only exposes one task ID, so it returns that ID only when exactly one
 task is active. The service does not queue requests beyond its eight accepted
 connections. No tests, benchmarks or live inference ran.
 
-## Language-only routing and Jev+/Jev-R execution concurrency — 2026-10-31
+## Language-only routing and Praxis/Noesis execution concurrency — 2026-10-31
 
 **Partial; runtime unverified.** `Config::language_network` and
 `configure-network` support explicit language/reasoning separation; absent a
 `language` profile, the default model is still available to reasoning roles.
-`src/reasoning.rs` admits bounded overlap between Jev-R and independent Jev+
+`src/reasoning.rs` admits bounded overlap between Noesis and independent Praxis
 expert workflows inside one task, subject to the shared configured width and
 provider limits. Separate root Ask tasks are also admitted up to that same
 Engine-wide width. The local config and LM Studio catalog confirm the language
-route uses `qwen/qwen3-8b`, while Jev-R and registered Jev+ workflows share
+route uses `qwen/qwen3-8b`, while Noesis and registered Praxis workflows share
 `qwen3.6-35b-a3b`. LM Studio currently has no loaded models; the host has 11 GiB
 available memory against 22.68 GB of Qwen3.6 weights and no working NVIDIA
 driver. Provider slots, simultaneous residency, actual GPU/provider concurrency
@@ -301,7 +331,7 @@ hardware, then verify runtime behavior when the user permits inference checks.
 **Implemented; runtime unverified.** `src/engine.rs` delays the language-only
 model call until deterministic routing/context preparation is complete and exact
 inline arithmetic/SQL shortcuts have had a chance to finish. Natural-language
-interpretation still gates capability refinement and Jev-R work; final language
+interpretation still gates capability refinement and Noesis work; final language
 presentation remains a separate reserved boundary call. This avoids an unneeded
 Qwen wait for exact tool inputs; it does not establish runtime speed or provider
 concurrency. No tests, benchmarks, or live inference ran.
@@ -325,7 +355,7 @@ live inference were run.
 the shared broker-width calculation used by fresh Engine tasks, managed Engine
 forks, resumed Engine tasks, and client collective overlap admission. Previously
 Engine continuation restored the broker using only `subtask_parallelism`, which
-could serialize Jev+ work when `expert_parallelism` was the larger configured
+could serialize Praxis work when `expert_parallelism` was the larger configured
 limit. The shared ceiling remains bounded to four; provider slot gates still
 apply independently per model. Engine expert workflows now carry independent
 expert-count and total-call caps, so additional ready steps can fill spare shared
@@ -386,11 +416,11 @@ setting remains operator-configured; see [managed residency](MANAGED_RESIDENCY.m
 Slot metadata is advisory and does not establish physical provider concurrency.
 No tests, benchmarks or live inference were run.
 
-## Default Engine Jev+ / Jev-R overlap — 2026-10-30
+## Default Engine Praxis / Noesis overlap — 2026-10-30
 
 **Implemented; runtime unverified.** `src/engine.rs` defaults the bounded
 independent expert/planner overlap capacity to two when no expert cap is set,
-including one routed expert running beside Jev-R planning;
+including one routed expert running beside Noesis planning;
 `--expert-parallelism 1` remains an explicit serial override, and caps remain
 limited to four. `src/config.rs`, `src/main.rs`, `src/diagnostics.rs` and overlap
 recovery use the same explicit/default semantics. This enables CGF-side overlap
@@ -1010,7 +1040,7 @@ resource unavailability defers refill while active work can free capacity; an
 unserviceable idle graph fails explicitly rather than spinning or changing limits.
 
 An overlapping planner/explorer pair occupies two slots until both settle. Both
-role results retain completion accounting even when a sibling fails. Later Jev-R
+role results retain completion accounting even when a sibling fails. Later Noesis
 uses the recorded pair without duplicate inference. Per-step completion/failure
 audits replace the whole-wave completion event; final workflow summaries retain
 their bounded structured advice, trust labels and launch-batch counts. Model
@@ -1065,7 +1095,7 @@ runtime unverified.** Evidence-mode interpretation accepts optional
 `expert_dependency: "typed_results" | "independent"`, defaulting to typed results.
 It applies only to optional model-expert advisory workflows. An independent
 workflow must use original request/context inputs rather than the pending typed
-outputs; the primary Jev-R solver still waits for both paths. This declaration
+outputs; the primary Noesis solver still waits for both paths. This declaration
 is advisory translation, not independent proof of semantic independence.
 
 `src/agent/collective.rs` can join typed execution with the selected model-expert
@@ -1113,7 +1143,7 @@ opening-catalog expert selection; `src/agent/collective/experts.rs` uses the sam
 scope when binding workflows. An explicitly empty scope skips optional model
 experts instead of invoking the legacy unqualified fallback. Versions are retained
 for included capabilities. The full original interpretation, constraints, request
-and checked evidence remain available to primary Jev-R reasoning. Scope decisions
+and checked evidence remain available to primary Noesis reasoning. Scope decisions
 are recorded with hashes and an explicit unverified-semantics label.
 
 This avoids scheduling optional model experts merely to repeat planned typed
@@ -1132,8 +1162,8 @@ whitespace checks are the validation scope. No tests, benchmarks or live calls.
 unverified.** With `typed_usage: "evidence"`, the language interface may translate
 a complete intermediate goal/batch/graph whose non-empty capability set is a
 subset of the full request. The complete original interpretation and remaining
-reasoning capability versions are retained for Jev+ expert selection and the
-Jev-R workflow. Every typed capability must still be declared in that full set;
+reasoning capability versions are retained for Praxis expert selection and the
+Noesis workflow. Every typed capability must still be declared in that full set;
 unknown selectors, clarifications and typed version requests remain refused.
 Default/final usage still requires exact complete capability coverage.
 
@@ -1194,7 +1224,7 @@ schema. Static formatting, locked workspace/all-target compilation, strict Clipp
 and whitespace checks are the validation scope. No tests, benchmarks, live
 inference, recovery execution, model activation or installation performed.
 
-## Overlap typed work with independent Jev-R advice — 2026-10-27
+## Overlap typed work with independent Noesis advice — 2026-10-27
 
 **Implemented bounded cross-kind overlap; general mixed DAG and recovery Partial,
 runtime unverified.** For translated intermediate typed evidence in RESEARCH mode,
@@ -1206,7 +1236,7 @@ remaining width (total minus two), never increased above its original admission.
 Original task deadlines, policy, provider checks and cumulative budgets remain.
 
 Both paths settle before failures propagate, and model completion accounting runs
-even if typed work fails. The recorded pair is reused by the later Jev-R phase;
+even if typed work fails. The recorded pair is reused by the later Noesis phase;
 `src/agent/collective/experts.rs` refuses to schedule another pair while it is held.
 Reasoning in the overlapping pair receives only original interpretation/context,
 not unavailable typed outputs. Expert steps and the final solver receive checked
@@ -1236,7 +1266,7 @@ reasoning roles. Raw JSON values are serialized without converting through `Valu
 so numeric spellings remain intact. Evidence includes operation and provider
 identity, criterion and result digests, and an explicit untrusted-data label.
 
-Jev-R/advisory model roles receive this evidence with their assigned input. The
+Noesis/advisory model roles receive this evidence with their assigned input. The
 language interface keeps its existing boundary. Successful operation checks do
 not establish translation meaning or verify the model's final answer; the ordinary
 conversation checker cannot promote a candidate to verified on this path. The
@@ -1262,7 +1292,7 @@ The stable public Interpretation schema is unchanged.
 `src/agent/collective.rs` executes the admitted typed phase, then supplies checked
 operation results to expert/model reasoning under the same task. Expert selection
 uses the original interpretation. Typed nodes retain their bounded parallel waves;
-model experts and eligible Jev-R advisory roles retain theirs. The bridge is an
+model experts and eligible Noesis advisory roles retain theirs. The bridge is an
 explicit phase dependency: reasoning starts after typed checks. It does not yet
 interleave independent model and typed nodes in one heterogeneous ready wave.
 
@@ -1863,7 +1893,7 @@ passed; no tests, benchmarks or provider requests run.
 request/config precedence while forcing `none` on explicit language-boundary
 roles. OpenAI/local chat and native adapters use it; private managed/native
 adapters pin language effort before clearing role metadata. Reasoning effort
-remains configurable for Jev-R. Provider compliance and speed are not proven.
+remains configurable for Noesis. Provider compliance and speed are not proven.
 Formatting and Clippy passed; no tests, benchmarks or live requests run.
 
 ## Required Engine language phases — 2026-10-26
@@ -1946,7 +1976,7 @@ model for interpretation/presentation and forbids it as the default reasoning
 model or another role override. Shared role selection and native activation guards
 preserve the separation; version-4 FlatBuffers bootstrap retains the declaration.
 Default configurations retain the previous behavior. `configure-local
---parallelism 1..4` exposes bounded dependency-ready Jev-R/expert workflow waves,
+--parallelism 1..4` exposes bounded dependency-ready Noesis/expert workflow waves,
 including complete-wave budget preflight, authorization and durable reservations.
 
 `src/project_memory.rs`, Store schema 11, and `project-memory-publish/show` add
@@ -2381,7 +2411,7 @@ No general release-readiness or performance claim follows.
 builds the main CLI, `cogfabric-chat` and HTTP server from a selected source ref
 with locked dependencies, no sudo and an explicit replacement flag. It preserves
 runtime state and supports optional NVML observation. Model-assisted setup can
-configure Qwen language roles, a shared Jev-R reasoning backbone in both local
+configure Qwen language roles, a shared Noesis reasoning backbone in both local
 homes, and activate the eight prompt-routed workflow manifests. It stores
 metadata only; it does not load weights or probe the provider. README and
 [installation guide](INSTALL.md) document curl download, review and revision
@@ -2913,7 +2943,7 @@ pairing/integrity checks pass; `flatc` is unavailable, so fresh generation was n
 run. Port 1234 refused local-model discovery: no real provider load/unload,
 inference quality, physical memory or efficiency result is claimed.
 
-Jev+ and Jev-R remain **Partial**. The next verifiable lifecycle milestone is
+Praxis and Noesis remain **Partial**. The next verifiable lifecycle milestone is
 explicit operator resolution of uncertain operations and reviewed receipt
 retirement, followed by task-to-native-instance integration. No model gains
 mutation permission and local receipts still do not prove exclusive ownership.
@@ -2960,14 +2990,14 @@ malformed-frame, policy-denial, cancellation and rollback coverage remains green
 Protocol schemas/bindings are unchanged; bundled generator/runtime checks pass.
 `flatc` remains unavailable, so fresh generation was not run. Localhost port 1234
 refused discovery. No real-model quality, GPU, latency or energy gain is asserted.
-Jev+ and Jev-R remain **Partial**: automatic ownership-aware provider lifecycle,
+Praxis and Noesis remain **Partial**: automatic ownership-aware provider lifecycle,
 broader isolated executable verification and independent live-model effectiveness
 measurements remain open. The next lifecycle step requires explicit provider
 instance identity and durable ownership, without granting models mutation rights.
 
 ### Select eligible inference routes before pinning — 2026-10-22
 
-**Implemented and regression-tested for declared eligibility. General Jev+/Jev-R remains Partial.**
+**Implemented and regression-tested for declared eligibility. General Praxis/Noesis remains Partial.**
 With declared working profiles or residents, the Broker filters each supported
 role against the immutable resource catalog before choosing by existing rank,
 load and identity ordering. Ineligible preferred candidates can yield to an
@@ -3046,7 +3076,7 @@ configured Session/parallel wrappers, native ChatBackend snapshots and
 [working profiles](RESOURCE_SCHEDULING.md#target-specific-working-profiles).
 This addresses heterogeneous logical admission; broker eligibility/fallback,
 automatic ownership-aware residency, untrusted executable isolation and independent
-physical/quality measurements remain incomplete. Jev+ and Jev-R remain **Partial**.
+physical/quality measurements remain incomplete. Praxis and Noesis remain **Partial**.
 
 Verification after implementation: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
@@ -3106,7 +3136,7 @@ construction and recovery admission guards. See
 The digest is operator-declared, not binary attestation. Cooperative async timeouts
 cannot isolate blocking native code. Arbitrary untrusted executable loading, new
 criterion families, provider restoration and independent quality/physical-cost
-measurements remain incomplete; Jev+ and Jev-R remain **Partial**.
+measurements remain incomplete; Praxis and Noesis remain **Partial**.
 
 Verification after implementation: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
@@ -3154,7 +3184,7 @@ reuse all recorded advice without rerunning planner or subtasks. Independent
 whole-goal checking retains success authority; advice and history metadata cannot
 grant permissions or establish a verified answer. No weights or capabilities are
 promoted. General incomplete-wave reconciliation and independent live utility/
-physical-cost evidence remain incomplete; Jev+ and Jev-R remain Partial.
+physical-cost evidence remain incomplete; Praxis and Noesis remain Partial.
 
 Sources: `src/recovery/continuation.rs`,
 `src/recovery/continuation_parallel.rs`, validated graph schedule access and
@@ -3210,7 +3240,7 @@ Sources: `src/config.rs`, Engine construction, `src/fabric.rs`,
 See [scheduling](SCHEDULING.md#opt-in-parallel-advisory-execution).
 No new external capability, active weight change or physical GPU allocation is
 introduced. General module scheduling, wave recovery and independent usefulness/
-efficiency measurements remain incomplete; Jev+ and Jev-R remain Partial.
+efficiency measurements remain incomplete; Praxis and Noesis remain Partial.
 
 Verification: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
@@ -3241,7 +3271,7 @@ connections; no live-model/GPU efficiency or quality result is claimed.
 
 **Implemented (bounded deterministic pruning); Partial (general solving).**
 Architecture sections 5 and 9 require algorithmic reasoning under fixed compute
-ceilings. Jev-R now rejects impossible partial linear ranges and assigned-value
+ceilings. Noesis now rejects impossible partial linear ranges and assigned-value
 collisions in all-different constraints before enumerating their remaining
 variables. Signed i128 arithmetic and once-per-search true domain extrema keep
 bounds conservative, including sparse domains and i64 extremes. Disequality only
@@ -3258,7 +3288,7 @@ Sources: `src/verification/finite.rs`, its unit tests and
 `tests/finite_search_pruning.rs`. See [search contract](FINITE_SEARCH.md#search-and-outcome-contract).
 This is necessary-condition pruning, not full domain propagation, Hall-set
 filtering, a general SAT solver or evidence of improved model intelligence.
-Jev+ and Jev-R remain Partial; general search recovery and independent quality/
+Praxis and Noesis remain Partial; general search recovery and independent quality/
 cost evaluation remain incomplete.
 
 Verification: formatting, locked all-target workspace build, **813 tests across
@@ -3282,7 +3312,7 @@ and integrity checks pass. `flatc` is unavailable, so fresh generation was not r
 
 **Implemented (bounded exact complete coverage); Partial (general calibrated routing).**
 Architecture section 4 requires dynamic capability discovery and robust routing;
-section 9 requires sparse activation under fixed ceilings. Jev+ now uses
+section 9 requires sparse activation under fixed ceilings. Praxis now uses
 `bounded-cover/v3`: preserve initial route order/pins and version exclusions, then
 find a full compatible available cover with the fewest additional providers when
 one fits the remaining four-route capacity. Equal coverage masks share a stable
@@ -3304,7 +3334,7 @@ resolver unit regressions and `tests/capability_cover.rs`. See [capability selec
 No tool grant, model call, network probe, active-version mutation or new provider
 execution is added. Existing workflow/resource/verification gates still apply.
 Minimum declared route count is not measured inference cost, backbone sharing,
-physical memory saving or calibrated usefulness. Jev+ and Jev-R remain Partial;
+physical memory saving or calibrated usefulness. Praxis and Noesis remain Partial;
 independent provider utility/cost evidence and broader resource-aware scheduling
 remain subsequent milestones.
 
@@ -3356,7 +3386,7 @@ Sources include `src/reasoning.rs`, `src/recovery/{finite_search_witness,finite_
 recovery module wiring and `tests/finite_search_witness_recovery.rs`. See
 [direct witnesses](FINITE_SEARCH.md#persist-and-recover-direct-search-witnesses).
 Legacy body-less witness receipts, contradictions and search-phase crashes before
-receipt persistence remain unsupported. Jev+ and Jev-R remain Partial; resumable
+receipt persistence remain unsupported. Praxis and Noesis remain Partial; resumable
 search state and independent quality/cost evidence remain subsequent milestones.
 
 Verification: `cargo fmt --all -- --check`,
@@ -3401,8 +3431,8 @@ progress regression tests and `tests/finite_search_result_recovery.rs`. See
 No capability grant, network access, generated code, protocol, migration, model
 weight or acceptance threshold changes. Explicit proof reconciliation retains its
 bounded SQL transaction; it does not create a new task wall allowance. Direct
-search results and incomplete/skipped search phases remain unsupported. Jev+ and
-Jev-R remain Partial; durable search-result recovery and independent quality/cost
+search results and incomplete/skipped search phases remain unsupported. Praxis and
+Noesis remain Partial; durable search-result recovery and independent quality/cost
 measurement remain subsequent engineering milestones.
 
 Verification: `cargo fmt --all -- --check`,
@@ -3447,7 +3477,7 @@ neural promotion is added.
 Search-phase crashes, terminal search witnesses/contradictions/deadlines,
 budget-skipped searches and saved-result reconciliation remain unsupported.
 Metadata consistency does not authenticate a malicious owner or prove physical
-provider stopping. Jev+ and Jev-R remain Partial. Sources also include continuation
+provider stopping. Praxis and Noesis remain Partial. Sources also include continuation
 admission/reporting and `tests/finite_search_resume.rs`; see [search recovery](FINITE_SEARCH.md#continuation-after-an-incomplete-search).
 The next search milestone is receipt-bound saved-result reconciliation and broader
 phase recovery, followed by independently curated budget-matched quality studies.
@@ -3475,7 +3505,7 @@ Architecture sections 5 and 9 require algorithmic search under enforced budgets.
 `Config.finite_search.max_nodes` admits 1–4096 visited partial assignments, including
 the root. Rust DFS respects declared variable/domain order, prunes only fully
 assigned constraints, checks the original deadline and never runs generated code.
-A separate Jev+ `constraints.solve` grant and tool charge precede traversal; a
+A separate Praxis `constraints.solve` grant and tool charge precede traversal; a
 second tool slot is preserved for independently checking a witness or fallback.
 Default absence and the LLM-only profile retain their original behavior.
 
@@ -3492,8 +3522,8 @@ Sources: `src/verification/{finite.rs,finite/tests.rs}`, `src/reasoning.rs`,
 admission and `tests/finite_search.rs`. See [search contract](FINITE_SEARCH.md).
 No model weights, protocol schema, migration or acceptance threshold changes.
 Deterministic oracle/runtime checks establish this limited algorithmic behavior,
-not held-out neural quality, physical efficiency or general intelligence. Jev+
-and Jev-R remain Partial. The next search milestone is validated durable recovery
+not held-out neural quality, physical efficiency or general intelligence. Praxis
+and Noesis remain Partial. The next search milestone is validated durable recovery
 and a budget-matched evaluation on independently curated unseen problems.
 
 Verification: `cargo fmt --all -- --check`,
@@ -3529,7 +3559,7 @@ regression at case 4 did not trigger plateau stopping; different planner/advice/
 solver paths and one public run prevent causal policy-effect claims. Lower cost
 with fewer witnesses is not a demonstrated efficiency win. Default policy remains
 off. No larger baseline, repeated trials, held-out/independent curation, provider
-weight attestation or attributed physical resource proof exists. Jev+ and Jev-R
+weight attestation or attributed physical resource proof exists. Praxis and Noesis
 remain Partial; matched counterfactual/repeated independent studies remain open.
 
 The initially off/unloaded loopback server was temporarily started with existing
@@ -3579,8 +3609,8 @@ quality evidence. Scripted loopback tests expose both saved calls and a missed
 later witness; the actual CLI is exercised with the deterministic demo adapter.
 Sources also include `tests/progress_ablation.rs`, `tests/progress_ablation_cli.rs`,
 main command wiring and [benchmark instructions](BENCHMARKING.md#controlled-progress-stopping-ablation).
-General utility calibration and real-model benefit remain unproven; Jev+ and
-Jev-R remain Partial.
+General utility calibration and real-model benefit remain unproven; Praxis and
+Noesis remain Partial.
 
 Verification: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
@@ -3626,7 +3656,7 @@ audit failure and continuation with one new actual HTTP solver call. See
 [progress stopping](PROGRESS_STOPPING.md) for bounds and limitations. Constraint
 counts are not distance-to-solution, impossibility or calibrated marginal utility.
 Real-model quality/latency gains and unrestricted reasoning progress remain
-unproven; Jev+ and Jev-R remain Partial.
+unproven; Praxis and Noesis remain Partial.
 
 Verification: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
@@ -3664,7 +3694,7 @@ change the retained policy. No persistent configuration, capability grant,
 executable, model weight or provider lifecycle changes. Reviewed synthetic studies
 still do not establish held-out quality, calibrated utility or physical efficiency.
 Pre-routing checkpoint restoration and broader independent evaluation remain open;
-Jev+ and Jev-R remain Partial.
+Praxis and Noesis remain Partial.
 
 The actual server-process regression covers default routing, evidence-matched
 acceptance, exact accepted/declined policy identities, collective requests after
@@ -3718,7 +3748,7 @@ model/profile separation, persistence, expiration and audit failures. See
 [advice guard](ADVICE_GUARD.md). Mechanical phase completion is not usable/verified
 advice. Cancellation can leave no observation, the tail/window can forget history,
 and concurrent warm probes remain possible. Real-model gains, expected utility,
-physical resource proof and broader evaluation remain incomplete. Jev+ and Jev-R
+physical resource proof and broader evaluation remain incomplete. Praxis and Noesis
 remain Partial.
 
 Verification: `cargo fmt --all -- --check`,
@@ -3759,7 +3789,7 @@ weights were downloaded or neural/capability promotion performed. Public/authore
 cases, missing independent review/larger baseline, unknown weight/device identity
 and unmeasured physical resources prevent general quality/efficiency claims.
 Cost-aware optional planning/exploration admission is the next verifiable target;
-Jev+ and Jev-R remain Partial.
+Praxis and Noesis remain Partial.
 
 Verification: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
@@ -3791,7 +3821,7 @@ observations, not unique dispatches, verification, utility or provider stopping.
 Three reader tests cover known/scoped/private/additive counts, unknown variants and
 bounds; existing scripted portfolio/comparison tests now verify actual projection
 and per-arm sums. See [diagnostics](EXPLORATION.md#diagnostic-reporting). No budgets,
-permissions, model calls or execution policy changes. Jev+ and Jev-R remain Partial.
+permissions, model calls or execution policy changes. Praxis and Noesis remain Partial.
 
 Verification: formatting, locked workspace/all-target check, **708 tests across 36
 targets** (none ignored), and Clippy with warnings denied pass. Existing socket,
@@ -3804,7 +3834,7 @@ must not be interpreted as proof that the host server was unavailable. One live
 portfolio smoke and a 24-task public comparison at preceding source 5041478
 completed; their exact source/evidence scope is separate from this reporting change.
 Independent held-out quality, calibrated utility and physical resource proof remain
-incomplete. Jev+ and Jev-R remain Partial.
+incomplete. Praxis and Noesis remain Partial.
 
 ### Explore bounded alternative strategies — 2026-10-20
 
@@ -3832,7 +3862,7 @@ escaping/caps/idempotence, both revision paths, audit failure, invalid structure
 output, original custom-policy allowance and no explorer replay. See
 [exploration](EXPLORATION.md). Text normalization does not prove semantic diversity;
 canonical order is not expected utility. Real-model effectiveness and novel neural
-architectures remain unverified/incomplete. Jev+ and Jev-R remain **Partial**.
+architectures remain unverified/incomplete. Praxis and Noesis remain **Partial**.
 
 Verification: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
@@ -3847,7 +3877,7 @@ are unchanged; bundled generator/runtime integrity checks pass, but `flatc` is
 unavailable and fresh generation was not run. Discovery at 127.0.0.1:1234 refused
 connections. No real-model portfolio effectiveness, calibrated ranking or quality/
 performance improvement is claimed. Those measurements and broader independent
-reasoning remain incomplete; Jev+ and Jev-R remain Partial.
+reasoning remain incomplete; Praxis and Noesis remain Partial.
 
 ### Configure dependency-chain priority — 2026-10-20
 
@@ -3868,7 +3898,7 @@ Session construction and both intent/decision audit failures. One actual CLI/loc
 HTTP regression covers fresh execution and original-prefix continuation without
 replaying planning or completed work. See [scheduling](SCHEDULING.md#configured-critical-path-ordering).
 This sequential graph heuristic is not calibrated cost/utility or proof of better
-latency, quality or physical resource allocation. Jev+ and Jev-R remain **Partial**.
+latency, quality or physical resource allocation. Praxis and Noesis remain **Partial**.
 
 Verification: formatting, `cargo check --locked --workspace --all-targets`,
 `cargo test --locked --workspace --all-targets` (**695 passed across 35 targets**,
@@ -3880,7 +3910,7 @@ Protocol/schema bindings are unchanged. `flatc` is unavailable; fresh generation
 was not run, while build-time bundled pairing/integrity checks pass. Discovery at
 127.0.0.1:1234 refused connections, so no real-model performance/quality result is
 claimed. Broader calibrated scheduling and physical resource/lifecycle verification
-remain incomplete; Jev+ and Jev-R remain Partial. The next reasoning milestone is
+remain incomplete; Praxis and Noesis remain Partial. The next reasoning milestone is
 structured exploration of multiple alternative strategies under original budgets.
 
 ### Stop nonadjacent whole-goal candidate recurrence — 2026-10-20
@@ -3905,7 +3935,7 @@ precedence, recursive role aliases, audit failure, actual local HTTP continuatio
 and atomic reconciliation refusal. See [reasoning](REASONING.md#stop-nonadjacent-candidate-recurrence)
 and [recovery](RECOVERY.md#candidate-recurrence-and-rejected-continuations).
 This heuristic does not establish semantic progress, unsatisfiability or real-model
-quality/performance. Jev+ and Jev-R remain **Partial**.
+quality/performance. Praxis and Noesis remain **Partial**.
 
 Verification: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
@@ -3944,7 +3974,7 @@ cannot silently fall back to the incompatible tagged expert. See
 Role-prompt fingerprints change, so existing recovery refuses differing old prompt
 hashes rather than silently migrating checkpoints. Declared compatibility is not
 API/weight attestation or measured extraction/usefulness. General execution and
-independent effectiveness remain incomplete. Jev+ and Jev-R remain **Partial**.
+independent effectiveness remain incomplete. Praxis and Noesis remain **Partial**.
 
 Verification: formatting, locked workspace/all-target check, final full tests
 (**681 passed across 33 targets**, none ignored), and Clippy with warnings denied
@@ -3983,7 +4013,7 @@ live identity drift. `tests/resource_resume.rs` adds actual HTTP restoration and
 six queue-metadata corruption cases while retaining existing tests and launch
 isolation. See [resource priorities](RESOURCE_SCHEDULING.md#optional-role-priority-with-bounded-bypass).
 No global fairness/latency, work-conserving optimality, physical memory control or
-measured utility is claimed. Jev+ and Jev-R remain **Partial**.
+measured utility is claimed. Praxis and Noesis remain **Partial**.
 
 Verification: formatting, locked workspace/all-target check, final full tests
 (**675 passed across 33 targets**, none ignored), and Clippy with warnings denied
@@ -4017,8 +4047,8 @@ refusal, honest timeout costs, textual timeout rejection, all audit stages and
 cancellation without further inference. See
 [interpretation budgets](INTERPRETATION_BUDGETS.md). No new permission, budget refund,
 provider-stop proof or calibrated usefulness is introduced. General executive
-scheduling and independent real-model effectiveness remain incomplete. Jev+ and
-Jev-R remain **Partial**.
+scheduling and independent real-model effectiveness remain incomplete. Praxis and
+Noesis remain **Partial**.
 
 Verification: formatting, locked workspace/all-target check, full final tests
 (**667 passed across 33 targets**, none ignored), and Clippy with warnings denied
@@ -4057,7 +4087,7 @@ corrupt content, intent/outcome audit failure and canonical evidence binding.
 Existing corpus/registry/routing/ablation tests remain. See
 [pinned capability retrieval](CAPABILITY_RETRIEVAL.md). Large-corpus snapshot
 efficiency, broader retrieval/reranking, pre-interpretation snapshot recovery and
-independent usefulness measurements remain incomplete. Jev+ and Jev-R remain **Partial**.
+independent usefulness measurements remain incomplete. Praxis and Noesis remain **Partial**.
 
 Verification: formatting, locked workspace/all-target check, full tests (**662
 passed across 33 targets**, none ignored) and Clippy with warnings denied pass.
@@ -4093,7 +4123,7 @@ fallback and audit denial. Existing capability tests are preserved. See
 [joint capability resolution](CAPABILITIES.md).
 This is not globally optimal set cover, calibrated usefulness, provider health or
 weight attestation. Additional capability-driven retrieval, general scheduling, interpreted semver
-negotiation and independent effectiveness studies remain incomplete. Jev+ and Jev-R remain **Partial**.
+negotiation and independent effectiveness studies remain incomplete. Praxis and Noesis remain **Partial**.
 
 Verification: formatting, locked workspace/all-target check, full tests (**657
 passed across 33 targets**, none ignored), and Clippy with warnings denied pass.
@@ -4130,7 +4160,7 @@ holder PID was identified. No production retry, forced unlock, lease deletion or
 resource-budget relaxation was introduced. See
 [recovery ownership](RECOVERY.md#lease-acquisition-diagnostics-and-fork-inheritance).
 General checkpoint recovery, provider-stop proof, physical scheduling and independent
-effectiveness remain incomplete. Jev+ and Jev-R remain **Partial**.
+effectiveness remain incomplete. Praxis and Noesis remain **Partial**.
 
 Verification: all **100 consecutive** parallel resource-resume target runs passed
 (7 tests each, none ignored), and the final full workspace run passed **650 tests
@@ -4155,7 +4185,7 @@ variable within its domain and satisfy every constraint; no generated code or
 exponential search runs. Bounded coefficients and i128 sums avoid i64 overflow.
 No unsatisfiability, optimality or real-world completeness proof is claimed.
 
-`constraints.verify` is task/actor scoped and individually charged. Existing Jev-R
+`constraints.verify` is task/actor scoped and individually charged. Existing Noesis
 independent rejection/revision, no-progress stopping, checked-output preservation,
 published-memory rechecking and durable inference accounting support the criterion.
 Checker manifests bind `finite_domain/v1`; workflow/retry policies require the
@@ -4169,7 +4199,7 @@ criteria/answers, alternate witnesses, contradiction/forged success, revision,
 stagnation, tool/audit denial, recorded charges and exact-memory reuse. See
 [finite-domain verification](VERIFICATION.md#finite-domain-assignments).
 General executable verifiers, broader scheduling and independent effectiveness
-measurements remain incomplete. Jev+ and Jev-R remain **Partial**.
+measurements remain incomplete. Praxis and Noesis remain **Partial**.
 
 Verification: formatting, locked workspace/all-target check, full rerun (**648
 passed across 32 targets**, none ignored), and Clippy with warnings denied pass.
@@ -4199,7 +4229,7 @@ Unix service inference after policy-file replacement, recorded policy identity,
 missing/invalid options before home creation and socket override denial. See
 [deployment instructions](EMPIRICAL_WORKFLOW_ROUTING.md#direct-cli-and-local-service-deployment).
 HTTP-server policy options, pre-routing checkpoint continuation, independent held-out
-studies and calibrated utility remain incomplete. Jev+ and Jev-R remain **Partial**.
+studies and calibrated utility remain incomplete. Praxis and Noesis remain **Partial**.
 
 Verification: `cargo fmt --all -- --check`, locked workspace/all-target check,
 full tests (**639 passed across 32 targets**, none ignored) and Clippy with warnings
@@ -4230,7 +4260,7 @@ writes, invalid output and CLI inspection. See
 [empirical workflow routing](EMPIRICAL_WORKFLOW_ROUTING.md).
 No real paired study, calibrated probability or intelligence/performance gain is
 claimed. General routing utility, automatic safe installation and broader
-independent evaluations remain incomplete. Jev+ and Jev-R remain **Partial**.
+independent evaluations remain incomplete. Praxis and Noesis remain **Partial**.
 
 Verification passed: formatting, locked workspace/all-target check and tests
 (**637 tests across 32 targets**), and Clippy with warnings denied. Local TCP/Unix
@@ -4270,7 +4300,7 @@ Unit and actual HTTP/CLI fixtures cover reuse, exact unload/load, independent ne
 checks, expiry/content changes, corrupt/replayed receipts, no-state preview, approval,
 audit rollback, unknown outcomes, idle ownership and retention. Native provider/weight
 ownership, real load/inference cost, automatic per-task residency and physical GPU
-limits remain unproven/incomplete. Jev+ and Jev-R remain Partial. Verification
+limits remain unproven/incomplete. Praxis and Noesis remain Partial. Verification
 passed: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
 `cargo test --locked --workspace --all-targets` (**629 tests across 31 targets**),
@@ -4319,7 +4349,7 @@ omit all resident metadata fields; partial metadata is rejected. Nonempty catalo
 require durable target checks. Uncertain in-flight calls cannot be refunded or
 approved by a resource-release acknowledgement alone. General custom executable
 pool recovery, provider stop/weight attestation, physical limits, dynamic lifecycle
-and independent model-efficiency evidence remain open. Jev+ and Jev-R remain
+and independent model-efficiency evidence remain open. Praxis and Noesis remain
 Partial. Verification passed: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
 `cargo test --locked --workspace --all-targets` (**617 tests across 30 targets**),
@@ -4365,8 +4395,8 @@ This checks declared configured-target coverage, not provider-returned model lab
 actual loaded weights, catalog memory completeness or real backbone sharing. Native
 operators can misdeclare metadata; raw Unix/custom adapters remain unknown unless
 the host implements the contract. Dynamic catalog/lifecycle integration, measured
-residency, physical limits and independent real-model studies remain open. Jev+
-and Jev-R remain Partial. Verification passed: `cargo fmt --all -- --check`,
+residency, physical limits and independent real-model studies remain open. Praxis
+and Noesis remain Partial. Verification passed: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
 `cargo test --locked --workspace --all-targets` (**610 tests across 29 targets**),
 and `cargo clippy --locked --workspace --all-targets -- -D warnings`. Full tests
@@ -4410,7 +4440,7 @@ This enforces declared arithmetic, not measured provider RSS/VRAM or actual weig
 sharing. Consumer declarations do not attest that every runtime backend/model is
 covered. Automatic load/unload, measured catalog completeness, provider ownership,
 physical isolation, task-pool restoration and independent real-model efficiency
-studies remain open. Jev+ and Jev-R remain Partial. Verification passed: `cargo fmt --all -- --check`,
+studies remain open. Praxis and Noesis remain Partial. Verification passed: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
 `cargo test --locked --workspace --all-targets` (**603 tests across 29 targets**),
 and `cargo clippy --locked --workspace --all-targets -- -D warnings`. Focused
@@ -4421,7 +4451,7 @@ remain green. `flatc` is unavailable; schemas/bindings were unchanged and fresh
 generation was not run. No live-model quality or GPU efficiency gain is established.
 
 
-### Configure and operate Jev+ shared admission — 2026-10-16
+### Configure and operate Praxis shared admission — 2026-10-16
 
 **Implemented (configured workspace and trusted-host scope); Partial (physical/global GPU scheduling).**
 Optional `Config.resource_admission` validates fixed working allocations and bounded
@@ -4451,7 +4481,7 @@ bytes retain the omitted optional field. See `docs/RESOURCE_SCHEDULING.md`.
 
 General cross-workspace/device arbitration, resident/backbone accounting, physical
 VRAM/RSS enforcement, task-pool restoration and independent reasoning/efficiency
-studies remain open. Jev+ and Jev-R remain Partial. Verification passed: `cargo fmt --all -- --check`,
+studies remain open. Praxis and Noesis remain Partial. Verification passed: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
 `cargo test --locked --workspace --all-targets` (**598 tests across 29 targets**),
 and `cargo clippy --locked --workspace --all-targets -- -D warnings`. Socket
@@ -4463,7 +4493,7 @@ quality/latency improvement, GPU enforcement or general reasoning superiority is
 established by these fixture runs.
 
 
-### Shared Jev+ inference resource admission — 2026-10-16
+### Shared Praxis inference resource admission — 2026-10-16
 
 **Implemented (trusted native, process-local scope); Partial (general GPU scheduler).**
 `src/resource_scheduler.rs` and `src/resource_scheduler/adapter.rs` add a shared
@@ -4490,7 +4520,7 @@ mapping without duplicating authority. See `docs/RESOURCE_SCHEDULING.md`.
 
 Settings and allocations are host declarations, not physical GPU/RSS enforcement.
 Default CLI/HTTP configuration, resident/backbone accounting, provider ownership,
-durable/cross-process allocation and pool restoration remain open. Jev+ and Jev-R
+durable/cross-process allocation and pool restoration remain open. Praxis and Noesis
 remain Partial; no model training, quality gain or live GPU benchmark is claimed.
 Verification passed: `cargo fmt --all -- --check`,
 `cargo check --locked --workspace --all-targets`,
@@ -4535,7 +4565,7 @@ symlink/source-drift denials. The CLI fixture initially attempted a private Stor
 method and was corrected to use its own SQLite connection; a lint correction
 made its test-lock scope explicit without weakening production checks.
 
-Jev+ and Jev-R remain Partial. General custom reconciliation, executable policy
+Praxis and Noesis remain Partial. General custom reconciliation, executable policy
 attestation/provisioning, automatic policy catalogs, global GPU scheduling and
 independent utility studies remain open. There is no new model grant or claimed
 quality improvement. Verification passed: `cargo fmt --all -- --check`,
@@ -4566,7 +4596,7 @@ local byte consistency, not executable/weight attestation. Review and inclusion
 of failures remain operator-attested. Public workflow reports stay frozen and
 are not relabeled as held-out studies. No real utility gain is established.
 Custom policy recovery still refuses unavailable policies rather than replacing
-them. Jev+ remains Partial: general GPU scheduling, independently measured
+them. Praxis remains Partial: general GPU scheduling, independently measured
 routing/utility and safe executable provisioning remain open. See
 `docs/EMPIRICAL_ESCALATION.md` for all six component statuses and exact bounds.
 
@@ -4601,7 +4631,7 @@ unavailable custom or altered/spoofed policy snapshots; matching built-in and
 legacy built-in tasks remain eligible under normal admission. Native callbacks
 are trusted, nonblocking host code, not sandboxed or implementation-attested.
 See `docs/ESCALATION.md`, `src/engine.rs`, `src/reasoning.rs` and recovery tests.
-Jev+ remains Partial: measured utility, custom-policy restoration and general
+Praxis remains Partial: measured utility, custom-policy restoration and general
 resource scheduling are not established by this interface.
 
 Verification: 551 workspace tests (490 library including server, 61 integration),
@@ -4883,18 +4913,44 @@ The complete French `ARCHITECTURE.md` remains canonical. This matrix describes
 current evidence on `develop/v1.0`, not a reduced target architecture. The project
 remains a pre-release. `QUALITY_REVIEW.md` preserves verification history.
 
+## Official CLRS Noesis training slice — 2026-12-09
+
+**Experimental; not integrated.** The isolated `research/jev-lab` workspace now
+imports CLRS-30 v1.0.0 DAG shortest-path train/validation/test data through
+`research/jev-lab/tools/export_clrs_dag.py`. It checks TFRecord CRC32C, emits
+bounded JSONL with canonical split hashes, and the Rust trainer validates those
+hashes before reading data. Burn autodiff/Adam trains a 386-parameter Noesis
+transition classifier. On the first 512 of 1,000 official 16-node training
+graphs it reached 99.66% transition accuracy and 14/32 exact-distance matches
+(43.75%) on the official 64-node held-out test; the exact shortest-path baseline
+matched 32/32. The official validation result was 32/32. The model consumed
+2,969 MiB peak process RSS for this run. This demonstrates a complete offline
+data-to-training-to-held-out-evaluation path and shows that high local accuracy
+does not yield adequate end-task generalization. It is not a cognitive reflection
+result or a deployable Noesis model. See `docs/JEV_RESEARCH.md` for dataset hashes,
+command lines, caveats, and further work.
+
+Verification for the current focused slice: `cargo fmt --manifest-path
+research/jev-lab/Cargo.toml --all`, `cargo check --manifest-path
+research/jev-lab/Cargo.toml --all-targets`, and `cargo test --manifest-path
+research/jev-lab/Cargo.toml --all-targets` pass (3 tests); Python exporter tests
+pass (3 tests). The full root workspace check and strict Clippy pass. The full
+root test run remains failing and stalled on existing agent/session/provider,
+resource-scheduler, live-worker-lease, and ordering cases; it was interrupted
+without an aggregate summary. No Engine integration or model promotion occurred.
+
 | Architecture sections | Requirement | Status | Current implementation and tests | Remaining release work |
 |---|---|---|---|---|
 | 3, 7, 9, 10, 12 | External agent HTTP interoperability | Implemented / Partial | `src/agent/{collective,sessions,session_context,session_cleanup}.rs`, `src/store.rs`, `crates/cogfabric-server/`: authenticated loopback Chat Completions/SSE, client-owned tool proposals/results, optional durable root-task checkpoints through opaque echoed tool IDs, cumulative pinned budgets, atomic claims, bounded reference/advice persistence, same-boot expiry and fail-closed replay/history/configuration checks; prior OpenCode v2 + Qwen and synthetic MCP workflows | Broader client protocols, Responses/multimodal API, all Engine expert/project-profile paths, broader client compatibility and independent agentic-quality/security evaluation |
 | 7, 12 | Typed local IPC | Partial | `protocol/*.fbs`, `src/fabric.rs`, `src/events.rs`, `src/wire.rs`, `src/service.rs`: bounded verified IPC and module RPC, content-minimized typed progress subscriptions/catch-up, version-pinned inference registration/discovery, correlation/actor/destination/expiry checks, queues and cancellation; socket, spoofing, overflow, replacement and compatibility tests | General command routing, automatic independent actor provisioning and broader compatibility fixtures |
 | 3 | Language interface | Partial | `src/language.rs`, `src/backend.rs`, `src/config.rs`: strict advisory intent, clarification, original-goal preservation, explicit conversation references, optional synthesis, persistent role profiles; scripted and HTTP tests | Live interpretation and synthesis quality measurements; direct/managed/socket generation now succeeds |
-| 4, 9 | Jev+ coordination | Partial | `src/engine.rs`, `src/planning.rs`, `src/store.rs::route`, `src/resource_scheduler/`: pinned capability coverage, dependency scheduling, bounded parallel advisory waves, target/role working allocations, resource-aware per-role Broker eligibility, operator-approved managed native residency receipts, exact pinned route-scope recovery, original-budget completed-wave continuation and admission budgets; dependency, routing, recovery and budget tests | Automatic ownership-aware residency, calibrated measured escalation, incomplete in-flight outcome reconciliation and physical scheduling telemetry |
-| 5 | Jev-R reasoning | Partial | `src/reasoning.rs`, `src/agent/collective.rs`, `src/agent/sessions.rs`, `src/verification/provider.rs`: planner/solver/explorer/critic/reflector, bounded revisions/search, progress stopping, durable client tool-loop continuation with root-pinned cumulative budgets and exact history/call binding, original-goal pure compiled checks and optional trusted host verification | Full Engine expert integration through the external agent API, untrusted executable verifier isolation, broader criterion families, host-provider restoration and independent live-model effectiveness measurements |
+| 4, 9 | Praxis coordination | Partial | `src/engine.rs`, `src/planning.rs`, `src/store.rs::route`, `src/resource_scheduler/`: pinned capability coverage, dependency scheduling, bounded parallel advisory waves, target/role working allocations, resource-aware per-role Broker eligibility, operator-approved managed native residency receipts, exact pinned route-scope recovery, original-budget completed-wave continuation and admission budgets; dependency, routing, recovery and budget tests | Automatic ownership-aware residency, calibrated measured escalation, incomplete in-flight outcome reconciliation and physical scheduling telemetry |
+| 5 | Noesis reasoning | Partial | `src/reasoning.rs`, `src/agent/collective.rs`, `src/agent/sessions.rs`, `src/verification/provider.rs`: planner/solver/explorer/critic/reflector, bounded revisions/search, progress stopping, durable client tool-loop continuation with root-pinned cumulative budgets and exact history/call binding, original-goal pure compiled checks and optional trusted host verification | Full Engine expert integration through the external agent API, untrusted executable verifier isolation, broader criterion families, host-provider restoration and independent live-model effectiveness measurements |
 | 6 | Expert network | Partial | `src/registry.rs`: immutable semantic-versioned reference manifests, dependency/reverse-dependency checks, health, activate/disable/metadata rollback, bounded registry; lifecycle/tampering tests | General executable loading and health, measured workflow usefulness and real weight residency; trusted tool/inference rollback is implemented |
 | 7 | Persistent memory | Partial | `src/store.rs`: SQLite WAL/FTS5, schema migrations through 9, durable task/events, bounded hash-checked agent session checkpoints/call bindings and pinned local reference identities, isolated explicit history, pinned registry/document snapshots, lease-protected recovery, immutable model manifests, episodic snapshots, quotas and reviewed retention | Broader independent fact verifiers, backend model residency, physical WAL/filesystem bounds, general external/neural artifact portability and automatic checkpoint resumption |
 | 8 A/B | RAG evolution | Partial | `src/evolution.rs`, `src/evaluation.rs`: content-addressed quarantine, hashes/provenance/deduplication/quotas, isolated held-out retrieval, bounded cumulative approved-version regression gates and immutable accepted suites, atomic paired review records, transactional human promotion/rollback; integrity, regression, concurrency and rollback tests | Stronger poisoning/security evaluation, automatic source discovery and cleaning; dataset independence remains operator-attested |
 | 8 C | Offline neural adaptation | Experimental | `training/train_lora.py`, inactive artifact registration; neural evaluation/promotion denied | Base-model provenance and independent neural evaluation manifests, actual training and externally isolated pipeline; no hot-swap claim |
-| 8 D, 14 | Novel neural reconstruction | Not implemented | Research only; no trained Jev networks or superiority claims | Separate research and independent evaluations, beyond proven v1.0 infrastructure |
+| 8 D, 14 | Novel neural reconstruction | Experimental | `research/jev-lab/`: independently trained 386-parameter Noesis graph-transition candidate, Burn checkpoint lifecycle, official CLRS-30 DAG shortest-path import and held-out size test; one official result has only 43.75% exact-distance agreement vs 100% exact solver | Learned reflection, Praxis/role models, latent communication/memory, broader tasks and multi-seed comparisons; no general reasoning claim or Engine integration |
 | 9 | Resource enforcement | Partial | `src/config.rs`, `src/reasoning.rs`, `src/resource_scheduler/`: mode ceilings, calls/cycles/outputs/prompt bytes/tools/time, shared queues, resident-aware declared working profiles, cancellation/quarantine and validated parallel resource restoration; negative/pressure/recovery tests; optional provider usage and inference duration | General-provider exact input-token preflight (opt-in llama.cpp supported), model-load cost and retry metrics, process-isolated inference/GPU memory and optional energy telemetry |
 | 10, 11 | Security kernel | Partial | `src/security.rs`: immutable task/actor scope intersected with global policy, per-dispatch audits, deny-default capabilities, bounded no-follow reads; replay/actor/promotion denials and artifact tampering tests | General executable attestation and isolation before untrusted experts; signatures/attestations and neural behavioral evaluator absent |
 | 13 | Reproducible evaluation | Partial | `src/evaluation.rs`, `src/benchmarking.rs`, `src/corpus.rs`: expected exact-match benchmarks, six isolated same-model ablation profiles plus optional larger baseline, per-arm resources, reviewed dataset hashes, bounded read-only corpus snapshots and durable run cancellation; profile/isolation/deadline tests | Independent review of the provisional 100-case corpus, unseen technical tasks, robustness/security studies and measured live-model comparisons |
@@ -5210,7 +5266,7 @@ oversized manifests, checksums, row IDs and versions. This strengthens discovery
 and version references; server-loaded weight identity remains unattested.
 
 Independent integer sorting verification: **Implemented** in `src/verification.rs`
-and Jev-R/Engine criterion dispatch. Explicit `sort:` goals preserve signed 64-bit
+and Noesis/Engine criterion dispatch. Explicit `sort:` goals preserve signed 64-bit
 integer multiplicity and ascending/descending order, with bounded input/output and
 strict metadata parsing. The checker uses an individually charged `sorting.verify`
 capability and records `integer_sort/v1` rather than ordering evidence. Tests cover
@@ -5425,7 +5481,7 @@ and cancels active/queued futures. Four queued requests, 8 KiB frames, 120-byte
 expressions, 256-byte answers and a 30-second dispatch ceiling bound this adapter;
 the Engine's original task deadline and charged tool allowance still apply.
 
-Only `math.evaluate` from task-scoped `jev-plus` is supported. Registration is a
+Only `math.evaluate` from task-scoped `praxis` is supported. Registration is a
 trusted Rust host API, not an IPC permission grant. The Engine independently
 recomputes arithmetic before marking evidence verified; module output alone is
 never proof. This adds no inference calls. Backend errors become generic failures.
@@ -6871,7 +6927,7 @@ Independent unseen tasks and equal-budget model studies remain release work.
 
 ### Revision-chain resource admission
 
-Before unverified deep/research answers enter critique, Jev+ now checks that an
+Before unverified deep/research answers enter critique, Praxis now checks that an
 additional cycle, three calls and 640 output-token reservations remain for the
 critic (128), reflector (128) and revised solver (384). It also checks cumulative
 prompt-byte upper bounds and each backend prompt's 32,000-byte ceiling. Bounds
@@ -7675,7 +7731,7 @@ introduced. The shared API is documented in `docs/AGENT_CLIENTS.md`. Source: `sr
 mod,protocol,local}.rs`; tests: agent validation/IPC/audit tests and opt-in
 `crates/cogfabric-server/tests/opencode_mcp_client.rs`. See `docs/OPENCODE.md`.
 Verification results are recorded below. **Partial:** broader
-client APIs and multimodal results; full Jev-R orchestration through this endpoint
+client APIs and multimodal results; full Noesis orchestration through this endpoint
 is not implemented. Synthetic MCP fixtures establish transport behavior, not real
 REA/web capability or model quality.
 
@@ -7710,11 +7766,11 @@ synthetic REA/web tools and returned the results to CGF. Earlier fixture/config
 probes failed and are not counted as passing evidence; direct MCP function
 exposure with `codemode:false` was not established. This verifies a client-owned
 Code Mode workflow, not live REA/web access or arbitrary client compatibility.
-The total focused successful regression count is 49. Full Jev-R orchestration
+The total focused successful regression count is 49. Full Noesis orchestration
 through the model endpoint and additional client protocol adapters remain the
 next separate engineering milestones.
 
-## Client-conversation Jev-R first slice — 2026-10-25
+## Client-conversation Noesis first slice — 2026-10-25
 
 **Implemented per request; full session orchestration remains Partial.** Canonical
 architecture sections 4, 5, 7, 9 and 10: `src/agent/collective.rs` integrates a
@@ -7776,12 +7832,12 @@ Security/performance: no new tool grants or execution were added. Optional roles
 consume extra inference and repeat client context; the option defaults off and
 charges all reservations within the existing request limits. Managed role workers
 add startup/reaping overhead. This establishes mechanics, not a quality gain,
-GPU stop guarantee or complete Jev-R session orchestration.
+GPU stop guarantee or complete Noesis session orchestration.
 
 
 ## Durable client tool-loop continuation — 2026-10-25
 
-**Implemented for the bounded `cogfabric-agent` collective; broader Jev+/Jev-R
+**Implemented for the bounded `cogfabric-agent` collective; broader Praxis/Noesis
 and seven-subsystem integration remains Partial.** This entry supersedes the
 previous client-conversation first-slice entry's statements that session identity,
 cumulative budgets and checkpoint continuation were not implemented. Its
@@ -8057,7 +8113,7 @@ physical memory enforcement and model-aware capacity planning remain separate wo
 - `src/reasoning/expert_parallel.rs`, `src/reasoning/parallel.rs`, `src/reasoning.rs`: fully reserved independent expert batches, parallel workflow steps and advisory graph waves prepare their exact supported pinned adapters before polling generation. The shared expert phase deadline includes preparation, with no fresh phase budget afterward.
 - Failure leaves reservations charged and stops the wave. Default adapters perform no preparation and attest no residency; eager native adapters retain their existing generation validation. Tests, benchmarks, live activation and inference were not run. Physical GPU concurrency and speed remain unverified.
 
-### Client Jev+/Jev-R overlap — Partial, runtime unverified
+### Client Praxis/Noesis overlap — Partial, runtime unverified
 
 - `src/agent/collective.rs`: Research-mode initial conversations can overlap the first pinned expert-workflow wave with independent planner/explorer advice. Admission requires at least three configured concurrent calls, a first expert wave fitting the remaining slots, and the entire workflow plus both advisory calls, solver and language presentation fitting the original shared budget.
 - Calls are authorized and reserved before activation. Required expert and reasoning routes without inference resource scheduling are prepared before either branch generates; scheduled routes activate inside guarded dispatch. Both locally owned branches are awaited before failure handling; no background sibling, refund, automatic retry or extra model-selection authority is introduced.
@@ -8132,7 +8188,7 @@ and performance have not been tested or benchmarked, as requested by the owner.
 
 **Implemented increment; runtime unverified.** `src/reasoning.rs`,
 `src/reasoning/expert_parallel.rs` and `src/recovery/continuation_overlap.rs`
-now admit Jev-R Explorer in the same first wave as the planner and Jev+ workflow
+now admit Noesis Explorer in the same first wave as the planner and Praxis workflow
 steps in Research mode when global concurrency is at least three. Other modes
 use that available slot for another independent expert step. The bounded portfolio is
 consumed before plan execution, its result is bound into format-version-4
@@ -8141,7 +8197,7 @@ Recovery for prior format versions remains supported. The scheduler awaits the
 whole admitted wave; provider execution can still queue or serialize. No tests,
 benchmarks or live inference were run.
 
-`src/reasoning.rs` also restores the ranked sequential Jev+ workflow fallback
+`src/reasoning.rs` also restores the ranked sequential Praxis workflow fallback
 when the complete independent batch is refused before dispatch. It tries the
 next candidate only after a pre-admission refusal; a started or failed expert
 call is never retried through another route. The main whole-goal solver still
@@ -8155,7 +8211,7 @@ groups with fewer admitted completed nodes on each refill, then uses stable grou
 order and round-robin selection within the existing concurrency bounds. Checked
 dependencies, blocked nodes and active work retain their existing semantics.
 This is a scheduling heuristic, not proof of speed, reasoning quality, or full
-native Jev-R implementation. No tests or benchmarks were run for this change.
+native Noesis implementation. No tests or benchmarks were run for this change.
 # Native ordering compilation (2026-10-29)
 
 **Implemented; runtime unverified.** `src/verification.rs` compiles a bounded,
@@ -8333,7 +8389,7 @@ unsupported by this path. No tests or benchmarks were run.
 `src/agent/typed_experts/translation.rs` can propose two to four independently
 declared, uniquely capability-routed client tools together. The opening
 language response carries all selected arguments;
-Jev+ returns the eligible proposals together without per-tool model calls.
+Praxis returns the eligible proposals together without per-tool model calls.
 Independence and semantic fidelity are not verified; tool schema validation and
 execution remain client-owned. No tests or benchmarks were run.
 # Operator-pinned client capability routes (2026-10-30)

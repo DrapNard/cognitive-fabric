@@ -48,8 +48,8 @@ fn fixture() -> (Store, String, Plan, Vec<Subtask>) {
         )
         .unwrap();
     let scheduler = StableScheduler.descriptor();
-    store.event(&task,"subtask_schedule_intent","jev-plus",json!({"scheduler":scheduler,"permissions_granted":false,"implementation_attested":false})).unwrap();
-    store.event(&task,"subtask_schedule","jev-plus",json!({"format_version":1,"scheduler":scheduler,"graph_sha256":sha256(&serde_json::to_vec(&plan).unwrap()),"order":[0,1],"permissions_granted":false})).unwrap();
+    store.event(&task,"subtask_schedule_intent","praxis",json!({"scheduler":scheduler,"permissions_granted":false,"implementation_attested":false})).unwrap();
+    store.event(&task,"subtask_schedule","praxis",json!({"format_version":1,"scheduler":scheduler,"graph_sha256":sha256(&serde_json::to_vec(&plan).unwrap()),"order":[0,1],"permissions_granted":false})).unwrap();
 
     let mut subtasks = plan
         .steps
@@ -68,7 +68,7 @@ fn fixture() -> (Store, String, Plan, Vec<Subtask>) {
         .event(
             &task,
             "subtask_parallel_schedule",
-            "jev-plus",
+            "praxis",
             json!({
                 "format_version":1,
                 "max_parallelism":2,
@@ -92,13 +92,13 @@ fn fixture() -> (Store, String, Plan, Vec<Subtask>) {
     subtasks[0].state = "unverified".into();
     subtasks[0].result = Some("first advice".into());
     store
-        .event(&task, "subtask", "jev-plus", json!({"node":subtasks[0]}))
+        .event(&task, "subtask", "praxis", json!({"node":subtasks[0]}))
         .unwrap();
     store
         .event(
             &task,
             "subtask_resources",
-            "jev-plus",
+            "praxis",
             json!({
                 "format_version":1,
                 "node_id":"a",
@@ -126,7 +126,7 @@ fn dispatch(store: &Store, task: &str, call: u64, role: &str, allocation: u64, b
         .event(
             task,
             "model_dispatch",
-            "jev-r",
+            "noesis",
             json!({"call":call,"role":role,"allocation":allocation,"prompt_bytes":bytes}),
         )
         .unwrap();
@@ -145,7 +145,7 @@ fn response(store: &Store, task: &str, call: u64, role: &str, id: usize, text: &
         .event(
             task,
             "reasoning",
-            "jev-r",
+            "noesis",
             json!({
                 "call":call,
                 "node":node,
@@ -161,7 +161,7 @@ fn response(store: &Store, task: &str, call: u64, role: &str, id: usize, text: &
 
 fn state_event(store: &Store, task: &str, node: &Subtask) {
     store
-        .event(task, "subtask", "jev-plus", json!({"node":node}))
+        .event(task, "subtask", "praxis", json!({"node":node}))
         .unwrap();
 }
 

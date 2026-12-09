@@ -230,7 +230,7 @@ impl Session {
                     self.store.event(
                         &self.task,
                         "expert_failure",
-                        "jev-plus",
+                        "praxis",
                         json!({"id":call.expert_id,"version":call.expert_version,"call":call.call,"role":call.role,"failure_kind":"invalid_result","result_verified":false,"partial_advice_discarded":true,"capabilities":call.capabilities}),
                     )?;
                     return Err(anyhow!("Invalid bounded expert result"));
@@ -252,7 +252,7 @@ impl Session {
                 let recorded = self.store.event(
                     &self.task,
                     "reasoning",
-                    "jev-r",
+                    "noesis",
                     json!({"call":call.call,"node":node,"text":report.text,"input_tokens":report.input_tokens,"output_tokens":report.output_tokens,"inference_ms":report.elapsed_ms,"queue_wait_ms":report.queue_wait_ms,"overlap_id":call.overlap_id}),
                 );
                 match recorded {
@@ -273,21 +273,21 @@ impl Session {
                     self.store.event(
                         &self.task,
                         "planner_overlap_result",
-                        "jev-plus",
+                        "praxis",
                         json!({"overlap_id":call.overlap_id,"call":call.call,"result_sha256":crate::store::sha256(advice.as_bytes()),"permissions_granted":false}),
                     )?;
                 } else if call.role == "explorer" {
                     self.store.event(
                         &self.task,
                         "explorer_overlap_result",
-                        "jev-r",
+                        "noesis",
                         json!({"overlap_id":call.overlap_id,"call":call.call,"result_sha256":crate::store::sha256(advice.as_bytes()),"permissions_granted":false}),
                     )?;
                 } else {
                     self.store.event(
                         &self.task,
                         "expert_batch_result",
-                        "jev-plus",
+                        "praxis",
                         json!({"id":call.expert_id,"version":call.expert_version,"call":call.call,"capabilities":call.capabilities,"result_sha256":crate::store::sha256(advice.as_bytes()),"result_verified":false,"permissions_granted":false,"overlap_id":call.overlap_id}),
                     )?;
                 }
@@ -299,7 +299,7 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "expert_failure",
-                    "jev-plus",
+                    "praxis",
                     json!({"id":call.expert_id,"version":call.expert_version,"call":call.call,"role":call.role,"overlap_id":call.overlap_id,"failure_kind":if is_timeout {"inference_timeout"} else {"provider_error"},"reason":error.to_string().chars().take(250).collect::<String>(),"provider_stop_proven":false,"partial_advice_discarded":true,"capabilities":call.capabilities}),
                 )?;
                 if is_timeout {

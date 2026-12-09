@@ -1,6 +1,6 @@
-# Joint Jev+ capability resolution
+# Joint Praxis capability resolution
 
-After optional language interpretation, Jev+ resolves up to 16 requested capability
+After optional language interpretation, Praxis resolves up to 16 requested capability
 IDs against the task's pinned enabled skill/manifest/model snapshot. Interpretation
 is advisory: it cannot change the original objective, permissions or budgets.
 Canonical IDs follow the registry grammar; invalid interpretation falls back to
@@ -60,8 +60,8 @@ after it returns; this is not preemptive cancellation or a hard latency guarante
 No task deadline, call/token/tool ceiling or queued resource allowance is extended.
 
 Minimum provider count is not calibrated usefulness, weighted inference cost,
-measured backbone sharing, VRAM savings or a trained decision network. Jev+ and
-Jev-R remain partial.
+measured backbone sharing, VRAM savings or a trained decision network. Praxis and
+Noesis remain partial.
 
 ## Observable distinctions
 

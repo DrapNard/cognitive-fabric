@@ -103,7 +103,7 @@ fn expected_allocation(
 }
 
 /// Validate independent bounded reservation chains. Multiple model calls may
-/// legitimately overlap in Jev-R waves, so event chronology is checked per
+/// legitimately overlap in Noesis waves, so event chronology is checked per
 /// reservation and each chain start consumes a prior same-role model dispatch.
 pub(super) fn validate(db: &rusqlite::Connection, task: &str, cfg: &Config) -> Result<Value> {
     validate_phase(db, task, cfg, true)
@@ -183,7 +183,7 @@ fn validate_phase(
         let bytes: String = row.get(2)?;
         let value = crate::strict_json::value(bytes.as_bytes(), 16384)?;
         if kind == "model_dispatch" {
-            if source != "jev-r" {
+            if !crate::security::actor_is(&source, "noesis") {
                 bail!("Invalid original model dispatch source")
             }
             calls += 1;
@@ -201,7 +201,7 @@ fn validate_phase(
         let cfg_resources = configuration.ok_or_else(|| {
             anyhow::anyhow!("Original shared resource pool requires explicit host restoration")
         })?;
-        if source != "jev-plus" || value["format_version"] != 1 {
+        if !crate::security::actor_is(&source, "praxis") || value["format_version"] != 1 {
             bail!("Invalid original resource audit source or version")
         }
         let id = value["reservation_id"]
@@ -627,7 +627,7 @@ mod gpu_observation_tests {
         let pool_id = uuid::Uuid::new_v4().to_string();
         let reservation_id = uuid::Uuid::new_v4().to_string();
         store
-            .event(&task, "model_dispatch", "jev-r", json!({"role":"solver"}))
+            .event(&task, "model_dispatch", "noesis", json!({"role":"solver"}))
             .unwrap();
         let mut intent = json!({
             "format_version":1,"pool_id":pool_id,"reservation_id":reservation_id,
@@ -640,14 +640,14 @@ mod gpu_observation_tests {
             intent["gpu_observation"] = serde_json::to_value(observation).unwrap();
         }
         store
-            .event(&task, "resource_intent", "jev-plus", intent)
+            .event(&task, "resource_intent", "praxis", intent)
             .unwrap();
         if include_observation {
             store
                 .event(
                     &task,
                     "resource_gpu_observation",
-                    "jev-plus",
+                    "praxis",
                     json!({
                         "format_version":1,"pool_id":pool_id,"reservation_id":reservation_id,
                         "role":"solver","sensor":"nvidia-smi","device_uuid":"GPU-deadbeef",
@@ -663,7 +663,7 @@ mod gpu_observation_tests {
             .event(
                 &task,
                 "resource_admitted",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":1,"pool_id":pool_id,"reservation_id":reservation_id,
                     "allocation":allocation,"role":"solver","wait_ms":1.0,"provider_dispatched":false,
@@ -678,13 +678,13 @@ mod gpu_observation_tests {
             dispatch["sample_age_ms_at_dispatch_audit"] = json!(0.2);
         }
         store
-            .event(&task, "resource_dispatch", "jev-plus", dispatch)
+            .event(&task, "resource_dispatch", "praxis", dispatch)
             .unwrap();
         store
             .event(
                 &task,
                 "resource_completed",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":1,"pool_id":pool_id,"reservation_id":reservation_id,
                     "provider_request_completed":true,"physical_limits_enforced":false,
@@ -695,7 +695,7 @@ mod gpu_observation_tests {
             .event(
                 &task,
                 "reasoning_context",
-                "jev-r",
+                "noesis",
                 json!({"format_version":1}),
             )
             .unwrap();

@@ -15,21 +15,23 @@ const ARTIFACT_LIMIT: u64 = 1_000_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    JevPlus,
-    JevR,
+    #[serde(alias = "jev_plus")]
+    Praxis,
+    #[serde(alias = "jev_r")]
+    Noesis,
 }
 
 impl Role {
     fn outputs(self) -> usize {
         match self {
-            Self::JevPlus => 6,
-            Self::JevR => 6,
+            Self::Praxis => 6,
+            Self::Noesis => 6,
         }
     }
 
     pub fn label(self, index: usize) -> Option<&'static str> {
         match self {
-            Self::JevPlus => [
+            Self::Praxis => [
                 "route",
                 "schedule",
                 "evaluate",
@@ -39,7 +41,7 @@ impl Role {
             ]
             .get(index)
             .copied(),
-            Self::JevR => [
+            Self::Noesis => [
                 "decompose",
                 "solve",
                 "explore",
@@ -150,7 +152,13 @@ pub struct CollectiveResult {
 #[serde(deny_unknown_fields)]
 struct ArtifactEnvelope {
     checksum_sha256: String,
-    model: JevModel,
+    model: Box<serde_json::value::RawValue>,
+}
+
+#[derive(Serialize)]
+struct ArtifactEnvelopeOutput<'a> {
+    checksum_sha256: String,
+    model: &'a JevModel,
 }
 
 impl JevModel {
@@ -404,9 +412,9 @@ impl JevModel {
             bail!("Jev artifact exceeds size limit")
         }
         let checksum_sha256 = format!("{:x}", Sha256::digest(&body));
-        let output = serde_json::to_vec(&ArtifactEnvelope {
+        let output = serde_json::to_vec(&ArtifactEnvelopeOutput {
             checksum_sha256,
-            model: self.clone(),
+            model: self,
         })?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -437,15 +445,15 @@ impl JevModel {
     pub fn load(path: &Path, expected_role: Role) -> Result<Self> {
         let raw = crate::security::read_regular_bytes(path, ARTIFACT_LIMIT as usize)?;
         let envelope: ArtifactEnvelope = serde_json::from_slice(&raw)?;
-        let body = serde_json::to_vec(&envelope.model)?;
-        if envelope.checksum_sha256 != format!("{:x}", Sha256::digest(&body)) {
+        if envelope.checksum_sha256 != format!("{:x}", Sha256::digest(envelope.model.get())) {
             bail!("Jev artifact checksum mismatch")
         }
-        if envelope.model.role != expected_role {
+        let model: JevModel = serde_json::from_str(envelope.model.get())?;
+        if model.role != expected_role {
             bail!("Jev artifact role differs from requested role")
         }
-        envelope.model.validate_weights()?;
-        Ok(envelope.model)
+        model.validate_weights()?;
+        Ok(model)
     }
 }
 
@@ -492,66 +500,68 @@ pub fn smoke_training_set(_role: Role) -> Vec<TrainExample> {
         .collect()
 }
 
-/// Run independent Jev+ and Jev-R models concurrently, then exchange typed latent messages.
+/// Run independent Praxis and Noesis models concurrently, then exchange typed latent messages.
 pub async fn run_collective(
-    jev_plus: JevModel,
-    jev_r: JevModel,
+    praxis: JevModel,
+    noesis: JevModel,
     state: CognitiveState,
 ) -> Result<CollectiveResult> {
-    if jev_plus.role != Role::JevPlus || jev_r.role != Role::JevR {
-        bail!("Collective requires independently trained Jev+ and Jev-R models")
+    if praxis.role != Role::Praxis || noesis.role != Role::Noesis {
+        bail!("Collective requires independently trained Praxis and Noesis models")
     }
     state.validate()?;
     if state.remaining_steps < 2 {
         bail!("Cognitive execution budget cannot admit both collective phases")
     }
     let started = Instant::now();
-    let plus_first_model = jev_plus.clone();
-    let r_first_model = jev_r.clone();
-    let plus_state = state.clone();
-    let r_state = state.clone();
-    let (plus_first, r_first) = tokio::join!(
-        tokio::task::spawn_blocking(move || plus_first_model.infer(&plus_state)),
-        tokio::task::spawn_blocking(move || r_first_model.infer(&r_state)),
+    let praxis_first_model = praxis.clone();
+    let noesis_first_model = noesis.clone();
+    let praxis_state = state.clone();
+    let noesis_state = state.clone();
+    let (praxis_first, noesis_first) = tokio::join!(
+        tokio::task::spawn_blocking(move || praxis_first_model.infer(&praxis_state)),
+        tokio::task::spawn_blocking(move || noesis_first_model.infer(&noesis_state)),
     );
-    let plus_first = plus_first.context("Jev+ worker panicked")??;
-    let r_first = r_first.context("Jev-R worker panicked")??;
+    let praxis_first = praxis_first.context("Praxis worker panicked")??;
+    let noesis_first = noesis_first.context("Noesis worker panicked")??;
     let messages = vec![
         CognitiveMessage {
-            sender: Role::JevPlus,
-            receiver: Role::JevR,
-            action: plus_first.action.clone(),
-            latent: plus_first.latent.clone(),
+            sender: Role::Praxis,
+            receiver: Role::Noesis,
+            action: praxis_first.action.clone(),
+            latent: praxis_first.latent.clone(),
             evidence_ids: state.evidence_ids.clone(),
         },
         CognitiveMessage {
-            sender: Role::JevR,
-            receiver: Role::JevPlus,
-            action: r_first.action.clone(),
-            latent: r_first.latent.clone(),
+            sender: Role::Noesis,
+            receiver: Role::Praxis,
+            action: noesis_first.action.clone(),
+            latent: noesis_first.latent.clone(),
             evidence_ids: state.evidence_ids.clone(),
         },
     ];
-    let plus_model = jev_plus.clone();
-    let r_model = jev_r.clone();
-    let mut plus_state = state.clone();
-    plus_state.memory = plus_first.updated_memory.clone();
-    plus_state.remaining_steps -= 1;
-    let mut r_state = state.clone();
-    r_state.memory = r_first.updated_memory.clone();
-    r_state.remaining_steps -= 1;
-    let plus_peer = messages[1].latent.clone();
-    let r_peer = messages[0].latent.clone();
-    let (plus, r) = tokio::join!(
+    let praxis_model = praxis.clone();
+    let noesis_model = noesis.clone();
+    let mut praxis_state = state.clone();
+    praxis_state.memory = praxis_first.updated_memory.clone();
+    praxis_state.remaining_steps -= 1;
+    let mut noesis_state = state.clone();
+    noesis_state.memory = noesis_first.updated_memory.clone();
+    noesis_state.remaining_steps -= 1;
+    let praxis_peer = messages[1].latent.clone();
+    let noesis_peer = messages[0].latent.clone();
+    let (praxis_result, noesis_result) = tokio::join!(
         tokio::task::spawn_blocking(move || {
-            plus_model.infer_with_peer(&plus_state, Some(&plus_peer))
+            praxis_model.infer_with_peer(&praxis_state, Some(&praxis_peer))
         }),
-        tokio::task::spawn_blocking(move || { r_model.infer_with_peer(&r_state, Some(&r_peer)) }),
+        tokio::task::spawn_blocking(move || {
+            noesis_model.infer_with_peer(&noesis_state, Some(&noesis_peer))
+        }),
     );
-    let plus = plus.context("Jev+ peer-update worker panicked")??;
-    let r = r.context("Jev-R peer-update worker panicked")??;
+    let praxis_result = praxis_result.context("Praxis peer-update worker panicked")??;
+    let noesis_result = noesis_result.context("Noesis peer-update worker panicked")??;
     Ok(CollectiveResult {
-        decisions: vec![plus, r],
+        decisions: vec![praxis_result, noesis_result],
         messages,
         wall_micros: started.elapsed().as_micros(),
     })
@@ -560,6 +570,20 @@ pub async fn run_collective(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_role_values_deserialize_to_canonical_roles() {
+        assert_eq!(
+            serde_json::from_str::<Role>("\"jev_plus\"").unwrap(),
+            Role::Praxis
+        );
+        assert_eq!(
+            serde_json::from_str::<Role>("\"jev_r\"").unwrap(),
+            Role::Noesis
+        );
+        assert_eq!(serde_json::to_string(&Role::Praxis).unwrap(), "\"praxis\"");
+        assert_eq!(serde_json::to_string(&Role::Noesis).unwrap(), "\"noesis\"");
+    }
 
     fn state(target: usize) -> CognitiveState {
         let mut features = [0.0; FEATURE_COUNT];
@@ -582,7 +606,7 @@ mod tests {
 
     #[test]
     fn each_role_learns_its_typed_action_space() {
-        for role in [Role::JevPlus, Role::JevR] {
+        for role in [Role::Praxis, Role::Noesis] {
             let model = trained(role);
             for target in 0..6 {
                 assert_eq!(model.infer(&state(target)).unwrap().action_index, target);
@@ -593,24 +617,38 @@ mod tests {
 
     #[test]
     fn artifact_round_trip_is_role_pinned_and_checksum_validated() {
-        let model = trained(Role::JevPlus);
+        let model = trained(Role::Praxis);
         let root = std::env::temp_dir().join(format!("jev-model-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let path = root.join("router.jev.json");
         model.save(&path).unwrap();
-        let loaded = JevModel::load(&path, Role::JevPlus).unwrap();
+        let loaded = JevModel::load(&path, Role::Praxis).unwrap();
         assert_eq!(loaded.infer(&state(3)).unwrap().action, "escalate");
         assert!(
             loaded.save(&path).is_err(),
             "published model versions are immutable"
         );
-        assert!(JevModel::load(&path, Role::JevR).is_err());
+        assert!(JevModel::load(&path, Role::Noesis).is_err());
+
+        let legacy_path = root.join("legacy-noesis.jev.json");
+        let mut legacy_model = serde_json::to_value(trained(Role::Noesis)).unwrap();
+        legacy_model["role"] = serde_json::json!("jev_r");
+        let legacy_body = serde_json::to_vec(&legacy_model).unwrap();
+        let legacy_envelope = serde_json::json!({
+            "checksum_sha256": format!("{:x}", Sha256::digest(&legacy_body)),
+            "model": legacy_model,
+        });
+        fs::write(&legacy_path, serde_json::to_vec(&legacy_envelope).unwrap()).unwrap();
+        assert_eq!(
+            JevModel::load(&legacy_path, Role::Noesis).unwrap().role,
+            Role::Noesis
+        );
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn learned_working_memory_is_bounded_and_returned_for_continuation() {
-        let model = trained(Role::JevR);
+        let model = trained(Role::Noesis);
         let mut current = state(4);
         let first = model.infer(&current).unwrap();
         assert_eq!(first.updated_memory.len(), HIDDEN_COUNT);
@@ -623,13 +661,13 @@ mod tests {
 
     #[tokio::test]
     async fn collective_runs_without_provider_and_exchanges_model_latents() {
-        let output = run_collective(trained(Role::JevPlus), trained(Role::JevR), state(2))
+        let output = run_collective(trained(Role::Praxis), trained(Role::Noesis), state(2))
             .await
             .unwrap();
         assert_eq!(output.decisions.len(), 2);
         assert_eq!(output.messages.len(), 2);
-        assert_eq!(output.messages[0].sender, Role::JevPlus);
-        assert_eq!(output.messages[1].receiver, Role::JevPlus);
+        assert_eq!(output.messages[0].sender, Role::Praxis);
+        assert_eq!(output.messages[1].receiver, Role::Praxis);
         assert_eq!(output.decisions[0].action, "evaluate");
     }
 
@@ -638,7 +676,7 @@ mod tests {
         let mut bounded = state(1);
         bounded.remaining_steps = 1;
         assert!(
-            run_collective(trained(Role::JevPlus), trained(Role::JevR), bounded)
+            run_collective(trained(Role::Praxis), trained(Role::Noesis), bounded)
                 .await
                 .is_err()
         );

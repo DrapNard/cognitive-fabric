@@ -6,7 +6,7 @@ required_capabilities and an optional clarification question. The original user
 request remains authoritative and is always sent to the solver. Interpretations
 are advisory data and cannot change security permissions or trigger tools.
 
-Missing capabilities produce persisted Jev+ gap events. Existing enabled skills
+Missing capabilities produce persisted Praxis gap events. Existing enabled skills
 can refine the route within a four-expert bound; unknown names never grant tools.
 Ambiguity yields needs_clarification before planning/solving. Malformed JSON is
 logged as an intent fallback and the original request is retained. An unavailable

@@ -561,7 +561,7 @@ fn tamper(checkpoint: &Checkpoint, kind: &str) {
             let node: String = db.query_row("SELECT payload FROM events WHERE task_id=?1 AND kind='subtask' AND json_extract(payload,'$.node.step.id')='c' AND json_extract(payload,'$.node.state')='pending' ORDER BY id DESC LIMIT 1", [&checkpoint.task], |row| row.get(0)).unwrap();
             let mut payload: Value = serde_json::from_str(&node).unwrap();
             payload["node"]["state"] = json!("running");
-            db.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'subtask','jev-plus',?2,unixepoch())", rusqlite::params![checkpoint.task, payload.to_string()]).unwrap();
+            db.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'subtask','praxis',?2,unixepoch())", rusqlite::params![checkpoint.task, payload.to_string()]).unwrap();
         }
         "incomplete" => {
             db.execute("UPDATE events SET payload=json_set(payload,'$.node.state','pending','$.node.result',NULL) WHERE task_id=?1 AND kind='subtask' AND json_extract(payload,'$.node.step.id')='b' AND json_extract(payload,'$.node.state')='unverified'", [&checkpoint.task]).unwrap();

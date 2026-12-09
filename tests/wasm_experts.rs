@@ -244,7 +244,7 @@ mod enabled {
             }
             if scenario == 12 {
                 store
-                    .event(&task, "module_dispatch_intent", "jev-plus", json!({}))
+                    .event(&task, "module_dispatch_intent", "praxis", json!({}))
                     .unwrap();
             }
             drop(original);

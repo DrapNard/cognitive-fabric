@@ -33,22 +33,27 @@ fn fixed_label_counts_are_scoped_content_minimized_and_additive() {
     let mut valid = accepted();
     valid["private"] = json!("private_strategy_never_exported");
     store
-        .event(&task, "exploration_portfolio", "jev-r", valid)
+        .event(&task, "exploration_portfolio", "noesis", valid)
         .unwrap();
     for status in ["legacy_advice", "invalid_portfolio", "future_status"] {
         let mut v = base();
         v["status"] = json!(status);
         store
-            .event(&task, "exploration_portfolio", "jev-r", v)
+            .event(&task, "exploration_portfolio", "noesis", v)
             .unwrap();
     }
     for exhausted in [false, true] {
         store
-            .event(&task, "hypothesis_selection", "jev-r", selection(exhausted))
+            .event(
+                &task,
+                "hypothesis_selection",
+                "noesis",
+                selection(exhausted),
+            )
             .unwrap();
     }
     store
-        .event(&other, "exploration_portfolio", "jev-r", accepted())
+        .event(&other, "exploration_portfolio", "noesis", accepted())
         .unwrap();
     let counts = read(&store.lock().unwrap(), &task).unwrap();
     let value = serde_json::to_value(&counts).unwrap();
@@ -91,7 +96,7 @@ fn unknown_versions_sources_authority_flags_and_malformed_shapes_are_unclassifie
     ] {
         let mut v = accepted();
         v[key] = value;
-        cases.push(("exploration_portfolio", "jev-r", v));
+        cases.push(("exploration_portfolio", "noesis", v));
     }
     for (key, value) in [
         ("cycle", json!(0)),
@@ -103,7 +108,7 @@ fn unknown_versions_sources_authority_flags_and_malformed_shapes_are_unclassifie
     ] {
         let mut v = selection(false);
         v[key] = value;
-        cases.push(("hypothesis_selection", "jev-r", v));
+        cases.push(("hypothesis_selection", "noesis", v));
     }
     cases.push(("hypothesis_selection", "untrusted", selection(false)));
     cases.push(("exploration_portfolio", "unknown", accepted()));
@@ -127,18 +132,18 @@ fn diagnostic_event_and_byte_ceilings_fail_before_exporting_payloads() {
                 let mut v = accepted();
                 v["private"] = json!("x".repeat(17000));
                 store
-                    .event(&task, "exploration_portfolio", "jev-r", v)
+                    .event(&task, "exploration_portfolio", "noesis", v)
                     .unwrap();
             }
             "overflow" => {
                 for _ in 0..129 {
                     store
-                        .event(&task, "hypothesis_selection", "jev-r", selection(false))
+                        .event(&task, "hypothesis_selection", "noesis", selection(false))
                         .unwrap();
                 }
             }
             _ => {
-                store.lock().unwrap().execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'exploration_portfolio','jev-r','not JSON',unixepoch())",[&task]).unwrap();
+                store.lock().unwrap().execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'exploration_portfolio','noesis','not JSON',unixepoch())",[&task]).unwrap();
             }
         }
         assert!(read(&store.lock().unwrap(), &task).is_err(), "{mode}");

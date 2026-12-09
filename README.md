@@ -16,11 +16,11 @@
 [![Rust 2021](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
 
-Cognitive Fabric (CGF) is an experimental, local-first cognitive architecture and runtime written in Rust. Its functional contracts define replaceable boundaries, while Praxis/Jev+ and Noesis/Jev-R cognitive models and experts belong to the Jev architecture family. Only the Language Interface is intended to use a conventional LLM.
+Cognitive Fabric (CGF) is an experimental, local-first cognitive architecture and runtime written in Rust. Its functional contracts define replaceable boundaries. Praxis (formerly Jev+) and Noesis (formerly Jev-R), including their cognitive roles and experts, are intended to be trainable models in the shared Jev architecture family. Only the Language Interface is intended to use a conventional LLM.
 
 Rather than relying on a single increasingly large model, CGF investigates whether cooperating components can solve complex tasks effectively on consumer hardware. Its long-term vision goes beyond orchestration: the fabric should be able to identify gaps in its own reasoning and capabilities, generate specialized sub-model candidates, and integrate validated candidates to extend its cognitive repertoire.
 
-> **Pre-release alpha.** The target architecture reserves conventional LLM use for the Language Interface. Praxis/Jev+ and Noesis/Jev-R, their cognitive roles and experts must be native Jev-family models. The current Engine still has LLM-backed cognitive paths; the experimental native kernel is not yet integrated. See the [Jev architecture audit](docs/JEV_ARCHITECTURE_AUDIT.md). No claim of general reasoning superiority, lower energy consumption or production readiness is made.
+> **Pre-release alpha.** The target architecture reserves conventional LLM use for the Language Interface. Praxis, Noesis, their cognitive roles and experts must be native Jev-family models. An isolated 386-parameter Noesis model has been trained and evaluated on one official CLRS-30 task, but achieved only 43.75% exact accuracy on its held-out larger-graph test split and is not integrated into Engine reasoning. The Engine still has legacy cognitive call paths. See the [Jev research report](docs/JEV_RESEARCH.md) and [architecture audit](docs/JEV_ARCHITECTURE_AUDIT.md). No claim of general reasoning superiority, lower energy consumption or production readiness is made.
 
 [Quick start](#quick-start) · [Architecture](#dual-cognitive-architecture) · [Modularity](#modular-and-interchangeable-by-design) · [Foundations](#architectural-foundations) · [Cognitive expansion](#cognitive-expansion--evolution-engine) · [Evaluation](#evaluation) · [Roadmap](docs/ROADMAP.md) · [Contributing](#contributing)
 
@@ -58,7 +58,7 @@ flowchart TD
 | **Evolution Engine** | Experimental generation and evaluation of specialized sub-models to extend reflection and capabilities |
 
 > [!NOTE]
-> Praxis and Noesis are the new public names for Jev+ and Jev-R respectively. Existing source identifiers, command-line flags and documentation may still use the original names. The diagram describes the intended architecture; it does not assert that every depicted interaction or parallel execution path is already implemented.
+> Praxis and Noesis are the canonical names for the systems formerly called Jev+ and Jev-R. Jev names the shared trainable model family. Compatibility aliases remain for stored artifacts and CLI configuration. The diagram describes the intended architecture; it does not assert that every depicted interaction or parallel execution path is already implemented.
 
 <details>
 <summary><strong>Explore the detailed architecture</strong></summary>
@@ -188,12 +188,12 @@ CGF draws on several complementary research directions rather than prescribing a
 | Research direction | Intended contribution |
 | --- | --- |
 | Jev-style typed decision models / System One | Structured decisions, routing, selection and fast executive coordination |
-| NanoJev | Historical inspiration for the original Jev+ design and early decision-model experiments proposed for Jev-R |
+| NanoJev | Historical inspiration for the original Praxis design and early decision-model experiments proposed for Noesis |
 | Tiny Recursive Models (TRM) and Hierarchical Reasoning Models (HRM) | Inspiration for iterative, recursive and hierarchical reasoning in Noesis |
 | Neuro-symbolic computation | Neural inference combined with deterministic solvers, typed state and independently checkable results |
 | Adaptive cognitive expansion | Generation and evaluation of specialized sub-models to address gaps in reasoning and reflection |
 
-Historically, the initial Jev+ concept explored a NanoJev-derived decision model, while Jev-R explored decision models combined with recursive search and later TRM/HRM-inspired neural designs. These are design inspirations, not a claim that the current Rust runtime is a fork of those implementations. The new native model kernel demonstrates trainable parameters and artifacts, but it does not yet supply integrated, task-capable Praxis and Noesis models or trained production weights.
+Historically, the initial Praxis concept explored a NanoJev-derived decision model, while Noesis explored decision models combined with recursive search and later TRM/HRM-inspired neural designs. These are design inspirations, not a claim that the current Rust runtime is a fork of those implementations. The new native model kernel demonstrates trainable parameters and artifacts, but it does not yet supply integrated, task-capable Praxis and Noesis models or trained production weights.
 
 Both Praxis and Noesis belong to the Jev architecture family. They can combine learned components with algorithms, typed memory and checkers, but conventional LLMs must not perform their reasoning. Recursive cognition may combine native learned mechanisms and bounded algorithms; repeated LLM calls do not constitute a native Jev model.
 
@@ -292,11 +292,11 @@ For reproducibility, substitute the same reviewed full commit ID in both the dow
 <details>
 <summary><strong>Advanced model configuration and expert workflows</strong></summary>
 
-For Qwen as the Language Interface with the currently available compiled solver subset, use `--language-model MODEL_ID --jev-r-only`. This writes routing configuration, not model weights, and supports only the deterministic task families documented in the audit.
+For Qwen as the Language Interface with the currently available compiled solver subset, use `--language-model MODEL_ID --noesis-only`. This writes routing configuration, not model weights, and supports only the deterministic task families documented in the audit.
 
 ```sh
 sh setup.sh --ref develop/v1.0 --prefix "$HOME/.local" --replace \
-  --language-model qwen/qwen3-8b --jev-r-only
+  --language-model qwen/qwen3-8b --noesis-only
 ```
 
 The existing `--reasoning-model`, `--role-model` and `--domain-experts` options configure legacy LLM-backed cognitive placeholders. They do not create Jev models and do not match the clarified target; avoid them until native Engine integration is complete. Managed residency policies now include only the Language Interface model, and provider activation is denied for cognitive roles.
@@ -365,9 +365,18 @@ Experimental [retry evaluation](docs/EMPIRICAL_ESCALATION.md) and [reviewed work
 
 Verifier-R supports [finite-domain assignments](docs/VERIFICATION.md#finite-domain-assignments) with `csp:` objectives, as well as sorting, ordering and path checks.
 
+## Jev research training
+
+An isolated experimental lab uses Burn autodiff to train a small Noesis graph-transition model. It includes a bounded exporter for official CLRS-30 DAG shortest-path splits and a held-out 64-node evaluation. The 386-parameter candidate reached 43.75% exact accuracy on that split, against 100% for the exact algorithm, and is not integrated into Engine reasoning. It is not a learned reflector or general cognitive model. See [the Jev research log](docs/JEV_RESEARCH.md).
+
+```sh
+cargo run --manifest-path research/jev-lab/Cargo.toml --release -- train \
+  --output artifacts/noesis-bellman-ford --graphs 512 --epochs 12
+```
+
 ## Project status and roadmap
 
-CGF is actively developed. The native Jev kernel is a small trainable prototype; no production-quality trained Praxis/Noesis model weights or representative datasets are included. The Engine, client collective and workflow experts still use LLM-backed cognitive paths in places. End-to-end native integration, six Jev-R roles, specialized cognitive experts, persistent model memory, cross-role training, and independent held-out reasoning evaluation remain incomplete. The Evolution Engine’s end-to-end generation, evaluation, admission and reuse of specialist Jev models is a research objective, not an established autonomous capability.
+CGF is actively developed. A 386-parameter Noesis transition model has been trained on official CLRS-30 DAG shortest-path inputs in the isolated lab, but it reached only 43.75% exact accuracy on the held-out larger-graph test and is not ready for integration. The Engine, client collective and workflow experts still have legacy LLM-backed cognitive paths in places. End-to-end native integration, six Noesis roles, specialized cognitive experts, learned reflection, persistent model memory, cross-role training, and independent general-reasoning evaluation remain incomplete. The Evolution Engine’s end-to-end generation, evaluation, admission and reuse of specialist Jev models is a research objective, not an established autonomous capability.
 
 Optional image, audio and tentative video understanding are planned after core completion. See the [delivery roadmap](docs/ROADMAP.md), [implementation matrix](docs/IMPLEMENTATION_MATRIX.md), [current implementation](docs/CURRENT_IMPLEMENTATION.md) and [release audit](docs/RELEASE_AUDIT.md).
 

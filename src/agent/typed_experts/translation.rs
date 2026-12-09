@@ -56,19 +56,19 @@ and typed capabilities cannot carry a version request. Continue the original
 objective after that computation. Preserve source data and constraints; never
 invent arguments or treat a checked typed result as proof of broader meaning.
 Optional reasoning_capabilities is permitted only with typed_usage="evidence".
-It controls Jev+ expert workflow matching only; it never selects a model, grants
-permissions or changes the primary Jev-R solver's full objective. Every listed
+It controls Praxis expert workflow matching only; it never selects a model, grants
+permissions or changes the primary Noesis solver's full objective. Every listed
 capability must be in required_capabilities. Together with the typed computation,
 the list must cover every requirement. By default it is the remaining capabilities
 after typed work; explicitly repeat a typed capability only when additional domain
-reasoning under that same capability is still needed. Continue the primary Jev-R
+reasoning under that same capability is still needed. Continue the primary Noesis
 workflow with the full original goal and checked typed evidence. Omit evidence mode
 when the typed result alone fulfills the request.
 
 Optional expert_dependency: "typed_results" (default) or "independent" is allowed
-only in evidence usage. It applies only to the optional Jev+ model-expert advisory
+only in evidence usage. It applies only to the optional Praxis model-expert advisory
 workflow. "independent" declares those expert inputs do not need typed results,
-so that advisory work may overlap typed computation; the final Jev-R solver always
+so that advisory work may overlap typed computation; the final Noesis solver always
 waits for both. This declaration is unverified translation guidance. It selects no
 model, provider, permission or tool.
 
@@ -79,11 +79,11 @@ each value contains up to eight selectors. A legacy string names a whole operati
 result; an object selects an exact JSON pointer from that operation's checked
 result. Operation IDs must occur in typed_graph. Exact duplicate
 (operation_id,pointer) pairs are forbidden. Listed selections gate that capability's
-optional Jev+ expert advice until their typed results exist. An empty list means
+optional Praxis expert advice until their typed results exist. An empty list means
 independent expert advice for that capability; an omitted capability defaults to
 depending on all typed inputs. This is unverified translation guidance and source
 provenance only; it does not verify semantic relevance, grant authority, or change
-permissions. The primary Jev-R/final solver always waits for every typed result and
+permissions. The primary Noesis/final solver always waits for every typed result and
 reasons over the full original interpretation and version constraints.
 
 

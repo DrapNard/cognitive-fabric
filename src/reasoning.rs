@@ -1,4 +1,4 @@
-//! Bounded Jev-R role graph. Critique is advisory; evidence verification is independent.
+//! Bounded Noesis role graph. Critique is advisory; evidence verification is independent.
 use crate::{
     backend::{Generation, InferenceBackend, ProviderMetrics},
     config::Config,
@@ -350,7 +350,7 @@ impl Session {
     }
 
     pub fn authorize_tool(&mut self, capability: &str) -> Result<()> {
-        self.authorize_tool_as("jev-plus", capability)
+        self.authorize_tool_as("praxis", capability)
     }
 
     pub(crate) fn authorize_tool_as(&mut self, actor: &str, capability: &str) -> Result<()> {
@@ -584,7 +584,7 @@ impl Session {
         self.store.event(
             &self.task,
             "subtask",
-            "jev-plus",
+            "praxis",
             json!({"node":self.subtasks[index]}),
         )
     }
@@ -630,7 +630,7 @@ impl Session {
                 self.complete_queue_metrics = false;
                 self.resources.queue_wait_ms = None;
             }
-            return self.store.event(&self.task, "subtask_resources", "jev-plus", json!({
+            return self.store.event(&self.task, "subtask_resources", "praxis", json!({
                 "format_version":1,"node_id":self.subtasks[index].step.id,"state":self.subtasks[index].state,
                 "calls_reserved":1,"reserved_output_tokens":allocation,"prompt_bytes":prompt_bytes,
                 "input_tokens":null,"output_tokens":null,"elapsed_ms":elapsed,"inference_ms":elapsed,
@@ -671,7 +671,7 @@ impl Session {
         } else {
             None
         };
-        self.store.event(&self.task, "subtask_resources", "jev-plus", json!({
+        self.store.event(&self.task, "subtask_resources", "praxis", json!({
             "format_version":1,"node_id":self.subtasks[index].step.id,"state":self.subtasks[index].state,
             "calls_reserved":calls,"reserved_output_tokens":if before.is_some() { self.resources.reserved_output_tokens.saturating_sub(previous.reserved_output_tokens) } else { 0 },
             "prompt_bytes":if before.is_some() { self.resources.prompt_bytes.saturating_sub(previous.prompt_bytes) } else { 0 },
@@ -684,9 +684,9 @@ impl Session {
     }
 
     async fn execute_plan(&mut self, plan: Plan, base: &str) -> Result<String> {
-        self.store.event(&self.task,"subtask_schedule_intent","jev-plus",json!({"scheduler":self.scheduler.descriptor(),"permissions_granted":false,"implementation_attested":false}))?;
+        self.store.event(&self.task,"subtask_schedule_intent","praxis",json!({"scheduler":self.scheduler.descriptor(),"permissions_granted":false,"implementation_attested":false}))?;
         let order = self.scheduler.order(&plan)?;
-        self.store.event(&self.task,"subtask_schedule","jev-plus",json!({"format_version":1,"scheduler":self.scheduler.descriptor(),"graph_sha256":crate::store::sha256(&serde_json::to_vec(&plan)?),"order":order,"permissions_granted":false}))?;
+        self.store.event(&self.task,"subtask_schedule","praxis",json!({"format_version":1,"scheduler":self.scheduler.descriptor(),"graph_sha256":crate::store::sha256(&serde_json::to_vec(&plan)?),"order":order,"permissions_granted":false}))?;
         self.subtasks = plan
             .steps
             .into_iter()
@@ -704,7 +704,7 @@ impl Session {
 
     fn snapshot_escalator(&mut self) -> Result<()> {
         if !self.escalation_snapshot {
-            self.store.event(&self.task,"escalation_policy","jev-plus",json!({"format_version":1,"policy":self.escalator.descriptor(),"permissions_granted":false,"implementation_attested":false}))?;
+            self.store.event(&self.task,"escalation_policy","praxis",json!({"format_version":1,"policy":self.escalator.descriptor(),"permissions_granted":false,"implementation_attested":false}))?;
             self.escalation_snapshot = true;
         }
         Ok(())
@@ -767,9 +767,9 @@ impl Session {
             return Ok(false);
         }
         self.snapshot_escalator()?;
-        self.store.event(&self.task,"escalation_intent","jev-plus",json!({"format_version":1,"policy":self.escalator.descriptor(),"request":request,"permissions_granted":false,"expected_utility_measured":false}))?;
+        self.store.event(&self.task,"escalation_intent","praxis",json!({"format_version":1,"policy":self.escalator.descriptor(),"request":request,"permissions_granted":false,"expected_utility_measured":false}))?;
         let decision = self.escalator.decide(&request)?;
-        self.store.event(&self.task,"escalation_decision","jev-plus",json!({"format_version":1,"policy":self.escalator.descriptor(),"decision":decision,"cycle":self.resources.cycles,"candidate_sha256":request.candidate_sha256,"permissions_granted":false}))?;
+        self.store.event(&self.task,"escalation_decision","praxis",json!({"format_version":1,"policy":self.escalator.descriptor(),"decision":decision,"cycle":self.resources.cycles,"candidate_sha256":request.candidate_sha256,"permissions_granted":false}))?;
         if !decision.allow {
             self.stop_reason = "escalation_declined".into();
         }
@@ -893,7 +893,7 @@ impl Session {
             base,
         );
         if !fits {
-            self.store.event(&self.task, "schedule", "jev-plus", json!({"decision":"skip_decomposition","reason":"insufficient budget or redundant single subgoal","nodes":self.subtasks.len(),"reserved_prompt_bytes":input_bound}))?;
+            self.store.event(&self.task, "schedule", "praxis", json!({"decision":"skip_decomposition","reason":"insufficient budget or redundant single subgoal","nodes":self.subtasks.len(),"reserved_prompt_bytes":input_bound}))?;
             self.finish_subtasks("skipped")?;
             return Ok(String::new());
         }
@@ -950,8 +950,8 @@ impl Session {
         prompt: &str,
         allocation: usize,
     ) -> Result<Option<String>> {
-        if self.cfg.jev_r_only && !matches!(role, "interface" | "synthesizer") {
-            bail!("Jev-R-only mode forbids LLM calls for reasoning roles")
+        if self.cfg.noesis_only && !matches!(role, "interface" | "synthesizer") {
+            bail!("Noesis-only mode forbids LLM calls for reasoning roles")
         }
         self.call_with_backend(role, prompt, allocation, self.backend.clone())
             .await
@@ -993,14 +993,14 @@ impl Session {
         }
         let actor = match role {
             "interface" | "synthesizer" => "interface",
-            "planner" | "solver" | "critic" | "explorer" | "reflector" => "jev-r",
+            "planner" | "solver" | "critic" | "explorer" | "reflector" => "noesis",
             _ => bail!("Unsupported reasoning actor"),
         };
         let decision = self.policy.authorize(&self.task, actor, "llm.generate");
         self.store.event(&self.task, "policy", "security-kernel", json!({"task_id":self.task,"actor":actor,"role":role,"capability":"llm.generate","allowed":decision.is_ok(),"reason":decision.as_ref().err().map(ToString::to_string)}))?;
         decision?;
         let next_call = self.resources.calls + 1;
-        let publication_error = match self.store.event(&self.task,"model_dispatch","jev-r",json!({"role":role,"call":next_call,"allocation":allocation,"prompt_bytes":prompt.len(),"prompt_sha256":crate::store::sha256(prompt.as_bytes())})) {
+        let publication_error = match self.store.event(&self.task,"model_dispatch","noesis",json!({"role":role,"call":next_call,"allocation":allocation,"prompt_bytes":prompt.len(),"prompt_sha256":crate::store::sha256(prompt.as_bytes())})) {
             Ok(()) => None,
             Err(error) if error.is::<crate::store::PersistedEventError>() => Some(error),
             Err(error) => return Err(error),
@@ -1086,7 +1086,7 @@ impl Session {
             model: report.model,
             content_hash: crate::store::sha256(report.text.as_bytes()),
         };
-        self.store.event(&self.task,"reasoning","jev-r",json!({"call":self.resources.calls,"node":node,"text":report.text,"input_tokens":report.input_tokens,"output_tokens":report.output_tokens,"inference_ms":report.elapsed_ms,"queue_wait_ms":report.queue_wait_ms}))?;
+        self.store.event(&self.task,"reasoning","noesis",json!({"call":self.resources.calls,"node":node,"text":report.text,"input_tokens":report.input_tokens,"output_tokens":report.output_tokens,"inference_ms":report.elapsed_ms,"queue_wait_ms":report.queue_wait_ms}))?;
         self.record_provider_metrics(
             self.resources.calls,
             role,
@@ -1170,7 +1170,7 @@ impl Session {
         manifest.validate()?;
         let bound_model = if let Some(selection) = &manifest.model {
             let Some(model) = model else {
-                self.store.event(&self.task,"expert_dispatch","jev-plus",json!({"id":manifest.id,"version":manifest.version,"admitted":false,"reason":"Bound expert model is unavailable","model":selection,"verified":false}))?;
+                self.store.event(&self.task,"expert_dispatch","praxis",json!({"id":manifest.id,"version":manifest.version,"admitted":false,"reason":"Bound expert model is unavailable","model":selection,"verified":false}))?;
                 return Ok(WorkflowAdvice::NotAdmitted);
             };
             if model.manifest.id != selection.id
@@ -1188,8 +1188,8 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "expert_dispatch",
-                    "jev-plus",
-                    json!({"id":manifest.id,"version":manifest.version,"admitted":false,"reason":"The language-only model is excluded from Jev-R expert work","model":selection,"verified":false}),
+                    "praxis",
+                    json!({"id":manifest.id,"version":manifest.version,"admitted":false,"reason":"The language-only model is excluded from Noesis expert work","model":selection,"verified":false}),
                 )?;
                 return Ok(WorkflowAdvice::NotAdmitted);
             }
@@ -1210,7 +1210,7 @@ impl Session {
             cfg.role_profiles.clear();
             cfg.model_registration = Some(selection.clone());
             cfg.validate()?;
-            self.store.event(&self.task,"expert_model_snapshot","jev-plus",json!({"expert":manifest.id,"model_registration":selection,"model_checksum":model.checksum,"requested_model":model.manifest.model,"weights_attested":false}))?;
+            self.store.event(&self.task,"expert_model_snapshot","praxis",json!({"expert":manifest.id,"model_registration":selection,"model_checksum":model.checksum,"requested_model":model.manifest.model,"weights_attested":false}))?;
             let inference: Arc<dyn InferenceBackend> =
                 if let Some(factory) = &self.model_backend_factory {
                     factory(&cfg)?
@@ -1246,7 +1246,7 @@ impl Session {
         self.store.event(
             &self.task,
             "expert_phase_budget",
-            "jev-plus",
+            "praxis",
             json!({
                 "id":manifest.id,"version":manifest.version,
                 "max_milliseconds":phase_budget.as_millis().min(u64::MAX as u128) as u64,
@@ -1270,7 +1270,7 @@ impl Session {
                 self.resources.output_tokens = None;
                 self.complete_queue_metrics = false;
                 self.resources.queue_wait_ms = None;
-                self.store.event(&self.task,"expert_failure","jev-plus",json!({"id":manifest.id,"version":manifest.version,"failure_kind":"inference_timeout","reason":error.to_string().chars().take(250).collect::<String>(),"action":"Continue main solver within remaining budgets","verified":false,"provider_stop_proven":false,"partial_advice_discarded":true}))?;
+                self.store.event(&self.task,"expert_failure","praxis",json!({"id":manifest.id,"version":manifest.version,"failure_kind":"inference_timeout","reason":error.to_string().chars().take(250).collect::<String>(),"action":"Continue main solver within remaining budgets","verified":false,"provider_stop_proven":false,"partial_advice_discarded":true}))?;
                 Ok(WorkflowAdvice::Attempted(None))
             }
             result => result.map(WorkflowAdvice::Attempted),
@@ -1330,7 +1330,7 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "expert_batch_admission",
-                    "jev-plus",
+                    "praxis",
                     json!({"admitted":false,"reason":"Candidates are not distinct workflow experts bound to separate requested capabilities","permissions_granted":false}),
                 )?;
                 return Ok(None);
@@ -1340,7 +1340,7 @@ impl Session {
                     self.store.event(
                         &self.task,
                         "expert_batch_admission",
-                        "jev-plus",
+                        "praxis",
                         json!({"admitted":false,"reason":"An exact bound expert model is unavailable","expert_id":manifest.id,"permissions_granted":false}),
                     )?;
                     return Ok(None);
@@ -1360,8 +1360,8 @@ impl Session {
                     self.store.event(
                         &self.task,
                         "expert_batch_admission",
-                        "jev-plus",
-                        json!({"admitted":false,"reason":"A candidate binds the language-only model and cannot enter Jev-R expert work","expert_id":manifest.id,"permissions_granted":false}),
+                        "praxis",
+                        json!({"admitted":false,"reason":"A candidate binds the language-only model and cannot enter Noesis expert work","expert_id":manifest.id,"permissions_granted":false}),
                     )?;
                     return Ok(None);
                 }
@@ -1455,7 +1455,7 @@ impl Session {
         self.store.event(
             &self.task,
             "expert_batch_admission",
-            "jev-plus",
+            "praxis",
             json!({
                 "format_version":1,
                 "admitted":admitted,
@@ -1480,7 +1480,7 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "expert_dispatch",
-                    "jev-plus",
+                    "praxis",
                     json!({"id":manifest.id,"version":manifest.version,"admitted":false,"reason":"Independent batch preflight did not fit; caller may continue the original ranked sequential policy","verified":false}),
                 )?;
             }
@@ -1500,7 +1500,7 @@ impl Session {
                 cfg.role_profiles.clear();
                 cfg.model_registration = Some(selection.clone());
                 cfg.validate()?;
-                self.store.event(&self.task,"expert_model_snapshot","jev-plus",json!({"expert":manifest.id,"model_registration":selection,"model_checksum":model.checksum,"requested_model":model.manifest.model,"weights_attested":false,"overlap_id":planner_overlap.as_ref().map(|overlap| overlap.id.as_str())}))?;
+                self.store.event(&self.task,"expert_model_snapshot","praxis",json!({"expert":manifest.id,"model_registration":selection,"model_checksum":model.checksum,"requested_model":model.manifest.model,"weights_attested":false,"overlap_id":planner_overlap.as_ref().map(|overlap| overlap.id.as_str())}))?;
                 let inference: Arc<dyn InferenceBackend> =
                     if let Some(factory) = &self.model_backend_factory {
                         factory(&cfg)?
@@ -1543,14 +1543,14 @@ impl Session {
         }
 
         for (manifest, _, _, _, _) in &prepared {
-            let decision = self.policy.authorize(&self.task, "jev-r", "llm.generate");
-            self.store.event(&self.task,"policy","security-kernel",json!({"task_id":self.task,"actor":"jev-r","role":"solver","capability":"llm.generate","allowed":decision.is_ok(),"reason":decision.as_ref().err().map(ToString::to_string),"expert_id":manifest.id}))?;
+            let decision = self.policy.authorize(&self.task, "noesis", "llm.generate");
+            self.store.event(&self.task,"policy","security-kernel",json!({"task_id":self.task,"actor":"noesis","role":"solver","capability":"llm.generate","allowed":decision.is_ok(),"reason":decision.as_ref().err().map(ToString::to_string),"expert_id":manifest.id}))?;
             decision?;
         }
         self.store.event(
             &self.task,
             "expert_phase_budget",
-            "jev-plus",
+            "praxis",
             json!({"experts":prepared.iter().map(|(manifest,_,_,_,_)| json!({"id":manifest.id,"version":manifest.version})).collect::<Vec<_>>(),"max_milliseconds":phase_budget.as_millis().min(u64::MAX as u128) as u64,"original_deadline_preserved":true,"provider_stop_proven":false}),
         )?;
 
@@ -1653,7 +1653,7 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "expert_batch_incomplete",
-                    "jev-plus",
+                    "praxis",
                     json!({
                         "reason":"Shared expert phase deadline exhausted between waves",
                         "partial_advice_discarded":true,"automatic_replay":false
@@ -1707,9 +1707,9 @@ impl Session {
                 if prompt.len() > max_prompt_bytes {
                     bail!("Expert DAG prompt exceeds its preflight bound")
                 }
-                let decision = self.policy.authorize(&self.task, "jev-r", "llm.generate");
+                let decision = self.policy.authorize(&self.task, "noesis", "llm.generate");
                 self.store.event(&self.task,"policy","security-kernel",json!({
-                    "task_id":self.task,"actor":"jev-r","role":"solver","capability":"llm.generate",
+                    "task_id":self.task,"actor":"noesis","role":"solver","capability":"llm.generate",
                     "allowed":decision.is_ok(),"expert_id":manifest.id,"wave":true
                 }))?;
                 decision?;
@@ -1735,7 +1735,7 @@ impl Session {
                         self.store.event(
                             &self.task,
                             "expert_batch_admission",
-                            "jev-plus",
+                            "praxis",
                             json!({"format_version":1,"admitted":false,"reason":"Configured resource pool has no simultaneous planner, explorer, and expert capacity","permissions_granted":false}),
                         )?;
                         return Ok(None);
@@ -1748,7 +1748,7 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "expert_planner_wave_intent",
-                    "jev-plus",
+                    "praxis",
                     json!({
                         "format_version":5,
                         "overlap_id":overlap.id,
@@ -1768,14 +1768,14 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "expert_ready_wave",
-                    "jev-plus",
+                    "praxis",
                     ready_wave_event.clone(),
                 )?;
                 let call = self.resources.calls + 1;
                 let publication_error = match self.store.event(
                     &self.task,
                     "model_dispatch",
-                    "jev-r",
+                    "noesis",
                     json!({
                         "role":"planner","call":call,"allocation":256,
                         "prompt_bytes":overlap.prompt.len(),
@@ -1807,9 +1807,9 @@ impl Session {
                     overlap_id: Some(overlap.id.clone()),
                 });
                 if let Some(prompt) = &overlap.explorer_prompt {
-                    let decision = self.policy.authorize(&self.task, "jev-r", "llm.generate");
+                    let decision = self.policy.authorize(&self.task, "noesis", "llm.generate");
                     self.store.event(&self.task,"policy","security-kernel",json!({
-                        "task_id":self.task,"actor":"jev-r","role":"explorer","capability":"llm.generate",
+                        "task_id":self.task,"actor":"noesis","role":"explorer","capability":"llm.generate",
                         "allowed":decision.is_ok(),"overlap_id":overlap.id
                     }))?;
                     decision?;
@@ -1817,7 +1817,7 @@ impl Session {
                     let publication_error = match self.store.event(
                         &self.task,
                         "model_dispatch",
-                        "jev-r",
+                        "noesis",
                         json!({
                             "role":"explorer","call":call,"allocation":128,
                             "prompt_bytes":prompt.len(),
@@ -1852,12 +1852,8 @@ impl Session {
                     });
                 }
             } else {
-                self.store.event(
-                    &self.task,
-                    "expert_ready_wave",
-                    "jev-plus",
-                    ready_wave_event,
-                )?;
+                self.store
+                    .event(&self.task, "expert_ready_wave", "praxis", ready_wave_event)?;
             }
             for (index, step_id, prompt, backend) in &wave {
                 let (manifest, _, capabilities, _, _) = &prepared[*index];
@@ -1869,7 +1865,7 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "expert_step",
-                    "jev-plus",
+                    "praxis",
                     json!({
                         "id":manifest.id,"version":manifest.version,"step":step_id,
                         "state":"running","depends_on":dependencies,"independent_batch":true,"verified":false
@@ -1879,7 +1875,7 @@ impl Session {
                 let publication_error = match self.store.event(
                     &self.task,
                     "model_dispatch",
-                    "jev-r",
+                    "noesis",
                     json!({
                         "role":"solver","call":call,"allocation":192,"prompt_bytes":prompt.len(),
                         "prompt_sha256":crate::store::sha256(prompt.as_bytes()),
@@ -1966,14 +1962,14 @@ impl Session {
                     match crate::agent::advisory_record::parse(&advice, 600) {
                         Ok(value) => value,
                         Err(error) => {
-                            self.store.event(&self.task,"expert_step","jev-plus",json!({"id":manifest.id,"version":manifest.version,"step":step_id,"state":"failed","reason":"invalid_structured_advice","result_verified":false,"independent_batch":true}))?;
+                            self.store.event(&self.task,"expert_step","praxis",json!({"id":manifest.id,"version":manifest.version,"step":step_id,"state":"failed","reason":"invalid_structured_advice","result_verified":false,"independent_batch":true}))?;
                             return Err(error);
                         }
                     }
                 } else {
                     serde_json::Value::String(advice)
                 };
-                self.store.event(&self.task,"expert_step","jev-plus",json!({
+                self.store.event(&self.task,"expert_step","praxis",json!({
                     "id":manifest.id,"version":manifest.version,"step":step_id,"state":"unverified",
                     "result_sha256":crate::store::sha256(&serde_json::to_vec(&advice)?),"independent_batch":true
                 }))?;
@@ -2007,7 +2003,7 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "expert_planner_wave_incomplete",
-                    "jev-plus",
+                    "praxis",
                     json!({
                         "format_version":1,
                         "overlap_id":overlap.id,
@@ -2051,11 +2047,11 @@ impl Session {
             let mut db = self.store.lock()?;
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
-                "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'expert_planner_wave_complete','jev-plus',?2,unixepoch())",
+                "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'expert_planner_wave_complete','praxis',?2,unixepoch())",
                 rusqlite::params![self.task, completion_raw],
             )?;
             tx.execute(
-                "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'expert_advice_snapshot','jev-plus',?2,unixepoch())",
+                "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'expert_advice_snapshot','praxis',?2,unixepoch())",
                 rusqlite::params![self.task, snapshot_raw],
             )?;
             tx.commit()?;
@@ -2069,7 +2065,7 @@ impl Session {
             self.store.event(
                 &self.task,
                 "expert_planner_wave_incomplete",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":1,
                     "overlap_id":overlap.id,
@@ -2131,7 +2127,7 @@ impl Session {
                 .max_input_bytes
                 .saturating_sub(self.resources.prompt_bytes)
                 >= prompt.len().saturating_mul(3);
-        self.store.event(&self.task, "expert_dispatch", "jev-plus", json!({"id":manifest.id,"version":manifest.version,"manifest_checksum":crate::store::sha256(&serde_json::to_vec(manifest)?),"admitted":admitted,"reason":"Route-matched workflow with budget reserved for planner and final solver","verified":false}))?;
+        self.store.event(&self.task, "expert_dispatch", "praxis", json!({"id":manifest.id,"version":manifest.version,"manifest_checksum":crate::store::sha256(&serde_json::to_vec(manifest)?),"admitted":admitted,"reason":"Route-matched workflow with budget reserved for planner and final solver","verified":false}))?;
         if !admitted {
             return Ok(None);
         }
@@ -2190,7 +2186,7 @@ impl Session {
                 .max_input_bytes
                 .saturating_sub(self.resources.prompt_bytes)
                 >= total_step_bytes.saturating_add(final_bound.saturating_mul(2));
-        self.store.event(&self.task, "expert_dispatch", "jev-plus", json!({"id":manifest.id,"version":manifest.version,"manifest_checksum":crate::store::sha256(&serde_json::to_vec(manifest)?),"steps":steps.len(),"step_prompt_bound_bytes":total_step_bytes,"summary_bound_bytes":summary_bound,"future_prompt_bound_bytes":final_bound,"admitted":admitted,"reason":"Whole workflow and final planner/solver must fit shared budgets","verified":false}))?;
+        self.store.event(&self.task, "expert_dispatch", "praxis", json!({"id":manifest.id,"version":manifest.version,"manifest_checksum":crate::store::sha256(&serde_json::to_vec(manifest)?),"steps":steps.len(),"step_prompt_bound_bytes":total_step_bytes,"summary_bound_bytes":summary_bound,"future_prompt_bound_bytes":final_bound,"admitted":admitted,"reason":"Whole workflow and final planner/solver must fit shared budgets","verified":false}))?;
         if !admitted {
             return Ok(None);
         }
@@ -2229,7 +2225,7 @@ impl Session {
                 .map(|id| json!({"id":id,"unverified_result":results.get(id)}))
                 .collect::<Vec<_>>();
             let prompt = expert_step_prompt(&base, step, &json!(dependencies))?;
-            self.store.event(&self.task,"expert_step","jev-plus",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"depends_on":step.depends_on,"state":"running"}))?;
+            self.store.event(&self.task,"expert_step","praxis",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"depends_on":step.depends_on,"state":"running"}))?;
             let Some(result) = self
                 .call_with_backend("solver", &prompt, 192, backend.clone())
                 .await?
@@ -2239,11 +2235,11 @@ impl Session {
             let result = match crate::agent::advisory_record::parse(&result, 600) {
                 Ok(result) => result,
                 Err(error) => {
-                    self.store.event(&self.task,"expert_step","jev-plus",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"failed","result_verified":false,"reason":"invalid_structured_advice"}))?;
+                    self.store.event(&self.task,"expert_step","praxis",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"failed","result_verified":false,"reason":"invalid_structured_advice"}))?;
                     return Err(error);
                 }
             };
-            self.store.event(&self.task,"expert_step","jev-plus",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"unverified","result_schema":"cgf-advisory-v1","result_sha256":crate::store::sha256(&serde_json::to_vec(&result)?)}))?;
+            self.store.event(&self.task,"expert_step","praxis",json!({"id":manifest.id,"version":manifest.version,"step":step.id,"state":"unverified","result_schema":"cgf-advisory-v1","result_sha256":crate::store::sha256(&serde_json::to_vec(&result)?)}))?;
             results.insert(step.id.clone(), result);
         }
         Ok(Some(serde_json::to_string(&results)?))
@@ -2279,7 +2275,7 @@ impl Session {
         self.store.event(
             &self.task,
             "exploration_phase_budget",
-            "jev-plus",
+            "praxis",
             json!({
                 "max_milliseconds":phase_budget.as_millis().min(u64::MAX as u128) as u64,
                 "original_deadline_preserved":true,"provider_stop_proven":false
@@ -2313,7 +2309,7 @@ impl Session {
                 self.resources.output_tokens = None;
                 self.complete_queue_metrics = false;
                 self.resources.queue_wait_ms = None;
-                self.store.event(&self.task, "exploration_failure", "jev-plus", json!({
+                self.store.event(&self.task, "exploration_failure", "praxis", json!({
                     "failure_kind":"inference_timeout","action":"Solve original objective within remaining budgets",
                     "provider_stop_proven":false,"verified":false
                 }))?;
@@ -2332,7 +2328,7 @@ impl Session {
         self.store.event(
             &self.task,
             "planning_phase_budget",
-            "jev-plus",
+            "praxis",
             json!({
                 "max_milliseconds":phase_budget.as_millis().min(u64::MAX as u128) as u64,
                 "original_deadline_preserved":true,"provider_stop_proven":false
@@ -2361,7 +2357,7 @@ impl Session {
                     self.store.event(
                         &self.task,
                         "plan_fallback",
-                        "jev-plus",
+                        "praxis",
                         json!({
                             "reason":error.to_string(),"action":"Solve original objective"
                         }),
@@ -2395,7 +2391,7 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "planning_failure",
-                    "jev-plus",
+                    "praxis",
                     json!({
                         "failure_kind":"inference_timeout","partial_strategy_discarded":true,
                         "action":"Solve original objective within remaining budgets",
@@ -2448,13 +2444,13 @@ impl Session {
             }
         };
         let Some(batch) = batch else {
-            // Batch refusal happens before any expert dispatch. Preserve Jev+'s
+            // Batch refusal happens before any expert dispatch. Preserve Praxis's
             // ranked fallback by trying only experts refused before admission;
             // an admitted call, including a failed one, never triggers a retry.
             self.store.event(
                 &self.task,
                 "expert_batch_fallback",
-                "jev-plus",
+                "praxis",
                 json!({
                     "format_version":1,
                     "policy":"ranked_pre_admission_fallback/v1",
@@ -2539,7 +2535,7 @@ impl Session {
                             self.store.event(
                                 &self.task,
                                 "plan_fallback",
-                                "jev-plus",
+                                "praxis",
                                 json!({"reason":error.to_string(),"action":"Solve original objective","overlap_outcome_bound":true}),
                             )?;
                         }
@@ -2549,7 +2545,7 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "planning_failure",
-                    "jev-plus",
+                    "praxis",
                     json!({
                         "failure_kind":"planner_or_expert_wave_unresolved",
                         "partial_strategy_discarded":true,
@@ -2587,7 +2583,7 @@ impl Session {
                 self.store.event(
                     &self.task,
                     "planning_failure",
-                    "jev-plus",
+                    "praxis",
                     json!({"failure_kind":"inference_timeout","partial_strategy_discarded":true,"action":"Solve original objective within remaining budgets","provider_stop_proven":false,"verified":false}),
                 )?;
                 Ok(String::new())
@@ -2639,8 +2635,8 @@ impl Session {
         if query.trim().is_empty() || query.len() > 12000 || context.len() > 96000 {
             bail!("Reasoning objective or context exceeds bounds")
         }
-        if self.cfg.jev_r_only {
-            return self.solve_jev_r_only(query).await;
+        if self.cfg.noesis_only {
+            return self.solve_noesis_only(query).await;
         }
         self.snapshot_escalator()?;
         let criterion = if self.verification_enabled {
@@ -2669,7 +2665,7 @@ impl Session {
             context_event["progress_policy"] = json!("shortest-path-progress/v1");
         }
         self.store
-            .event(&self.task, "reasoning_context", "jev-r", context_event)?;
+            .event(&self.task, "reasoning_context", "noesis", context_event)?;
         let resuming = saved_strategy.is_some();
         let mut strategy = saved_strategy.unwrap_or_default();
         if !resuming
@@ -2774,7 +2770,7 @@ impl Session {
                         self.store.event(
                             &self.task,
                             "typed_constraint_solver_rejected",
-                            "jev-r",
+                            "noesis",
                             json!({"format_version":1,"objective_sha256":crate::store::sha256(query.as_bytes()),"candidate_sha256":crate::store::sha256(answer.as_bytes()),"reason":rejection,"permissions_granted":false}),
                         )?;
                     }
@@ -2825,7 +2821,7 @@ impl Session {
                         })
                     };
                     self.store
-                        .event(&self.task, "finite_search", "jev-r", receipt)?;
+                        .event(&self.task, "finite_search", "noesis", receipt)?;
                     match label {
                         "witness" => {
                             let answer = answer.expect("witness search result carries an answer");
@@ -2871,7 +2867,7 @@ impl Session {
                     self.store.event(
                         &self.task,
                         "schedule",
-                        "jev-plus",
+                        "praxis",
                         json!({
                             "decision":"skip_finite_search",
                             "reason":"Preserve separate search and verification tool charges",
@@ -2906,7 +2902,7 @@ impl Session {
                 None
             };
             let admitted = ticket.is_some();
-            self.store.event(&self.task,"schedule","jev-plus",json!({"decision":if admitted {"admit_planning"} else {"skip_planning"},"reason":"Preserve first whole-goal solver call, output and prompt budget","reserved_prompt_bytes":prompt_reserve}))?;
+            self.store.event(&self.task,"schedule","praxis",json!({"decision":if admitted {"admit_planning"} else {"skip_planning"},"reason":"Preserve first whole-goal solver call, output and prompt budget","reserved_prompt_bytes":prompt_reserve}))?;
             if let Some(ticket) = ticket {
                 strategy = if let Some(request) = expert_overlap {
                     if !request.candidates.is_empty()
@@ -2951,7 +2947,7 @@ impl Session {
                 None
             };
             let admitted = ticket.is_some();
-            self.store.event(&self.task,"schedule","jev-plus",json!({"decision":if admitted {"admit_exploration"} else {"skip_exploration"},"reason":"Preserve first whole-goal solver call, output and prompt budget","reserved_prompt_bytes":prompt_reserve}))?;
+            self.store.event(&self.task,"schedule","praxis",json!({"decision":if admitted {"admit_exploration"} else {"skip_exploration"},"reason":"Preserve first whole-goal solver call, output and prompt budget","reserved_prompt_bytes":prompt_reserve}))?;
             if let Some(ticket) = ticket {
                 if let Some(exploration) = self.exploration_advice(&base, ticket).await? {
                     self.accept_exploration(&exploration, &mut strategy)?;
@@ -3009,12 +3005,12 @@ impl Session {
                 bail!("Reasoning boundary exceeds durable checkpoint limit")
             }
             self.store
-                .event(&self.task, "reasoning_boundary", "jev-r", boundary)?;
+                .event(&self.task, "reasoning_boundary", "noesis", boundary)?;
             let next = self.resources.cycles + 1;
             self.store.event(
                 &self.task,
                 "cycle_reservation",
-                "jev-r",
+                "noesis",
                 json!({"format_version":1,"cycle":next}),
             )?;
             self.resources.cycles = next;
@@ -3204,7 +3200,7 @@ impl Session {
                 && [critique_prompt.len(), reflection_bound, solver_bound]
                     .iter()
                     .all(|bytes| *bytes <= 32000);
-            self.store.event(&self.task,"schedule","jev-plus",json!({
+            self.store.event(&self.task,"schedule","praxis",json!({
                 "decision":if admitted {"admit_revision"} else {"skip_revision"},
                 "reason":"Preserve critique, reflection and one revised solver within original ceilings",
                 "required_calls":3,"required_output_tokens":640,
@@ -3276,17 +3272,17 @@ impl Session {
         Ok(answer)
     }
 
-    async fn solve_jev_r_only(&mut self, query: &str) -> Result<String> {
+    async fn solve_noesis_only(&mut self, query: &str) -> Result<String> {
         let translated_solver_request = self.compiled_solver_request.clone();
         let solver_input = translated_solver_request.as_deref().unwrap_or(query);
         self.stop_reason = "unsupported_reasoning_domain".into();
         self.store.event(
             &self.task,
             "reasoning_context",
-            "jev-r",
+            "noesis",
             json!({
                 "format_version":1,
-                "reasoning_mode":"compiled_jev_r_only",
+                "reasoning_mode":"compiled_noesis_only",
                 "objective_sha256":crate::store::sha256(query.as_bytes()),
                 "solver_input_sha256":crate::store::sha256(solver_input.as_bytes()),
                 "solver_input_translated":translated_solver_request.is_some(),
@@ -3297,7 +3293,7 @@ impl Session {
         )?;
         if !self.verification_enabled {
             return Ok(
-                "Jev-R-only mode requires a verifiable deterministic solver for this task.".into(),
+                "Noesis-only mode requires a verifiable deterministic solver for this task.".into(),
             );
         }
         if let Some(expression) = solver_input.strip_prefix("math:") {
@@ -3308,7 +3304,7 @@ impl Session {
                 < 1
             {
                 self.stop_reason = "budget_exhausted".into();
-                return Ok("Jev-R exhausted the tool budget before arithmetic evaluation.".into());
+                return Ok("Noesis exhausted the tool budget before arithmetic evaluation.".into());
             }
             let typed_route = self.typed_modules.clone().and_then(|(broker, pins)| {
                 pins.get(&crate::fabric::modules::Capability::MathEvaluate)
@@ -3366,7 +3362,7 @@ impl Session {
             if !verified {
                 self.has_solution = true;
                 self.stop_reason = "verification_rejected".into();
-                return Ok("The typed math module disagreed with Jev-R's evaluator.".into());
+                return Ok("The typed math module disagreed with Noesis's evaluator.".into());
             }
             self.has_solution = true;
             self.verified = true;
@@ -3382,7 +3378,7 @@ impl Session {
                 < 1
             {
                 self.stop_reason = "budget_exhausted".into();
-                return Ok("Jev-R exhausted the tool budget before SQL execution.".into());
+                return Ok("Noesis exhausted the tool budget before SQL execution.".into());
             }
             let typed_route = self.typed_modules.clone().and_then(|(broker, pins)| {
                 pins.get(&crate::fabric::modules::Capability::SqlQuery)
@@ -3455,7 +3451,7 @@ impl Session {
             if !verified {
                 self.has_solution = true;
                 self.stop_reason = "verification_rejected".into();
-                return Ok("The typed SQL module disagreed with Jev-R's local execution.".into());
+                return Ok("The typed SQL module disagreed with Noesis's local execution.".into());
             }
             self.has_solution = true;
             self.verified = true;
@@ -3464,12 +3460,12 @@ impl Session {
             return Ok(expected);
         }
         let Some(criterion) = crate::verification::Criterion::from_query(solver_input)? else {
-            return Ok("Jev-R-only mode has no compiled solver for this task.".into());
+            return Ok("Noesis-only mode has no compiled solver for this task.".into());
         };
         if criterion.name() != "finite_domain/v1" {
             let Some(answer) = criterion.deterministic_answer()? else {
                 return Ok(format!(
-                    "Jev-R-only mode has no compiled solver for criterion {}.",
+                    "Noesis-only mode has no compiled solver for criterion {}.",
                     criterion.name()
                 ));
             };
@@ -3481,7 +3477,7 @@ impl Session {
             {
                 self.stop_reason = "budget_exhausted".into();
                 return Ok(
-                    "Jev-R exhausted the tool budget before deterministic solving and verification."
+                    "Noesis exhausted the tool budget before deterministic solving and verification."
                         .into(),
                 );
             }
@@ -3491,7 +3487,7 @@ impl Session {
             self.store.event(
                 &self.task,
                 "deterministic_solver",
-                "jev-r",
+                "noesis",
                 json!({
                     "format_version":1,
                     "criterion":criterion.name(),
@@ -3528,7 +3524,7 @@ impl Session {
             }
             self.has_solution = true;
             self.stop_reason = "verification_rejected".into();
-            return Ok("Jev-R found a candidate, but the compiled checker rejected it.".into());
+            return Ok("Noesis found a candidate, but the compiled checker rejected it.".into());
         }
         let Some(settings) = &self.cfg.finite_search else {
             return Ok(
@@ -3545,7 +3541,7 @@ impl Session {
         {
             self.stop_reason = "budget_exhausted".into();
             return Ok(
-                "Jev-R exhausted the tool budget before finite-domain search and verification."
+                "Noesis exhausted the tool budget before finite-domain search and verification."
                     .into(),
             );
         }
@@ -3566,7 +3562,7 @@ impl Session {
         self.store.event(
             &self.task,
             "finite_search",
-            "jev-r",
+            "noesis",
             json!({
                 "format_version":1,
                 "criterion":"finite_domain/v1",
@@ -3609,7 +3605,7 @@ impl Session {
                 } else {
                     self.has_solution = true;
                     self.stop_reason = "verification_rejected".into();
-                    Ok("Jev-R found a candidate, but the compiled checker rejected it.".into())
+                    Ok("Noesis found a candidate, but the compiled checker rejected it.".into())
                 }
             }
             crate::verification::SearchResult::Unsatisfiable => {
@@ -3640,13 +3636,13 @@ impl Session {
             crate::verification::SearchResult::LimitReached => {
                 self.stop_reason = "finite_search_limit".into();
                 Ok(format!(
-                    "Jev-R stopped finite-domain search after {} nodes without a verified answer.",
+                    "Noesis stopped finite-domain search after {} nodes without a verified answer.",
                     outcome.explored_nodes
                 ))
             }
             crate::verification::SearchResult::Cancelled => {
                 self.stop_reason = "budget_exhausted".into();
-                Ok("Jev-R stopped finite-domain search at the task deadline.".into())
+                Ok("Noesis stopped finite-domain search at the task deadline.".into())
             }
         }
     }

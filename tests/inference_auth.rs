@@ -253,7 +253,7 @@ fn missing_scoped_credentials_fail_before_connecting_in_direct_and_managed_tasks
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
-        assert!(cogfabric::security::authorize("jev-r", "inference.auth.configure").is_err());
+        assert!(cogfabric::security::authorize("noesis", "inference.auth.configure").is_err());
         std::fs::remove_dir_all(home).unwrap();
     }
 }

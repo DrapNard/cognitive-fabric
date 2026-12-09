@@ -174,7 +174,7 @@ impl EvidenceRouter {
         });
         let digest = crate::store::sha256(&serde_json::to_vec(&(&evidence, &thresholds))?);
         let descriptor = Descriptor {
-            id: format!("jev-plus.workflow.{}", &digest[..8]),
+            id: format!("praxis.workflow.{}", &digest[..8]),
             version: format!("1.0.0+{}", &digest[8..]),
         };
         descriptor.validate()?;

@@ -360,7 +360,7 @@ async fn corrupt_missing_or_unresolved_resource_evidence_denies_before_state_or_
                 let other = store
                     .create_task("Unresolved unrelated fixture", "fast")
                     .unwrap();
-                store.event(&other,"resource_dispatch","jev-plus",json!({"format_version":1,"pool_id":uuid::Uuid::new_v4().to_string(),"reservation_id":uuid::Uuid::new_v4().to_string(),"provider_stop_proven":false})).unwrap();
+                store.event(&other,"resource_dispatch","praxis",json!({"format_version":1,"pool_id":uuid::Uuid::new_v4().to_string(),"reservation_id":uuid::Uuid::new_v4().to_string(),"provider_stop_proven":false})).unwrap();
             }
             _ => {
                 db.execute("INSERT INTO events(task_id,kind,source,payload,created) SELECT task_id,kind,source,payload,created FROM events WHERE task_id=?1 AND kind='resource_target'",[&task]).unwrap();

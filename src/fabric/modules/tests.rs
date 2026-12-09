@@ -67,7 +67,7 @@ fn setup() -> (Broker, String, TaskPolicy, Grant) {
     let store = Arc::new(Store::in_memory().unwrap());
     let task = store.create_task("module fixture", "standard").unwrap();
     let policy = TaskPolicy::reasoning(&task).unwrap();
-    let grant = Grant::narrow(&task, "jev-plus", [Capability::MathEvaluate], 4, &policy).unwrap();
+    let grant = Grant::narrow(&task, "praxis", [Capability::MathEvaluate], 4, &policy).unwrap();
     (Broker::new(store), task, policy, grant)
 }
 
@@ -86,7 +86,7 @@ async fn policy_grants_cannot_expand_to_finite_search() {
     let ordinary = TaskPolicy::reasoning(&task).unwrap();
     assert!(Grant::narrow(
         &task,
-        "jev-plus",
+        "praxis",
         [Capability::ConstraintsSolve],
         1,
         &ordinary,
@@ -96,7 +96,7 @@ async fn policy_grants_cannot_expand_to_finite_search() {
     let finite_policy = TaskPolicy::reasoning_with_finite_search(&task).unwrap();
     let grant = Grant::narrow(
         &task,
-        "jev-plus",
+        "praxis",
         [Capability::ConstraintsSolve],
         1,
         &finite_policy,
@@ -140,7 +140,7 @@ async fn policy_grants_cannot_expand_to_finite_search() {
             &pin,
             &grant,
             &ordinary,
-            "jev-plus",
+            "praxis",
             request.clone(),
             Instant::now() + Duration::from_secs(2)
         )
@@ -151,7 +151,7 @@ async fn policy_grants_cannot_expand_to_finite_search() {
             &pin,
             &grant,
             &finite_policy,
-            "jev-plus",
+            "praxis",
             request,
             Instant::now() + Duration::from_secs(2),
         )
@@ -195,7 +195,7 @@ async fn grant_and_policy_intersection_controls_dispatch() {
             &pin,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_secs(2),
         )
@@ -211,7 +211,7 @@ async fn grant_and_policy_intersection_controls_dispatch() {
             &pin,
             &grant,
             &other_policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_secs(2),
         )
@@ -245,7 +245,7 @@ async fn a_task_pin_keeps_its_version_across_hot_swap() {
                 pin,
                 &grant,
                 &policy,
-                "jev-plus",
+                "praxis",
                 arithmetic(),
                 Instant::now() + Duration::from_secs(2),
             )
@@ -331,7 +331,7 @@ async fn overlapping_active_capabilities_skip_a_full_candidate_before_intent() {
             selected,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_secs(2),
         )
@@ -373,7 +373,7 @@ async fn a_candidate_reservation_cannot_be_reused_for_another_capability() {
             reservation,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             Request::Sql {
                 query: "SELECT 1".into(),
                 tables: vec![],
@@ -412,7 +412,7 @@ async fn a_reserved_slot_cannot_extend_its_original_deadline() {
             reservation,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_secs(2)
         )
@@ -472,7 +472,7 @@ async fn a_dispatched_provider_failure_never_retries_an_alternate() {
             reservation,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_secs(2),
         )
@@ -503,7 +503,7 @@ async fn broker_rejects_a_foreign_pin_but_retained_local_pin_survives_hot_swap()
         .create_named_task(&task, "cross broker fixture", "standard")
         .unwrap();
     let policy = TaskPolicy::reasoning(&task).unwrap();
-    let grant = Grant::narrow(&task, "jev-plus", [Capability::MathEvaluate], 3, &policy).unwrap();
+    let grant = Grant::narrow(&task, "praxis", [Capability::MathEvaluate], 3, &policy).unwrap();
     let broker_a = Broker::new(store_a);
     let broker_b = Broker::new(store_b);
     let a_v1_calls = Arc::new(AtomicUsize::new(0));
@@ -529,7 +529,7 @@ async fn broker_rejects_a_foreign_pin_but_retained_local_pin_survives_hot_swap()
             &foreign_pin,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_secs(2),
         )
@@ -549,7 +549,7 @@ async fn broker_rejects_a_foreign_pin_but_retained_local_pin_survives_hot_swap()
             &local_pin,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_secs(2),
         )
@@ -575,7 +575,7 @@ async fn panicked_module_is_unavailable_and_never_retried_or_replaced() {
             &pin,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_secs(2),
         )
@@ -604,7 +604,7 @@ async fn panicked_module_is_unavailable_and_never_retried_or_replaced() {
             &pin,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_secs(2),
         )
@@ -619,7 +619,7 @@ fn flatbuffer_protocol_rejects_bad_and_oversized_frames() {
         kind: protocol::Kind::Request,
         correlation: uuid::Uuid::new_v4().to_string(),
         task: uuid::Uuid::new_v4().to_string(),
-        actor: "jev-plus".into(),
+        actor: "praxis".into(),
         module: "builtin.typed".into(),
         version: "1.0.0".into(),
         capability: Capability::MathEvaluate,
@@ -654,7 +654,7 @@ async fn deadline_and_audit_failure_prevent_execution() {
             &pin,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now()
         )
@@ -673,7 +673,7 @@ async fn deadline_and_audit_failure_prevent_execution() {
             &pin,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_secs(2),
         )
@@ -739,13 +739,13 @@ async fn queue_capacity_and_cancellation_are_bounded() {
         tokio::spawn(async move {
             let policy = TaskPolicy::reasoning(&task).unwrap();
             let grant =
-                Grant::narrow(&task, "jev-plus", [Capability::MathEvaluate], 4, &policy).unwrap();
+                Grant::narrow(&task, "praxis", [Capability::MathEvaluate], 4, &policy).unwrap();
             broker
                 .dispatch(
                     &pin,
                     &grant,
                     &policy,
-                    "jev-plus",
+                    "praxis",
                     arithmetic(),
                     Instant::now() + Duration::from_secs(10),
                 )
@@ -771,7 +771,7 @@ async fn queue_capacity_and_cancellation_are_bounded() {
     let third_policy = TaskPolicy::reasoning(&task).unwrap();
     let third_grant = Grant::narrow(
         &task,
-        "jev-plus",
+        "praxis",
         [Capability::MathEvaluate],
         4,
         &third_policy,
@@ -782,7 +782,7 @@ async fn queue_capacity_and_cancellation_are_bounded() {
             &pin,
             &third_grant,
             &third_policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_millis(50)
         )
@@ -810,7 +810,7 @@ async fn dropping_the_broker_releases_initialized_module_workers() {
         .create_task("Drop module registry", "standard")
         .unwrap();
     let policy = TaskPolicy::reasoning(&task).unwrap();
-    let grant = Grant::narrow(&task, "jev-plus", [Capability::MathEvaluate], 1, &policy).unwrap();
+    let grant = Grant::narrow(&task, "praxis", [Capability::MathEvaluate], 1, &policy).unwrap();
     let implementation = Arc::new(Fixture::new("1.0.0", Arc::new(AtomicUsize::new(0))));
     let weak = Arc::downgrade(&implementation);
     let broker = Broker::new(store);
@@ -823,7 +823,7 @@ async fn dropping_the_broker_releases_initialized_module_workers() {
             &pin,
             &grant,
             &policy,
-            "jev-plus",
+            "praxis",
             arithmetic(),
             Instant::now() + Duration::from_secs(1),
         )

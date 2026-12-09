@@ -799,7 +799,7 @@ mod tests {
             .event(
                 &identity,
                 "model_dispatch",
-                "jev-r",
+                "noesis",
                 serde_json::json!({"role":"solver","call":1}),
             )
             .unwrap();
@@ -816,7 +816,7 @@ mod tests {
             .event(
                 &identity,
                 "outcome",
-                "jev-plus",
+                "praxis",
                 serde_json::json!({"status":"unverified","resources":{"calls":1}}),
             )
             .unwrap();
@@ -858,7 +858,7 @@ mod tests {
                 .event(
                     &identity,
                     "model_dispatch",
-                    "jev-r",
+                    "noesis",
                     serde_json::json!({"role":"solver","call":1}),
                 )
                 .unwrap();

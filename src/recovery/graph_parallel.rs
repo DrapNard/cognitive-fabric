@@ -61,7 +61,7 @@ pub(super) fn parallel_schedule_from(
         .filter(|maximum| (2..=4).contains(maximum))
         .ok_or_else(|| anyhow::anyhow!("Invalid parallel schedule ceiling"))?
         as usize;
-    if source != "jev-plus"
+    if !crate::security::actor_is(source, "praxis")
         || object.len() != fields.len()
         || fields.iter().any(|field| !object.contains_key(*field))
         || payload["format_version"] != 1

@@ -32,8 +32,8 @@ blocked; it does not certify that an instance is still loaded.
 
 ## Authority and transitions
 
-Only the existing compiled human operator permission permits mutations. Jev+,
-Jev-R, model output, retrieved material and plugin metadata receive no residency
+Only the existing compiled human operator permission permits mutations. Praxis,
+Noesis, model output, retrieved material and plugin metadata receive no residency
 permission. Both runtime and configured-resource ownership leases must be free;
 even an idle configured pool prevents changes. These leases coordinate this
 workspace and cannot prevent another application from changing LM Studio.
@@ -149,7 +149,7 @@ pairing/integrity checks pass; `flatc` is unavailable, so fresh generation was n
 run. Port 1234 refused local-model discovery: no real provider load/unload,
 inference quality, physical memory or efficiency result is claimed.
 
-Jev+ and Jev-R remain **Partial**. Following the explicit resolution and archive
+Praxis and Noesis remain **Partial**. Following the explicit resolution and archive
 workflow below, the next lifecycle milestone is task-to-native-instance integration. No model gains
 mutation permission and local receipts still do not prove exclusive ownership.
 

@@ -395,8 +395,8 @@ mod tests {
             .execute("UPDATE model_manifests SET manifest='{}'", [])
             .unwrap();
         assert!(store.models().is_err());
-        assert!(security::authorize("jev-plus", "model.lifecycle").is_err());
-        assert!(security::authorize("jev-r", "model.register").is_err());
+        assert!(security::authorize("praxis", "model.lifecycle").is_err());
+        assert!(security::authorize("noesis", "model.register").is_err());
         std::fs::remove_file(path).unwrap();
     }
     #[test]

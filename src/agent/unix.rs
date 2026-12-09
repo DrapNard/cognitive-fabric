@@ -87,7 +87,11 @@ impl Grant {
         {
             bail!("Native task, lifetime or one-call grant denied")
         }
-        TaskPolicy::agent(&self.task)?.authorize(&packet.identity.task, "jev-r", "llm.generate")?;
+        TaskPolicy::agent(&self.task)?.authorize(
+            &packet.identity.task,
+            "noesis",
+            "llm.generate",
+        )?;
         turn.validate()?;
         let bytes = serde_json::to_vec(turn)?.len();
         if *allocation == 0

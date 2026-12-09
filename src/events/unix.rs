@@ -513,7 +513,7 @@ mod tests {
             .event(
                 &task,
                 "route",
-                "jev-plus",
+                "praxis",
                 serde_json::json!({"secret":"private"}),
             )
             .unwrap();
@@ -551,7 +551,7 @@ mod tests {
             sequence: 1,
             task_id: task,
             stage: Stage::Routing,
-            source: "jev-plus".into(),
+            source: "praxis".into(),
             state: "running".into(),
             role: None,
             subtask_id: None,
@@ -733,7 +733,7 @@ mod tests {
                 .unwrap();
         }
         store
-            .event(&task, "route", "jev-plus", serde_json::json!({}))
+            .event(&task, "route", "praxis", serde_json::json!({}))
             .unwrap();
         let (host, peer) = UnixStream::pair().unwrap();
         let (uid, pid) = identity();
@@ -749,7 +749,7 @@ mod tests {
             })
             .unwrap();
         store
-            .event(&task, "route", "jev-plus", serde_json::json!({}))
+            .event(&task, "route", "praxis", serde_json::json!({}))
             .unwrap();
         let (stop, cancel) = tokio::sync::oneshot::channel();
         let run = tokio::spawn(session.serve_from(5, 0, async {
@@ -759,7 +759,7 @@ mod tests {
         let second = receiver.receive().await.unwrap().unwrap();
         assert!(second.sequence > first.sequence);
         store
-            .event(&task, "route", "jev-plus", serde_json::json!({}))
+            .event(&task, "route", "praxis", serde_json::json!({}))
             .unwrap();
         let third = receiver.receive().await.unwrap().unwrap();
         assert!(third.sequence > second.sequence);
@@ -775,7 +775,7 @@ mod tests {
         let (uid, pid) = identity();
         for _ in 0..40 {
             store
-                .event(&task, "route", "jev-plus", serde_json::json!({}))
+                .event(&task, "route", "praxis", serde_json::json!({}))
                 .unwrap();
         }
         let (host, peer) = UnixStream::pair().unwrap();

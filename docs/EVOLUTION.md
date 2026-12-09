@@ -141,7 +141,7 @@ must be re-evaluated before promotion. These retrieval checks do not establish n
 
 ## Recorded capability gaps and candidate preparation
 
-`candidate gaps TASK_ID` inspects at most 64 Jev+ gap events from that task.
+`candidate gaps TASK_ID` inspects at most 64 Praxis gap events from that task.
 Reports label payloads as recorded advice, not permissions. `candidate prepare-gap
 TASK_ID --capability ID` requires a matching recorded gap, validates bounded
 capability identities, and returns the evidence event ID/checksum, current registry

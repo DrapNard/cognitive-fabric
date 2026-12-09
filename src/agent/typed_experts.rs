@@ -344,7 +344,7 @@ impl Snapshot {
         self.broker.require_store(store)?;
         let work = &entry.work;
         let capability = work.capability();
-        policy.authorize(task, "jev-plus", capability.as_str())?;
+        policy.authorize(task, "praxis", capability.as_str())?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || remaining > MAX_MODULE_DEADLINE {
             bail!("Typed expert deadline is expired or exceeds the task limit")
@@ -379,7 +379,7 @@ impl Snapshot {
                     Some(audit),
                 ),
             };
-            store.event(task, "agent_typed_provider_binding", "jev-plus", serde_json::json!({
+            store.event(task, "agent_typed_provider_binding", "praxis", serde_json::json!({
                 "format_version":1, "operation_id":entry.id, "root_query_sha256":root_query_sha256,
                 "criterion_sha256":work.criterion_digest(), "snapshot_sha256":self.digest,
                 "capability":capability.as_str(), "binding":binding,
@@ -389,14 +389,14 @@ impl Snapshot {
                 "host_registered_code_only":true,"permissions_granted":false,
                 "weight_identity_verified":false,"live_registry_read":false
             }))?;
-            let grant = Grant::narrow(task, "jev-plus", [capability], 1, policy)?;
+            let grant = Grant::narrow(task, "praxis", [capability], 1, policy)?;
             let response = self
                 .broker
                 .dispatch_reserved(
                     reservation,
                     &grant,
                     policy,
-                    "jev-plus",
+                    "praxis",
                     work.request().clone(),
                     deadline,
                 )

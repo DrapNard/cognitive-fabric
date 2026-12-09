@@ -827,7 +827,7 @@ mod tests {
             }
             assert!(register(&store, &bad).is_err());
         }
-        assert!(security::authorize("jev-r", "skill.register").is_err());
+        assert!(security::authorize("noesis", "skill.register").is_err());
     }
     #[test]
     fn structured_workflows_validate_dependencies_bounds_and_legacy_hashes() {
@@ -1025,7 +1025,7 @@ mod tests {
         let mut raw = serde_json::to_value(manifest("rust.s1", "1.0.0")).unwrap();
         raw["permissions"] = json!(["shell.execute"]);
         assert!(serde_json::from_value::<Manifest>(raw).is_err());
-        assert!(security::authorize("jev-r", "skill.activate").is_err());
+        assert!(security::authorize("noesis", "skill.activate").is_err());
         assert!(security::authorize("rust.s1", "skill.register").is_err());
     }
 }

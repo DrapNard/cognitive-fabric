@@ -147,7 +147,7 @@ pub(super) fn expire_waiting(db: &Connection) -> Result<()> {
             bail!("Collective expiry audit exceeds metadata bounds")
         }
         db.execute(
-            "INSERT INTO events(task_id,kind,source,payload,created) VALUES (?1,'agent_session_expired','jev-r',?2,unixepoch())",
+            "INSERT INTO events(task_id,kind,source,payload,created) VALUES (?1,'agent_session_expired','noesis',?2,unixepoch())",
             params![task_id, audit_raw],
         )?;
     }
