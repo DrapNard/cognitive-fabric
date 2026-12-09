@@ -724,7 +724,6 @@ fn prepare_with_native(
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| anyhow::anyhow!("Original execution deadline is expired or unavailable"))?;
-    security::TaskPolicy::reasoning(task)?.authorize(task, "noesis", "llm.generate")?;
     let used_cycles =
         settings["cycle_limit"].as_u64().unwrap() - admission["cycles"].as_u64().unwrap();
     if nodes.iter().any(|n| n.cycle as u64 > used_cycles) {
@@ -1710,6 +1709,12 @@ async fn resume_with_runtime_handles(
             {
                 bail!("Original continuation configuration changed during resource admission")
             }
+            // Preview remains read-only and can inspect a legacy checkpoint.
+            // Revalidate the live capability only when an approved continuation
+            // is about to mutate state or create inference work.
+            if native.is_none() {
+                security::TaskPolicy::reasoning(task)?.authorize(task, "noesis", "llm.generate")?;
+            }
             if checkpoint.cfg.inference_process {
                 validate_worker_workspace(&mut checkpoint.cfg, path)?;
             }
@@ -2016,6 +2021,55 @@ mod tests {
     async fn fixture() -> (Arc<Store>, String) {
         fixture_in(Arc::new(Store::in_memory().unwrap())).await
     }
+
+    pub(super) async fn assert_resume_denied_without_changes(store: Arc<Store>, task: &str) {
+        let before_task = store.task(task).unwrap();
+        let before_audit = store.inference_audit(task).unwrap();
+        if store.runtime_lock.is_none() {
+            // In-memory fixtures cannot enter the public resume path. Still
+            // assert that the reconstructed production task policy denies the
+            // cognitive provider capability and leaves the trace untouched.
+            let error = security::TaskPolicy::reasoning(task)
+                .unwrap()
+                .authorize(task, "noesis", "llm.generate")
+                .unwrap_err();
+            assert!(error.to_string().contains("Denied"), "{error}");
+            assert_eq!(store.task(task).unwrap(), before_task);
+            let after_audit = store.inference_audit(task).unwrap();
+            for field in [
+                "reserved_calls",
+                "reserved_output_tokens",
+                "charged_prompt_bytes",
+                "input_tokens",
+                "output_tokens",
+            ] {
+                assert_eq!(
+                    after_audit[field], before_audit[field],
+                    "charge changed: {field}"
+                );
+            }
+            return;
+        }
+        let error = resume(store.clone(), task, true, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Denied"), "{error}");
+        assert_eq!(store.task(task).unwrap(), before_task);
+        let after_audit = store.inference_audit(task).unwrap();
+        for field in [
+            "reserved_calls",
+            "reserved_output_tokens",
+            "charged_prompt_bytes",
+            "input_tokens",
+            "output_tokens",
+        ] {
+            assert_eq!(
+                after_audit[field], before_audit[field],
+                "charge changed: {field}"
+            );
+        }
+    }
+
     async fn fixture_in(store: Arc<Store>) -> (Arc<Store>, String) {
         fixture_in_order(store, false).await
     }
@@ -2048,7 +2102,9 @@ mod tests {
         let backend = Arc::new(Script(Mutex::new(
             vec![("planner", plan_text), ("solver", "original advice")].into(),
         )));
-        let mut session = Session::new(cfg, store.clone(), backend, task.clone(), "deep").unwrap();
+        let mut session =
+            Session::new_legacy_recovery_fixture(cfg, store.clone(), backend, task.clone(), "deep")
+                .unwrap();
         if let Some(policy) = policy {
             store.event(&task, "escalation_policy", "praxis", json!({"format_version":1,"policy":policy,"permissions_granted":false,"implementation_attested":false})).unwrap();
         }
@@ -2179,25 +2235,7 @@ mod tests {
             preview["project_profile"]["reference"],
             "continuation.project@1"
         );
-        let resumed = resume(store.clone(), &task, true, std::future::ready(()))
-            .await
-            .unwrap();
-        assert_eq!(resumed["status"], "interrupted");
-        let trace = store.task(&task).unwrap();
-        let continuation = trace["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .rev()
-            .find(|event| event["kind"] == "continuation" && event["payload"]["state"] == "started")
-            .unwrap()
-            .clone();
-        assert_eq!(
-            continuation["payload"]["project_profile"]["reference"],
-            "continuation.project@1"
-        );
-        drop(trace);
-        drop(resumed);
+        assert_resume_denied_without_changes(store.clone(), &task).await;
         drop(preview);
         drop(checkpoint);
         drop(store);
@@ -2258,7 +2296,9 @@ mod tests {
             ]
             .into(),
         )));
-        let mut session = Session::new(cfg, store.clone(), backend, task.clone(), "deep").unwrap();
+        let mut session =
+            Session::new_legacy_recovery_fixture(cfg, store.clone(), backend, task.clone(), "deep")
+                .unwrap();
         store.event(&task,"execution_options","runtime",json!({"format_version":1,"profile":"full","explain":false,"conversation_ref":null})).unwrap();
         store.event(&task,"module_snapshot","fabric",json!({"modules":[{"id":"inference.local","version":"1.0.0","roles":crate::fabric::protocol::ROLES}]})).unwrap();
         store.event(&task,"reasoning_context","noesis",json!({"format_version":1,"objective":QUERY,"context":"","objective_hash":sha256(QUERY.as_bytes()),"context_hash":sha256(b""),"prompt_base_hash":sha256(Session::prompt_base(QUERY,"",true).unwrap().as_bytes()),"calls_before":0,"cycles_before":0,"untrusted_data":true,"permissions_restorable":false})).unwrap();
@@ -2370,8 +2410,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initial_graph_resume_records_missing_nodes_before_http_without_replanning() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    async fn initial_graph_resume_denies_before_provider_without_replanning() {
         for pending in 0..2 {
             let root =
                 std::env::temp_dir().join(format!("fabric-initial-http-{}", uuid::Uuid::new_v4()));
@@ -2381,94 +2420,23 @@ mod tests {
             truncate_initial_graph(&store, &task, pending);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-            store.lock().unwrap().execute("UPDATE events SET payload=json_set(payload,'$.configuration.api_base',?2) WHERE task_id=?1 AND kind='execution_settings'",rusqlite::params![task,endpoint]).unwrap();
-            let observed_store = store.clone();
-            let observed_task = task.clone();
-            let server = tokio::spawn(async move {
-                for (index, answer) in [
-                    "first recovered advice",
-                    "second recovered advice",
-                    "[1,2,3]",
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let (socket, _) = listener.accept().await.unwrap();
-                    let mut socket = BufReader::new(socket);
-                    let mut length = None;
-                    let mut total = 0;
-                    loop {
-                        let mut line = String::new();
-                        assert!(socket.read_line(&mut line).await.unwrap() > 0);
-                        total += line.len();
-                        assert!(total < 8192);
-                        if line == "\r\n" {
-                            break;
-                        }
-                        if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ")
-                        {
-                            length = Some(n.trim().parse::<usize>().unwrap());
-                        }
-                    }
-                    let length = length.unwrap();
-                    assert!(length < 131072);
-                    let mut body = vec![0; length];
-                    socket.read_exact(&mut body).await.unwrap();
-                    let body: Value = serde_json::from_slice(&body).unwrap();
-                    let prompt = body["messages"].to_string();
-                    if index == 0 {
-                        assert!(prompt.contains("Independent advice"));
-                    }
-                    if index == 1 {
-                        assert!(prompt.contains("Inspect input"));
-                    }
-                    if index == 2 {
-                        assert!(prompt.contains("first recovered advice"));
-                        assert!(prompt.contains("second recovered advice"));
-                    }
-                    let (_, _, nodes) =
-                        graph::graph_from(&observed_store.lock().unwrap(), &observed_task).unwrap();
-                    assert!(nodes.iter().all(|n| n.state != "not_recorded"));
-                    let response = json!({"choices":[{"message":{"content":answer}}]}).to_string();
-                    socket.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).as_bytes()).await.unwrap();
-                }
-            });
-            let report = tokio::time::timeout(
-                Duration::from_secs(10),
-                resume(store.clone(), &task, true, std::future::pending()),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(report["status"], "completed");
-            assert_eq!(report["new_calls"], 3);
-            server.await.unwrap();
-            let audit = store.inference_audit(&task).unwrap();
-            assert_eq!(audit["reserved_calls"], 4);
-            assert_eq!(audit["reserved_output_tokens"], 1024);
-            assert_eq!(
-                audit["calls"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|c| c["role"] == "planner")
-                    .count(),
-                1
+            store.lock().unwrap().execute(
+                "UPDATE events SET payload=json_set(payload,'$.configuration.api_base',?2) WHERE task_id=?1 AND kind='execution_settings'",
+                rusqlite::params![task, endpoint],
+            ).unwrap();
+            let before = store.task(&task).unwrap();
+            let report = preview(&store, &task).unwrap();
+            assert_eq!(report["initial_nodes_to_record"], 2 - pending);
+            assert_eq!(report["consumed"]["calls"], 1);
+            assert_eq!(report["resume_authorized"], false);
+            assert_eq!(store.task(&task).unwrap(), before);
+            assert_resume_denied_without_changes(store.clone(), &task).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                    .await
+                    .is_err()
             );
-            let trace = store.task(&task).unwrap();
-            assert_eq!(
-                trace["events"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|e| e["kind"] == "subtask"
-                        && e["payload"]["origin"] == "operator_initial_graph_recovery")
-                    .count(),
-                2 - pending
-            );
-            assert!(resume(store.clone(), &task, true, std::future::pending())
-                .await
-                .is_err());
+            drop(listener);
             drop(store);
             std::fs::remove_dir_all(root).unwrap();
         }
@@ -2605,41 +2573,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn continues_only_pending_nodes_and_preserves_original_charges() {
-        let (store, task) = fixture().await;
+    async fn legacy_checkpoint_preview_does_not_authorize_continuation() {
+        let root =
+            std::env::temp_dir().join(format!("fabric-legacy-preview-{}", uuid::Uuid::new_v4()));
+        let (store, task) =
+            fixture_in(Arc::new(Store::open(&root.join("state.db")).unwrap())).await;
         let saved = prepare(&store.lock().unwrap(), &task).unwrap();
         assert_eq!(saved.state.resources.calls, 2);
-        let backend = Arc::new(Script(Mutex::new(
-            vec![("solver", "remaining advice"), ("solver", "[1,2,3]")].into(),
-        )));
-        let mut session = Session::restored(
-            saved.cfg,
-            store.clone(),
-            backend.clone(),
-            task.clone(),
-            &saved.mode,
-            saved.state,
-        )
-        .unwrap();
-        let answer = session
-            .continue_graph(
-                saved.subtasks,
-                &saved.query,
-                &saved.context,
-                &saved.mode,
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(answer, "[1,2,3]");
-        assert!(session.verified);
-        assert_eq!(session.resources.calls, 4);
-        assert_eq!(session.resources.reserved_output_tokens, 1024);
-        assert!(backend.0.lock().unwrap().is_empty());
-        assert_eq!(
-            inference::audit_from(&store.lock().unwrap(), &task).unwrap()["results_not_recorded"],
-            0
-        );
+        assert!(saved.subtasks.iter().any(|node| node.state == "unverified"));
+        let report = preview(&store, &task).unwrap();
+        assert_eq!(report["resume_authorized"], false);
+        assert_resume_denied_without_changes(store, &task).await;
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
     async fn checkpoint_rejects_unavailable_changed_or_spoofed_escalation_policies() {
@@ -2921,7 +2866,6 @@ mod tests {
         failed: bool,
         custom_order: bool,
     ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let root =
             std::env::temp_dir().join(format!("fabric-continuation-{}", uuid::Uuid::new_v4()));
         let (store, task) = fixture_in_order(
@@ -2946,6 +2890,8 @@ mod tests {
             assert_eq!(report["revision_ready"], true);
             assert_eq!(store.inference_audit(&task).unwrap()["reserved_calls"], 4);
         }
+        let before = store.task(&task).unwrap();
+        let before_audit = store.inference_audit(&task).unwrap();
         assert!(resume(store.clone(), &task, false, std::future::pending())
             .await
             .is_err());
@@ -2954,126 +2900,34 @@ mod tests {
             .await
             .is_err());
         drop(lease);
-        let server = tokio::spawn(async move {
-            let answers = if revision {
-                vec!["[1,2,3]"]
-            } else {
-                vec!["remaining advice", "[1,2,3]"]
-            };
-            for (request_index, answer) in answers.into_iter().enumerate() {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                loop {
-                    let mut chunk = [0; 4096];
-                    let n = socket.read(&mut chunk).await.unwrap();
-                    assert!(n > 0);
-                    request.extend_from_slice(&chunk[..n]);
-                    assert!(request.len() < 131072);
-                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let headers = String::from_utf8_lossy(&request[..end]);
-                        let length = headers
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length: ")
-                                    .and_then(|n| n.parse::<usize>().ok())
-                            })
-                            .unwrap();
-                        if request.len() >= end + 4 + length {
-                            let body: Value =
-                                serde_json::from_slice(&request[end + 4..end + 4 + length])
-                                    .unwrap();
-                            assert_eq!(body["model"], "local-model");
-                            if custom_order {
-                                let messages = body["messages"].to_string();
-                                if request_index == 0 {
-                                    assert!(messages.contains("Solve only this advisory subgoal"));
-                                    assert!(messages.contains("Inspect input"));
-                                    assert!(!messages.contains("Independent advice"));
-                                } else {
-                                    assert!(messages.contains("original advice"));
-                                    assert!(messages.contains("remaining advice"));
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-                let body=json!({"model":"fixture/v1","choices":[{"message":{"content":answer}}],"usage":{"prompt_tokens":20,"completion_tokens":10}}).to_string();
-                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
-            }
-        });
-        let report = tokio::time::timeout(
-            Duration::from_secs(10),
-            resume(store.clone(), &task, true, std::future::pending()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(report["status"], "completed");
-        assert_eq!(report["new_calls"], if revision { 1 } else { 2 });
-        server.await.unwrap();
-        let db = store.lock().unwrap();
-        let (status, answer): (String, String) = db
-            .query_row(
-                "SELECT status,answer FROM tasks WHERE id=?1",
-                [&task],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!((status.as_str(), answer.as_str()), ("completed", "[1,2,3]"));
-        let count: u32 = db
-            .query_row(
-                "SELECT count(*) FROM events WHERE task_id=?1 AND kind='execution_settings'",
-                [&task],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(
-            inference::audit_from(&db, &task).unwrap()["reserved_calls"],
-            if no_graph {
-                3
-            } else if revision {
-                5
-            } else {
-                4
-            }
-        );
-        if custom_order {
-            let audit = inference::audit_from(&db, &task).unwrap();
-            assert_eq!(audit["reserved_output_tokens"], 1024);
-            assert_eq!(audit["remaining_inference_admission"]["calls"], 4);
+        let error = resume(store.clone(), &task, true, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Denied"), "{error}");
+        assert_eq!(store.task(&task).unwrap(), before);
+        let after_audit = store.inference_audit(&task).unwrap();
+        for field in [
+            "reserved_calls",
+            "reserved_output_tokens",
+            "charged_prompt_bytes",
+            "input_tokens",
+            "output_tokens",
+        ] {
             assert_eq!(
-                audit["remaining_inference_admission"]["reserved_output_tokens"],
-                1976
-            );
-            let (_, graph, nodes) = super::super::graph::graph_from(&db, &task).unwrap();
-            let graph = graph.unwrap();
-            assert_eq!(
-                super::super::graph::order_from(&db, &task, &graph).unwrap(),
-                vec![1, 0]
-            );
-            assert_eq!(nodes[1].result.as_deref(), Some("original advice"));
-            assert_eq!(nodes[0].result.as_deref(), Some("remaining advice"));
-            assert_eq!(db.query_row("SELECT count(*) FROM events WHERE task_id=?1 AND kind='subtask_schedule_intent'", [&task], |r|r.get::<_,u64>(0)).unwrap(), 1);
-            assert_eq!(
-                db.query_row(
-                    "SELECT count(*) FROM events WHERE task_id=?1 AND kind='subtask_schedule'",
-                    [&task],
-                    |r| r.get::<_, u64>(0)
-                )
-                .unwrap(),
-                1
+                after_audit[field], before_audit[field],
+                "charge changed: {field}"
             );
         }
-        assert!(prepare(&db, &task).is_err());
-        drop(db);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
-    async fn cancellation_and_terminal_audit_failure_preserve_durable_charges() {
+    async fn denial_precedes_cancellation_and_terminal_audit_work_without_charges() {
         for fail in [false, true] {
             let root = std::env::temp_dir().join(format!(
                 "fabric-cancel-continuation-{}",
@@ -3084,26 +2938,34 @@ mod tests {
             if fail {
                 store.lock().unwrap().execute_batch("CREATE TRIGGER reject_finished BEFORE INSERT ON events WHEN NEW.kind='outcome' BEGIN SELECT RAISE(ABORT,'fixture outcome failure'); END;").unwrap();
             }
+            let before = store.task(&task).unwrap();
+            let before_audit = store.inference_audit(&task).unwrap();
             let result = resume(store.clone(), &task, true, std::future::ready(())).await;
-            if fail {
-                assert!(result.is_err())
-            } else {
-                let report = result.unwrap();
-                assert_eq!(report["status"], "interrupted");
-                assert_eq!(report["new_calls"], 0);
-            }
+            assert!(result.unwrap_err().to_string().contains("Denied"));
             let db = store.lock().unwrap();
             let status: String = db
                 .query_row("SELECT status FROM tasks WHERE id=?1", [&task], |r| {
                     r.get(0)
                 })
                 .unwrap();
-            assert_eq!(status, if fail { "running" } else { "interrupted" });
+            assert_eq!(status, "interrupted");
             assert_eq!(
                 inference::audit_from(&db, &task).unwrap()["reserved_calls"],
                 2
             );
             drop(db);
+            assert_eq!(store.task(&task).unwrap(), before);
+            let after_audit = store.inference_audit(&task).unwrap();
+            for field in [
+                "reserved_calls",
+                "reserved_output_tokens",
+                "charged_prompt_bytes",
+            ] {
+                assert_eq!(
+                    after_audit[field], before_audit[field],
+                    "charge changed: {field}"
+                );
+            }
             drop(store);
             std::fs::remove_dir_all(root).unwrap();
         }
@@ -3158,7 +3020,9 @@ mod tests {
             )
             .unwrap();
         let backend = Arc::new(Script(Mutex::new(script.into())));
-        let mut original = Session::new(cfg, store.clone(), backend, task.into(), mode).unwrap();
+        let mut original =
+            Session::new_legacy_recovery_fixture(cfg, store.clone(), backend, task.into(), mode)
+                .unwrap();
         original.solve(QUERY, "", mode).await.unwrap();
         let db = store.lock().unwrap();
         let id:u64=db.query_row("SELECT id FROM events WHERE task_id=?1 AND kind='reasoning_boundary' AND json_extract(payload,'$.cycles_before')=?2",rusqlite::params![task,if kind=="fast" {0} else {1}],|r|r.get(0)).unwrap();
@@ -3169,7 +3033,7 @@ mod tests {
         .unwrap();
     }
     #[tokio::test]
-    async fn fast_and_budget_skipped_plans_resume_at_their_saved_boundaries() {
+    async fn fast_and_budget_skipped_legacy_boundaries_remain_denied() {
         for kind in ["fast", "skipped"] {
             let (store, task) = fixture().await;
             save_non_decomposed_boundary(&store, &task, kind).await;
@@ -3179,28 +3043,8 @@ mod tests {
             } else {
                 assert!(saved.subtasks.is_empty());
             }
-            let backend = Arc::new(Script(Mutex::new(vec![("solver", "[1,2,3]")].into())));
-            let mut resumed = Session::restored(
-                saved.cfg,
-                store.clone(),
-                backend,
-                task.clone(),
-                &saved.mode,
-                saved.state,
-            )
-            .unwrap();
-            resumed
-                .continue_solver(
-                    saved.boundary.as_ref().unwrap(),
-                    &saved.query,
-                    &saved.context,
-                    &saved.mode,
-                )
-                .await
-                .unwrap();
-            assert!(resumed.verified);
-            assert_eq!(resumed.resources.calls, if kind == "fast" { 1 } else { 3 });
-            assert_eq!(resumed.resources.cycles, if kind == "fast" { 1 } else { 2 });
+            assert!(saved.boundary.is_some());
+            assert_resume_denied_without_changes(store, &task).await;
         }
     }
     #[tokio::test]
@@ -3233,7 +3077,7 @@ mod tests {
             ]
             .into(),
         )));
-        let mut original = Session::restored(
+        let mut original = Session::restored_legacy_recovery_fixture(
             saved.cfg,
             store.clone(),
             backend,
@@ -3265,7 +3109,7 @@ mod tests {
         drop(db);
     }
     #[tokio::test]
-    async fn resumes_a_revision_boundary_and_retains_repeat_stopping_state() {
+    async fn revision_boundaries_are_inspectable_but_not_resumable_without_provider_authority() {
         for repeat in [false, true] {
             let (store, task) = fixture().await;
             save_revision_boundary(&store, &task).await;
@@ -3309,36 +3153,9 @@ mod tests {
                 .unwrap();
             assert_eq!(saved.state.resources.cycles, 1);
             assert_eq!(saved.state.resources.calls, 4);
-            let backend = Arc::new(Script(Mutex::new(
-                vec![("solver", if repeat { "[3,2,1]" } else { "[1,2,3]" })].into(),
-            )));
-            let mut resumed = Session::restored(
-                saved.cfg,
-                store.clone(),
-                backend.clone(),
-                task.clone(),
-                &saved.mode,
-                saved.state,
-            )
-            .unwrap();
-            let answer = resumed
-                .continue_solver(
-                    saved.boundary.as_ref().unwrap(),
-                    &saved.query,
-                    &saved.context,
-                    &saved.mode,
-                )
-                .await
-                .unwrap();
-            assert_eq!(resumed.resources.calls, 5);
-            assert_eq!(resumed.resources.cycles, 2);
-            assert_eq!(resumed.resources.reserved_output_tokens, 1408);
-            assert!(backend.0.lock().unwrap().is_empty());
-            assert_eq!(resumed.verified, !repeat);
-            assert_eq!(answer, if repeat { "[3,2,1]" } else { "[1,2,3]" });
-            if repeat {
-                assert_eq!(resumed.stop_reason, "no_progress");
-            }
+            assert!(saved.boundary.is_some());
+            let _historical_candidate_would_repeat = repeat;
+            assert_resume_denied_without_changes(store, &task).await;
         }
     }
     #[tokio::test]
@@ -3349,7 +3166,7 @@ mod tests {
         let backend = Arc::new(Script(Mutex::new(
             vec![("solver", "[2,3,1]"), ("solver", "[1,2,3]")].into(),
         )));
-        let mut second = Session::restored(
+        let mut second = Session::restored_legacy_recovery_fixture(
             saved.cfg,
             store.clone(),
             backend,
@@ -3380,7 +3197,7 @@ mod tests {
         assert_eq!(saved.state.resources.calls, 5);
         assert_eq!(saved.state.resources.cycles, 2);
         let backend = Arc::new(Script(Mutex::new(vec![("solver", "[1,2,3]")].into())));
-        let mut third = Session::restored(
+        let mut third = Session::restored_legacy_recovery_fixture(
             saved.cfg,
             store.clone(),
             backend,
@@ -3470,7 +3287,7 @@ mod tests {
         .unwrap();
     }
     #[tokio::test]
-    async fn failed_saved_solver_recovery_prepares_a_fresh_revision_without_repeating_inference() {
+    async fn failed_saved_solver_recovery_prepares_revision_but_does_not_resume_cognition() {
         let root =
             std::env::temp_dir().join(format!("fabric-failed-revision-{}", uuid::Uuid::new_v4()));
         let (store, task) =
@@ -3486,29 +3303,8 @@ mod tests {
         assert_eq!(saved.state.resources.calls, 4);
         assert_eq!(saved.state.resources.cycles, 1);
         assert_eq!(saved.state.resources.tool_calls, 1);
-        let backend = Arc::new(Script(Mutex::new(vec![("solver", "[1,2,3]")].into())));
-        let mut resumed = Session::restored(
-            saved.cfg,
-            store.clone(),
-            backend,
-            task.clone(),
-            &saved.mode,
-            saved.state,
-        )
-        .unwrap();
-        resumed
-            .continue_solver(
-                saved.boundary.as_ref().unwrap(),
-                &saved.query,
-                &saved.context,
-                &saved.mode,
-            )
-            .await
-            .unwrap();
-        assert!(resumed.verified);
-        assert_eq!(resumed.resources.calls, 5);
-        assert_eq!(resumed.resources.tool_calls, 2);
-        drop(resumed);
+        assert!(saved.boundary.is_some());
+        assert_resume_denied_without_changes(store.clone(), &task).await;
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3541,7 +3337,7 @@ mod tests {
         save_revision_boundary(&store, &task).await;
         let saved = prepare(&store.lock().unwrap(), &task).unwrap();
         let backend = Arc::new(Script(Mutex::new(vec![("solver", "[3,2,1]")].into())));
-        let mut resumed = Session::restored(
+        let mut resumed = Session::restored_legacy_recovery_fixture(
             saved.cfg,
             store.clone(),
             backend,
@@ -3571,8 +3367,6 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_reconciliation_preview_is_read_only_and_resume_publishes_without_replay() {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
         let root = std::env::temp_dir().join(format!(
             "fabric-parallel-continuation-{}",
             uuid::Uuid::new_v4()
@@ -3604,61 +3398,21 @@ mod tests {
             0
         );
 
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            let mut length = None;
-            loop {
-                let mut line = String::new();
-                assert!(socket.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                    length = Some(value.trim().parse::<usize>().unwrap());
-                }
-            }
-            let mut body = vec![0; length.unwrap()];
-            socket.read_exact(&mut body).await.unwrap();
-            let payload: Value = serde_json::from_slice(&body).unwrap();
-            assert!(payload["messages"]
-                .to_string()
-                .contains("first parallel advice"));
-            assert!(payload["messages"]
-                .to_string()
-                .contains("second parallel advice"));
-            let response = json!({"choices":[{"message":{"content":"[1,2,3]"}}]}).to_string();
-            socket.get_mut().write_all(format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                response.len(), response
-            ).as_bytes()).await.unwrap();
-        });
-
-        let report = tokio::time::timeout(
-            Duration::from_secs(10),
-            resume(store.clone(), &task, true, std::future::pending()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        server.await.unwrap();
-        assert_eq!(report["status"], "completed");
-        let after = store.task(&task).unwrap();
+        let before_audit = store.inference_audit(&task).unwrap();
+        let error = resume(store.clone(), &task, true, std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Denied"), "{error}");
+        assert_eq!(store.task(&task).unwrap(), before);
         assert_eq!(
-            after["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(
-                    |event| event["payload"]["origin"] == "operator_parallel_result_reconciliation"
-                )
-                .count(),
-            1
+            store.inference_audit(&task).unwrap()["reserved_calls"],
+            before_audit["reserved_calls"]
         );
-        let audit = store.inference_audit(&task).unwrap();
-        assert_eq!(audit["reserved_calls"], 4);
-        assert_eq!(audit["reserved_output_tokens"], 1024);
-        assert_eq!(audit["results_not_recorded"], 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

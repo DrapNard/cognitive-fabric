@@ -27,8 +27,10 @@ impl InferenceBackend for Fixture {
         self.prompts.lock().unwrap().push(prompt.into());
         Box::pin(async {
             Ok(Generation {
-                text: "yes".into(),
-                model: "fixture".into(),
+                // This fixture acts only as the Language Interface: it asks for
+                // clarification rather than answering the user's task.
+                text: r#"{"objective":"Interpret the request","constraints":[],"required_capabilities":[],"clarification":"Please clarify."}"#.into(),
+                model: "fixture/language".into(),
                 input_tokens: Some(1),
                 output_tokens: Some(1),
                 elapsed_ms: 0.0,
@@ -40,16 +42,14 @@ impl InferenceBackend for Fixture {
 }
 fn engine() -> (Engine, Arc<Fixture>) {
     let backend = Arc::new(Fixture::default());
-    let cfg = Config {
-        backend: "openai-local".into(),
-        max_calls: 1,
-        max_cycles: 1,
-        max_tokens: 512,
-        max_tool_calls: 0,
-        interpret_goals: false,
-        synthesize_results: false,
-        ..Default::default()
-    };
+    let mut cfg = Config::default()
+        .language_network_noesis_only("fixture/language".into(), 1, 1)
+        .expect("valid language-only fixture configuration");
+    cfg.max_calls = 4;
+    cfg.max_cycles = 1;
+    cfg.max_tokens = 1024;
+    cfg.max_tool_calls = 1;
+    cfg.synthesize_results = false;
     (
         Engine::with_backend(cfg, Arc::new(Store::in_memory().unwrap()), backend.clone()),
         backend,
@@ -116,7 +116,8 @@ async fn excessive_benchmark_count_fails_before_execution() {
 }
 #[tokio::test]
 async fn benchmark_discloses_dataset_identity_and_charged_execution_without_label_leaks() {
-    let (engine, backend) = engine();
+    let (mut engine, backend) = engine();
+    engine.cfg.max_tool_calls = 0;
     let raw = format!(
         "{}\n{}\n",
         json!({"input":"Answer yes.","expected":" YES "}),
@@ -138,14 +139,19 @@ async fn benchmark_discloses_dataset_identity_and_charged_execution_without_labe
     );
     assert_eq!(report["weights_attested"], false);
     assert_eq!(report["backend_configuration_attested"], false);
-    assert_eq!(report["details"][0]["reported_models"], json!(["fixture"]));
+    assert_eq!(
+        report["details"][0]["reported_models"],
+        json!(["fixture/language"])
+    );
     assert!(report["details"][0]["primary_model_snapshot"]["registration"].is_null());
 
     assert_eq!(report["total"], 2);
-    assert_eq!(report["passed"], 1);
+    // The conventional model translated the request into a clarification; it
+    // did not solve either task or produce the hidden expected labels.
+    assert_eq!(report["passed"], 0);
     assert_eq!(report["tasks_with_model_calls"], 2);
     assert_eq!(report["tasks_with_tool_calls"], 0);
-    assert_eq!(report["runtime_status_counts"]["unverified"], 2);
+    assert_eq!(report["runtime_status_counts"]["needs_clarification"], 2);
     assert!(backend
         .prompts
         .lock()
@@ -154,7 +160,7 @@ async fn benchmark_discloses_dataset_identity_and_charged_execution_without_labe
         .all(|p| !p.contains("label_not_for_model_7d4b")));
 }
 #[tokio::test]
-async fn exhausted_no_call_benchmark_is_visible_without_becoming_a_pass() {
+async fn insufficient_language_boundary_limits_fail_without_provider_dispatch() {
     let (mut engine, backend) = engine();
     engine.cfg.max_tokens = 128;
     let dataset = Dataset::new(&json!({"input":"Answer yes.","expected":"yes"}).to_string());
@@ -162,7 +168,7 @@ async fn exhausted_no_call_benchmark_is_visible_without_becoming_a_pass() {
     assert_eq!(report["passed"], 0);
     assert_eq!(report["model_calls"], 0);
     assert_eq!(report["tasks_with_model_calls"], 0);
-    assert_eq!(report["runtime_status_counts"]["exhausted"], 1);
+    assert_eq!(report["runtime_status_counts"]["failed"], 1);
     assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -248,19 +254,7 @@ impl InferenceBackend for Pending {
         _: &'a str,
         _: usize,
     ) -> Pin<Box<dyn Future<Output = Result<Generation>> + Send + 'a>> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            return Box::pin(async {
-                Ok(Generation {
-                    text: "yes".into(),
-                    model: "fixture".into(),
-                    input_tokens: Some(1),
-                    output_tokens: Some(1),
-                    elapsed_ms: 0.0,
-                    queue_wait_ms: None,
-                    provider_metrics: None,
-                })
-            });
-        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             let _active = Active(&self.dropped);
             self.entered.notify_one();
@@ -286,7 +280,7 @@ async fn run_interrupted(cancel: bool) {
     let engine = Engine::with_backend(engine.cfg, engine.store, backend.clone());
     let raw = format!(
         "{}\n{}\n{}\n",
-        json!({"input":"Answer yes.","expected":"yes"}),
+        json!({"input":"calc: 6 * 7","expected":"42"}),
         json!({"input":"Another question","expected":"no"}),
         json!({"input":"Not admitted","expected":"yes"})
     );
@@ -314,7 +308,7 @@ async fn run_interrupted(cancel: bool) {
     assert_eq!(report["total"], 3);
     assert_eq!(report["executed"], 2);
     assert_eq!(report["unexecuted"], 1);
-    assert_eq!(report["model_calls"], 2);
+    assert_eq!(report["model_calls"], 1);
     assert_eq!(report["runtime_status_counts"]["cancelled"], 1);
     assert_eq!(report["passed"], 1);
     assert_eq!(report["accuracy"], 0.5);

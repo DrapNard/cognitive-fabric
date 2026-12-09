@@ -995,25 +995,22 @@ mod tests {
 
     #[tokio::test]
     async fn disconnect_and_shutdown_cancel_inference_durably() {
-        for cancellation_case in 0..8 {
-            let expert_advice = cancellation_case >= 4;
-            let cancellation_mode = cancellation_case % 4;
+        // These requests enter the Language Interface and are allowed to use
+        // the configured provider. Cognitive-role inference is covered by a
+        // separate deny-before-dispatch test below.
+        for cancellation_mode in 0..4 {
             let (mut cfg, _) = setup();
             let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             cfg.backend = "openai-local".into();
             cfg.api_base = format!("http://{}/v1", http.local_addr().unwrap());
+            cfg.role_profiles.insert(
+                "language".into(),
+                crate::config::RoleProfile {
+                    model: "fixture/language-interface".into(),
+                    temperature: 0.0,
+                },
+            );
             let store = Arc::new(Store::open(&cfg.db()).unwrap());
-            if expert_advice {
-                cfg.interpret_goals = false;
-                let manifest: crate::registry::Manifest = serde_json::from_value(serde_json::json!({
-                    "id":"data.sort.s1","version":"1.0.0","kind":"workflow",
-                    "description":"Pending expert advice fixture","tags":["sort"],
-                    "source":"fixture","license":"CC0","workflow":"Offer optional sorting advice"
-                }))
-                .unwrap();
-                crate::registry::register(&store, &manifest).unwrap();
-                crate::registry::activate(&store, &manifest.id, &manifest.version).unwrap();
-            }
             let engine = Engine::new(cfg.clone(), store.clone());
             let broker = engine.broker.clone();
             let (accepted, received) = oneshot::channel();
@@ -1038,15 +1035,7 @@ mod tests {
             let mut client = UnixStream::connect(cfg.socket()).await.unwrap();
             wire::write_message(
                 &mut client,
-                &wire::new_request(
-                    if expert_advice {
-                        r#"sort:{"values":[3,1,2]}"#
-                    } else {
-                        "Explain Tokio"
-                    }
-                    .into(),
-                    if expert_advice { "deep" } else { "fast" }.into(),
-                ),
+                &wire::new_request("Explain Tokio".into(), "deep".into()),
             )
             .await
             .unwrap();
@@ -1054,6 +1043,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            let active_identity = active_task(&cfg)
+                .await
+                .unwrap()
+                .expect("language-interface inference should be active");
             if cancellation_mode == 0 {
                 drop(client);
             } else if cancellation_mode >= 2 {
@@ -1061,7 +1054,7 @@ mod tests {
                     control(&cfg, wire::ControlAction::Status).await.unwrap(),
                     (true, true)
                 );
-                let identity = active_task(&cfg).await.unwrap().unwrap();
+                let identity = active_identity.clone();
                 if let Some(prior) = &prior_task {
                     assert!(!cancel_task(&cfg, prior).await.unwrap());
                 }
@@ -1080,11 +1073,11 @@ mod tests {
                 assert!(task_progress(&cfg, &uuid::Uuid::new_v4().to_string(), 0)
                     .await
                     .is_err());
-                assert!(request(&cfg, "calc: 1+1".into(), "fast".into())
+                let compiled = request(&cfg, "calc: 1+1".into(), "fast".into())
                     .await
-                    .unwrap_err()
-                    .to_string()
-                    .contains("busy"));
+                    .unwrap();
+                assert_eq!(compiled.answer, "2");
+                assert_eq!(compiled.status, "completed");
                 if cancellation_mode == 2 {
                     assert_eq!(
                         control(&cfg, wire::ControlAction::CancelActive)
@@ -1114,8 +1107,8 @@ mod tests {
                     let db = rusqlite::Connection::open(cfg.db()).unwrap();
                     let status: String = db
                         .query_row(
-                            "SELECT status FROM tasks ORDER BY created DESC LIMIT 1",
-                            [],
+                            "SELECT status FROM tasks WHERE id=?1",
+                            [&active_identity],
                             |row| row.get(0),
                         )
                         .unwrap();
@@ -1132,30 +1125,75 @@ mod tests {
             }
             service.await.unwrap().unwrap();
             assert!(broker.discover().unwrap().is_empty());
-            if expert_advice {
-                let db = store.lock().unwrap();
-                let task: String = db
-                    .query_row(
-                        "SELECT id FROM tasks ORDER BY created DESC LIMIT 1",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                let counts: (u64,u64,u64,u64) = db.query_row(
-                    "SELECT sum(kind='model_dispatch'),sum(kind='expert_phase_budget'),sum(kind='expert_failure'),sum(kind='model_dispatch' AND json_extract(payload,'$.role')='planner') FROM events WHERE task_id=?1",
-                    [&task], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
-                ).unwrap();
-                assert_eq!(counts, (1, 1, 0, 0));
-                drop(db);
-                let audit = store.inference_audit(&task).unwrap();
-                assert_eq!(audit["reserved_calls"], 1);
-                assert_eq!(audit["reserved_output_tokens"], 192);
-                assert_eq!(audit["reported_usage_complete"], false);
-            }
 
             backend.abort();
             let _ = backend.await;
             std::fs::remove_dir_all(cfg.home).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn model_backed_workflow_expert_is_denied_before_provider_dispatch() {
+        let (mut cfg, _) = setup();
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.backend = "openai-local".into();
+        cfg.api_base = format!("http://{}/v1", http.local_addr().unwrap());
+        cfg.interpret_goals = false;
+        let store = Arc::new(Store::open(&cfg.db()).unwrap());
+        let manifest: crate::registry::Manifest = serde_json::from_value(serde_json::json!({
+            "id":"data.sort.s1","version":"1.0.0","kind":"workflow",
+            "description":"Pending expert advice fixture","tags":["sort"],
+            "source":"fixture","license":"CC0","workflow":"Offer optional sorting advice"
+        }))
+        .unwrap();
+        crate::registry::register(&store, &manifest).unwrap();
+        crate::registry::activate(&store, &manifest.id, &manifest.version).unwrap();
+
+        let engine = Engine::new(cfg.clone(), store.clone());
+        let (stop, service) = start(engine).await;
+        let mut client = UnixStream::connect(cfg.socket()).await.unwrap();
+        wire::write_message(
+            &mut client,
+            &wire::new_request(r#"sort:{"values":[3,1,2]}"#.into(), "deep".into()),
+        )
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), wire::read_message(&mut client))
+            .await
+            .expect("denied expert request should complete without provider inference")
+            .unwrap();
+        assert!(matches!(reply, Message::Reply { outcome, .. } if outcome.status == "failed"));
+
+        // The socket remains unanswered if any cognitive role attempts to use
+        // the provider, so this also proves the denial precedes network I/O.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), http.accept())
+                .await
+                .is_err()
+        );
+        let task: String = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM tasks ORDER BY created DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        {
+            let db = store.lock().unwrap();
+            let cognitive_dispatches: u64 = db
+                .query_row(
+                    "SELECT count(*) FROM events WHERE task_id=?1 AND kind='model_dispatch'",
+                    [&task],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(cognitive_dispatches, 0);
+        }
+
+        stop.send(()).unwrap();
+        service.await.unwrap().unwrap();
+        std::fs::remove_dir_all(cfg.home).unwrap();
     }
 }

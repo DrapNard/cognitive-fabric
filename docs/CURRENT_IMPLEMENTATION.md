@@ -1,14 +1,104 @@
 # Current Rust implementation
 
-## Praxis / Noesis naming and first autodiff training path — 2026-12-09
+## Native Jev research alternatives and provider-boundary verification — 2026-12-10
+
+Research now includes separate trained recurrent and stateless graph models,
+adaptive fast/slow workspace, a critic trained on corrupted trajectories,
+Praxis policy and learned Praxis–Noesis communication, EMA latent prediction,
+and an official CLRS BFS task. All remain experimental and isolated from the
+Engine. The strongest lesson is negative: none demonstrates reliable held-out
+generalization. The recurrent shortest-path and BFS candidates each scored 0/32
+exact 64-node graphs; the hierarchical candidate reached 0.2403 MAE and 14.11%
+within-0.05 agreement. Praxis/coordination fail shifted tasks, and reflection
+has seed-sensitive correction with held-out regressions. Do not treat these as
+complete cognitive models. See `docs/JEV_RESEARCH.md` for metrics, RSS, commands,
+checkpoints and comparison limits.
+
+The provider boundary and deny-before-dispatch regressions now cover the focused
+legacy paths. A retrieval-budget bug was fixed: with only two tool slots,
+optional reference retrieval is skipped so a translated compiled solver and its
+verifier retain capacity. The durable-session fixture now reopens SQLite and
+checks its original charges, references and pinned profile before confirming a
+legacy resume is denied without a new provider call.
+
+2026-12-10 checks: workspace format, all-target check and strict Clippy passed;
+the lab passed 35 Rust tests, strict Clippy and 3 Python exporter tests. The full
+workspace test run is still red and incomplete: the library reported 889 passed,
+9 failed and 1 ignored, with additional integration failures; the run was stopped
+after `resource_route_selection::active_task_keeps_original_role_map_after_registry_replacement`
+ran past 60 seconds. Failures still include legacy model-backed reasoning,
+agent/residency and resource-recovery expectations. No neural model is integrated
+or promoted; no full release-readiness claim is made.
+
+## First separately trained Jev research alternatives — 2026-12-09
+
+**Experimental; CPU-trained and compared; not integrated into the Engine.** The
+first transition-classifier experiment now excludes the explicit candidate
+distance and signed-margin features, passes the current iteration during
+rollout, and reports a deterministic sign baseline separately. On 1,000
+official CLRS training graphs, its 354-parameter classifier reached 99.38%
+held-out local transition accuracy, while the sign rule reached 100%; learned
+64-node exact-distance agreement was only 8/32 (25%) versus 32/32 for the exact
+solver. Paired debug/release runs with the same seed produced the same task
+metrics: 25.88 s / 45 MiB versus 0.94 s / 36 MiB end-to-end/RSS. Phase RSS
+reports are process samples, not backend allocator attribution. This remains a
+negative local-classifier baseline.
+
+Two distinct recurrent Noesis candidates were then implemented as separate lab
+binaries. `research/jev-lab/src/bin/recurrent_noesis.rs` uses learned edge
+messages and gated per-node recurrent states (5,409 parameters). On shortest
+path plus a paired hop-count objective, it achieved 0% exact graph agreement,
+under 0.6% exact node agreement, and exhausted its 64-step cap; the exact
+solver matched all labels. `research/jev-lab/src/bin/jev_hierarchical_noesis.rs`
+uses node-local fast states and a pooled persistent slow workspace (1,202
+parameters). On held-out 64-node DAG shortest paths, its MAE was 0.2416 and
+within-0.05 distance agreement 14.11%; adaptive depth reduced mean cycles from
+8.0 to 3.94 while changing accuracy only slightly. Bellman–Ford matched all 32
+held-out graphs. A 5,497-parameter fixed-depth stateless GNN control matched the
+recurrent model's seed, data and optimizer update count; it also achieved 0/32
+exact shortest-path graphs. This is a parameter/update-matched, not FLOP-matched,
+comparison. These are useful architecture failures, not demonstrated reasoning
+capability. No conclusion about general cross-task reasoning or larger
+parameter scales follows. A separate learned reflection critic has
+seed-dependent correction gains and regressions; it remains experimental.
+`research/jev-lab/src/bin/jev_coordination.rs` also trains separate 262-parameter
+Noesis and 485-parameter Praxis modules and compares latent+structured,
+structured-only and zero-message controls. It shows a small utility gain on
+synthetic corrupted episodes, but all variants fail the harder shifted family.
+This is simulator imitation, not general collaboration. The separate Praxis
+policy likewise improves action accuracy over a stateless control in a
+simulator, but reaches zero task success on its hardest shifted split.
+
+Two further architecture probes are now recorded in `docs/JEV_RESEARCH.md`.
+The EMA-target graph latent predictor (1,200 trainable parameters) lost to a
+matched zero-action baseline on held-out latent prediction in both seeds. The
+independent official CLRS BFS experiment uses a 5,378-parameter recurrent GNN;
+after 12 epochs it reached 20.1% predecessor accuracy, 0% reachability accuracy
+and 0/32 exact test graphs, while queue BFS produced a semantically valid
+forest on all 32. These failures are reasons to continue research, not model
+promotion. Burn's current Flex backend does not expose backend memory-pool
+counters; RSS phase samples cannot attribute allocations to tensor operations.
+
+The paired classifier report and training commands are in
+`docs/JEV_RESEARCH.md`. Research code is isolated from deployed Rust runtime and
+the language provider; no candidate is promoted. The Noesis lab library's five
+tests pass. Runtime denial tests now pass for the legacy LLM-backed collective
+and Unix worker, but the complete workspace suite has not yet been rerun after
+those test updates.
+
+## Initial autodiff training result (historical run) — 2026-12-09
+
+This section records the pre-correction experiment. The corrected classifier
+and later recurrent/critic/Praxis candidates are summarized above and supersede
+its implementation-status statements.
 
 **Canonical names: Jev family; Praxis (formerly Jev+); Noesis (formerly
 Jev-R).** The source and project documentation now use the canonical names.
 Legacy serialized role/config/handoff identities remain accepted where their
 stored format requires it; newly serialized values use canonical names.
 
-**Research training path: Experimental; one official benchmark task is trained
-and evaluated, with no Engine integration.** `docs/JEV_RESEARCH.md` compares
+**Initial research training path: Experimental; one official benchmark task was
+trained and evaluated, with no Engine integration.** `docs/JEV_RESEARCH.md` compares
 HRM, TRM, CLRS, JEPA/world models, continuous latent reasoning, reflection/PRM
 work, learned memory and adaptive computation. `research/jev-lab/src/lib.rs`
 adds a Burn 0.22 autodiff/Adam Noesis transition model, immutable checkpoint
@@ -22,10 +112,11 @@ split, the 386-parameter model reached 99.66% accuracy on locally derived
 transition labels, but only 14/32 (43.75%) exact final-distance agreement.
 Validation exact agreement was
 32/32 and the exact algorithm scored 32/32 on test. This is an actual benchmark
-failure signal, not a general cognitive result. The run used 2,969 MiB peak RSS;
-VRAM was not used. There is still no learned reflector, no trained Praxis policy,
-no learned cross-model coordination or memory, and no integration into Engine
-reasoning. The former `src/jev.rs` MLP remains a separate prototype.
+failure signal, not a general cognitive result. That earlier run reported 2,969
+MiB peak RSS; VRAM was not used. Subsequent research has trained isolated
+reflection, Praxis and communication candidates, but their evidence remains too
+narrow and weak for Engine integration. The former `src/jev.rs` MLP remains a
+separate prototype.
 
 ## Jev-family foundation and next research milestones — 2026-12-09
 
@@ -40,14 +131,14 @@ reasoning, and learned external memory, whose published task-specific results
 do not establish general cognitive ability.
 
 `src/jev.rs` remains a fixture-trained 8-to-16 MLP with hand-written SGD and an
-untrained peer projection. A separate 386-parameter Noesis transition model now
-has Burn autodiff training and one official CLRS benchmark run, but it does not
-constitute a role/expert family. There is still no learned reflector, trained
-Praxis policy, learned cross-model coordination, durable neural memory, or
-provider-free Engine integration. Legacy LLM-backed cognitive call sites remain
-in the source, but task policy and backend/configuration checks deny conventional
-provider inference for cognitive roles. Engine execution that still depends on
-those legacy paths will fail until native models are integrated.
+untrained peer projection. The first 386-parameter Noesis transition model did
+not constitute a role/expert family; later separate Noesis, Praxis, critic and
+communication candidates are summarized above. Durable neural memory and
+provider-free Engine integration remain unimplemented. Legacy LLM-backed
+cognitive call paths remain in the source, but task policy and
+backend/configuration checks deny conventional provider inference for cognitive
+roles. Engine execution that still depends on those legacy paths will fail
+until validated native models are integrated.
 
 Before the provider boundary and migration-fixture changes, the full suite
 reproduced at 838 passed, 53 failed, 1 ignored. After correcting five

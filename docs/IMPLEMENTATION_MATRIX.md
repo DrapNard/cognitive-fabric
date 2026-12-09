@@ -1,5 +1,109 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Native Jev research alternatives and language-only provider boundary — 2026-12-10
+
+**Jev model research: Experimental; not integrated.** Separate recurrent graph,
+hierarchical fast/slow workspace, learned critic, Praxis policy, learned
+Praxis–Noesis communication, EMA latent prediction, stateless GNN control, and
+official CLRS BFS candidates are implemented and trained under
+`research/jev-lab/`. The corrected 354-parameter classifier remains a baseline.
+The official 64-node held-out results are weak: recurrent shortest path and BFS
+each score 0/32 exact graphs; hierarchical shortest path has MAE 0.2403 and
+14.11% within-0.05 agreement; Praxis and learned coordination fail the shifted
+task family; reflection is seed-sensitive and regresses on held-out swaps. None
+is eligible for Engine integration or a general reasoning claim. Details,
+commands, hashes, RSS and limitations are in `docs/JEV_RESEARCH.md`.
+
+**Provider boundary: implemented; system suite remains incomplete.** Provider
+dispatch and diagnostics are restricted to Language Interface routes. Agent,
+collective, worker, reasoning and expert regression tests assert denial before
+provider dispatch where legacy paths are no longer supported. Test-only helpers
+for constructing old persisted recovery traces are compiled only under
+`cfg(test)`; production policy is unchanged. `src/reasoning.rs` also preserves
+two tool-call slots for a translated compiled solver and verifier before
+admitting optional reference retrieval. The regression passes at a two-call
+budget; retrieval is skipped and native sorting still verifies.
+
+**Checks on 2026-12-10:** `cargo fmt --all -- --check`,
+`cargo check --workspace --all-targets`, and strict workspace Clippy passed.
+The complete Rust lab suite passed 35 tests; strict lab Clippy passed; the
+CLRS BFS exporter suite passed 3 Python tests. The full workspace test command
+was interrupted after a hanging `resource_route_selection` test exceeded 60
+seconds. Before interruption, the main library target reported 889 passed,
+9 failed, 1 ignored; additional integration targets failed. Remaining failures
+include legacy model-backed Engine/Noesis expectations, model lifecycle fixtures
+with cognitive provider routes, and finite-search/resource-recovery workflows.
+This is not a green workspace test result and the v1.0 gate is not met.
+
+## First separately trained Jev research alternatives — 2026-12-09
+
+**Noesis local-transition baseline: Experimental; not suitable for integration.**
+`research/jev-lab/src/lib.rs` removes precomputed candidate-distance and signed-
+margin features, supplies the actual iteration during rollout, records a
+deterministic sign baseline, and samples RSS during load/preparation/training/
+evaluation. On the official held-out 64-node CLRS test, learned exact-distance
+agreement was 8/32, while the exact solver and deterministic sign baseline
+scored 32/32 and 100% local transition accuracy respectively. Identical
+debug/release seeds and training parameters reproduced all task metrics. RSS
+is process-level and not backend allocation attribution.
+
+**Noesis graph-recurrent candidate: Experimental; failed held-out capability.**
+`research/jev-lab/src/bin/recurrent_noesis.rs` implements edge-message
+aggregation, gated persistent per-node state, and adaptive stopping. The
+5,409-parameter model trained on CLRS shortest-path and paired derived hop-count
+targets but achieved 0% exact graph agreement and <0.6% exact node agreement on
+the held-out 64-node graphs; it always reached the 64-step cap. Bellman–Ford
+matched all reference labels. The hop objective is not an independent official
+benchmark.
+
+**Noesis stateless control: Experimental; failed held-out capability.**
+`research/jev-lab/src/bin/stateless_gnn_control.rs` uses three fixed unshared
+message-passing layers and 5,497 parameters. It matches the recurrent
+candidate's CLRS split, seed, data count, and 12,288 optimizer updates; the
+comparison is not FLOP-matched. It achieved 0/32 exact held-out shortest-path
+graphs and 0/32 paired-hop graphs, versus 32/32 for exact Bellman–Ford.
+
+**Noesis hierarchical global-workspace candidate: Experimental; weak held-out
+capability.** `research/jev-lab/src/bin/jev_hierarchical_noesis.rs` has 1,202
+parameters, node-local fast states and a pooled persistent slow state. On the
+untouched 64-node CLRS test set, fixed/adaptive MAE was 0.2416/0.2403, within-
+0.05 agreement was 13.99%/14.11%, and adaptive depth used 3.94 rather than 8
+cycles. Exact Bellman–Ford matched all 32 graphs. This is a narrow algorithmic
+task, not general reasoning or learned reflection.
+
+The learned critic and Praxis imitation-policy experiments are also isolated;
+the critic has seed-dependent correction regressions, and the shifted Praxis
+task has zero model success. A separate Noesis–Praxis communication experiment
+compares learned latent+structured, structured-only and zero-message variants
+in a synthetic simulator; its small corrupted-task utility lift does not
+generalize to the shifted task. None of these research candidates are wired
+into the Engine or production memory/protocol. Reliable reflection gain, GPU
+operation, independent cross-family reasoning benchmarks and larger-budget
+scaling remain unvalidated.
+Candidate tests and full post-change workspace status are recorded in
+`docs/JEV_RESEARCH.md` and the current implementation report.
+
+**EMA-target latent prediction: Experimental; action conditioning did not help.**
+`research/jev-lab/src/bin/jev_latent_world_model.rs` compares matched
+1,200-parameter action/no-action predictors with a learned EMA target encoder.
+Across two seeds, no-action target-latent MSE was lower on validation and
+64-node held-out transitions; no collapse was observed. This is a narrow graph
+edge-reveal task, not a validated world model.
+
+**Independent official BFS: Experimental; failed held-out capability.**
+`research/jev-lab/tools/export_clrs_bfs.py` verifies pinned source and split
+hashes. `research/jev-lab/src/bin/clrs_bfs_noesis.rs` trains a 5,378-parameter
+recurrent GNN for 512 graphs ×12 epochs. It scored 20.1% predecessor accuracy,
+0% reachability accuracy and 0/32 exact test graphs. Queue BFS passed the
+semantic forest check on all 32; parent label differences from the official
+trace are reported separately because valid tie-breaking can differ.
+
+**Memory telemetry limit:** the corrected classifier samples phase RSS, but
+the Burn Flex backend does not implement its memory-pool reporting hooks. No
+backend allocator attribution is available from this CPU path. No candidate
+has been integrated into the Engine or scaled to 100K+ parameters because the
+small candidates have not demonstrated reliable held-out capability.
+
 ## Canonical Jev names and official CLRS training slice — 2026-12-09
 
 **Naming migration: Implemented with compatibility aliases.** Source and

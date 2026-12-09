@@ -136,7 +136,7 @@ fn config() -> Config {
     }
 }
 #[tokio::test]
-async fn structured_rejections_try_each_alternative_once_without_new_calls_or_grants() {
+async fn structured_exploration_is_denied_before_provider_dispatch() {
     let store = Arc::new(Store::in_memory().unwrap());
     let backend = Arc::new(Script(Mutex::new(
         vec![
@@ -152,40 +152,13 @@ async fn structured_rejections_try_each_alternative_once_without_new_calls_or_gr
         .run(r#"sort:{"values":[3,2,1]}"#, "research")
         .await
         .unwrap();
-    assert_eq!(outcome.status, "completed");
-    assert_eq!(outcome.calls, 5);
-    let metadata = crate::evaluation::model_metadata::read(&store, &outcome.task_id).unwrap();
-    assert_eq!(
-        serde_json::to_value(metadata.hypothesis_diagnostics).unwrap(),
-        json!({"accepted_portfolio_events":1,"legacy_advice_events":0,"invalid_portfolio_events":0,"selected_hypothesis_events":2,"exhausted_selection_events":1,"unclassified_events":0})
-    );
-    assert_eq!(outcome.cycles, 3);
-    assert!(backend.0.lock().unwrap().is_empty());
-    let trace = store.task(&outcome.task_id).unwrap();
-    let events = trace["events"].as_array().unwrap();
-    let selected = events
-        .iter()
-        .filter(|e| e["kind"] == "hypothesis_selection")
-        .collect::<Vec<_>>();
-    assert_eq!(selected.len(), 3);
-    assert_eq!(selected[0]["payload"]["selected_id"], "a");
-    assert_eq!(selected[1]["payload"]["selected_id"], "b");
-    assert_eq!(selected[2]["payload"]["portfolio_exhausted"], true);
-    for e in selected {
-        assert_eq!(e["payload"]["verified"], false);
-        assert_eq!(e["payload"]["permissions_granted"], false);
-    }
-    for event in events.iter().filter(|e| e["kind"] == "escalation_intent") {
-        assert!(
-            event["payload"]["request"]["required_prompt_bytes"]
-                .as_u64()
-                .unwrap()
-                > 0
-        );
-    }
+    crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+    assert_eq!(backend.0.lock().unwrap().len(), 5);
+    assert!(outcome.evidence.is_empty());
+    assert_eq!(outcome.cycles, 0);
 }
 #[tokio::test]
-async fn prose_reflection_keeps_alternative_selection_and_still_requires_independent_evidence() {
+async fn reflection_is_denied_before_provider_dispatch_and_never_claims_evidence() {
     let store = Arc::new(Store::in_memory().unwrap());
     let backend = Arc::new(Script(Mutex::new(
         vec![
@@ -202,29 +175,28 @@ async fn prose_reflection_keeps_alternative_selection_and_still_requires_indepen
         ]
         .into(),
     )));
-    let outcome = crate::engine::Engine::with_backend(config(), store, backend)
+    let outcome = crate::engine::Engine::with_backend(config(), store.clone(), backend.clone())
         .run("Explain the original objective", "research")
         .await
         .unwrap();
-    assert_eq!(outcome.status, "unverified");
-    assert_eq!(outcome.calls, 7);
-    assert_eq!(outcome.stop_reason, "no_useful_revision");
+    crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+    assert_eq!(backend.0.lock().unwrap().len(), 7);
     assert!(outcome.evidence.is_empty());
 }
 #[tokio::test]
-async fn failed_portfolio_or_selection_audit_prevents_solver_dispatch() {
+async fn failed_portfolio_or_selection_audit_cannot_bypass_provider_denial() {
     for kind in ["exploration_portfolio", "hypothesis_selection"] {
         let store = Arc::new(Store::in_memory().unwrap());
         store.lock().unwrap().execute_batch(&format!("CREATE TRIGGER refuse_exploration BEFORE INSERT ON events WHEN NEW.kind='{kind}' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;")).unwrap();
         let backend = Arc::new(Script(Mutex::new(
             vec![("planner", "invalid"), ("explorer", RAW)].into(),
         )));
-        let outcome = crate::engine::Engine::with_backend(config(), store.clone(), backend)
+        let outcome = crate::engine::Engine::with_backend(config(), store.clone(), backend.clone())
             .run("Original objective", "research")
             .await
             .unwrap();
-        assert_eq!(outcome.status, "failed");
-        assert_eq!(outcome.calls, 2);
+        crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+        assert_eq!(backend.0.lock().unwrap().len(), 2);
         assert_eq!(outcome.cycles, 0);
         assert!(!store.task(&outcome.task_id).unwrap()["events"]
             .as_array()
@@ -234,8 +206,10 @@ async fn failed_portfolio_or_selection_audit_prevents_solver_dispatch() {
     }
 }
 #[tokio::test]
-async fn malformed_structured_output_is_not_downgraded_to_legacy_strategy() {
-    struct Invalid;
+async fn malformed_exploration_output_is_not_dispatched_to_a_solver() {
+    struct Invalid {
+        calls: std::sync::atomic::AtomicUsize,
+    }
     impl InferenceBackend for Invalid {
         fn generate<'a>(
             &'a self,
@@ -243,6 +217,7 @@ async fn malformed_structured_output_is_not_downgraded_to_legacy_strategy() {
             prompt: &'a str,
             _: usize,
         ) -> Pin<Box<dyn Future<Output = Result<Generation>> + Send + 'a>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let text = match role {
                 "planner" => "invalid",
                 "explorer" => r#"{"alternatives":[],"permissions":["shell"]}"#,
@@ -266,18 +241,15 @@ async fn malformed_structured_output_is_not_downgraded_to_legacy_strategy() {
         }
     }
     let store = Arc::new(Store::in_memory().unwrap());
-    let outcome = crate::engine::Engine::with_backend(config(), store.clone(), Arc::new(Invalid))
+    let backend = Arc::new(Invalid {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let outcome = crate::engine::Engine::with_backend(config(), store.clone(), backend.clone())
         .run(r#"sort:{"values":[3,2,1]}"#, "research")
         .await
         .unwrap();
-    assert_eq!(outcome.status, "completed");
-    assert_eq!(outcome.calls, 3);
-    assert!(store.task(&outcome.task_id).unwrap()["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["kind"] == "exploration_portfolio"
-            && e["payload"]["status"] == "invalid_portfolio"));
+    crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+    assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -292,7 +264,7 @@ fn legacy_advice_cannot_hide_wrapped_structured_failures() {
     ] {
         let store = Arc::new(Store::in_memory().unwrap());
         let task = store.create_task("Original objective", "research").unwrap();
-        let mut session = Session::new(
+        let mut session = Session::new_legacy_recovery_fixture(
             config(),
             store.clone(),
             Arc::new(Script(Mutex::new(VecDeque::new()))),

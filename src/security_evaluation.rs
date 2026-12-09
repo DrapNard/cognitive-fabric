@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first["success"], true);
         assert_eq!(first["total"], 31);
-        assert_eq!(first["expected_denials"], 25);
+        assert_eq!(first["expected_denials"], 26);
         for id in [
             "policy.module_operator",
             "policy.module_solver",

@@ -77,14 +77,21 @@ async fn advertised(cfg: &Config) -> Result<BTreeSet<String>> {
 
 pub async fn diagnose(cfg: &Config, store: &Store, probe_inference: bool) -> Result<Value> {
     cfg.validate()?;
-    let role_routes = ["interface", "planner", "solver", "explorer", "critic", "reflector", "synthesizer"]
+    let role_routes = ["interface", "synthesizer"]
         .into_iter()
         .map(|role| {
             let (model, _) = cfg.model_settings(role)?;
-            Ok(json!({"role":role,"model":model,"purpose":if matches!(role,"interface" | "synthesizer") {"language"} else {"reasoning"},
-                "client_route":if cfg.native_only_client && !matches!(role,"interface" | "synthesizer") {"disabled"} else {"enabled"}}))
+            Ok(json!({"role":role,"model":model,"purpose":"language","client_route":"enabled","provider_dispatch":true}))
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut role_routes = role_routes;
+    role_routes.extend(
+        ["planner", "solver", "explorer", "critic", "reflector"]
+            .into_iter()
+            .map(|role| {
+                json!({"role":role,"model":null,"purpose":"cognitive","client_route":"disabled","provider_dispatch":false})
+            }),
+    );
     let network = json!({
         "format_version":1,
         "language_boundary":if cfg.language_model().is_some() {"configured"} else {"not_configured"},
@@ -113,9 +120,8 @@ pub async fn diagnose(cfg: &Config, store: &Store, probe_inference: bool) -> Res
         security::authorize("human-cli", "inference.diagnose")?;
         match advertised(cfg).await {
             Ok(ids) => {
-                let required = std::iter::once(&cfg.model)
-                    .chain(cfg.role_profiles.values().map(|profile| &profile.model))
-                    .collect::<BTreeSet<_>>();
+                let language_model = cfg.language_model().unwrap_or(&cfg.model);
+                let required = BTreeSet::from([language_model]);
                 let missing = required
                     .into_iter()
                     .filter(|id| !ids.contains(*id))
@@ -287,6 +293,14 @@ mod tests {
         let report = diagnose(&Config::default(), &store, false).await.unwrap();
         assert_eq!(report["inference_discovery"]["status"], "not_requested");
         assert_eq!(report["generation_tested"], false);
+        assert!(report["network_configuration"]["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|route| route["purpose"] == "cognitive")
+            .all(
+                |route| route["client_route"] == "disabled" && route["provider_dispatch"] == false
+            ));
         assert_eq!(
             store
                 .lock()
@@ -313,12 +327,19 @@ mod tests {
             ("200 OK", r#"{"data":[{"id":"other"}]}"#, "responded"),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let cfg = Config {
+            let mut cfg = Config {
                 backend: "openai-local".into(),
-                model: "fixture".into(),
+                model: "reasoning-placeholder".into(),
                 api_base: format!("http://{}/v1", listener.local_addr().unwrap()),
                 ..Config::default()
             };
+            cfg.role_profiles.insert(
+                "language".into(),
+                crate::config::RoleProfile {
+                    model: "fixture".into(),
+                    temperature: 0.0,
+                },
+            );
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = [0u8; 4096];

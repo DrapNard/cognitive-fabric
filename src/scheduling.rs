@@ -162,9 +162,16 @@ mod tests {
         engine::Engine,
         store::Store,
     };
-    use std::{future::Future, pin::Pin, sync::Mutex};
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        },
+    };
     const PLAN: &str = r#"{"steps":[{"id":"a","objective":"First independent subgoal","depends_on":[]},{"id":"b","objective":"Second independent subgoal","depends_on":[]}]}"#;
-    struct Policy(Vec<usize>);
+    struct Policy(Vec<usize>, Arc<AtomicUsize>);
     impl SubtaskScheduler for Policy {
         fn descriptor(&self) -> Descriptor {
             Descriptor {
@@ -173,6 +180,7 @@ mod tests {
             }
         }
         fn order(&self, _: &Plan) -> Result<Vec<usize>> {
+            self.1.fetch_add(1, Ordering::SeqCst);
             Ok(self.0.clone())
         }
     }
@@ -180,7 +188,7 @@ mod tests {
     fn rejects_missing_duplicate_unknown_and_dependency_violating_selections() {
         let plan = Plan::parse(PLAN).unwrap();
         for order in [vec![], vec![0], vec![0, 0], vec![0, 2], vec![0, 1, 2]] {
-            assert!(Handle::new(Arc::new(Policy(order)))
+            assert!(Handle::new(Arc::new(Policy(order, Arc::default())))
                 .unwrap()
                 .order(&plan)
                 .is_err());
@@ -230,47 +238,74 @@ mod tests {
             })
         }
     }
-    #[tokio::test]
-    async fn custom_order_executes_and_recovery_reads_committed_order_without_callback() {
+    #[test]
+    fn custom_order_is_committed_and_recovery_reads_it_without_reinvoking_policy() {
         let store = Arc::new(Store::in_memory().unwrap());
-        let backend = Arc::new(Script(Mutex::new(vec![
-            PLAN,
-            "B result",
-            "A result",
-            "Final answer",
-        ])));
-        let base = Engine::with_backend(
-            Config {
-                backend: "openai-local".into(),
-                interpret_goals: false,
-                max_calls: 4,
-                ..Config::default()
-            },
-            store.clone(),
-            backend.clone(),
-        );
-        let original = base.clone();
-        let engine = base
-            .with_subtask_scheduler(Arc::new(Policy(vec![1, 0])))
-            .unwrap();
-        assert_eq!(original.subtask_scheduler_descriptor().id, "praxis.stable");
-        let outcome = engine
-            .run("Solve two independent subgoals", "deep")
-            .await
-            .unwrap();
-        assert_eq!(outcome.answer, "Final answer");
-        assert_eq!(outcome.calls, 4);
-        assert!(backend.0.lock().unwrap().is_empty());
-        assert!(store.graph_audit(&outcome.task_id).is_ok());
         let plan = Plan::parse(PLAN).unwrap();
+        let task = store
+            .create_task("Solve two independent subgoals", "deep")
+            .unwrap();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let handle = Handle::new(Arc::new(Policy(vec![1, 0], callbacks.clone()))).unwrap();
+        assert_eq!(Handle::default().descriptor().id, "praxis.stable");
+        store.event(
+            &task,
+            "plan",
+            "planner-r",
+            serde_json::json!({"graph":plan,"trusted_permissions":false,"scheduler_required":true}),
+        ).unwrap();
+        let descriptor = handle.descriptor().clone();
+        store.event(
+            &task,
+            "subtask_schedule_intent",
+            "praxis",
+            serde_json::json!({"scheduler":descriptor,"permissions_granted":false,"implementation_attested":false}),
+        ).unwrap();
+        let order = handle.order(&plan).unwrap();
+        store.event(
+            &task,
+            "subtask_schedule",
+            "praxis",
+            serde_json::json!({"format_version":1,"scheduler":handle.descriptor(),"graph_sha256":crate::store::sha256(&serde_json::to_vec(&plan).unwrap()),"order":order,"permissions_granted":false}),
+        ).unwrap();
+        for step in &plan.steps {
+            store.event(
+                &task,
+                "subtask",
+                "praxis",
+                serde_json::json!({"node":crate::planning::Subtask{step:step.clone(),state:"pending".into(),result:None}}),
+            ).unwrap();
+        }
+        for index in [1, 0] {
+            let step = plan.steps[index].clone();
+            store.event(
+                &task,
+                "subtask",
+                "praxis",
+                serde_json::json!({"node":crate::planning::Subtask{step:step.clone(),state:"running".into(),result:None}}),
+            ).unwrap();
+            store.event(
+                &task,
+                "subtask",
+                "praxis",
+                serde_json::json!({"node":crate::planning::Subtask{step,state:"unverified".into(),result:Some(format!("result-{index}"))}}),
+            ).unwrap();
+        }
+        assert_eq!(callbacks.load(Ordering::SeqCst), 1);
         {
             let db = store.lock().unwrap();
             assert_eq!(
-                crate::recovery::graph::order_from(&db, &outcome.task_id, &plan).unwrap(),
+                crate::recovery::graph::order_from(&db, &task, &plan).unwrap(),
                 vec![1, 0]
             );
         }
-        let trace = store.task(&outcome.task_id).unwrap();
+        assert_eq!(
+            callbacks.load(Ordering::SeqCst),
+            1,
+            "recovery must not call policy code"
+        );
+        assert!(store.graph_audit(&task).is_ok());
+        let trace = store.task(&task).unwrap();
         for mutation in [
             "UPDATE events SET payload=json_set(payload,'$.order',json('[0,0]')) WHERE kind='subtask_schedule'",
             "UPDATE events SET payload=json_set(payload,'$.order',json('[0,1]')) WHERE kind='subtask_schedule'",
@@ -292,9 +327,10 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn invalid_custom_order_never_dispatches_subtasks() {
+    async fn unauthorized_cognitive_planning_never_invokes_custom_scheduler() {
         let store = Arc::new(Store::in_memory().unwrap());
         let backend = Arc::new(Script(Mutex::new(vec![PLAN])));
+        let callbacks = Arc::new(AtomicUsize::new(0));
         let engine = Engine::with_backend(
             Config {
                 backend: "openai-local".into(),
@@ -304,33 +340,29 @@ mod tests {
             store.clone(),
             backend.clone(),
         )
-        .with_subtask_scheduler(Arc::new(Policy(vec![])))
+        .with_subtask_scheduler(Arc::new(Policy(vec![], callbacks.clone())))
         .unwrap();
         let outcome = engine.run("Solve subgoals", "deep").await.unwrap();
         assert_eq!(outcome.status, "failed");
-        assert_eq!(outcome.calls, 1);
-        assert!(backend.0.lock().unwrap().is_empty());
+        assert_eq!(outcome.calls, 0);
+        assert_eq!(backend.0.lock().unwrap().len(), 1);
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert!(!store.task(&outcome.task_id).unwrap()["events"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["kind"] == "subtask" || e["kind"] == "subtask_schedule"));
+            .any(|e| matches!(
+                e["kind"].as_str(),
+                Some("plan" | "subtask" | "subtask_schedule")
+            )));
     }
 
     #[tokio::test]
-    async fn audit_failure_prevents_callback_and_subtask_dispatch() {
-        struct Never;
-        impl SubtaskScheduler for Never {
-            fn descriptor(&self) -> Descriptor {
-                StableScheduler.descriptor()
-            }
-            fn order(&self, _: &Plan) -> Result<Vec<usize>> {
-                panic!("Unaudited callback")
-            }
-        }
+    async fn unauthorized_cognitive_planning_prevents_callback_and_subtask_dispatch() {
         let store = Arc::new(Store::in_memory().unwrap());
         store.lock().unwrap().execute_batch("CREATE TRIGGER refuse_schedule BEFORE INSERT ON events WHEN NEW.kind='subtask_schedule_intent' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;").unwrap();
         let backend = Arc::new(Script(Mutex::new(vec![PLAN])));
+        let callbacks = Arc::new(AtomicUsize::new(0));
         let engine = Engine::with_backend(
             Config {
                 backend: "openai-local".into(),
@@ -340,12 +372,22 @@ mod tests {
             store.clone(),
             backend.clone(),
         )
-        .with_subtask_scheduler(Arc::new(Never))
+        .with_subtask_scheduler(Arc::new(Policy(vec![0, 1], callbacks.clone())))
         .unwrap();
         let outcome = engine.run("Solve subgoals", "deep").await.unwrap();
         assert_eq!(outcome.status, "failed");
-        assert_eq!(outcome.calls, 1);
-        assert!(backend.0.lock().unwrap().is_empty());
+        assert_eq!(outcome.calls, 0);
+        assert_eq!(backend.0.lock().unwrap().len(), 1);
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+        let task = store.create_task("audit fixture", "deep").unwrap();
+        assert!(store
+            .event(
+                &task,
+                "subtask_schedule_intent",
+                "praxis",
+                serde_json::json!({})
+            )
+            .is_err());
     }
 }
 

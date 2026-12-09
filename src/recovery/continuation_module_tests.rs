@@ -384,8 +384,7 @@ async fn v5_restores_closed_candidate_and_reserves_healthy_original_alternate() 
 }
 
 #[tokio::test]
-async fn restored_registry_preview_and_resume_keep_old_versions_and_original_charges() {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+async fn restored_registry_preview_denies_cognitive_resume_without_dispatch() {
     let root = std::env::temp_dir().join(format!("fabric-module-resume-{}", uuid::Uuid::new_v4()));
     let store = Arc::new(Store::open(&root.join("state.db")).unwrap());
     let (store, task) = super::tests::fixture_in_with_policy(store, false, None).await;
@@ -441,56 +440,23 @@ async fn restored_registry_preview_and_resume_keep_old_versions_and_original_cha
     .await
     .is_err());
     assert_eq!(store.task(&task).unwrap(), before);
-    let server = tokio::spawn(async move {
-        for answer in ["remaining advisory", "[1,2,3]"] {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            let mut length = None;
-            loop {
-                let mut line = String::new();
-                assert!(socket.read_line(&mut line).await.unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                    length = Some(value.trim().parse::<usize>().unwrap());
-                }
-            }
-            let mut body = vec![0; length.unwrap()];
-            socket.read_exact(&mut body).await.unwrap();
-            let response = json!({"choices":[{"message":{"content":answer}}]}).to_string();
-            socket.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).as_bytes()).await.unwrap();
-        }
-    });
-    let report = tokio::time::timeout(
-        Duration::from_secs(10),
-        resume_with_runtime(store.clone(), &task, true, runtime, std::future::pending()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(report["status"], "completed");
-    assert_eq!(report["new_calls"], 2);
-    assert_eq!(report["charged_resources"]["calls"], 4);
-    assert_eq!(report["charged_resources"]["tool_calls"], 2);
-    assert_eq!(report["automatic_replay"], false);
-    assert_eq!(old_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(new_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        store.task(&task).unwrap()["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|event| event["kind"] == "module_dispatch_outcome"
-                && event["payload"]["status"] == "returned")
-            .count(),
-        2
-    );
-    tokio::time::timeout(Duration::from_secs(2), server)
+    let before_audit = store.inference_audit(&task).unwrap();
+    let error = resume_with_runtime(store.clone(), &task, true, runtime, std::future::pending())
         .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(broker.discover().unwrap()[0].version, "2.0.0");
+        .unwrap_err();
+    assert!(error.to_string().contains("Denied"), "{error}");
+    assert_eq!(store.task(&task).unwrap(), before);
+    assert_eq!(
+        store.inference_audit(&task).unwrap()["reserved_calls"],
+        before_audit["reserved_calls"]
+    );
+    assert_eq!(old_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(new_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
     drop(broker);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();

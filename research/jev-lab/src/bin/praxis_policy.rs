@@ -1,0 +1,764 @@
+//! Experimental recurrent Praxis policy for bounded tool orchestration.
+//!
+//! This is an imitation-learning experiment over a synthetic decision simulator,
+//! not a production router or evidence of general cognitive ability.  The policy
+//! maintains a learned latent state and chooses among typed cognitive actions.
+
+use anyhow::{bail, Context, Result};
+use burn::{
+    module::Module,
+    nn::{loss::CrossEntropyLossConfig, Linear, LinearConfig},
+    optim::AdamConfig,
+    tensor::{Device, Int, Tensor, TensorData},
+};
+use clap::Parser;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{fs, path::PathBuf, time::Instant};
+
+const INPUT: usize = 8;
+const STATE: usize = 16;
+const ACTIONS: usize = 5;
+const HORIZON: usize = 6;
+const SEED: u64 = 0x5052_4158_4953_3031;
+
+#[derive(Module, Debug)]
+struct Praxis {
+    recurrent: Linear,
+    policy: Linear,
+}
+
+impl Praxis {
+    fn new(device: &Device) -> Self {
+        Self {
+            recurrent: LinearConfig::new(INPUT + STATE, STATE).init(device),
+            policy: LinearConfig::new(STATE, ACTIONS).init(device),
+        }
+    }
+
+    fn step(&self, observation: Tensor<2>, latent: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+        let joined = Tensor::cat(vec![observation, latent], 1);
+        let latent = self.recurrent.forward(joined).tanh();
+        let logits = self.policy.forward(latent.clone());
+        (latent, logits)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+enum Action {
+    Plan = 0,
+    Execute = 1,
+    Explore = 2,
+    Verify = 3,
+    Stop = 4,
+}
+
+#[derive(Clone, Copy)]
+struct State {
+    family: usize,
+    progress: f32,
+    confidence: f32,
+    disagreement: f32,
+    budget: f32,
+    difficulty: f32,
+    corrupted: bool,
+    verified: bool,
+    planned: bool,
+    memory: f32,
+}
+
+impl State {
+    fn observation(self, step: usize, rng: &mut Rng) -> [f32; INPUT] {
+        // The accumulated evidence is intentionally omitted: the recurrent model
+        // must infer it from the sequence of noisy evidence observations.
+        let confidence_noise = if self.corrupted { 0.35 } else { 0.0 };
+        let observed_confidence =
+            (self.confidence + confidence_noise + rng.range(-0.15, 0.15)).clamp(0.0, 1.0);
+        let evidence_truth = if self.corrupted {
+            self.difficulty
+        } else {
+            1.0 - self.difficulty
+        };
+        let evidence = (evidence_truth + rng.range(-0.2, 0.2)).clamp(0.0, 1.0);
+        [
+            (self.family == 0) as u8 as f32,
+            (self.family == 1) as u8 as f32,
+            observed_confidence,
+            self.progress,
+            self.disagreement,
+            self.budget,
+            evidence,
+            step as f32 / HORIZON as f32,
+        ]
+    }
+
+    fn teacher_action(self) -> Action {
+        // Hidden accumulated evidence makes the optimal decision depend on prior
+        // observations, rather than a fixed one-step routing threshold.
+        if !self.planned && self.budget > 0.08 {
+            return Action::Plan;
+        }
+        if self.disagreement > 0.62 && self.budget > 0.12 {
+            return Action::Verify;
+        }
+        if self.confidence > 0.83 && self.progress > 0.78 && self.verified {
+            return Action::Stop;
+        }
+        if self.memory < 0.38 && self.budget > 0.22 {
+            return Action::Explore;
+        }
+        if self.disagreement > 0.35 && self.budget > 0.1 {
+            return Action::Verify;
+        }
+        Action::Execute
+    }
+
+    fn ingest_evidence(&mut self, evidence: f32) {
+        self.memory = (self.memory + (evidence - self.memory) * 0.35).clamp(0.0, 1.0);
+    }
+
+    fn apply(&mut self, action: Action) {
+        let reliability = 1.0 - self.difficulty;
+        match action {
+            Action::Plan => {
+                self.planned = true;
+                self.budget -= 0.04;
+            }
+            Action::Execute => {
+                let gain = 0.17 * reliability;
+                self.progress = (self.progress + gain).clamp(0.0, 1.0);
+                self.confidence = (self.confidence + gain * 0.75).clamp(0.0, 1.0);
+                self.disagreement =
+                    (self.disagreement + self.difficulty * 0.08 - 0.05).clamp(0.0, 1.0);
+                self.budget -= 0.11;
+            }
+            Action::Explore => {
+                self.memory = (self.memory + (reliability - self.memory) * 0.55).clamp(0.0, 1.0);
+                self.disagreement = (self.disagreement - reliability * 0.12).clamp(0.0, 1.0);
+                self.budget -= 0.13;
+            }
+            Action::Verify => {
+                self.verified = true;
+                self.disagreement =
+                    (self.disagreement * (0.25 + self.difficulty * 0.4)).clamp(0.0, 1.0);
+                self.confidence = (self.confidence * (0.7 + reliability * 0.3)).clamp(0.0, 1.0);
+                self.budget -= 0.1;
+            }
+            Action::Stop => self.budget = 0.0,
+        }
+        self.budget = self.budget.max(0.0);
+    }
+
+    fn task_succeeded(self) -> bool {
+        self.progress >= 0.55 && self.verified && self.disagreement < 0.3
+    }
+
+    fn utility(self) -> f64 {
+        (self.task_succeeded() as u8 as f64) - (1.0 - self.budget as f64) * 0.1
+    }
+}
+
+#[derive(Clone)]
+struct Episode {
+    initial: State,
+    observations: [[f32; INPUT]; HORIZON],
+    labels: [i32; HORIZON],
+}
+
+#[derive(Parser)]
+#[command(about = "Train and evaluate a synthetic recurrent Praxis orchestration policy")]
+struct Args {
+    #[arg(long, default_value_t = 2048)]
+    episodes: usize,
+    #[arg(long, default_value_t = 50)]
+    epochs: usize,
+    #[arg(long, default_value_t = 64)]
+    batch_size: usize,
+    #[arg(long, default_value_t = 0.003)]
+    learning_rate: f64,
+    #[arg(long, default_value_t = SEED)]
+    seed: u64,
+    #[arg(long)]
+    output: PathBuf,
+}
+
+#[derive(Serialize)]
+struct Report {
+    experiment: &'static str,
+    seed: u64,
+    train_episodes: usize,
+    train_corrupted_episodes: usize,
+    clean_heldout_episodes: usize,
+    corrupted_heldout_episodes: usize,
+    shifted_heldout_episodes: usize,
+    epochs: usize,
+    parameter_count: usize,
+    recurrent_action_accuracy: f64,
+    stateless_action_accuracy: f64,
+    corrupted_recurrent_action_accuracy: f64,
+    corrupted_stateless_action_accuracy: f64,
+    shifted_recurrent_action_accuracy: f64,
+    shifted_stateless_action_accuracy: f64,
+    clean_recurrent_utility: f64,
+    clean_stateless_utility: f64,
+    clean_teacher_utility: f64,
+    clean_recurrent_success: f64,
+    clean_stateless_success: f64,
+    clean_teacher_success: f64,
+    clean_recurrent_wins_ties_losses_vs_teacher: [usize; 3],
+    corrupted_recurrent_utility: f64,
+    corrupted_stateless_utility: f64,
+    corrupted_teacher_utility: f64,
+    corrupted_recurrent_success: f64,
+    corrupted_stateless_success: f64,
+    corrupted_teacher_success: f64,
+    shifted_recurrent_utility: f64,
+    shifted_stateless_utility: f64,
+    shifted_teacher_utility: f64,
+    shifted_recurrent_success: f64,
+    shifted_stateless_success: f64,
+    shifted_teacher_success: f64,
+    stateless_parameter_count: usize,
+    recurrent_parameter_count: usize,
+    training_micros: u128,
+    evaluation_micros: u128,
+    peak_rss_kib: Option<u64>,
+    dataset_sha256: String,
+    checkpoint_sha256: String,
+    provider_calls: usize,
+    caveat: &'static str,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    if args.episodes < 64 || args.episodes > 100_000 || args.epochs == 0 || args.epochs > 500 {
+        bail!("episodes must be 64..=100000 and epochs must be 1..=500");
+    }
+    if args.batch_size == 0
+        || args.batch_size > args.episodes
+        || !(0.0..=0.1).contains(&args.learning_rate)
+    {
+        bail!("batch-size or learning-rate is outside supported bounds");
+    }
+    let started = Instant::now();
+    let mut rng = Rng(args.seed.max(1));
+    let train = (0..args.episodes)
+        .map(|_| make_episode(&mut rng, None, false))
+        .collect::<Vec<_>>();
+    let heldout_seed = args.seed ^ 0xa5a5_5a5a_d3c4_b2e1;
+    let mut heldout_rng = Rng(heldout_seed.max(1));
+    let clean = (0..512)
+        .map(|_| make_episode(&mut heldout_rng, Some(false), false))
+        .collect::<Vec<_>>();
+    let corrupted = (0..512)
+        .map(|_| make_episode(&mut heldout_rng, Some(true), false))
+        .collect::<Vec<_>>();
+    let shifted = (0..512)
+        .map(|_| make_episode(&mut heldout_rng, None, true))
+        .collect::<Vec<_>>();
+    let dataset_sha256 = hash_episodes(&train, &clean, &corrupted, &shifted);
+    let device = Device::flex();
+    let train_started = Instant::now();
+    let mut model_rng = Rng(args.seed ^ 0x4d4f_4445_4c31);
+    let mut stateless_rng = Rng(args.seed ^ 0x4d4f_4445_4c31);
+    device.seed(args.seed);
+    let model = train_model(
+        &train,
+        args.epochs,
+        args.batch_size,
+        args.learning_rate,
+        &mut model_rng,
+        &device,
+        true,
+    )?;
+    device.seed(args.seed);
+    let stateless = train_model(
+        &train,
+        args.epochs,
+        args.batch_size,
+        args.learning_rate,
+        &mut stateless_rng,
+        &device,
+        false,
+    )?;
+    let training_micros = train_started.elapsed().as_micros();
+    if args.output.exists() {
+        bail!("refusing to overwrite an existing Praxis checkpoint");
+    }
+    if let Some(parent) = args.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    model
+        .clone()
+        .save_file(&args.output)
+        .context("saving Praxis candidate")?;
+    let checkpoint_sha256 = hash_file(&args.output)?;
+    let evaluation_started = Instant::now();
+    let recurrent_action_accuracy = action_accuracy(&model, &clean, &device, true)?;
+    let stateless_action_accuracy = action_accuracy(&stateless, &clean, &device, false)?;
+    let corrupted_recurrent_action_accuracy = action_accuracy(&model, &corrupted, &device, true)?;
+    let corrupted_stateless_action_accuracy =
+        action_accuracy(&stateless, &corrupted, &device, false)?;
+    let shifted_recurrent_action_accuracy = action_accuracy(&model, &shifted, &device, true)?;
+    let shifted_stateless_action_accuracy = action_accuracy(&stateless, &shifted, &device, false)?;
+    let clean_recurrent = evaluate_policy(&model, &clean, &device, true)?;
+    let clean_stateless = evaluate_policy(&stateless, &clean, &device, false)?;
+    let clean_teacher = evaluate_teacher(&clean);
+    let corrupted_recurrent = evaluate_policy(&model, &corrupted, &device, true)?;
+    let corrupted_stateless = evaluate_policy(&stateless, &corrupted, &device, false)?;
+    let corrupted_teacher = evaluate_teacher(&corrupted);
+    let shifted_recurrent = evaluate_policy(&model, &shifted, &device, true)?;
+    let shifted_stateless = evaluate_policy(&stateless, &shifted, &device, false)?;
+    let shifted_teacher = evaluate_teacher(&shifted);
+    let wins = paired_outcomes(&clean_recurrent, &clean_teacher);
+    let evaluation_micros = evaluation_started.elapsed().as_micros();
+    let report = Report {
+        experiment: "synthetic_two_family_recurrent_orchestration_imitation",
+        seed: args.seed,
+        train_episodes: train.len(),
+        train_corrupted_episodes: train.iter().filter(|episode| episode.initial.corrupted).count(),
+        clean_heldout_episodes: clean.len(),
+        corrupted_heldout_episodes: corrupted.len(),
+        shifted_heldout_episodes: shifted.len(),
+        epochs: args.epochs,
+        parameter_count: (INPUT + STATE + 1) * STATE + (STATE + 1) * ACTIONS,
+        recurrent_action_accuracy,
+        stateless_action_accuracy,
+        corrupted_recurrent_action_accuracy,
+        corrupted_stateless_action_accuracy,
+        shifted_recurrent_action_accuracy,
+        shifted_stateless_action_accuracy,
+        clean_recurrent_utility: clean_recurrent.mean_utility,
+        clean_stateless_utility: clean_stateless.mean_utility,
+        clean_teacher_utility: clean_teacher.mean_utility,
+        clean_recurrent_success: clean_recurrent.success_rate,
+        clean_stateless_success: clean_stateless.success_rate,
+        clean_teacher_success: clean_teacher.success_rate,
+        clean_recurrent_wins_ties_losses_vs_teacher: wins,
+        corrupted_recurrent_utility: corrupted_recurrent.mean_utility,
+        corrupted_stateless_utility: corrupted_stateless.mean_utility,
+        corrupted_teacher_utility: corrupted_teacher.mean_utility,
+        corrupted_recurrent_success: corrupted_recurrent.success_rate,
+        corrupted_stateless_success: corrupted_stateless.success_rate,
+        corrupted_teacher_success: corrupted_teacher.success_rate,
+        shifted_recurrent_utility: shifted_recurrent.mean_utility,
+        shifted_stateless_utility: shifted_stateless.mean_utility,
+        shifted_teacher_utility: shifted_teacher.mean_utility,
+        shifted_recurrent_success: shifted_recurrent.success_rate,
+        shifted_stateless_success: shifted_stateless.success_rate,
+        shifted_teacher_success: shifted_teacher.success_rate,
+        stateless_parameter_count: (INPUT + STATE + 1) * STATE + (STATE + 1) * ACTIONS,
+        recurrent_parameter_count: (INPUT + STATE + 1) * STATE + (STATE + 1) * ACTIONS,
+        training_micros,
+        evaluation_micros,
+        peak_rss_kib: peak_rss_kib(),
+        dataset_sha256,
+        checkpoint_sha256,
+        provider_calls: 0,
+        caveat: "Synthetic teacher-generated orchestration episodes for graph and sequence task labels. Corruption and distribution-shift splits are generated by the simulator. The teacher is a rule-based oracle; this is imitation/control evaluation, not independent problem-solving or production routing.",
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    eprintln!(
+        "Praxis checkpoint: {} ({} bytes, elapsed {} ms)",
+        args.output.display(),
+        fs::metadata(&args.output)?.len(),
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+fn make_episode(rng: &mut Rng, force_corrupted: Option<bool>, shifted: bool) -> Episode {
+    let corrupted = force_corrupted.unwrap_or_else(|| rng.usize(4) == 0);
+    let mut state = State {
+        family: if shifted { 1 } else { rng.usize(2) },
+        progress: if shifted {
+            rng.range(0.0, 0.16)
+        } else {
+            rng.range(0.0, 0.28)
+        },
+        confidence: if shifted {
+            rng.range(0.05, 0.4)
+        } else {
+            rng.range(0.12, 0.62)
+        },
+        disagreement: if corrupted {
+            rng.range(0.66, 0.98)
+        } else {
+            rng.range(0.05, 0.62)
+        },
+        budget: if shifted {
+            rng.range(0.3, 0.8)
+        } else {
+            rng.range(0.58, 1.0)
+        },
+        difficulty: if shifted {
+            rng.range(0.62, 0.95)
+        } else {
+            rng.range(0.08, 0.82)
+        },
+        corrupted,
+        verified: false,
+        planned: false,
+        memory: rng.range(0.05, 0.75),
+    };
+    let mut observations = [[0.0; INPUT]; HORIZON];
+    let mut labels = [0; HORIZON];
+    let initial = state;
+    for step in 0..HORIZON {
+        observations[step] = state.observation(step, rng);
+        state.ingest_evidence(observations[step][6]);
+        let action = state.teacher_action();
+        labels[step] = action as i32;
+        state.apply(action);
+    }
+    Episode {
+        initial,
+        observations,
+        labels,
+    }
+}
+
+fn episode_tensors<'a>(
+    episodes: impl Iterator<Item = &'a Episode>,
+    step: usize,
+    device: &Device,
+) -> (Tensor<2>, Tensor<1, Int>) {
+    let episodes = episodes.collect::<Vec<_>>();
+    let inputs = episodes
+        .iter()
+        .flat_map(|ep| ep.observations[step])
+        .collect::<Vec<_>>();
+    let targets = episodes
+        .iter()
+        .map(|ep| ep.labels[step])
+        .collect::<Vec<_>>();
+    (
+        Tensor::from_data(TensorData::new(inputs, [episodes.len(), INPUT]), device),
+        Tensor::from_data(TensorData::new(targets, [episodes.len()]), device),
+    )
+}
+
+#[derive(Default)]
+struct Outcomes {
+    values: Vec<f64>,
+    mean_utility: f64,
+    success_rate: f64,
+}
+
+fn train_model(
+    episodes: &[Episode],
+    epochs: usize,
+    batch_size: usize,
+    learning_rate: f64,
+    rng: &mut Rng,
+    device: &Device,
+    recurrent: bool,
+) -> Result<Praxis> {
+    let train_device = device.clone().autodiff();
+    let mut model = Praxis::new(&train_device);
+    let mut optimizer = AdamConfig::new().init();
+    let loss = CrossEntropyLossConfig::new().init(&train_device);
+    for _ in 0..epochs {
+        let mut order = (0..episodes.len()).collect::<Vec<_>>();
+        deterministic_shuffle(&mut order, rng);
+        for batch in order.chunks(batch_size) {
+            let mut latent = Tensor::<2>::zeros([batch.len(), STATE], &train_device);
+            let mut aggregate_loss = None;
+            for step in 0..HORIZON {
+                let (inputs, targets) =
+                    episode_tensors(batch.iter().map(|&i| &episodes[i]), step, &train_device);
+                let (next, logits) = model.step(inputs, latent);
+                latent = if recurrent {
+                    next
+                } else {
+                    Tensor::<2>::zeros([batch.len(), STATE], &train_device)
+                };
+                let step_loss = loss.forward(logits, targets).mean();
+                aggregate_loss = Some(match aggregate_loss {
+                    None => step_loss,
+                    Some(total) => total + step_loss,
+                });
+            }
+            let loss_value = aggregate_loss.context("empty sequence loss")? / HORIZON as f32;
+            let grads = burn::optim::GradientsParams::from_grads(loss_value.backward(), &model);
+            model = optimizer.step(learning_rate, model, grads);
+        }
+    }
+    Ok(model.valid())
+}
+
+fn action_accuracy(
+    model: &Praxis,
+    episodes: &[Episode],
+    device: &Device,
+    recurrent: bool,
+) -> Result<f64> {
+    let mut correct = 0usize;
+    let mut total = 0usize;
+    for episode in episodes {
+        let mut latent = Tensor::<2>::zeros([1, STATE], device);
+        for step in 0..HORIZON {
+            let input = Tensor::from_data(
+                TensorData::new(episode.observations[step].to_vec(), [1, INPUT]),
+                device,
+            );
+            let (next, logits) = model.step(input, latent);
+            correct += (logits.argmax(1).into_data().as_slice::<i32>()?[0] == episode.labels[step])
+                as usize;
+            total += 1;
+            latent = if recurrent {
+                next
+            } else {
+                Tensor::<2>::zeros([1, STATE], device)
+            };
+        }
+    }
+    Ok(correct as f64 / total as f64)
+}
+
+fn evaluate_policy(
+    model: &Praxis,
+    episodes: &[Episode],
+    device: &Device,
+    recurrent: bool,
+) -> Result<Outcomes> {
+    let values = episodes
+        .iter()
+        .enumerate()
+        .map(|(index, episode)| {
+            let mut rng = Rng(0x1234_9876 ^ index as u64);
+            rollout_policy(model, episode.initial, device, recurrent, &mut rng)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(summarize(values))
+}
+
+fn evaluate_teacher(episodes: &[Episode]) -> Outcomes {
+    let values = episodes
+        .iter()
+        .enumerate()
+        .map(|(index, episode)| {
+            let mut state = episode.initial;
+            let mut rng = Rng(0x1234_9876 ^ index as u64);
+            for step in 0..HORIZON {
+                let obs = state.observation(step, &mut rng);
+                state.ingest_evidence(obs[6]);
+                let action = state.teacher_action();
+                state.apply(action);
+                if action == Action::Stop {
+                    break;
+                }
+            }
+            state.utility()
+        })
+        .collect::<Vec<_>>();
+    summarize(values)
+}
+
+fn rollout_policy(
+    model: &Praxis,
+    mut state: State,
+    device: &Device,
+    recurrent: bool,
+    rng: &mut Rng,
+) -> Result<f64> {
+    let mut latent = Tensor::<2>::zeros([1, STATE], device);
+    for step in 0..HORIZON {
+        let obs = state.observation(step, rng);
+        state.ingest_evidence(obs[6]);
+        let input = Tensor::from_data(TensorData::new(obs.to_vec(), [1, INPUT]), device);
+        let (next, logits) = model.step(input, latent);
+        latent = if recurrent {
+            next
+        } else {
+            Tensor::<2>::zeros([1, STATE], device)
+        };
+        let action = match logits.argmax(1).into_data().as_slice::<i32>()?[0] {
+            0 => Action::Plan,
+            1 => Action::Execute,
+            2 => Action::Explore,
+            3 => Action::Verify,
+            _ => Action::Stop,
+        };
+        state.apply(action);
+        if action == Action::Stop {
+            break;
+        }
+    }
+    Ok(state.utility())
+}
+
+fn summarize(values: Vec<f64>) -> Outcomes {
+    let mean_utility = values.iter().sum::<f64>() / values.len() as f64;
+    let success_rate =
+        values.iter().filter(|&&value| value > 0.0).count() as f64 / values.len() as f64;
+    Outcomes {
+        values,
+        mean_utility,
+        success_rate,
+    }
+}
+
+fn paired_outcomes(policy: &Outcomes, teacher: &Outcomes) -> [usize; 3] {
+    policy
+        .values
+        .iter()
+        .zip(&teacher.values)
+        .fold([0; 3], |mut counts, (p, t)| {
+            counts[if p > t {
+                0
+            } else if p == t {
+                1
+            } else {
+                2
+            }] += 1;
+            counts
+        })
+}
+
+fn hash_episodes(
+    train: &[Episode],
+    clean: &[Episode],
+    corrupted: &[Episode],
+    shifted: &[Episode],
+) -> String {
+    let mut hasher = Sha256::new();
+    for episode in train.iter().chain(clean).chain(corrupted).chain(shifted) {
+        hasher.update((episode.initial.family as u64).to_le_bytes());
+        for value in [
+            episode.initial.progress,
+            episode.initial.confidence,
+            episode.initial.disagreement,
+            episode.initial.budget,
+            episode.initial.difficulty,
+            episode.initial.memory,
+        ] {
+            hasher.update(value.to_le_bytes());
+        }
+        hasher.update([episode.initial.corrupted as u8]);
+        for obs in episode.observations {
+            for value in obs {
+                hasher.update(value.to_le_bytes());
+            }
+        }
+        for label in episode.labels {
+            hasher.update(label.to_le_bytes());
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn hash_file(path: &PathBuf) -> Result<String> {
+    let bytes = fs::read(path).with_context(|| format!("reading checkpoint {}", path.display()))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn peak_rss_kib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        status
+            .lines()
+            .find(|line| line.starts_with("VmHWM:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn deterministic_shuffle(items: &mut [usize], rng: &mut Rng) {
+    for index in (1..items.len()).rev() {
+        let other = rng.usize(index + 1);
+        items.swap(index, other);
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn usize(&mut self, upper: usize) -> usize {
+        (self.next() as usize) % upper
+    }
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u32 << 24) as f32
+    }
+    fn range(&mut self, min: f32, max: f32) -> f32 {
+        min + (max - min) * self.unit()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn praxis_has_separate_recurrent_parameters_and_distinct_action_space() {
+        let model = Praxis::new(&Device::flex());
+        let parameters = (INPUT + STATE + 1) * STATE + (STATE + 1) * ACTIONS;
+        assert_eq!(parameters, 485);
+        let observation = Tensor::from_data(
+            TensorData::new(vec![0.1; INPUT], [1, INPUT]),
+            &Device::flex(),
+        );
+        let latent = Tensor::<2>::zeros([1, STATE], &Device::flex());
+        let (next, logits) = model.step(observation, latent);
+        assert_eq!(next.dims(), [1, STATE]);
+        assert_eq!(logits.dims(), [1, ACTIONS]);
+    }
+
+    #[test]
+    fn praxis_checkpoint_roundtrips_with_its_recurrent_policy_parameters() {
+        let device = Device::flex();
+        let model = Praxis::new(&device);
+        let path = std::env::temp_dir().join(format!("praxis-{}.bpk", uuid::Uuid::new_v4()));
+        model.clone().save_file(&path).unwrap();
+        let loaded = Praxis::new(&device).try_load_file(&path).unwrap();
+        let input = Tensor::from_data(TensorData::new(vec![0.2; INPUT], [1, INPUT]), &device);
+        let latent = Tensor::<2>::zeros([1, STATE], &device);
+        let (_, expected) = model.step(input.clone(), latent.clone());
+        let (_, actual) = loaded.step(input, latent);
+        assert_eq!(
+            expected.into_data().as_slice::<f32>().unwrap(),
+            actual.into_data().as_slice::<f32>().unwrap()
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn teacher_requires_prior_plan_before_execution() {
+        let state = State {
+            family: 0,
+            progress: 0.0,
+            confidence: 0.2,
+            disagreement: 0.1,
+            budget: 0.9,
+            difficulty: 0.4,
+            corrupted: false,
+            verified: false,
+            planned: false,
+            memory: 0.8,
+        };
+        assert_eq!(state.teacher_action(), Action::Plan);
+    }
+
+    #[test]
+    fn corrupted_trajectory_preserves_a_disagreement_signal_for_critic_action() {
+        let mut rng = Rng(12345);
+        let episode = make_episode(&mut rng, Some(true), false);
+        assert!(episode.initial.corrupted);
+        assert!(episode.initial.disagreement > 0.62);
+        assert_eq!(episode.labels[0], Action::Plan as i32);
+        assert_eq!(episode.labels[1], Action::Verify as i32);
+    }
+}

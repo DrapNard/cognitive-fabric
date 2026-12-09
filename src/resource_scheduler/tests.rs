@@ -33,6 +33,14 @@ fn task(pool: &ResourcePool) -> String {
     pool.store.create_task("fixture objective", "fast").unwrap()
 }
 
+fn language_only_config(config: Config) -> Config {
+    let mut configured = config
+        .language_network_noesis_only("fixture/language".into(), 1, 1)
+        .expect("language-only fixture configuration");
+    configured.max_calls = configured.max_calls.max(4);
+    configured
+}
+
 fn gpu_admission() -> GpuObservationAdmission {
     GpuObservationAdmission {
         device_uuid: "GPU-deadbeef".into(),
@@ -308,15 +316,29 @@ struct Gate {
     changed: Notify,
     complete: Semaphore,
     fail: bool,
+    reply: String,
+    model: String,
 }
 impl Gate {
     fn new(fail: bool) -> Arc<Self> {
+        Self::with_reply(fail, "fixture answer")
+    }
+    fn with_reply(fail: bool, reply: &str) -> Arc<Self> {
         Arc::new(Self {
             entered: AtomicUsize::new(0),
             changed: Notify::new(),
             complete: Semaphore::new(0),
             fail,
+            reply: reply.into(),
+            model: "fixture/v1".into(),
         })
+    }
+    fn language_reply(reply: &str) -> Arc<Self> {
+        let mut gate = Self::with_reply(false, reply);
+        Arc::get_mut(&mut gate)
+            .expect("new gate has one owner")
+            .model = "fixture/language".into();
+        gate
     }
     async fn entered(&self, n: usize) {
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -347,8 +369,8 @@ impl InferenceBackend for Gate {
                 bail!("Fixture provider error")
             }
             Ok(Generation {
-                text: "fixture answer".into(),
-                model: "fixture/v1".into(),
+                text: self.reply.clone(),
+                model: self.model.clone(),
                 input_tokens: Some(1),
                 output_tokens: Some(1),
                 elapsed_ms: 1.0,
@@ -786,13 +808,15 @@ async fn explicit_tasks_roles_and_request_bounds_are_checked_before_any_reservat
 #[tokio::test]
 async fn shared_pool_coordinates_independent_brokers_and_preserves_task_charges() {
     let pool = pool(allocation(1, 100, 100));
-    let gate = Gate::new(false);
-    let cfg = Config {
+    let gate = Gate::language_reply(
+        r#"{"objective":"First generic objective","constraints":[],"required_capabilities":[],"clarification":"Please clarify."}"#,
+    );
+    let cfg = language_only_config(Config {
         backend: "openai-local".into(),
-        interpret_goals: false,
+        interpret_goals: true,
         max_calls: 1,
         ..Config::default()
-    };
+    });
     let a = Engine::with_backend(
         cfg.clone(),
         pool.store.clone(),
@@ -805,8 +829,11 @@ async fn shared_pool_coordinates_independent_brokers_and_preserves_task_charges(
         pool.wrap_backend("human-cli", gate.clone(), allocation(1, 40, 70))
             .unwrap(),
     );
-    let first = tokio::spawn(async move { a.run("First generic objective", "fast").await });
-    gate.entered(1).await;
+    let mut first = tokio::spawn(async move { a.run("First generic objective", "fast").await });
+    tokio::select! {
+        result = &mut first => panic!("Engine exited before language inference: {result:?}"),
+        _ = gate.entered(1) => {},
+    }
     let second = tokio::spawn(async move { b.run("Second generic objective", "fast").await });
     pending(&pool, 1).await;
     gate.complete.add_permits(1);
@@ -816,7 +843,8 @@ async fn shared_pool_coordinates_independent_brokers_and_preserves_task_charges(
     let b = second.await.unwrap().unwrap();
     for result in [a, b] {
         assert_eq!(result.calls, 1);
-        assert_eq!(result.answer, "fixture answer");
+        assert_eq!(result.status, "needs_clarification", "{result:?}");
+        assert_eq!(result.answer, "Please clarify.");
         let events = pool.store.task(&result.task_id).unwrap();
         for kind in [
             "model_dispatch",
@@ -965,12 +993,12 @@ async fn engine_cancellation_keeps_spent_task_charge_and_quarantines_broker_disp
     let pool = pool(allocation(1, 100, 100));
     let gate = Gate::new(false);
     let engine = Engine::with_backend(
-        Config {
+        language_only_config(Config {
             backend: "openai-local".into(),
-            interpret_goals: false,
+            interpret_goals: true,
             max_calls: 1,
             ..Config::default()
-        },
+        }),
         pool.store.clone(),
         pool.wrap_backend("human-cli", gate.clone(), allocation(1, 20, 50))
             .unwrap(),
@@ -1061,7 +1089,7 @@ fn configured() -> Configuration {
     }
 }
 #[tokio::test]
-async fn configured_engine_clones_and_native_agent_share_one_pool_and_keep_original_budgets() {
+async fn configured_engine_clones_share_one_pool_and_legacy_agent_inference_is_denied() {
     struct Chat(Arc<Gate>);
     impl crate::agent::ChatBackend for Chat {
         fn complete<'a>(
@@ -1083,14 +1111,16 @@ async fn configured_engine_clones_and_native_agent_share_one_pool_and_keep_origi
         }
     }
     let store = Arc::new(Store::in_memory().unwrap());
-    let gate = Gate::new(false);
-    let cfg = Config {
+    let gate = Gate::language_reply(
+        r#"{"objective":"First collective objective","constraints":[],"required_capabilities":[],"clarification":"Please clarify."}"#,
+    );
+    let cfg = language_only_config(Config {
         resource_admission: Some(configured()),
         backend: "openai-local".into(),
-        interpret_goals: false,
+        interpret_goals: true,
         max_calls: 1,
         ..Config::default()
-    };
+    });
     let engine = Engine::with_backend(cfg.clone(), store.clone(), gate.clone());
     let pool = engine.configured_resource_pool().unwrap().unwrap();
     let clone = engine.clone();
@@ -1098,9 +1128,13 @@ async fn configured_engine_clones_and_native_agent_share_one_pool_and_keep_origi
         &pool,
         &clone.configured_resource_pool().unwrap().unwrap()
     ));
-    let agent =
-        crate::agent::AgentRuntime::with_backend(cfg, store.clone(), Arc::new(Chat(gate.clone())))
-            .unwrap();
+    let agent_cfg = cfg;
+    let agent = crate::agent::AgentRuntime::with_backend(
+        agent_cfg,
+        store.clone(),
+        Arc::new(Chat(gate.clone())),
+    )
+    .unwrap();
     let agent = agent
         .with_resource_pool("human-cli", Some(pool.clone()))
         .unwrap();
@@ -1109,37 +1143,41 @@ async fn configured_engine_clones_and_native_agent_share_one_pool_and_keep_origi
     let second = tokio::spawn(async move {
         agent.run_until(serde_json::from_value(json!({"messages":[{"role":"user","content":"Native objective"}],"max_tokens":16})).unwrap(),std::future::pending()).await
     });
-    pending(&pool, 1).await;
+    let agent_result = second.await.unwrap();
+    assert!(
+        agent_result.is_err(),
+        "legacy client collective must be denied"
+    );
+    assert_eq!(gate.entered.load(Ordering::SeqCst), 1);
+    assert!(pool.lock().unwrap().queue.is_empty());
     assert_eq!(gate.entered.load(Ordering::SeqCst), 1);
     gate.complete.add_permits(1);
     let result = first.await.unwrap().unwrap();
     assert_eq!(result.calls, 1);
-    gate.entered(2).await;
-    gate.complete.add_permits(1);
-    let native = second.await.unwrap().unwrap();
-    for id in [&result.task_id, &native.task_id] {
-        let trace = store.task(id).unwrap();
-        let events = trace["events"].as_array().unwrap();
-        let admission = events
-            .iter()
-            .find(|e| e["kind"] == "resource_admitted")
-            .unwrap();
-        assert_eq!(admission["payload"]["pool_id"], pool.id);
+    assert_eq!(result.status, "needs_clarification");
+    let engine_trace = store.task(&result.task_id).unwrap();
+    let engine_events = engine_trace["events"].as_array().unwrap();
+    let admission = engine_events
+        .iter()
+        .find(|event| event["kind"] == "resource_admitted")
+        .unwrap();
+    assert_eq!(admission["payload"]["pool_id"], pool.id);
+    for kind in ["resource_dispatch", "resource_completed"] {
         assert_eq!(
-            events
+            engine_events
                 .iter()
-                .filter(|e| e["kind"] == "resource_dispatch")
+                .filter(|event| event["kind"] == kind)
                 .count(),
-            1
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e["kind"] == "resource_completed")
-                .count(),
-            1
+            1,
+            "{kind}"
         );
     }
+    let task_count: usize = store
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(task_count, 1, "denied client workflow creates no task");
     let mut changed = clone;
     changed
         .cfg

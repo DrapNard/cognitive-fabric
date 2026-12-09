@@ -42,9 +42,9 @@ fn config() -> Config {
     }
 }
 #[tokio::test]
-async fn independently_revises_constraint_failure_preserves_witness_and_audits_all_charges() {
+async fn constraint_cognition_is_denied_before_provider_or_verifier_dispatch() {
     let store = Arc::new(Store::in_memory().unwrap());
-    let manifest:registry::Manifest=serde_json::from_value(json!({"id":"data.constraints.s1","version":"1.0.0","kind":"checker","checker":"finite_domain/v1","description":"Independent finite-domain checker","tags":["csp"],"source":"Synthetic regression fixture","license":"CC0-1.0"})).unwrap();
+    let manifest: registry::Manifest = serde_json::from_value(json!({"id":"data.constraints.s1","version":"1.0.0","kind":"checker","checker":"finite_domain/v1","description":"Independent finite-domain checker","tags":["csp"],"source":"Synthetic regression fixture","license":"CC0-1.0"})).unwrap();
     registry::register(&store, &manifest).unwrap();
     registry::activate(&store, &manifest.id, &manifest.version).unwrap();
     let script = Arc::new(Script(Mutex::new(
@@ -55,41 +55,20 @@ async fn independently_revises_constraint_failure_preserves_witness_and_audits_a
         ]
         .into(),
     )));
-    let engine = Engine::with_backend(config(), store.clone(), script.clone());
-    let outcome = engine.run(QUERY, "deep").await.unwrap();
-    assert_eq!(outcome.status, "completed");
-    assert_eq!(outcome.answer, GOOD);
-    assert_eq!(outcome.calls, 3);
-    assert_eq!(outcome.cycles, 2);
-    assert_eq!(outcome.resources.tool_calls, 3); // Retrieval plus both independent checks.
-    assert!(outcome
-        .evidence
-        .contains(&"verified:finite_domain/v1".into()));
-    assert!(script.0.lock().unwrap().is_empty());
-    assert!(store.inference_audit(&outcome.task_id).is_ok());
-    let trace = store.task(&outcome.task_id).unwrap();
-    let checks = trace["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["kind"] == "verification")
-        .collect::<Vec<_>>();
-    assert_eq!(checks.len(), 2);
-    assert_eq!(checks[0]["payload"]["verified"], false);
-    assert_eq!(checks[1]["payload"]["verified"], true);
-    assert_eq!(checks[1]["payload"]["expert"]["id"], manifest.id);
+    let outcome = Engine::with_backend(config(), store.clone(), script.clone())
+        .run(QUERY, "deep")
+        .await
+        .unwrap();
+    crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+    assert_eq!(script.0.lock().unwrap().len(), 3);
+    assert!(outcome.evidence.is_empty());
     assert_eq!(
-        checks[1]["payload"]["answer_hash"],
-        crate::store::sha256(GOOD.as_bytes())
+        outcome.resources.tool_calls, 1,
+        "only the bounded evidence lookup ran"
     );
-    assert!(!trace["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|e| e["kind"] == "synthesis"));
 }
 #[tokio::test]
-async fn invalid_criteria_forged_success_budget_denial_and_stagnation_never_verify() {
+async fn invalid_criteria_and_provider_denial_never_create_verified_evidence() {
     for variant in 0..5 {
         let store = Arc::new(Store::in_memory().unwrap());
         let mut cfg = config();
@@ -108,31 +87,33 @@ async fn invalid_criteria_forged_success_budget_denial_and_stagnation_never_veri
             _ => vec![("solver", "unsatisfiable")],
         };
         let script = Arc::new(Script(Mutex::new(answers.into())));
-        let engine = Engine::with_backend(cfg, store.clone(), script.clone());
         let query = if variant == 0 {
             "csp:{\"variables\":[],\"constraints\":[]}"
         } else {
             QUERY
         };
-        let outcome = engine
+        let outcome = Engine::with_backend(cfg, store.clone(), script.clone())
             .run(query, if variant == 3 { "deep" } else { "fast" })
             .await
             .unwrap();
-        assert_eq!(
-            outcome.status,
-            if matches!(variant, 0 | 2) {
-                "failed"
-            } else {
-                "rejected"
-            },
-            "variant {variant}"
-        );
-        assert!(outcome.evidence.is_empty());
-        assert!(script.0.lock().unwrap().is_empty());
-        if variant == 3 {
-            assert_eq!(outcome.stop_reason, "no_progress");
-            assert_eq!(outcome.calls, 3);
+        if variant == 0 {
+            assert_eq!(outcome.status, "failed");
+            assert_eq!(outcome.calls, 0);
+        } else {
+            crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
         }
+        assert!(outcome.evidence.is_empty());
+        assert_eq!(
+            script.0.lock().unwrap().len(),
+            answers_len_for_variant(variant)
+        );
+    }
+}
+fn answers_len_for_variant(variant: usize) -> usize {
+    match variant {
+        0 => 0,
+        1 | 2 | 4 => 1,
+        _ => 3,
     }
 }
 #[tokio::test]
@@ -145,35 +126,31 @@ async fn policy_and_verification_audit_failures_cannot_create_verified_evidence(
             ""
         };
         store.lock().unwrap().execute_batch(&format!("CREATE TRIGGER refuse_check BEFORE INSERT ON events WHEN NEW.kind='{kind}' {condition} BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;")).unwrap();
-        let engine = Engine::with_backend(
-            config(),
-            store.clone(),
-            Arc::new(Script(Mutex::new(vec![("solver", GOOD)].into()))),
-        );
-        let outcome = engine.run(QUERY, "fast").await.unwrap();
-        assert_eq!(outcome.status, "failed");
-        assert_eq!(outcome.calls, 1);
-        assert!(outcome.evidence.is_empty());
-        assert!(!store.task(&outcome.task_id).unwrap()["events"]
+        let script = Arc::new(Script(Mutex::new(vec![("solver", GOOD)].into())));
+        let outcome = Engine::with_backend(config(), store.clone(), script.clone())
+            .run(QUERY, "fast")
+            .await
+            .unwrap();
+        crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+        assert_eq!(script.0.lock().unwrap().len(), 1);
+        assert!(store.task(&outcome.task_id).unwrap()["events"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["kind"] == "verification"));
+            .all(|e| e["kind"] != "verification"));
     }
 }
 
 #[tokio::test]
 async fn prose_episode_assignments_are_not_reusable_memory() {
     let store = Arc::new(Store::in_memory().unwrap());
-    let first = Engine::with_backend(
-        config(),
-        store.clone(),
-        Arc::new(Script(Mutex::new(vec![("solver", GOOD)].into()))),
-    )
-    .run(QUERY, "fast")
-    .await
-    .unwrap();
-    assert_eq!(first.status, "completed");
+    let first_backend = Arc::new(Script(Mutex::new(vec![("solver", GOOD)].into())));
+    let first = Engine::with_backend(config(), store.clone(), first_backend.clone())
+        .run(QUERY, "fast")
+        .await
+        .unwrap();
+    crate::reasoning::assert_noesis_engine_denied(&store, &first);
+    assert_eq!(first_backend.0.lock().unwrap().len(), 1);
     assert!(store
         .publish_memory(
             &first.task_id,
@@ -181,19 +158,18 @@ async fn prose_episode_assignments_are_not_reusable_memory() {
             "Synthetic operator-reviewed assignment; requires rechecking",
         )
         .is_err());
-    let engine = Engine::with_backend(
-        config(),
-        store.clone(),
-        Arc::new(Script(Mutex::new(vec![("solver", GOOD)].into()))),
-    );
-    let fresh = engine.run(QUERY, "fast").await.unwrap();
-    assert_eq!(fresh.status, "completed");
-    assert_eq!(fresh.calls, 1);
-    assert_eq!(fresh.answer, GOOD);
-    let trace = store.task(&fresh.task_id).unwrap();
-    assert!(!trace["events"]
+    let second_backend = Arc::new(Script(Mutex::new(vec![("solver", GOOD)].into())));
+    let fresh = Engine::with_backend(config(), store.clone(), second_backend.clone())
+        .run(QUERY, "fast")
+        .await
+        .unwrap();
+    crate::reasoning::assert_noesis_engine_denied(&store, &fresh);
+    assert_eq!(second_backend.0.lock().unwrap().len(), 1);
+    assert!(store.task(&fresh.task_id).unwrap()["events"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["kind"] == "verification" && e["payload"]["origin"] == "published_memory"));
+        .all(|e| {
+            !(e["kind"] == "verification" && e["payload"]["origin"] == "published_memory")
+        }));
 }

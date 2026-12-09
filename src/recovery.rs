@@ -648,7 +648,7 @@ mod tests {
         let descriptor = ModuleDescriptor {
             id: "inference.local".into(),
             version: "1.0.0".into(),
-            roles: vec!["solver".into()],
+            roles: vec!["interface".into()],
         };
         let authority = Authority::new(
             descriptor.clone(),
@@ -671,10 +671,12 @@ mod tests {
         let requested = task.clone();
         let caller = tokio::spawn(async move {
             adapter
-                .generate_for(&requested, "solver", "goal", 128)
+                .generate_for(&requested, "interface", "goal", 128)
                 .await
         });
-        ready.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), ready.notified())
+            .await
+            .expect("authorized Language Interface inference should reach the backend");
         assert!(store.recover_workers().is_err());
         worker.abort();
         assert!(worker.await.unwrap_err().is_cancelled());
@@ -714,7 +716,9 @@ mod tests {
         let ready = std::sync::Arc::new(tokio::sync::Notify::new());
         let cfg = crate::config::Config {
             backend: "openai-local".into(),
-            interpret_goals: false,
+            // Exercise the language-provider path, which is the only public
+            // conventional LLM route permitted by the architecture.
+            interpret_goals: true,
             ..Default::default()
         };
         let engine = crate::engine::Engine::with_backend(
@@ -722,7 +726,7 @@ mod tests {
             store.clone(),
             std::sync::Arc::new(PendingBackend(ready.clone())),
         );
-        let task = tokio::spawn(async move { engine.run("Explain recovery", "fast").await });
+        let task = tokio::spawn(async move { engine.run("Explain recovery", "standard").await });
         tokio::time::timeout(std::time::Duration::from_secs(2), ready.notified())
             .await
             .unwrap();

@@ -871,10 +871,11 @@ impl Engine {
             self.cfg.language_model().is_some() && profile != ExecutionProfile::Alone;
         let execution = async {
             session.record_verifier_provider_snapshot(query)?;
-            let retrieval_requested = matches!(
-                profile,
-                ExecutionProfile::Full | ExecutionProfile::Memory | ExecutionProfile::Experts
-            );
+            let retrieval_requested = !self.cfg.noesis_only
+                && matches!(
+                    profile,
+                    ExecutionProfile::Full | ExecutionProfile::Memory | ExecutionProfile::Experts
+                );
             let direct_compiled_request = self.cfg.noesis_only
                 && crate::verification::Criterion::from_query(query)?.is_some();
             let inline_tool = profile != ExecutionProfile::Alone
@@ -898,8 +899,7 @@ impl Engine {
             if retrieve {
                 session.authorize_tool("knowledge.search")?;
             }
-            let pin_references = retrieve
-                && experts
+            let pin_references = experts
                 && self.cfg.interpret_goals
                 && mode != "fast"
                 && session.interpretation_has_budget();
@@ -1860,7 +1860,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zero_tool_budget_allows_plain_inference_without_retrieval_or_tool_dispatch() {
+    async fn zero_tool_budget_denies_cognitive_inference_without_retrieval_or_tool_dispatch() {
         let store = Arc::new(Store::in_memory().unwrap());
         store::bootstrap(&store).unwrap();
         store
@@ -1891,20 +1891,23 @@ mod tests {
             backend.clone(),
         );
         let result = engine.run("Explain Rust ownership", "fast").await.unwrap();
-        assert_eq!(result.status, "unverified");
-        assert_eq!(result.calls, 1);
+        assert_eq!(result.status, "failed");
+        assert_eq!(result.calls, 0);
         assert_eq!(result.resources.tool_calls, 0);
         assert!(result.evidence.is_empty());
         let prompts = backend.0.lock().unwrap().clone();
-        assert_eq!(prompts.len(), 1);
-        assert!(!prompts[0].1.contains("document sentinel"));
-        assert!(!prompts[0].1.contains("memory sentinel"));
+        assert!(prompts.is_empty());
         let trace = store.task(&result.task_id).unwrap();
         assert!(trace["events"]
             .as_array()
             .unwrap()
             .iter()
             .any(|e| e["kind"] == "schedule" && e["payload"]["decision"] == "skip_retrieval"));
+        assert!(!trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "model_dispatch"));
         for (query, calls, capability) in [
             ("calc: 6*7", 0, "math.evaluate"),
             (r#"sql:{"tables":[],"query":"SELECT 42"}"#, 0, "sql.query"),
@@ -1989,14 +1992,27 @@ mod tests {
             license: "CC0".into(),
         };
         store.add_document(&doc).unwrap();
-        let engine = Engine::new(
+        let backend = Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new())));
+        let engine = Engine::with_backend(
             Config {
-                interpret_goals: false,
+                backend: "openai-local".into(),
+                interpret_goals: true,
+                role_profiles: [(
+                    "language".into(),
+                    crate::config::RoleProfile {
+                        model: "language-fixture/v1".into(),
+                        temperature: 0.0,
+                    },
+                )]
+                .into(),
                 ..Config::default()
             },
             store.clone(),
+            backend,
         );
         let outcome = engine.run("Explain Rust ownership", "fast").await.unwrap();
+        assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.calls, 1);
         store
             .lock()
             .unwrap()
@@ -2025,7 +2041,7 @@ mod tests {
             snapshot["sequence"].as_u64().unwrap()
                 < events
                     .iter()
-                    .find(|e| e["kind"] == "model_dispatch")
+                    .find(|e| e["kind"] == "model_dispatch" && e["payload"]["role"] == "interface")
                     .unwrap()["sequence"]
                     .as_u64()
                     .unwrap()
@@ -2304,7 +2320,10 @@ mod tests {
             .unwrap()
             .contains("workflow sentinel"));
         crate::registry::activate(&store, &manifest.id, &manifest.version).unwrap();
-        let mut cfg = Config::load(None, Some("openai-local".into())).unwrap();
+        let mut cfg = Config {
+            backend: "openai-local".into(),
+            ..Config::default()
+        };
         cfg.interpret_goals = false;
         let backend = Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new())));
         let engine = Engine::with_backend(cfg.clone(), store.clone(), backend.clone());
@@ -2319,24 +2338,27 @@ mod tests {
                 .run_profile("Explain ownership", "deep", profile)
                 .await
                 .unwrap();
-            assert_eq!(outcome.status, "unverified");
+            assert_eq!(outcome.status, "failed");
+            assert_eq!(outcome.calls, 0);
             let calls = backend.0.lock().unwrap();
             let uses_workflow =
                 matches!(profile, ExecutionProfile::Full | ExecutionProfile::Experts);
-            assert_eq!(
-                calls.iter().any(|(_, p)| p.contains("workflow sentinel")),
-                uses_workflow
-            );
+            assert!(!calls.iter().any(|(_, p)| p.contains("workflow sentinel")));
+            assert!(calls.is_empty());
             if uses_workflow {
-                assert_eq!(calls[0].0, "solver");
-                assert_eq!(outcome.calls, 4);
+                assert!(store.task(&outcome.task_id).unwrap()["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["kind"] == "expert_dispatch"));
             }
         }
         cfg.max_calls = 2;
         let engine = Engine::with_backend(cfg.clone(), store.clone(), backend.clone());
         backend.0.lock().unwrap().clear();
         let outcome = engine.run("Explain ownership", "deep").await.unwrap();
-        assert_eq!(outcome.calls, 2);
+        assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.calls, 0);
         assert!(!backend
             .0
             .lock()
@@ -2372,7 +2394,7 @@ mod tests {
         assert!(invalid.validate().is_err());
     }
 
-    struct RecordingBackend(std::sync::Mutex<Vec<(String, String)>>);
+    pub(super) struct RecordingBackend(pub(super) std::sync::Mutex<Vec<(String, String)>>);
     impl InferenceBackend for RecordingBackend {
         fn generate<'a>(
             &'a self,
@@ -2459,6 +2481,14 @@ mod tests {
                 backend: "openai-local".into(),
                 max_calls: 10,
                 max_cycles: 2,
+                role_profiles: [(
+                    "language".into(),
+                    crate::config::RoleProfile {
+                        model: "language-fixture/v1".into(),
+                        temperature: 0.0,
+                    },
+                )]
+                .into(),
                 ..Config::default()
             },
             store.clone(),
@@ -2477,6 +2507,8 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(result.status, "failed");
+        assert_eq!(result.calls, 1);
         let trace = store.task(&result.task_id).unwrap();
         let events = trace["events"].as_array().unwrap();
         let options = events
@@ -2511,19 +2543,7 @@ mod tests {
             .unwrap();
         assert!(interface.1.contains("Brief"));
         assert!(interface.1.contains("Bullets"));
-        let synthesizer = prompts
-            .iter()
-            .find(|(role, _)| role == "synthesizer")
-            .unwrap();
-        let synthesis_request: serde_json::Value = serde_json::from_str(&synthesizer.1).unwrap();
-        assert_eq!(
-            synthesis_request["presentation_request"]["verbosity"],
-            "brief"
-        );
-        assert_eq!(
-            synthesis_request["presentation_request"]["format"],
-            "bullets"
-        );
+        assert!(!prompts.iter().any(|(role, _)| role == "synthesizer"));
     }
 
     #[tokio::test]
@@ -2597,7 +2617,10 @@ mod tests {
                 "Historical attempt, not a verified fact",
             )
             .is_err());
-        let mut cfg = Config::load(None, Some("openai-local".into())).unwrap();
+        let mut cfg = Config {
+            backend: "openai-local".into(),
+            ..Config::default()
+        };
         cfg.interpret_goals = false;
         let backend = Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new())));
         let corpus = Arc::new(store.freeze_corpus().unwrap());
@@ -2627,7 +2650,8 @@ mod tests {
                 .run_profile("Explain Rust lifetimes", "deep", profile)
                 .await
                 .unwrap();
-            assert_eq!(outcome.status, "unverified");
+            assert_eq!(outcome.status, "failed");
+            assert_eq!(outcome.calls, 0);
             assert!(!backend
                 .0
                 .lock()
@@ -2642,23 +2666,13 @@ mod tests {
                 .evidence
                 .iter()
                 .any(|item| item.starts_with("memory:")));
-            if matches!(profile, ExecutionProfile::Alone | ExecutionProfile::Tools) {
-                assert_eq!(calls.len(), 1);
-            }
-            if profile == ExecutionProfile::Recursive {
-                assert_eq!(calls.len(), 2);
-                assert!(calls.iter().all(|(role, _)| role == "solver"));
-            }
-            if matches!(
-                profile,
-                ExecutionProfile::Collective
-                    | ExecutionProfile::Memory
-                    | ExecutionProfile::Experts
-                    | ExecutionProfile::Full
-            ) {
-                assert_eq!(calls[0].0, "planner");
-                assert_eq!(calls.last().unwrap().0, "critic");
-            }
+            assert!(calls.is_empty());
+            let events = store.task(&outcome.task_id).unwrap();
+            assert!(!events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["kind"] == "model_dispatch"));
         }
     }
     #[tokio::test]
@@ -2666,7 +2680,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("fabric-cancel-{}.db", uuid::Uuid::new_v4()));
         let store = Arc::new(Store::open(&path).unwrap());
         let engine = Engine::new(
-            Config::load(None, Some("demo".into())).unwrap(),
+            Config {
+                backend: "demo".into(),
+                ..Config::default()
+            },
             store.clone(),
         );
         let outcome = engine
@@ -2688,7 +2705,13 @@ mod tests {
         let path = std::env::temp_dir().join(format!("fabric-test-{}.db", uuid::Uuid::new_v4()));
         let store = Arc::new(Store::open(&path).unwrap());
         store::bootstrap(&store).unwrap();
-        let engine = Engine::new(Config::load(None, Some("demo".into())).unwrap(), store);
+        let engine = Engine::new(
+            Config {
+                backend: "demo".into(),
+                ..Config::default()
+            },
+            store,
+        );
         let result = engine.run("calc: (7 + 5) * 3", "fast").await.unwrap();
         assert_eq!(result.answer, "36");
         assert_eq!(result.calls, 0);
@@ -2779,13 +2802,28 @@ mod execution_settings_tests {
     async fn settings_are_durable_before_calls_and_keep_original_configuration() {
         let store = Arc::new(Store::in_memory().unwrap());
         let cfg = Config {
+            backend: "openai-local".into(),
             max_calls: 3,
             max_cycles: 2,
-            interpret_goals: false,
+            interpret_goals: true,
+            role_profiles: [(
+                "language".into(),
+                crate::config::RoleProfile {
+                    model: "language-fixture/v1".into(),
+                    temperature: 0.0,
+                },
+            )]
+            .into(),
             home: "/private/source-path".into(),
             ..Config::default()
         };
-        let mut engine = Engine::new(cfg, store.clone());
+        let mut engine = Engine::with_backend(
+            cfg,
+            store.clone(),
+            Arc::new(super::tests::RecordingBackend(std::sync::Mutex::new(
+                Vec::new(),
+            ))),
+        );
         let outcome = engine.run("Explain ownership", "fast").await.unwrap();
         engine.cfg.max_calls = 4;
         let trace = store.task(&outcome.task_id).unwrap();
@@ -2811,7 +2849,7 @@ mod execution_settings_tests {
             settings["sequence"].as_u64().unwrap()
                 < events
                     .iter()
-                    .find(|e| e["kind"] == "model_dispatch")
+                    .find(|e| e["kind"] == "model_dispatch" && e["payload"]["role"] == "interface")
                     .unwrap()["sequence"]
                     .as_u64()
                     .unwrap()

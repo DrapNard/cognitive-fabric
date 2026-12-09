@@ -108,7 +108,11 @@ fn call(
     backend: Arc<dyn InferenceBackend>,
     task: String,
 ) -> tokio::task::JoinHandle<Result<Generation>> {
-    tokio::spawn(async move { backend.generate_for(&task, "solver", "fixture", 16).await })
+    tokio::spawn(async move {
+        backend
+            .generate_for(&task, "interface", "fixture", 16)
+            .await
+    })
 }
 #[test]
 fn rejects_invalid_or_oversized_resident_declarations_before_installation() {
@@ -352,7 +356,7 @@ async fn unknown_unlisted_and_invalid_targets_deny_before_inference_without_rese
             .wrap_backend("human-cli", backend.clone(), allocation(1, 20, 20))
             .unwrap();
         assert!(wrapped
-            .generate_for(&t, "solver", "fixture", 16)
+            .generate_for(&t, "interface", "fixture", 16)
             .await
             .is_err());
         assert_eq!(backend.queries.load(Ordering::SeqCst), 1);
@@ -421,7 +425,7 @@ async fn target_audit_failure_blocks_queries_or_execution_and_empty_catalog_pres
             .wrap_backend("human-cli", backend.clone(), allocation(1, 20, 20))
             .unwrap();
         assert!(wrapped
-            .generate_for(&t, "solver", "fixture", 16)
+            .generate_for(&t, "interface", "fixture", 16)
             .await
             .is_err());
         assert_eq!(backend.0.load(Ordering::SeqCst), expected);
@@ -441,7 +445,7 @@ async fn target_audit_failure_blocks_queries_or_execution_and_empty_catalog_pres
     let backend = Arc::new(Classified(AtomicUsize::new(0)));
     pool.wrap_backend("human-cli", backend.clone(), allocation(1, 20, 20))
         .unwrap()
-        .generate_for(&task(&pool), "solver", "fixture", 16)
+        .generate_for(&task(&pool), "interface", "fixture", 16)
         .await
         .unwrap();
     assert_eq!(backend.0.load(Ordering::SeqCst), 0);
@@ -535,14 +539,14 @@ async fn replacing_routes_during_target_observation_cannot_substitute_the_checke
         .wrap_backend("human-cli", broker.clone(), allocation(1, 20, 20))
         .unwrap();
     let result = wrapped
-        .generate_for(&task(&pool), "solver", "fixture", 16)
+        .generate_for(&task(&pool), "interface", "fixture", 16)
         .await
         .unwrap();
     assert_eq!(result.text, "original backend");
     assert_eq!(backend.generated.load(Ordering::SeqCst), 1);
     assert_eq!(broker.modules().unwrap()[0].version, "2.0.0");
     assert!(wrapped
-        .generate_for(&task(&pool), "solver", "fixture", 16)
+        .generate_for(&task(&pool), "interface", "fixture", 16)
         .await
         .is_err());
 }

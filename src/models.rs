@@ -418,7 +418,7 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
     #[tokio::test]
-    async fn selected_registration_drives_the_actual_http_request() {
+    async fn selected_registration_drives_language_interface_http_only() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -481,16 +481,28 @@ mod tests {
                 },
             )
             .unwrap();
-        let engine = crate::engine::Engine::new(cfg, store);
+        let backend = crate::backend::LocalBackend(cfg);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            engine.run("Explain configuration", "fast"),
+            crate::backend::InferenceBackend::generate(
+                &backend,
+                "interface",
+                "Explain configuration",
+                32,
+            ),
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(result.answer, "selected backend answer");
-        assert_eq!(result.status, "unverified");
+        assert_eq!(result.text, "selected backend answer");
+        assert!(crate::backend::InferenceBackend::generate(
+            &backend,
+            "solver",
+            "Do not dispatch this cognitive role to the provider",
+            32,
+        )
+        .await
+        .is_err());
         server.await.unwrap();
         std::fs::remove_file(path).unwrap();
     }

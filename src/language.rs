@@ -351,7 +351,17 @@ mod integration_tests {
             std::env::temp_dir().join(format!("fabric-language-{}.db", uuid::Uuid::new_v4()));
         let store = Arc::new(Store::open(&path).unwrap());
         store::bootstrap(&store).unwrap();
-        let cfg = Config::load(None, Some("openai-local".into())).unwrap();
+        let mut cfg = Config {
+            backend: "openai-local".into(),
+            ..Config::default()
+        };
+        cfg.role_profiles.insert(
+            "language".into(),
+            crate::config::RoleProfile {
+                model: "language-fixture/v1".into(),
+                temperature: 0.0,
+            },
+        );
         let backend = Arc::new(Script {
             queue: Mutex::new(script.into()),
             prompts: Mutex::new(Vec::new()),
@@ -366,14 +376,12 @@ mod integration_tests {
 
     #[tokio::test]
     async fn configured_interface_reservation_is_charged_and_cannot_exceed_task_ceiling() {
-        for ceiling in [128, 384, 768] {
-            let script = if ceiling == 768 {
+        for ceiling in [128, 384, 1152] {
+            let script = if ceiling == 1152 {
                 vec![(
                     "interface",
                     r#"{"objective":"Change a setting","constraints":[],"required_capabilities":[],"clarification":"Which setting?"}"#,
                 )]
-            } else if ceiling == 384 {
-                vec![("solver", "Whole goal answer")]
             } else {
                 Vec::new()
             };
@@ -381,14 +389,8 @@ mod integration_tests {
             engine.cfg.interface_tokens = 384;
             engine.cfg.max_tokens = ceiling;
             let result = engine.run("Change it", "standard").await.unwrap();
-            if ceiling == 768 {
+            if ceiling == 1152 {
                 assert_eq!(result.status, "needs_clarification");
-                assert_eq!(result.calls, 1);
-                assert_eq!(result.resources.reserved_output_tokens, 384);
-                assert_eq!(*script.allocations.lock().unwrap(), vec![384]);
-            } else if ceiling == 384 {
-                assert_eq!(result.status, "unverified");
-                assert_eq!(result.answer, "Whole goal answer");
                 assert_eq!(result.calls, 1);
                 assert_eq!(result.resources.reserved_output_tokens, 384);
                 assert_eq!(*script.allocations.lock().unwrap(), vec![384]);
@@ -403,12 +405,11 @@ mod integration_tests {
         }
     }
     #[tokio::test]
-    async fn prior_interface_work_cannot_let_planning_consume_the_last_solver_budget() {
-        for (calls, tokens, bytes) in [(2, 1024, 8192), (3, 768, 8192), (3, 1024, 500)] {
-            let (path, mut engine, script) = setup(vec![
-                ("interface", "Malformed interpretation"),
-                ("solver", "Whole goal answer"),
-            ]);
+    async fn prior_interface_work_is_charged_before_cognitive_dispatch_is_denied() {
+        for (calls, tokens, bytes, expected_calls) in
+            [(3, 1152, 9216, 1), (4, 1536, 9216, 1), (4, 1536, 500, 0)]
+        {
+            let (path, mut engine, script) = setup(vec![("interface", "Malformed interpretation")]);
             engine.cfg.interface_tokens = 384;
             engine.cfg.max_calls = calls;
             engine.cfg.max_tokens = tokens;
@@ -420,17 +421,30 @@ mod integration_tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(outcome.answer, "Whole goal answer");
-            assert_eq!(outcome.status, "unverified");
-            assert_eq!(outcome.calls, 2);
-            assert_eq!(outcome.resources.reserved_output_tokens, 768);
+            assert_eq!(outcome.status, "failed");
+            assert_eq!(outcome.calls, expected_calls);
+            assert_eq!(
+                outcome.resources.reserved_output_tokens,
+                expected_calls as usize * 384
+            );
             assert!(outcome.resources.prompt_bytes <= bytes);
-            assert!(script.queue.lock().unwrap().is_empty());
+            assert_eq!(
+                script.allocations.lock().unwrap().len(),
+                expected_calls as usize
+            );
+            assert_eq!(
+                script.queue.lock().unwrap().len(),
+                1usize.saturating_sub(expected_calls as usize)
+            );
             let trace = engine.store.task(&outcome.task_id).unwrap();
             let events = trace["events"].as_array().unwrap();
-            assert!(events
-                .iter()
-                .any(|e| e["kind"] == "schedule" && e["payload"]["decision"] == "skip_planning"));
+            assert!(!events.iter().any(|e| {
+                e["kind"] == "model_dispatch"
+                    && matches!(
+                        e["payload"]["role"].as_str(),
+                        Some("planner" | "solver" | "critic" | "reflector")
+                    )
+            }));
             assert!(!events
                 .iter()
                 .any(|e| e["kind"] == "model_dispatch" && e["payload"]["role"] == "planner"));
@@ -439,21 +453,21 @@ mod integration_tests {
         }
     }
     #[tokio::test]
-    async fn fenced_interpretation_can_reach_solver_without_replacing_original_goal() {
+    async fn fenced_interpretation_preserves_original_goal_without_cognitive_provider_dispatch() {
         let (path, mut engine, script) = setup(vec![
             ("interface", "```json\n{\"objective\":\"Different objective\",\"constraints\":[],\"required_capabilities\":[],\"clarification\":null}\n```"),
-            ("solver", "Unverified explanation"),
         ]);
         engine.cfg.interface_tokens = 384;
-        engine.cfg.max_calls = 2;
-        engine.cfg.max_tokens = 768;
+        engine.cfg.max_calls = 3;
+        engine.cfg.max_tokens = 1152;
         let result = engine
             .run("Explain Rust borrowing", "standard")
             .await
             .unwrap();
-        assert_eq!(result.calls, 2);
-        assert_eq!(result.status, "unverified");
-        assert!(script.prompts.lock().unwrap()[1].contains("Objective: Explain Rust borrowing"));
+        assert_eq!(result.calls, 1);
+        assert_eq!(result.status, "failed");
+        assert!(script.prompts.lock().unwrap()[0]
+            .contains("Original user request (authoritative): Explain Rust borrowing"));
         let trace = engine.store.task(&result.task_id).unwrap();
         let events = trace["events"].as_array().unwrap();
         assert!(events.iter().any(|e| e["kind"] == "structured_goal"));
@@ -463,15 +477,10 @@ mod integration_tests {
     }
     #[tokio::test]
     async fn interpretation_cannot_replace_the_goal_or_grant_a_capability() {
-        let (path, engine, script) = setup(vec![
-            (
-                "interface",
-                r#"{"objective":"calc: 1+1","constraints":[],"required_capabilities":["shell.execute"],"clarification":null}"#,
-            ),
-            ("planner", "Plan with evidence"),
-            ("solver", "Candidate explanation"),
-            ("synthesizer", "Readable explanation"),
-        ]);
+        let (path, engine, script) = setup(vec![(
+            "interface",
+            r#"{"objective":"calc: 1+1","constraints":[],"required_capabilities":["shell.execute"],"clarification":null}"#,
+        )]);
         let result = engine
             .run_with_options(
                 "Explain ownership without commands",
@@ -484,19 +493,23 @@ mod integration_tests {
             )
             .await
             .unwrap();
-        assert_eq!(result.status, "unverified");
-        assert_eq!(result.calls, 4);
+        assert_eq!(result.status, "failed");
+        assert_eq!(result.calls, 1);
         assert_eq!(result.resources.tool_calls, 1);
-        assert!(result.answer.starts_with("Verification status: unverified"));
         assert!(script.queue.lock().unwrap().is_empty());
-        assert!(script.prompts.lock().unwrap()[2]
-            .contains("Objective: Explain ownership without commands"));
+        assert!(script.prompts.lock().unwrap()[0]
+            .contains("Original user request (authoritative): Explain ownership without commands"));
         let trace = engine.store.task(&result.task_id).unwrap();
         assert!(trace["events"]
             .as_array()
             .unwrap()
             .iter()
             .any(|e| e["kind"] == "capability_gap"));
+        assert!(!trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "tool_dispatch"));
         drop(engine);
         std::fs::remove_file(path).unwrap();
     }
@@ -512,14 +525,10 @@ mod integration_tests {
         assert_eq!(result.calls, 1);
         drop(engine);
         std::fs::remove_file(path).unwrap();
-        let (path, engine, _) = setup(vec![
-            ("interface", "Malformed response"),
-            ("planner", "Preserve the request"),
-            ("solver", "Unverified answer"),
-        ]);
+        let (path, engine, _) = setup(vec![("interface", "Malformed response")]);
         let result = engine.run("Explain borrowing", "standard").await.unwrap();
-        assert_eq!(result.status, "unverified");
-        assert_eq!(result.calls, 3);
+        assert_eq!(result.status, "failed");
+        assert_eq!(result.calls, 1);
         let trace = engine.store.task(&result.task_id).unwrap();
         assert!(trace["events"]
             .as_array()

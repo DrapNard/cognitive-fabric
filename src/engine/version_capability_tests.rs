@@ -1,7 +1,7 @@
 use super::*;
 use crate::{backend::Generation, registry};
 use std::{collections::VecDeque, future::Future, pin::Pin, sync::Mutex};
-const QUERY: &str = r#"sort:{"values":[2,1]}"#;
+const QUERY: &str = "Sort values 2 and 1";
 struct Script {
     answers: Mutex<VecDeque<(&'static str, String)>>,
     store: Arc<Store>,
@@ -23,9 +23,8 @@ impl InferenceBackend for Script {
         assert_eq!(role, expected);
         assert!(!prompt.contains("old_workflow_sentinel"));
         assert!(!prompt.contains("late_workflow_sentinel"));
-        if prompt.contains("Provide domain advice") {
-            assert!(prompt.contains("new_workflow_sentinel"));
-        }
+        assert!(!prompt.contains("old_workflow_sentinel"));
+        assert!(!prompt.contains("late_workflow_sentinel"));
         if role == "interface" {
             if let Some(replacement) = &self.replacement {
                 registry::register(&self.store, replacement).unwrap();
@@ -35,7 +34,7 @@ impl InferenceBackend for Script {
         Box::pin(async move {
             Ok(Generation {
                 text,
-                model: "fixture".into(),
+                model: "language-fixture/v1".into(),
                 input_tokens: Some(1),
                 output_tokens: Some(1),
                 elapsed_ms: 0.0,
@@ -44,6 +43,13 @@ impl InferenceBackend for Script {
             })
         })
     }
+}
+fn cfg() -> Config {
+    let mut cfg = Config::default()
+        .language_network_noesis_only("language-fixture/v1".into(), 1, 1)
+        .unwrap();
+    cfg.max_calls = 8;
+    cfg
 }
 fn manifest(
     id: &str,
@@ -68,33 +74,27 @@ async fn interpreted_version_selects_only_compatible_pinned_workflow_and_preserv
         late.version = "2.0.0".into();
         late.capabilities[0].version = "3.0.0".into();
         late.workflow = Some("late_workflow_sentinel".into());
-        let intent=json!({"objective":QUERY,"constraints":[],"required_capabilities":["domain.sort"],"capability_versions":{"domain.sort":"^2"},"clarification":null}).to_string();
+        let intent=json!({"objective":QUERY,"constraints":[],"required_capabilities":["domain.sort"],"capability_versions":{"domain.sort":"^2"},"clarification":null,
+            "compiled_solver_request":{"kind":"integer_sort","input":{"values":[2,1]}}}).to_string();
         let backend = Arc::new(Script {
             answers: Mutex::new(
                 vec![
                     ("interface", intent),
-                    ("solver", "Optional advice".into()),
-                    ("planner", "invalid graph".into()),
-                    ("solver", "[1,2]".into()),
+                    ("synthesizer", "Sorted values: 1, 2.".into()),
                 ]
                 .into(),
             ),
             store: store.clone(),
             replacement: replacement.then_some(late),
         });
-        let cfg = Config {
-            backend: "openai-local".into(),
-            interpret_goals: true,
-            ..Config::default()
-        };
-        let outcome = Engine::with_backend(cfg, store.clone(), backend.clone())
+        let outcome = Engine::with_backend(cfg(), store.clone(), backend.clone())
             .run(QUERY, "deep")
             .await
             .unwrap();
-        assert_eq!(outcome.status, "completed");
-        assert_eq!(outcome.answer, "[1,2]");
+        assert_eq!(outcome.status, "unverified");
+        assert_eq!(outcome.answer, "Sorted values: 1, 2.");
         assert_eq!(outcome.skills, vec!["expert.new"]);
-        assert_eq!(outcome.calls, 4);
+        assert_eq!(outcome.calls, 2);
         assert!(backend.answers.lock().unwrap().is_empty());
         let trace = store.task(&outcome.task_id).unwrap();
         let events = trace["events"].as_array().unwrap();
@@ -106,10 +106,17 @@ async fn interpreted_version_selects_only_compatible_pinned_workflow_and_preserv
         assert_eq!(resolution["bindings"][0]["version_requirement"], "^2");
         assert_eq!(resolution["bindings"][0]["version_compatible"], true);
         assert_eq!(resolution["bindings"][0]["capability_version"], "2.1.0");
-        assert!(events.iter().any(|e| e["kind"] == "expert_dispatch"
-            && e["payload"]["id"] == "expert.new"
-            && e["payload"]["version"] == "1.0.0"
-            && e["payload"]["admitted"] == true));
+        assert!(events
+            .iter()
+            .any(|e| e["kind"] == "schedule"
+                && e["payload"]["decision"] == "skip_model_backed_experts"));
+        assert!(!events.iter().any(|e| {
+            e["kind"] == "model_dispatch"
+                && matches!(
+                    e["payload"]["role"].as_str(),
+                    Some("planner" | "solver" | "explorer" | "critic" | "reflector")
+                )
+        }));
     }
 }
 #[tokio::test]
@@ -118,31 +125,26 @@ async fn incompatible_versions_remain_visible_without_falling_back_to_old_expert
     let old = manifest("expert.old", "1.9.0", "old_workflow_sentinel", &["sort"]);
     registry::register(&store, &old).unwrap();
     registry::activate(&store, &old.id, &old.version).unwrap();
-    let intent=json!({"objective":QUERY,"constraints":[],"required_capabilities":["domain.sort"],"capability_versions":{"domain.sort":"^9"},"clarification":null}).to_string();
+    let intent=json!({"objective":QUERY,"constraints":[],"required_capabilities":["domain.sort"],"capability_versions":{"domain.sort":"^9"},"clarification":null,
+        "compiled_solver_request":{"kind":"integer_sort","input":{"values":[2,1]}}}).to_string();
     let backend = Arc::new(Script {
         answers: Mutex::new(
             vec![
                 ("interface", intent),
-                ("planner", "invalid graph".into()),
-                ("solver", "[1,2]".into()),
+                ("synthesizer", "Sorted values: 1, 2.".into()),
             ]
             .into(),
         ),
         store: store.clone(),
         replacement: None,
     });
-    let cfg = Config {
-        backend: "openai-local".into(),
-        interpret_goals: true,
-        ..Config::default()
-    };
-    let outcome = Engine::with_backend(cfg, store.clone(), backend.clone())
+    let outcome = Engine::with_backend(cfg(), store.clone(), backend.clone())
         .run(QUERY, "deep")
         .await
         .unwrap();
-    assert_eq!(outcome.status, "completed");
+    assert_eq!(outcome.status, "unverified");
     assert!(outcome.skills.is_empty());
-    assert_eq!(outcome.calls, 3);
+    assert_eq!(outcome.calls, 2);
     assert!(backend.answers.lock().unwrap().is_empty());
     let trace = store.task(&outcome.task_id).unwrap();
     let resolution = &trace["events"]

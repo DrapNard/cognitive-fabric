@@ -14,9 +14,18 @@ use burn::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
 
-const INPUT_WIDTH: usize = 9;
+const INPUT_WIDTH: usize = 8;
 const HIDDEN_WIDTH: usize = 32;
 const TRAIN_MIN_NODES: usize = 5;
 const TRAIN_MAX_NODES: usize = 10;
@@ -87,10 +96,14 @@ pub struct Evaluation {
     pub min_nodes: usize,
     pub max_nodes: usize,
     pub validation_graphs: usize,
-    pub validation_edge_accuracy: f64,
+    /// Learned policy accuracy against replay-generated transition labels.
+    pub validation_learned_transition_label_accuracy: f64,
     pub validation_exact_distance_agreement: f64,
     pub transitions: usize,
-    pub edge_accuracy: f64,
+    /// Learned policy accuracy against replay-generated transition labels.
+    pub learned_transition_label_accuracy: f64,
+    /// Deterministic `candidate < target_distance` baseline; not a model score.
+    pub sign_baseline_transition_accuracy: f64,
     pub positive_precision: f64,
     pub positive_recall: f64,
     pub exact_distance_agreement: f64,
@@ -105,6 +118,10 @@ pub struct Evaluation {
     pub training_micros: u128,
     pub evaluation_micros: u128,
     pub peak_rss_kib: Option<u64>,
+    pub input_loading_absolute_peak_rss_kib: Option<u64>,
+    pub dataset_preparation_absolute_peak_rss_kib: Option<u64>,
+    pub training_absolute_peak_rss_kib: Option<u64>,
+    pub evaluation_absolute_peak_rss_kib: Option<u64>,
     pub provider_calls: usize,
     pub caveat: &'static str,
 }
@@ -159,6 +176,8 @@ impl Graph {
 struct Example {
     features: [f32; INPUT_WIDTH],
     target: i32,
+    /// Kept outside model inputs for the deterministic sign baseline only.
+    transition_margin: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +208,27 @@ struct ClrsManifest {
 struct ClrsSplitManifest {
     graphs: usize,
     sha256: String,
+}
+
+#[derive(Clone, Debug)]
+struct SplitMetadata {
+    dataset: &'static str,
+    split: &'static str,
+    validation_seed: u64,
+    caveat: &'static str,
+    dataset_manifest_sha256: Option<String>,
+    input_loading_absolute_peak_rss_kib: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct EvaluationMetadata {
+    training_examples: usize,
+    epochs: usize,
+    seed: u64,
+    split_seed: u64,
+    dataset: &'static str,
+    split: &'static str,
+    caveat: &'static str,
 }
 
 /// Train the Noesis transition model with reverse-mode autodiff and Adam.
@@ -222,11 +262,14 @@ pub fn train(config: &TrainConfig, device: Device, output: &Path) -> Result<Eval
         train_graphs,
         validation_graphs,
         test_graphs,
-        "jev_generated_bellman_ford_v1",
-        "held_out_graph_sizes",
-        validation_seed,
-        "Procedurally generated DAG shortest-path transition task; not an external benchmark or evidence of general reasoning.",
-        None,
+        SplitMetadata {
+            dataset: "jev_generated_bellman_ford_v1",
+            split: "held_out_graph_sizes",
+            validation_seed,
+            caveat: "Procedurally generated DAG shortest-path transition task; not an external benchmark or evidence of general reasoning.",
+            dataset_manifest_sha256: None,
+            input_loading_absolute_peak_rss_kib: None,
+        },
     )
 }
 
@@ -240,10 +283,20 @@ pub fn train_clrs(
 ) -> Result<Evaluation> {
     validate_config(config)?;
     device.seed(config.seed);
-    let manifest_sha256 = verify_clrs_manifest(dataset_dir)?;
-    let train_graphs = read_clrs_split(&dataset_dir.join("train.jsonl"), config.graph_count)?;
-    let validation_graphs = read_clrs_split(&dataset_dir.join("val.jsonl"), 32)?;
-    let test_graphs = read_clrs_split(&dataset_dir.join("test.jsonl"), 32)?;
+    let ((manifest_sha256, train_graphs, validation_graphs, test_graphs), input_peak) =
+        measure_peak_rss(|| {
+            let manifest_sha256 = verify_clrs_manifest(dataset_dir)?;
+            let train_graphs =
+                read_clrs_split(&dataset_dir.join("train.jsonl"), config.graph_count)?;
+            let validation_graphs = read_clrs_split(&dataset_dir.join("val.jsonl"), 32)?;
+            let test_graphs = read_clrs_split(&dataset_dir.join("test.jsonl"), 32)?;
+            Ok((
+                manifest_sha256,
+                train_graphs,
+                validation_graphs,
+                test_graphs,
+            ))
+        })?;
     train_splits(
         config,
         device,
@@ -251,11 +304,14 @@ pub fn train_clrs(
         train_graphs,
         validation_graphs,
         test_graphs,
-        "clrs30_dag_shortest_paths_v1.0.0",
-        "official_16_node_train_64_node_test",
-        0,
-        "Official CLRS-30 DAG shortest-path split with algorithmically generated graph instances; one task does not establish general cognitive reasoning.",
-        Some(manifest_sha256),
+        SplitMetadata {
+            dataset: "clrs30_dag_shortest_paths_v1.0.0",
+            split: "official_16_node_train_64_node_test",
+            validation_seed: 0,
+            caveat: "Official CLRS-30 DAG shortest-path split with algorithmically generated graph instances; one task does not establish general cognitive reasoning.",
+            dataset_manifest_sha256: Some(manifest_sha256),
+            input_loading_absolute_peak_rss_kib: input_peak,
+        },
     )
 }
 
@@ -332,15 +388,16 @@ fn train_splits(
     train_graphs: Vec<Graph>,
     validation_graphs: Vec<Graph>,
     test_graphs: Vec<Graph>,
-    dataset: &'static str,
-    split: &'static str,
-    validation_seed: u64,
-    caveat: &'static str,
-    dataset_manifest_sha256: Option<String>,
+    metadata: SplitMetadata,
 ) -> Result<Evaluation> {
-    let train_examples = transitions(&train_graphs)?;
-    let test_examples = transitions(&test_graphs)?;
-    let validation_examples = transitions(&validation_graphs)?;
+    let ((train_examples, test_examples, validation_examples), dataset_preparation_peak) =
+        measure_peak_rss(|| {
+            Ok((
+                transitions(&train_graphs)?,
+                transitions(&test_graphs)?,
+                transitions(&validation_graphs)?,
+            ))
+        })?;
     let example_count = train_examples
         .iter()
         .map(|graph| graph.examples.len())
@@ -353,87 +410,95 @@ fn train_splits(
         bail!("Training configuration exceeds the optimizer-update budget")
     }
 
-    let train_device = device.clone().autodiff();
-    let mut model = TransitionPolicy::new(&train_device);
-    let mut optimizer = AdamConfig::new().init();
-    let loss = CrossEntropyLossConfig::new()
-        .with_weights(Some(vec![1.0, 8.0]))
-        .init(&train_device);
-    let started = std::time::Instant::now();
+    let ((model, training_micros), training_peak) = measure_peak_rss(|| {
+        let train_device = device.clone().autodiff();
+        let mut model = TransitionPolicy::new(&train_device);
+        let mut optimizer = AdamConfig::new().init();
+        let loss = CrossEntropyLossConfig::new()
+            .with_weights(Some(vec![1.0, 8.0]))
+            .init(&train_device);
+        let started = std::time::Instant::now();
 
-    let mut flat = train_examples
-        .iter()
-        .flat_map(|graph| graph.examples.iter().cloned())
-        .collect::<Vec<_>>();
-    let mut shuffle = config.seed.max(1);
-    for _epoch in 0..config.epochs {
-        deterministic_shuffle(&mut flat, &mut shuffle);
-        for batch in flat.chunks(config.batch_size) {
-            let (inputs, targets) = tensors(batch, &train_device);
-            let logits = model.forward(inputs);
-            let loss_value = loss.forward(logits, targets).mean();
-            let grads = loss_value.backward();
-            let grads = burn::optim::GradientsParams::from_grads(grads, &model);
-            model = optimizer.step(config.learning_rate, model, grads);
+        let mut flat = train_examples
+            .iter()
+            .flat_map(|graph| graph.examples.iter().cloned())
+            .collect::<Vec<_>>();
+        let mut shuffle = config.seed.max(1);
+        for _epoch in 0..config.epochs {
+            deterministic_shuffle(&mut flat, &mut shuffle);
+            for batch in flat.chunks(config.batch_size) {
+                let (inputs, targets) = tensors(batch, &train_device);
+                let logits = model.forward(inputs);
+                let loss_value = loss.forward(logits, targets).mean();
+                let grads = loss_value.backward();
+                let grads = burn::optim::GradientsParams::from_grads(grads, &model);
+                model = optimizer.step(config.learning_rate, model, grads);
+            }
         }
-    }
-    let training_micros = started.elapsed().as_micros();
-    let model = model.valid();
-    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    publish_checkpoint(&model, output)?;
-    let evaluation_started = std::time::Instant::now();
-    let validation_report = evaluate(
-        &model,
-        &validation_examples,
-        &device,
-        example_count,
-        config.epochs,
-        config.seed,
-        validation_seed,
-        dataset,
-        split,
-        caveat,
-    )?;
-    let report = evaluate(
-        &model,
-        &test_examples,
-        &device,
-        example_count,
-        config.epochs,
-        config.seed,
-        if dataset.starts_with("clrs30_") {
-            0
-        } else {
-            config.seed ^ 0x9e3779b97f4a7c15
-        },
-        dataset,
-        split,
-        caveat,
-    )?;
-    let evaluation_micros = evaluation_started.elapsed().as_micros();
+        let training_micros = started.elapsed().as_micros();
+        let model = model.valid();
+        if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        publish_checkpoint(&model, output)?;
+        Ok((model, training_micros))
+    })?;
+
+    let ((validation_report, report, evaluation_micros), evaluation_peak) =
+        measure_peak_rss(|| {
+            let evaluation_started = std::time::Instant::now();
+            let validation_metadata = EvaluationMetadata {
+                training_examples: example_count,
+                epochs: config.epochs,
+                seed: config.seed,
+                split_seed: metadata.validation_seed,
+                dataset: metadata.dataset,
+                split: metadata.split,
+                caveat: metadata.caveat,
+            };
+            let validation_report =
+                evaluate(&model, &validation_examples, &device, validation_metadata)?;
+            let test_metadata = EvaluationMetadata {
+                split_seed: if metadata.dataset.starts_with("clrs30_") {
+                    0
+                } else {
+                    config.seed ^ 0x9e3779b97f4a7c15
+                },
+                ..validation_metadata
+            };
+            let report = evaluate(&model, &test_examples, &device, test_metadata)?;
+            Ok((
+                validation_report,
+                report,
+                evaluation_started.elapsed().as_micros(),
+            ))
+        })?;
     let mut report = Evaluation {
         training_micros,
         evaluation_micros,
         peak_rss_kib: peak_rss_kib(),
         validation_graphs: validation_report.graphs,
-        validation_edge_accuracy: validation_report.edge_accuracy,
+        validation_learned_transition_label_accuracy: validation_report
+            .learned_transition_label_accuracy,
         validation_exact_distance_agreement: validation_report.exact_distance_agreement,
         training_graphs: train_graphs.len(),
-        split_seed: if dataset.starts_with("clrs30_") {
+        split_seed: if metadata.dataset.starts_with("clrs30_") {
             0
         } else {
             config.seed ^ 0x9e3779b97f4a7c15
         },
-        validation_seed,
+        validation_seed: metadata.validation_seed,
         batch_size: config.batch_size,
         learning_rate: config.learning_rate,
         model_sha256: sha256_file(&output.with_extension("bpk"))?,
-        dataset_manifest_sha256,
+        dataset_manifest_sha256: metadata.dataset_manifest_sha256,
+        input_loading_absolute_peak_rss_kib: metadata.input_loading_absolute_peak_rss_kib,
+        dataset_preparation_absolute_peak_rss_kib: dataset_preparation_peak,
+        training_absolute_peak_rss_kib: training_peak,
+        evaluation_absolute_peak_rss_kib: evaluation_peak,
         ..report
     };
-    report.caveat = caveat;
+    report.caveat = metadata.caveat;
     Ok(report)
 }
 
@@ -584,10 +649,12 @@ fn transitions(graphs: &[Graph]) -> Result<Vec<GraphTransitions>> {
             let mut next = distances.clone();
             for edge in &graph.edges {
                 let candidate = (distances[edge.from] + edge.weight).min(DISTANCE_CAP);
-                let target = usize::from(candidate < distances[edge.to]);
+                let transition_margin = distances[edge.to] - candidate;
+                let target = usize::from(transition_margin > 0.0);
                 examples.push(Example {
-                    features: features(graph, edge, &distances, candidate, iteration),
+                    features: features(graph, edge, &distances, iteration),
                     target: target as i32,
+                    transition_margin,
                 });
                 if target == 1 {
                     next[edge.to] = next[edge.to].min(candidate);
@@ -620,13 +687,7 @@ fn transitions(graphs: &[Graph]) -> Result<Vec<GraphTransitions>> {
     Ok(output)
 }
 
-fn features(
-    graph: &Graph,
-    edge: &Edge,
-    distances: &[f32],
-    candidate: f32,
-    iteration: usize,
-) -> [f32; INPUT_WIDTH] {
+fn features(graph: &Graph, edge: &Edge, distances: &[f32], iteration: usize) -> [f32; INPUT_WIDTH] {
     let weight_scale = graph.weight_scale;
     let scale = (graph.nodes as f32 * weight_scale).max(1.0);
     let degree = graph.out_degree[edge.from] as f32;
@@ -635,13 +696,12 @@ fn features(
         normalized_distance(distances[edge.from], scale),
         edge.weight / weight_scale,
         normalized_distance(distances[edge.to], scale),
-        normalized_distance(candidate, scale),
-        ((distances[edge.to] - candidate) / scale).clamp(-1.0, 1.0),
         if distances[edge.from] < DISTANCE_CAP {
             1.0
         } else {
             0.0
         },
+        edge.from as f32 / graph.nodes.max(1) as f32,
         if edge.to + 1 == graph.nodes { 1.0 } else { 0.0 },
         (degree / max_degree).clamp(0.0, 1.0),
         iteration as f32 / graph.nodes.max(1) as f32,
@@ -672,16 +732,11 @@ fn evaluate(
     model: &TransitionPolicy,
     graphs: &[GraphTransitions],
     device: &Device,
-    training_examples: usize,
-    epochs: usize,
-    seed: u64,
-    split_seed: u64,
-    dataset: &'static str,
-    split: &'static str,
-    caveat: &'static str,
+    metadata: EvaluationMetadata,
 ) -> Result<Evaluation> {
     let mut total = 0usize;
     let mut correct = 0usize;
+    let mut sign_baseline_correct = 0usize;
     let mut tp = 0usize;
     let mut fp = 0usize;
     let mut positives = 0usize;
@@ -698,8 +753,10 @@ fn evaluate(
             for (offset, (sample, pair)) in batch.iter().zip(logits.chunks_exact(2)).enumerate() {
                 let prediction = usize::from(pair[1] > pair[0]);
                 let actual = sample.target as usize;
+                let sign_baseline_prediction = usize::from(sample.transition_margin > 0.0);
                 total += 1;
                 correct += usize::from(prediction == actual);
+                sign_baseline_correct += usize::from(sign_baseline_prediction == actual);
                 positives += actual;
                 tp += usize::from(prediction == 1 && actual == 1);
                 fp += usize::from(prediction == 1 && actual == 0);
@@ -710,16 +767,13 @@ fn evaluate(
         }
         // Evaluate final shortest-path distance agreement by replaying the
         // learned classifier at each bounded Bellman-Ford round.
-        for _ in 0..graph.graph.nodes {
+        for iteration in 0..graph.graph.nodes {
             let previous = predicted.clone();
             let round_features = graph
                 .graph
                 .edges
                 .iter()
-                .map(|edge| {
-                    let candidate = (previous[edge.from] + edge.weight).min(DISTANCE_CAP);
-                    features(&graph.graph, edge, &previous, candidate, 0)
-                })
+                .map(|edge| features(&graph.graph, edge, &previous, iteration))
                 .collect::<Vec<_>>();
             let round_predictions = predict_batch(model, &round_features, device)?;
             for (edge, should_relax) in graph.graph.edges.iter().zip(round_predictions) {
@@ -747,29 +801,30 @@ fn evaluate(
         .collect::<Vec<_>>();
     let parameter_count = model.num_params();
     Ok(Evaluation {
-        dataset,
+        dataset: metadata.dataset,
         transition_label_source: "locally_replayed_bellman_ford_on_graph_inputs",
-        seed,
-        split_seed,
+        seed: metadata.seed,
+        split_seed: metadata.split_seed,
         validation_seed: 0,
         optimizer: "Adam",
-        split,
+        split: metadata.split,
         graphs: graphs.len(),
         training_graphs: 0,
         min_nodes: *nodes.iter().min().unwrap_or(&0),
         max_nodes: *nodes.iter().max().unwrap_or(&0),
         validation_graphs: 0,
-        validation_edge_accuracy: 0.0,
+        validation_learned_transition_label_accuracy: 0.0,
         validation_exact_distance_agreement: 0.0,
         transitions: total,
-        edge_accuracy: ratio(correct, total),
+        learned_transition_label_accuracy: ratio(correct, total),
+        sign_baseline_transition_accuracy: ratio(sign_baseline_correct, total),
         positive_precision: ratio(tp, tp + fp),
         positive_recall: ratio(tp, positives),
         exact_distance_agreement: ratio(exact, graphs.len()),
         exact_solver_distance_agreement: ratio(exact_solver, graphs.len()),
         model_parameters: parameter_count,
-        training_examples,
-        epochs,
+        training_examples: metadata.training_examples,
+        epochs: metadata.epochs,
         batch_size: 0,
         learning_rate: 0.0,
         model_sha256: String::new(),
@@ -777,8 +832,12 @@ fn evaluate(
         training_micros: 0,
         evaluation_micros: 0,
         peak_rss_kib: None,
+        input_loading_absolute_peak_rss_kib: None,
+        dataset_preparation_absolute_peak_rss_kib: None,
+        training_absolute_peak_rss_kib: None,
+        evaluation_absolute_peak_rss_kib: None,
         provider_calls: 0,
-        caveat,
+        caveat: metadata.caveat,
     })
 }
 
@@ -848,6 +907,54 @@ fn peak_rss_kib() -> Option<u64> {
     None
 }
 
+/// Sample resident process memory during one stage. Values are absolute RSS,
+/// including the process's already-resident baseline. The 2 ms sampling
+/// interval can miss brief peaks, and the sampler does not observe accelerator
+/// allocations owned outside this process.
+fn measure_peak_rss<T>(operation: impl FnOnce() -> Result<T>) -> Result<(T, Option<u64>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let running = Arc::new(AtomicBool::new(true));
+        let peak = Arc::new(AtomicU64::new(current_rss_kib().unwrap_or(0)));
+        let worker_running = Arc::clone(&running);
+        let worker_peak = Arc::clone(&peak);
+        let sampler = thread::spawn(move || {
+            while worker_running.load(Ordering::Relaxed) {
+                if let Some(rss) = current_rss_kib() {
+                    worker_peak.fetch_max(rss, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            if let Some(rss) = current_rss_kib() {
+                worker_peak.fetch_max(rss, Ordering::Relaxed);
+            }
+        });
+        let result = operation();
+        running.store(false, Ordering::Relaxed);
+        let _ = sampler.join();
+        let sampled_peak = match peak.load(Ordering::Relaxed) {
+            0 => None,
+            value => Some(value),
+        };
+        result.map(|value| (value, sampled_peak))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        operation().map(|value| (value, None))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_rss_kib() -> Option<u64> {
+    let statm = fs::read_to_string("/proc/self/statm").ok()?;
+    let resident_pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return None;
+    }
+    Some(resident_pages.saturating_mul(page_size as u64) / 1024)
+}
+
 /// Reject model artifacts that are not regular files or exceed the bounded checkpoint size.
 pub fn validate_checkpoint(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
@@ -903,6 +1010,66 @@ mod tests {
     }
 
     #[test]
+    fn learned_inputs_exclude_candidate_and_margin_and_use_current_iteration() {
+        let graph = Graph::new(
+            4,
+            vec![
+                Edge {
+                    from: 0,
+                    to: 3,
+                    weight: 2.0,
+                },
+                Edge {
+                    from: 0,
+                    to: 1,
+                    weight: 5.0,
+                },
+            ],
+            0,
+            None,
+        );
+        let distances = [2.0, 8.0, 7.0, 9.0];
+        let first_round = features(&graph, &graph.edges[0], &distances, 0);
+        let third_round = features(&graph, &graph.edges[0], &distances, 2);
+
+        // Inputs contain source/target operands and graph structure, but not
+        // the computed candidate or candidate-minus-target margin.
+        assert_eq!(first_round, [0.1, 0.4, 0.45, 1.0, 0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(third_round[7], 0.5);
+        assert_ne!(first_round, third_round);
+    }
+
+    #[test]
+    fn deterministic_sign_baseline_is_kept_outside_learned_inputs() {
+        let graph = Graph::new(
+            3,
+            vec![
+                Edge {
+                    from: 0,
+                    to: 1,
+                    weight: 2.0,
+                },
+                Edge {
+                    from: 0,
+                    to: 2,
+                    weight: 1.0,
+                },
+            ],
+            0,
+            None,
+        );
+        let result = transitions(&[graph]).unwrap();
+        assert!(!result[0].examples.is_empty());
+        for sample in &result[0].examples {
+            assert_eq!(
+                usize::from(sample.transition_margin > 0.0),
+                sample.target as usize
+            );
+            assert_eq!(sample.features.len(), INPUT_WIDTH);
+        }
+    }
+
+    #[test]
     fn trained_noesis_checkpoint_roundtrips_and_runs_structured_inference() {
         let root = std::env::temp_dir().join(format!("jev-training-{}", uuid::Uuid::new_v4()));
         let model_path = root.join("noesis-policy");
@@ -921,6 +1088,8 @@ mod tests {
         assert_eq!(report.graphs, 64);
         assert!(report.model_parameters >= HIDDEN_WIDTH * INPUT_WIDTH);
         assert_eq!(report.provider_calls, 0);
+        assert!(report.learned_transition_label_accuracy.is_finite());
+        assert!(report.sign_baseline_transition_accuracy.is_finite());
         let checkpoint = model_path.with_extension("bpk");
         validate_checkpoint(&checkpoint).unwrap();
         let original = fs::read(&checkpoint).unwrap();
@@ -928,7 +1097,7 @@ mod tests {
         assert_eq!(fs::read(&checkpoint).unwrap(), original);
         let prediction = load_and_predict(
             &model_path,
-            &[[0.0, 0.25, 1.0, 0.25, 0.75, 1.0, 0.0, 1.0, 0.0]],
+            &[[0.0, 0.25, 1.0, 0.75, 1.0, 0.0, 1.0, 0.0]],
             Device::flex(),
         )
         .unwrap();

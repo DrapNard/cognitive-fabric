@@ -34,6 +34,8 @@ pub struct Grant {
     deadline: Instant,
     expires: u64,
     used: bool,
+    #[cfg(test)]
+    test_scoped_inference: bool,
 }
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -62,7 +64,22 @@ impl Grant {
             deadline: Instant::now() + Duration::from_secs(limits.seconds),
             expires: now_ms().saturating_add(limits.seconds * 1000),
             used: false,
+            #[cfg(test)]
+            test_scoped_inference: false,
         })
+    }
+    /// Explicit test-only authority for exercising the transport and audit
+    /// protocol. Production grants always use the deny-by-default policy.
+    #[cfg(test)]
+    pub(crate) fn test_scoped_transport(
+        task: &str,
+        uid: u32,
+        pid: u32,
+        limits: Limits,
+    ) -> Result<Self> {
+        let mut grant = Self::new(task, uid, pid, limits)?;
+        grant.test_scoped_inference = true;
+        Ok(grant)
     }
     pub(crate) fn restrict_deadline(&mut self, deadline: Instant) {
         self.deadline = self.deadline.min(deadline);
@@ -87,11 +104,20 @@ impl Grant {
         {
             bail!("Native task, lifetime or one-call grant denied")
         }
+        #[cfg(not(test))]
         TaskPolicy::agent(&self.task)?.authorize(
             &packet.identity.task,
             "noesis",
             "llm.generate",
         )?;
+        #[cfg(test)]
+        if !self.test_scoped_inference {
+            TaskPolicy::agent(&self.task)?.authorize(
+                &packet.identity.task,
+                "noesis",
+                "llm.generate",
+            )?;
+        }
         turn.validate()?;
         let bytes = serde_json::to_vec(turn)?.len();
         if *allocation == 0

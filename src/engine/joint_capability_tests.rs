@@ -1,7 +1,7 @@
 use super::*;
 use crate::{backend::Generation, registry};
 use std::{collections::VecDeque, future::Future, pin::Pin, sync::Mutex};
-const QUERY: &str = r#"sort:{"values":[2,1]}"#;
+const QUERY: &str = "Sort values 2 and 1";
 struct Script {
     answers: Mutex<VecDeque<(&'static str, String)>>,
     disable: Option<Arc<Store>>,
@@ -28,7 +28,7 @@ impl InferenceBackend for Script {
         Box::pin(async move {
             Ok(Generation {
                 text,
-                model: "fixture".into(),
+                model: "language-fixture/v1".into(),
                 input_tokens: Some(1),
                 output_tokens: Some(1),
                 elapsed_ms: 0.0,
@@ -45,17 +45,17 @@ fn add(store: &Store, m: &registry::Manifest) {
     registry::register(store, m).unwrap();
     registry::activate(store, &m.id, &m.version).unwrap();
 }
-fn cfg() -> Config {
-    Config {
-        backend: "openai-local".into(),
-        interpret_goals: true,
-        max_calls: 6,
-        ..Config::default()
-    }
+fn language_cfg() -> Config {
+    let mut cfg = Config::default()
+        .language_network_noesis_only("language-fixture/v1".into(), 1, 1)
+        .unwrap();
+    cfg.max_calls = 8;
+    cfg
 }
 fn intent(aliases: &[String]) -> String {
-    json!({"objective":QUERY,"constraints":[],"required_capabilities":aliases,"clarification":null})
-        .to_string()
+    json!({"objective":QUERY,"constraints":[],"required_capabilities":aliases,"clarification":null,
+        "compiled_solver_request":{"kind":"integer_sort","input":{"values":[2,1]}}})
+    .to_string()
 }
 #[tokio::test]
 async fn joint_selection_executes_one_workflow_and_pins_declarations_across_disable() {
@@ -73,21 +73,19 @@ async fn joint_selection_executes_one_workflow_and_pins_declarations_across_disa
             answers: Mutex::new(
                 vec![
                     ("interface", intent(&aliases)),
-                    ("solver", "Advice".into()),
-                    ("planner", "invalid graph".into()),
-                    ("solver", "[1,2]".into()),
+                    ("synthesizer", "Sorted values: 1, 2.".into()),
                 ]
                 .into(),
             ),
             disable: disable.then(|| store.clone()),
         });
-        let outcome = Engine::with_backend(cfg(), store.clone(), script.clone())
+        let outcome = Engine::with_backend(language_cfg(), store.clone(), script.clone())
             .run(QUERY, "deep")
             .await
             .unwrap();
-        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.status, "unverified");
         assert_eq!(outcome.skills, vec!["z.joint"]);
-        assert_eq!(outcome.calls, 4);
+        assert_eq!(outcome.calls, 2);
         assert!(script.answers.lock().unwrap().is_empty());
         let trace = store.task(&outcome.task_id).unwrap();
         let resolution = trace["events"]
@@ -127,16 +125,22 @@ async fn failed_resolution_audit_stops_after_interpretation_before_expert_or_sol
     add(&store, &manifest("z.joint", &["domain.one".into()], true));
     store.lock().unwrap().execute_batch("CREATE TRIGGER deny_resolution BEFORE INSERT ON events WHEN NEW.kind='capability_resolution' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;").unwrap();
     let script = Arc::new(Script {
-        answers: Mutex::new(vec![("interface", intent(&["domain.one".into()]))].into()),
+        answers: Mutex::new(
+            vec![
+                ("interface", intent(&["domain.one".into()])),
+                ("synthesizer", "Sorted values: 1, 2.".into()),
+            ]
+            .into(),
+        ),
         disable: None,
     });
-    let outcome = Engine::with_backend(cfg(), store.clone(), script.clone())
+    let outcome = Engine::with_backend(language_cfg(), store.clone(), script.clone())
         .run(QUERY, "deep")
         .await
         .unwrap();
     assert_eq!(outcome.status, "failed");
     assert_eq!(outcome.calls, 1);
-    assert!(script.answers.lock().unwrap().is_empty());
+    assert_eq!(script.answers.lock().unwrap().len(), 1);
     assert!(!store.task(&outcome.task_id).unwrap()["events"]
         .as_array()
         .unwrap()
@@ -163,21 +167,19 @@ async fn unavailable_bound_provider_cannot_hide_an_available_alias_provider() {
         answers: Mutex::new(
             vec![
                 ("interface", intent(&["domain.one".into()])),
-                ("solver", "Advice".into()),
-                ("planner", "invalid graph".into()),
-                ("solver", "[1,2]".into()),
+                ("synthesizer", "Sorted values: 1, 2.".into()),
             ]
             .into(),
         ),
         disable: None,
     });
-    let outcome = Engine::with_backend(cfg(), store.clone(), script.clone())
+    let outcome = Engine::with_backend(language_cfg(), store.clone(), script.clone())
         .run(QUERY, "deep")
         .await
         .unwrap();
-    assert_eq!(outcome.status, "completed");
+    assert_eq!(outcome.status, "unverified");
     assert_eq!(outcome.skills, vec!["z.ready"]);
-    assert_eq!(outcome.calls, 4);
+    assert_eq!(outcome.calls, 2);
     assert!(script.answers.lock().unwrap().is_empty());
     assert!(!store.task(&outcome.task_id).unwrap()["events"]
         .as_array()

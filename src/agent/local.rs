@@ -307,9 +307,12 @@ mod duplicate_provider_tests {
                 parallel_tool_calls: None,
                 reasoning_effort: None,
             };
-            let result = tokio::time::timeout(Duration::from_secs(3), backend.complete(&turn, 128))
-                .await
-                .unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                backend.complete_role("interface", &turn, 128),
+            )
+            .await
+            .unwrap();
             if duplicate {
                 assert_eq!(
                     result.unwrap_err().to_string(),
@@ -403,11 +406,13 @@ mod duplicate_provider_tests {
                 "reasoning_effort":per_turn_effort,
             }))
             .unwrap();
-            let completion =
-                tokio::time::timeout(Duration::from_secs(3), backend.complete(&turn, 128))
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let completion = tokio::time::timeout(
+                Duration::from_secs(3),
+                backend.complete_role("interface", &turn, 128),
+            )
+            .await
+            .unwrap()
+            .unwrap();
             assert_eq!(completion.model, "same-configured-model");
         }
         provider.await.unwrap();

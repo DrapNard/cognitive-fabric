@@ -275,7 +275,7 @@ impl InferenceBackend for Script {
     }
 }
 #[tokio::test]
-async fn measured_retry_runs_through_engine_and_preserves_independent_verification() {
+async fn measured_retry_policy_cannot_authorize_noesis_provider_dispatch() {
     for allow in [false, true] {
         let cfg = Config {
             backend: "openai-local".into(),
@@ -291,22 +291,21 @@ async fn measured_retry_runs_through_engine_and_preserves_independent_verificati
         }
         let policy = Arc::new(policy(&s, t));
         let descriptor = policy.descriptor();
-        let script = if allow {
+        assert_eq!(policy.decide(&request(&s)).unwrap().allow, allow);
+        // A favorable empirical retry decision is not authority for Noesis to
+        // dispatch a conventional reasoning model. Keep the fixture available
+        // to prove denial occurs before any provider contact.
+        let script = Arc::new(Script(Mutex::new(
             vec![
                 ("planner", "invalid plan"),
                 ("solver", "[3,2,1]"),
                 ("solver", "[1,2,3]"),
             ]
-        } else {
-            vec![("planner", "invalid plan"), ("solver", "[3,2,1]")]
-        };
-        let engine = Engine::with_backend(
-            cfg,
-            store.clone(),
-            Arc::new(Script(Mutex::new(script.into()))),
-        )
-        .with_escalation_policy(policy)
-        .unwrap();
+            .into(),
+        )));
+        let engine = Engine::with_backend(cfg, store.clone(), script.clone())
+            .with_escalation_policy(policy)
+            .unwrap();
         let outcome = engine
             .run_profile(
                 r#"sort:{"values":[3,1,2]}"#,
@@ -315,35 +314,26 @@ async fn measured_retry_runs_through_engine_and_preserves_independent_verificati
             )
             .await
             .unwrap();
-        assert_eq!(outcome.calls, if allow { 3 } else { 2 });
-        assert_eq!(outcome.status, if allow { "completed" } else { "rejected" });
+        crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
         assert_eq!(
-            outcome.stop_reason,
-            if allow {
-                "verified"
-            } else {
-                "escalation_declined"
-            }
+            script.0.lock().unwrap().len(),
+            3,
+            "provider must not be called"
         );
         let trace = store.task(&outcome.task_id).unwrap();
         let events = trace["events"].as_array().unwrap();
-        let intent = events
-            .iter()
-            .find(|e| e["kind"] == "escalation_intent")
-            .unwrap();
-        assert_eq!(
-            intent["payload"]["request"]["verification_criterion"],
-            "integer_sort/v1"
-        );
-        assert_eq!(
-            intent["payload"]["request"]["configuration_sha256"],
-            s.configuration_sha256
-        );
-        assert_eq!(
-            intent["payload"]["policy"],
-            serde_json::to_value(&descriptor).unwrap()
-        );
-        assert_eq!(outcome.resources.tool_calls, if allow { 2 } else { 1 });
+        assert!(events.iter().all(|event| !matches!(
+            event["kind"].as_str(),
+            Some("verification" | "escalation_intent" | "escalation_decision")
+        )));
+        assert!(trace["events"].as_array().unwrap().iter().all(|event| {
+            event["kind"] != "verification_claim" && event["kind"] != "verified_result"
+        }));
+        // The policy descriptor remains inspectable, but it does not override
+        // the independent provider-denial boundary.
+        assert!(!descriptor.id.is_empty());
+        assert!(!descriptor.version.is_empty());
+        assert_eq!(outcome.resources.tool_calls, 0);
     }
 }
 

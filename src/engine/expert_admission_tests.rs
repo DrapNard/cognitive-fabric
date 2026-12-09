@@ -119,15 +119,16 @@ async fn unaffordable_first_workflow_does_not_hide_affordable_ranked_candidate()
             .iter()
             .filter(|p| p.contains("SECOND_ADVICE"))
             .count(),
-        1
+        0
     );
-    assert!(prompts.iter().any(|p| p.contains("SECOND_RESULT")));
-    assert_eq!(result.calls, 3);
-    assert_eq!(result.resources.reserved_output_tokens, 832);
-    assert_eq!(result.status, "unverified");
+    assert!(!prompts.iter().any(|p| p.contains("SECOND_RESULT")));
+    assert_eq!(result.calls, 0);
+    assert_eq!(result.resources.reserved_output_tokens, 0);
+    assert_eq!(result.status, "failed");
+    assert!(prompts.is_empty());
 }
 #[tokio::test(start_paused = true)]
-async fn admitted_timeout_does_not_buy_another_expert_attempt() {
+async fn admitted_cognitive_expert_is_denied_before_provider_and_no_fallback_runs() {
     let (engine, store, backend) = engine(false, 1);
     let result = engine.run("Explain Rust ownership", "deep").await.unwrap();
     let trace = store.task(&result.task_id).unwrap();
@@ -138,20 +139,18 @@ async fn admitted_timeout_does_not_buy_another_expert_attempt() {
         .unwrap()
         .iter()
         .any(|p| p.contains("SECOND_ADVICE")));
-    assert_eq!(
-        trace["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["kind"] == "expert_failure")
-            .count(),
-        1
-    );
-    assert_eq!(result.calls, 3);
-    assert!(result.resources.output_tokens.is_none());
+    assert!(!trace["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "expert_failure"));
+    assert_eq!(result.status, "failed");
+    assert_eq!(result.calls, 0);
+    assert_eq!(result.resources.reserved_output_tokens, 0);
+    assert!(backend.prompts.lock().unwrap().is_empty());
 }
 #[tokio::test]
-async fn admitted_provider_failure_is_fatal_without_another_expert() {
+async fn cognitive_role_denial_is_fatal_before_provider_and_without_another_expert() {
     let (engine, store, backend) = engine(false, 2);
     assert_eq!(
         engine
@@ -162,7 +161,7 @@ async fn admitted_provider_failure_is_fatal_without_another_expert() {
         "failed"
     );
     let prompts = backend.prompts.lock().unwrap();
-    assert_eq!(prompts.len(), 1);
+    assert!(prompts.is_empty());
     let task: String = store
         .lock()
         .unwrap()
@@ -171,6 +170,15 @@ async fn admitted_provider_failure_is_fatal_without_another_expert() {
     let trace = store.task(&task).unwrap();
     assert_eq!(dispatches(&trace), vec![("rust.first.s1".into(), true)]);
     assert_eq!(trace["task"]["status"], "failed");
+    assert_eq!(
+        trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "expert_dispatch")
+            .count(),
+        1
+    );
 }
 #[tokio::test]
 async fn refusal_audit_failure_never_selects_another_candidate() {
@@ -204,8 +212,10 @@ async fn prompt_budget_refusal_of_legacy_workflow_can_select_shorter_advice() {
     );
     let prompts = backend.prompts.lock().unwrap();
     assert!(!prompts.iter().any(|p| p.contains("FIRST_ADVICE")));
-    assert!(prompts.iter().any(|p| p.contains("SECOND_ADVICE")));
-    assert_eq!(outcome.calls, 3);
+    assert!(!prompts.iter().any(|p| p.contains("SECOND_ADVICE")));
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(outcome.calls, 0);
+    assert_eq!(outcome.resources.reserved_output_tokens, 0);
     assert!(outcome.resources.prompt_bytes <= 6000);
 }
 
@@ -220,8 +230,8 @@ async fn refused_bound_model_has_no_backend_snapshot_or_phase_allocation() {
     registry::register(&store, &manifest).unwrap();
     registry::activate(&store, "rust.first.s1", "2.0.0").unwrap();
     let outcome = engine.run("Explain Rust ownership", "deep").await.unwrap();
-    assert_eq!(outcome.status, "unverified");
-    assert_eq!(outcome.calls, 3);
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(outcome.calls, 0);
     let trace = store.task(&outcome.task_id).unwrap();
     let events = trace["events"].as_array().unwrap();
     assert!(!events.iter().any(|e| e["kind"] == "expert_model_snapshot"));
@@ -246,11 +256,9 @@ async fn refused_bound_model_has_no_backend_snapshot_or_phase_allocation() {
         .iter()
         .position(|e| e["kind"] == "expert_phase_budget")
         .unwrap();
-    let dispatch = events
-        .iter()
-        .position(|e| e["kind"] == "model_dispatch")
-        .unwrap();
-    assert!(admission < phase && phase < dispatch);
+    assert!(admission < phase);
+    assert!(!events.iter().any(|e| e["kind"] == "model_dispatch"));
+    assert!(!events.iter().any(|e| e["kind"] == "expert_model_snapshot"));
 }
 
 #[tokio::test]
@@ -277,8 +285,8 @@ async fn all_refused_candidates_allocate_no_advice_phase_or_model_calls() {
         .unwrap()
         .iter()
         .any(|p| p.contains("FIRST_ADVICE") || p.contains("SECOND_ADVICE")));
-    assert_eq!(outcome.calls, 2);
-    assert_eq!(outcome.resources.reserved_output_tokens, 640);
+    assert_eq!(outcome.calls, 0);
+    assert_eq!(outcome.resources.reserved_output_tokens, 0);
     let metadata = crate::evaluation::model_metadata::read(&store, &outcome.task_id).unwrap();
     assert_eq!(
         serde_json::to_value(metadata.expert_advice).unwrap()["phases_started"],

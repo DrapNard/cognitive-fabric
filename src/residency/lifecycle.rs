@@ -1870,13 +1870,9 @@ mod generation_history_tests {
                 temperature: 0.0,
             },
         );
-        cfg.role_profiles.insert(
-            "planner".into(),
-            crate::config::RoleProfile {
-                model: "local.legacy-reasoner".into(),
-                temperature: 0.0,
-            },
-        );
+        assert!(cfg
+            .require_role_model("planner", "local.legacy-reasoner")
+            .is_err());
         let policy = NativeLifecyclePolicy::draft_for_config(
             &cfg,
             NativePolicyDraftOptions {

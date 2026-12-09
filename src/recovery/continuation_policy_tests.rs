@@ -7,7 +7,6 @@ use std::{
     pin::Pin,
     sync::atomic::{AtomicUsize, Ordering},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const ORIGINAL_QUERY: &str = r#"sort:{"values":[3,1,2]}"#;
 
@@ -332,110 +331,50 @@ async fn explicit_restoration_cannot_invoke_callbacks_without_approval_or_take_a
     std::fs::remove_dir_all(root).unwrap();
 }
 
-async fn response(listener: tokio::net::TcpListener, answers: Vec<&'static str>) {
-    for answer in answers {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut bytes = Vec::new();
-        loop {
-            let mut chunk = [0; 4096];
-            let n = socket.read(&mut chunk).await.unwrap();
-            assert!(n > 0);
-            bytes.extend_from_slice(&chunk[..n]);
-            assert!(bytes.len() < 131072);
-            if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&bytes[..end]);
-                let length = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length: ")
-                            .and_then(|v| v.parse::<usize>().ok())
-                    })
-                    .unwrap();
-                if bytes.len() >= end + 4 + length {
-                    let body: Value =
-                        serde_json::from_slice(&bytes[end + 4..end + 4 + length]).unwrap();
-                    assert_eq!(body["model"], "local-model");
-                    break;
-                }
-            }
-        }
-        let body=json!({"model":"fixture/v1","choices":[{"message":{"content":answer}}],"usage":{"prompt_tokens":20,"completion_tokens":10}}).to_string();
-        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
-    }
-}
-
 #[tokio::test]
-async fn public_custom_policy_continuation_preserves_decisions_original_charges_and_http_calls() {
+async fn public_custom_policy_continuation_denies_before_callback_or_http() {
     for allow in [false, true] {
         let (store, root) = persistent();
         let policy = Arc::new(Policy::new(store.clone(), allow));
         let descriptor = policy.descriptor();
         let (store, task) =
-            super::tests::fixture_in_with_policy(store, false, Some(descriptor.clone())).await;
+            super::tests::fixture_in_with_policy(store, false, Some(descriptor)).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-        store.lock().unwrap().execute("UPDATE events SET payload=json_set(payload,'$.configuration.api_base',?2) WHERE task_id=?1 AND kind='execution_settings'",rusqlite::params![task,endpoint]).unwrap();
-        let mut answers = vec!["remaining advice", "[3,2,1]"];
-        if allow {
-            answers.push("[1,2,3]");
-        }
-        let server = tokio::spawn(response(listener, answers));
-        let report = tokio::time::timeout(
-            Duration::from_secs(10),
-            resume_with_escalation_policy(
-                store.clone(),
-                &task,
-                true,
-                policy.clone(),
-                std::future::pending(),
-            ),
+        store.lock().unwrap().execute(
+            "UPDATE events SET payload=json_set(payload,'$.configuration.api_base',?2) WHERE task_id=?1 AND kind='execution_settings'",
+            rusqlite::params![task, endpoint],
+        ).unwrap();
+        let before = store.task(&task).unwrap();
+        let before_audit = store.inference_audit(&task).unwrap();
+        let error = resume_with_escalation_policy(
+            store.clone(),
+            &task,
+            true,
+            policy.clone(),
+            std::future::pending(),
         )
         .await
-        .unwrap()
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), server)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(report["new_calls"], if allow { 3 } else { 2 });
-        assert_eq!(
-            report["status"],
-            if allow { "completed" } else { "rejected" }
+        .unwrap_err();
+        assert!(error.to_string().contains("Denied"), "{error}");
+        assert_eq!(store.task(&task).unwrap(), before);
+        let after_audit = store.inference_audit(&task).unwrap();
+        for field in [
+            "reserved_calls",
+            "reserved_output_tokens",
+            "charged_prompt_bytes",
+        ] {
+            assert_eq!(
+                after_audit[field], before_audit[field],
+                "charge changed: {field}"
+            );
+        }
+        assert_eq!(policy.decisions.load(Ordering::Acquire), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
         );
-        assert_eq!(report["verified"], allow);
-        assert_eq!(report["verification_attempted"], true);
-        assert_eq!(
-            report["escalation_policy"],
-            serde_json::to_value(&descriptor).unwrap()
-        );
-        assert_eq!(policy.decisions.load(Ordering::Acquire), 1);
-        let audit = store.inference_audit(&task).unwrap();
-        assert_eq!(audit["reserved_calls"], if allow { 5 } else { 4 });
-        assert_eq!(
-            audit["reserved_output_tokens"],
-            if allow { 1408 } else { 1024 }
-        );
-        let trace = store.task(&task).unwrap();
-        let events = trace["events"].as_array().unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e["kind"] == "execution_settings")
-                .count(),
-            1
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e["kind"] == "escalation_policy")
-                .count(),
-            2
-        );
-        assert!(events
-            .iter()
-            .filter(|e| e["kind"] == "escalation_policy")
-            .all(|e| e["payload"]["policy"] == serde_json::to_value(&descriptor).unwrap()));
         drop(policy);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
@@ -570,180 +509,72 @@ impl crate::backend::InferenceBackend for Original {
 }
 
 #[tokio::test]
-async fn restored_custom_revision_requires_the_original_durable_allowance_before_http() {
-    for mutation in 0..10 {
-        let (store, root) = persistent();
-        let policy = Arc::new(Policy::new(store.clone(), true));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-        let cfg = Config {
-            backend: "openai-local".into(),
-            api_base: endpoint,
-            interpret_goals: false,
-            max_tokens: 3000,
-            ..Config::default()
-        };
-        let script = Arc::new(Original(std::sync::Mutex::new(
-            vec![
-                ("planner", "invalid plan"),
-                ("solver", "[3,2,1]"),
-                ("solver", "[1,2,3]"),
-            ]
-            .into(),
-        )));
-        let engine = crate::engine::Engine::with_backend(cfg, store.clone(), script)
-            .with_escalation_policy(policy.clone())
-            .unwrap();
-        let original = engine
-            .run_profile(
-                r#"sort:{"values":[3,1,2]}"#,
-                "deep",
-                crate::engine::ExecutionProfile::Collective,
-            )
+async fn engine_denies_cognitive_provider_before_custom_policy_or_http() {
+    let (store, root) = persistent();
+    let policy = Arc::new(Policy::new(store.clone(), true));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let cfg = Config {
+        backend: "openai-local".into(),
+        api_base: endpoint,
+        interpret_goals: false,
+        max_tokens: 3000,
+        ..Config::default()
+    };
+    let script = Arc::new(Original(std::sync::Mutex::new(
+        vec![("planner", "invalid plan"), ("solver", "candidate")].into(),
+    )));
+    let engine = crate::engine::Engine::with_backend(cfg, store.clone(), script.clone())
+        .with_escalation_policy(policy.clone())
+        .unwrap();
+    let outcome = engine
+        .run_profile(
+            r#"sort:{"values":[3,1,2]}"#,
+            "deep",
+            crate::engine::ExecutionProfile::Collective,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(script.0.lock().unwrap().len(), 2);
+    assert_eq!(policy.decisions.load(Ordering::Acquire), 0);
+    let audit = store.inference_audit(&outcome.task_id).unwrap();
+    assert_eq!(audit["reserved_calls"], 0);
+    let trace = store.task(&outcome.task_id).unwrap();
+    assert!(!trace["events"].as_array().unwrap().iter().any(|event| {
+        event["kind"] == "model_dispatch" || event["kind"] == "escalation_intent"
+    }));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
             .await
-            .unwrap();
-        assert_eq!(original.status, "completed");
-        let task = original.task_id;
-        // Retain the real audited prefix through the second ready-solver boundary,
-        // synthesizing interruption before its next charged dispatch.
-        {
-            let db = store.lock().unwrap();
-            let boundary: u64 = db
-                .query_row(
-                    "SELECT max(id) FROM events WHERE task_id=?1 AND kind='reasoning_boundary'",
-                    [&task],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            db.execute(
-                "DELETE FROM events WHERE task_id=?1 AND id>?2",
-                rusqlite::params![task, boundary],
-            )
-            .unwrap();
-            db.execute(
-                "UPDATE tasks SET status='interrupted',answer='' WHERE id=?1",
-                [&task],
-            )
-            .unwrap();
-            match mutation {
-                1 => {
-                    db.execute(
-                        "DELETE FROM events WHERE task_id=?1 AND kind='escalation_intent'",
-                        [&task],
-                    )
-                    .unwrap();
-                }
-                2 => {
-                    db.execute("UPDATE events SET payload=json_set(payload,'$.decision.allow',json('false')) WHERE task_id=?1 AND kind='escalation_decision'",[&task]).unwrap();
-                }
-                3 => {
-                    db.execute("UPDATE events SET payload=json_set(payload,'$.request.configuration_sha256',?2) WHERE task_id=?1 AND kind='escalation_intent'",rusqlite::params![task,"f".repeat(64)]).unwrap();
-                }
-                4 => {
-                    db.execute("UPDATE events SET source='foreign' WHERE task_id=?1 AND kind='escalation_decision'",[&task]).unwrap();
-                }
-                5 => {
-                    db.execute("UPDATE events SET payload=json_set(payload,'$.request.runtime_sources_sha256',?2) WHERE task_id=?1 AND kind='escalation_intent'",rusqlite::params![task,"f".repeat(64)]).unwrap();
-                }
-                6 => {
-                    db.execute("UPDATE events SET payload=json_set(payload,'$.request.required_calls',3) WHERE task_id=?1 AND kind='escalation_intent'",[&task]).unwrap();
-                }
-                7 => {
-                    db.execute("UPDATE events SET payload=json_set(payload,'$.candidate_sha256',?2) WHERE task_id=?1 AND kind='escalation_decision'",rusqlite::params![task,"f".repeat(64)]).unwrap();
-                }
-                8 => {
-                    db.execute("UPDATE events SET payload=json_set(payload,'$.request.required_prompt_bytes',0) WHERE task_id=?1 AND kind='escalation_intent'",[&task]).unwrap();
-                }
-                9 => {
-                    db.execute("UPDATE events SET payload=json_set(payload,'$.request.remaining_output_tokens',0) WHERE task_id=?1 AND kind='escalation_intent'",[&task]).unwrap();
-                }
-                _ => {}
-            }
-        }
-        let before = store.task(&task).unwrap();
-        if mutation == 0 {
-            assert!(preview_with_escalation_policy(&store, &task, policy.clone()).is_ok());
-            assert_eq!(store.task(&task).unwrap(), before);
-            let server = tokio::spawn(response(listener, vec!["[1,2,3]"]));
-            let report = tokio::time::timeout(
-                Duration::from_secs(10),
-                resume_with_escalation_policy(
-                    store.clone(),
-                    &task,
-                    true,
-                    policy.clone(),
-                    std::future::pending(),
-                ),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            tokio::time::timeout(Duration::from_secs(2), server)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(report["new_calls"], 1);
-            assert_eq!(report["status"], "completed");
-            assert_eq!(store.inference_audit(&task).unwrap()["reserved_calls"], 3);
-        } else {
-            assert!(
-                preview_with_escalation_policy(&store, &task, policy.clone()).is_err(),
-                "Accepted mutation {mutation}"
-            );
-            assert!(resume_with_escalation_policy(
-                store.clone(),
-                &task,
-                true,
-                policy.clone(),
-                std::future::pending()
-            )
-            .await
-            .is_err());
-            assert_eq!(store.task(&task).unwrap(), before);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), listener.accept())
-                    .await
-                    .is_err()
-            );
-        }
-        assert_eq!(
-            policy.decisions.load(Ordering::Acquire),
-            1,
-            "Already recorded allowance must not rerun"
-        );
-        drop(engine);
-        drop(policy);
-        drop(store);
-        std::fs::remove_dir_all(root).unwrap();
-    }
+            .is_err()
+    );
+    drop(engine);
+    drop(policy);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
-async fn ready_cancellation_preserves_custom_policy_and_original_charges_without_inference() {
+async fn ready_cancellation_does_not_bypass_cognitive_provider_denial() {
     let (store, root) = persistent();
     let policy = Arc::new(Policy::new(store.clone(), false));
-    let descriptor = policy.descriptor();
     let (store, task) =
-        super::tests::fixture_in_with_policy(store, false, Some(descriptor.clone())).await;
-    let before = store.inference_audit(&task).unwrap();
-    let report =
-        resume_with_escalation_policy(store.clone(), &task, true, policy.clone(), async {})
-            .await
-            .unwrap();
-    assert_eq!(report["new_calls"], 0);
-    assert_eq!(report["status"], "interrupted");
-    assert_eq!(report["verified"], false);
-    assert_eq!(
-        report["escalation_policy"],
-        serde_json::to_value(&descriptor).unwrap()
-    );
-    let after = store.inference_audit(&task).unwrap();
+        super::tests::fixture_in_with_policy(store, false, Some(policy.descriptor())).await;
+    let before = store.task(&task).unwrap();
+    let before_audit = store.inference_audit(&task).unwrap();
+    let error = resume_with_escalation_policy(store.clone(), &task, true, policy.clone(), async {})
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Denied"), "{error}");
+    assert_eq!(store.task(&task).unwrap(), before);
+    let after_audit = store.inference_audit(&task).unwrap();
     for field in [
         "reserved_calls",
         "reserved_output_tokens",
         "charged_prompt_bytes",
     ] {
-        assert_eq!(after[field], before[field]);
+        assert_eq!(after_audit[field], before_audit[field]);
     }
     assert_eq!(policy.decisions.load(Ordering::Acquire), 0);
     drop(policy);
@@ -752,27 +583,13 @@ async fn ready_cancellation_preserves_custom_policy_and_original_charges_without
 }
 
 #[tokio::test]
-async fn restored_unstructured_revision_validates_the_original_whole_chain_prompt_bound() {
-    struct RevisionPolicy;
-    impl EscalationPolicy for RevisionPolicy {
-        fn descriptor(&self) -> Descriptor {
-            Descriptor {
-                id: "fixture.unstructured_revision".into(),
-                version: "1.0.0".into(),
-            }
-        }
-        fn decide(&self, request: &Request) -> Result<Decision> {
-            assert!(request.verification_criterion.is_none());
-            Ok(Decision {
-                allow: true,
-                reason_code: "fixture_reviewed_chain".into(),
-            })
-        }
-    }
+async fn unstructured_reasoning_denies_before_reflection_or_provider_dispatch() {
     let (store, root) = persistent();
-    let policy = Arc::new(RevisionPolicy);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     let cfg = Config {
         backend: "openai-local".into(),
+        api_base: endpoint,
         interpret_goals: false,
         max_tokens: 3000,
         ..Config::default()
@@ -781,22 +598,12 @@ async fn restored_unstructured_revision_validates_the_original_whole_chain_promp
         vec![
             ("planner", "invalid plan"),
             ("solver", "original candidate"),
-            (
-                "critic",
-                r#"{"revise":true,"reason":"Missing explanation"}"#,
-            ),
-            ("reflector", "Add the missing explanation"),
-            ("solver", "revised candidate"),
-            (
-                "critic",
-                r#"{"revise":false,"reason":"No useful revision"}"#,
-            ),
+            ("critic", "critique"),
+            ("reflector", "revision"),
         ]
         .into(),
     )));
-    let engine = crate::engine::Engine::with_backend(cfg, store.clone(), script)
-        .with_escalation_policy(policy.clone())
-        .unwrap();
+    let engine = crate::engine::Engine::with_backend(cfg, store.clone(), script.clone());
     let outcome = engine
         .run_profile(
             "Explain Rust ownership",
@@ -805,33 +612,23 @@ async fn restored_unstructured_revision_validates_the_original_whole_chain_promp
         )
         .await
         .unwrap();
-    assert_eq!(outcome.status, "unverified");
-    let task = outcome.task_id;
-    {
-        let db = store.lock().unwrap();
-        let boundary: u64 = db
-            .query_row(
-                "SELECT max(id) FROM events WHERE task_id=?1 AND kind='reasoning_boundary'",
-                [&task],
-                |r| r.get(0),
-            )
-            .unwrap();
-        db.execute(
-            "DELETE FROM events WHERE task_id=?1 AND id>?2",
-            rusqlite::params![task, boundary],
-        )
-        .unwrap();
-        db.execute(
-            "UPDATE tasks SET status='interrupted',answer='' WHERE id=?1",
-            [&task],
-        )
-        .unwrap();
-    }
-    let before = store.task(&task).unwrap();
-    assert!(preview_with_escalation_policy(&store, &task, policy.clone()).is_ok());
-    assert_eq!(store.task(&task).unwrap(), before);
-    store.lock().unwrap().execute("UPDATE events SET payload=json_set(payload,'$.request.required_prompt_bytes',json_extract(payload,'$.request.required_prompt_bytes')+1) WHERE task_id=?1 AND kind='escalation_intent'",[&task]).unwrap();
-    assert!(preview_with_escalation_policy(&store, &task, policy).is_err());
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(script.0.lock().unwrap().len(), 4);
+    assert_eq!(
+        store.inference_audit(&outcome.task_id).unwrap()["reserved_calls"],
+        0
+    );
+    let trace = store.task(&outcome.task_id).unwrap();
+    assert!(!trace["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| { event["kind"] == "model_dispatch" || event["kind"] == "reasoning" }));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
     drop(engine);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
@@ -914,7 +711,7 @@ async fn restored_verifier_checks_the_original_candidate_without_replaying_charg
     let backend = Arc::new(SolverReplies(std::sync::Mutex::new(
         ["remaining advice", "[1,2,3]"].into(),
     )));
-    let mut session = crate::reasoning::Session::restored(
+    let mut session = crate::reasoning::Session::restored_legacy_recovery_fixture(
         checkpoint.cfg,
         store.clone(),
         backend.clone(),

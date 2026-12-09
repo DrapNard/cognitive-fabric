@@ -1010,52 +1010,15 @@ mod tests {
         assert!(totals.process_lifetime_peak_rss_bytes.is_none());
     }
     #[tokio::test]
-    async fn structured_comparison_scores_ordering_and_sorting_in_every_arm_through_http() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    async fn structured_comparison_denies_cognitive_provider_calls_in_every_arm() {
+        // Comparison strips role-specific routes to keep ablations controlled.
+        // A conventional model therefore cannot be used to solve Noesis tasks.
         let cfg = Config {
             backend: "openai-local".into(),
+            api_base: "http://127.0.0.1:9/v1".into(),
             interpret_goals: false,
-            api_base: format!("http://{}/v1", listener.local_addr().unwrap()),
             ..Config::default()
         };
-        let server = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                loop {
-                    let mut chunk = [0u8; 4096];
-                    let n = stream.read(&mut chunk).await.unwrap();
-                    assert!(n > 0);
-                    request.extend_from_slice(&chunk[..n]);
-                    assert!(request.len() < 40_000);
-                    if let Some(end) = request.windows(4).position(|s| s == b"\r\n\r\n") {
-                        let headers = String::from_utf8_lossy(&request[..end]);
-                        let length: usize = headers
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse().unwrap())
-                            })
-                            .unwrap();
-                        if request.len() >= end + 4 + length {
-                            break;
-                        }
-                    }
-                }
-                let answer = if String::from_utf8_lossy(&request).contains("sort:") {
-                    "[-1,0,3,3]"
-                } else {
-                    r#"["b","a","c"]"#
-                };
-                let body = json!({"model":"fixture/v1","choices":[{"message":{"content":answer}}]})
-                    .to_string();
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-                stream.write_all(response.as_bytes()).await.unwrap();
-                stream.shutdown().await.unwrap();
-            }
-        });
         let dataset = std::env::temp_dir().join(format!(
             "fabric-order-compare-{}.jsonl",
             uuid::Uuid::new_v4()
@@ -1080,7 +1043,8 @@ mod tests {
             .unwrap();
         assert_eq!(report["complete"], true);
         for arm in report["arms"].as_array().unwrap() {
-            assert_eq!(arm["passed"], 2);
+            assert_eq!(arm["passed"], 0);
+            assert_eq!(arm["resources"]["model_calls"], 0);
         }
         for detail in report["details"].as_array().unwrap() {
             assert_eq!(
@@ -1092,10 +1056,10 @@ mod tests {
                 }
             );
             assert!(detail["expected"].is_null());
+            assert_eq!(detail["outcome"]["calls"], 0);
+            assert_eq!(detail["outcome"]["status"], "failed");
         }
-        assert_eq!(report["details"][0]["outcome"]["status"], "unverified");
-        server.abort();
-        let _ = server.await;
+        assert_eq!(report["details"].as_array().unwrap().len(), 12);
         std::fs::remove_file(dataset).unwrap();
     }
 
@@ -1210,7 +1174,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn comparison_deadline_cancels_and_persists_the_active_task() {
+    async fn comparison_denies_cognitive_provider_routes_without_network_dispatch() {
         let root =
             std::env::temp_dir().join(format!("fabric-compare-deadline-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -1221,13 +1185,12 @@ mod tests {
         )
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut cfg = Config::load(Some(root.clone()), Some("openai-local".into())).unwrap();
+        let mut cfg = Config {
+            backend: "openai-local".into(),
+            interpret_goals: false,
+            ..Config::default()
+        };
         cfg.api_base = format!("http://{}/v1", listener.local_addr().unwrap());
-        let stalled = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            std::future::pending::<()>().await;
-            drop(stream);
-        });
         let store = Arc::new(Store::in_memory().unwrap());
         let review = Review {
             source: "test".into(),
@@ -1236,19 +1199,34 @@ mod tests {
             held_out: true,
             workflow_check: false,
             expected_dataset_sha256: None,
-            max_run_seconds: 1,
+            max_run_seconds: 10,
         };
         let report = compare(&cfg, store.clone(), &dataset, "deep", None, &review)
             .await
             .unwrap();
-        assert_eq!(report["complete"], false);
-        assert_eq!(report["details"].as_array().unwrap().len(), 1);
-        let task = report["details"][0]["outcome"]["task_id"].as_str().unwrap();
-        assert_eq!(store.task(task).unwrap()["task"]["status"], "cancelled");
-        assert_eq!(report["arms"][0]["resources"]["model_calls"], 1);
-        assert_eq!(report["arms"][0]["resources"]["input_tokens"], Value::Null);
-        stalled.abort();
-        let _ = stalled.await;
+        assert_eq!(report["complete"], true);
+        assert_eq!(report["details"].as_array().unwrap().len(), 6);
+        for arm in report["arms"].as_array().unwrap() {
+            assert_eq!(arm["resources"]["model_calls"], 0);
+        }
+        for detail in report["details"].as_array().unwrap() {
+            assert_eq!(detail["outcome"]["status"], "failed");
+            assert_eq!(detail["outcome"]["calls"], 0);
+            assert_eq!(detail["outcome"]["resources"]["input_tokens"], Value::Null);
+            let task = detail["outcome"]["task_id"].as_str().unwrap();
+            let trace = store.task(task).unwrap();
+            assert!(trace["events"].as_array().unwrap().iter().any(|event| {
+                event["kind"] == "policy"
+                    && event["payload"]["actor"] == "noesis"
+                    && event["payload"]["allowed"] == false
+            }));
+            assert!(!trace.to_string().contains("expected answer"));
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

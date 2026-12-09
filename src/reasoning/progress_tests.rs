@@ -89,7 +89,7 @@ fn progress_configuration_is_opt_in_strict_and_bounded() {
     .is_err());
 }
 #[tokio::test]
-async fn distinct_equal_scores_stop_before_another_solver_only_when_enabled() {
+async fn progress_configuration_never_grants_noesis_provider_access() {
     for enabled in [false, true] {
         let store = Arc::new(Store::in_memory().unwrap());
         let backend = script(&[FIRST, SECOND, THIRD, GOOD]);
@@ -98,42 +98,13 @@ async fn distinct_equal_scores_stop_before_another_solver_only_when_enabled() {
                 .run(QUERY, "research")
                 .await
                 .unwrap();
-        assert_eq!(
-            outcome.status,
-            if enabled { "rejected" } else { "completed" }
-        );
-        assert_eq!(outcome.calls, if enabled { 5 } else { 6 });
-        assert_eq!(outcome.cycles, if enabled { 3 } else { 4 });
-        assert_eq!(
-            outcome.stop_reason,
-            if enabled { "no_progress" } else { "verified" }
-        );
-        assert_eq!(backend.0.lock().unwrap().len(), usize::from(enabled));
-        assert!(store.inference_audit(&outcome.task_id).is_ok());
-        let trace = store.task(&outcome.task_id).unwrap();
-        let observations = assessments(&trace);
-        assert_eq!(observations.len(), if enabled { 3 } else { 0 });
-        if enabled {
-            for (i, observation) in observations.iter().enumerate() {
-                assert_eq!(observation["score"], 1);
-                assert_eq!(observation["non_improving_cycles"], i);
-                assert_eq!(observation["stop"], i == 2);
-                assert_eq!(observation["verified"], false);
-                assert_eq!(observation["permissions_granted"], false);
-            }
-            assert_eq!(outcome.resources.tool_calls, 4); // Retrieval and three full checks.
-        } else {
-            assert!(trace["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|e| e["kind"] == "reasoning_boundary")
-                .all(|e| e["payload"].get("progress_state").is_none()));
-        }
+        crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+        assert_eq!(backend.0.lock().unwrap().len(), 6);
+        assert!(assessments(&store.task(&outcome.task_id).unwrap()).is_empty());
     }
 }
 #[tokio::test]
-async fn improvement_resets_plateau_and_valid_witness_wins_before_stopping() {
+async fn progress_scoring_inputs_do_not_enable_provider_cognition() {
     for answers in [
         vec![r#"{"a":0,"b":0,"c":1}"#, FIRST, SECOND, THIRD],
         vec![FIRST, SECOND, GOOD],
@@ -146,31 +117,13 @@ async fn improvement_resets_plateau_and_valid_witness_wins_before_stopping() {
                 .run(QUERY, "research")
                 .await
                 .unwrap();
-        assert!(backend.0.lock().unwrap().is_empty());
-        let observations = assessments(&store.task(&outcome.task_id).unwrap());
-        if answers[0].contains("\"a\":0") {
-            assert_eq!(outcome.stop_reason, "no_progress");
-            assert_eq!(
-                observations
-                    .iter()
-                    .map(|v| v["score"].as_u64().unwrap())
-                    .collect::<Vec<_>>(),
-                vec![2, 1, 1, 1]
-            );
-            assert_eq!(observations[1]["non_improving_cycles"], 0);
-        } else {
-            assert_eq!(outcome.status, "completed");
-            assert_eq!(outcome.answer, GOOD);
-            assert!(observations.iter().all(|v| v["stop"] == false));
-            if answers.len() == 4 {
-                assert!(observations[1]["score"].is_null());
-                assert_eq!(observations[2]["non_improving_cycles"], 1);
-            }
-        }
+        crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+        assert_eq!(backend.0.lock().unwrap().len(), answers.len() + 2);
+        assert!(assessments(&store.task(&outcome.task_id).unwrap()).is_empty());
     }
 }
 #[tokio::test]
-async fn progress_audit_failure_prevents_further_inference() {
+async fn progress_audit_failure_does_not_bypass_provider_denial() {
     let store = Arc::new(Store::in_memory().unwrap());
     store.lock().unwrap().execute_batch("CREATE TRIGGER refuse_progress BEFORE INSERT ON events WHEN NEW.kind='reasoning_progress' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;").unwrap();
     let backend = script(&[FIRST]);
@@ -179,9 +132,12 @@ async fn progress_audit_failure_prevents_further_inference() {
         .await
         .unwrap();
     assert_eq!(outcome.status, "failed");
-    assert_eq!(outcome.calls, 3);
-    assert_eq!(outcome.resources.tool_calls, 2);
+    assert_eq!(outcome.calls, 0);
+    assert_eq!(
+        store.inference_audit(&outcome.task_id).unwrap()["reserved_calls"],
+        0
+    );
     assert!(outcome.evidence.is_empty());
-    assert!(backend.0.lock().unwrap().is_empty());
+    assert_eq!(backend.0.lock().unwrap().len(), 3);
     assert!(assessments(&store.task(&outcome.task_id).unwrap()).is_empty());
 }

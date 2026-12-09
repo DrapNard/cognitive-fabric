@@ -346,7 +346,9 @@ mod tests {
         )));
         store.event(&task,"execution_options","runtime",json!({"format_version":1,"profile":"full","explain":false,"conversation_ref":null})).unwrap();
         store.event(&task,"module_snapshot","fabric",json!({"modules":[{"id":"inference.local","version":"1.0.0","roles":crate::fabric::protocol::ROLES}]})).unwrap();
-        let mut session = Session::new(cfg, store.clone(), backend, task.clone(), "deep").unwrap();
+        let mut session =
+            Session::new_legacy_recovery_fixture(cfg, store.clone(), backend, task.clone(), "deep")
+                .unwrap();
         session
             .solve("Explain ownership", "", "deep")
             .await
@@ -416,19 +418,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recorded_reflection_resumes_through_http_without_replaying_the_cycle() {
+    async fn recorded_reflection_is_denied_without_replaying_the_cycle() {
         http_revision(1, None).await;
     }
     #[tokio::test]
-    async fn recorded_critic_resumes_reflection_and_solver_without_replaying_prior_calls() {
+    async fn recorded_critic_cannot_resume_reflection_or_solver_without_provider_authority() {
         http_revision(2, None).await;
     }
     #[tokio::test]
-    async fn recorded_solver_resumes_critic_reflector_and_solver_without_replaying_answer() {
+    async fn recorded_solver_cannot_resume_critic_or_solver_without_provider_authority() {
         http_revision(3, None).await;
     }
     #[tokio::test]
-    async fn resumed_critic_stops_unverified_on_invalid_or_nonadmitting_output() {
+    async fn resumed_critic_is_denied_before_processing_new_provider_output() {
         for text in [
             r#"{"revise":false,"reason":"No useful change"}"#,
             "not JSON",
@@ -614,7 +616,6 @@ mod tests {
     }
 
     async fn http_revision(missing_calls: usize, stopped_critique: Option<&'static str>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (store, task, root) = fixture().await;
         if missing_calls == 2 {
             truncate_after_critic(&store, &task);
@@ -639,95 +640,42 @@ mod tests {
             assert_eq!(before[field], after[field]);
         }
         assert!(store.recover_revision_result(&task, true).is_err());
-        let server = tokio::spawn(async move {
-            let answers = if let Some(review) = stopped_critique {
-                vec![review]
-            } else {
-                match missing_calls {
-                    3 => vec![
-                        r#"{"revise":true,"reason":"Add lifetime constraints"}"#,
-                        "Explain lifetime constraints",
-                        "second answer",
-                    ],
-                    2 => vec!["Explain lifetime constraints", "second answer"],
-                    _ => vec!["second answer"],
-                }
-            };
-            for (index, answer) in answers.into_iter().enumerate() {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                loop {
-                    let mut bytes = [0; 4096];
-                    let n = socket.read(&mut bytes).await.unwrap();
-                    assert!(n > 0);
-                    request.extend_from_slice(&bytes[..n]);
-                    assert!(request.len() < 131072);
-                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let headers = String::from_utf8_lossy(&request[..end]);
-                        let length = headers
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length: ")
-                                    .and_then(|n| n.parse::<usize>().ok())
-                            })
-                            .unwrap();
-                        if request.len() >= end + 4 + length {
-                            let body: Value =
-                                serde_json::from_slice(&request[end + 4..end + 4 + length])
-                                    .unwrap();
-                            let text = body["messages"].to_string();
-                            let expected = if missing_calls == 3 && index == 0 {
-                                "Critique your candidate"
-                            } else if (missing_calls == 2 && index == 0)
-                                || (missing_calls == 3 && index == 1)
-                            {
-                                "Add lifetime constraints"
-                            } else {
-                                "Explain lifetime constraints"
-                            };
-                            assert!(text.contains(expected));
-                            assert!(text.contains("first answer"));
-                            break;
-                        }
-                    }
-                }
-                let body = json!({"choices":[{"message":{"content":answer}}]}).to_string();
-                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
-            }
-        });
+        let before_task = store.task(&task).unwrap();
+        let before_audit = store.inference_audit(&task).unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             continuation::resume(store.clone(), &task, true, std::future::pending()),
         )
         .await
         .unwrap()
-        .unwrap();
-        assert_eq!(result["status"], "unverified");
-        assert_eq!(
-            result["new_calls"],
-            if stopped_critique.is_some() {
-                1
-            } else {
-                missing_calls
-            }
+        .unwrap_err();
+        assert!(result.to_string().contains("Denied"));
+        assert_eq!(store.task(&task).unwrap(), before_task);
+        let after_audit = store.inference_audit(&task).unwrap();
+        for field in [
+            "reserved_calls",
+            "reserved_output_tokens",
+            "charged_prompt_bytes",
+            "input_tokens",
+            "output_tokens",
+        ] {
+            assert_eq!(
+                after_audit[field], before_audit[field],
+                "charge changed: {field}"
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err(),
+            "legacy continuation must not contact the configured provider"
         );
-        server.await.unwrap();
-        let audit = store.inference_audit(&task).unwrap();
-        assert_eq!(
-            audit["reserved_calls"],
-            if stopped_critique.is_some() { 3 } else { 5 }
-        );
-        assert_eq!(
-            audit["reserved_output_tokens"],
-            if stopped_critique.is_some() {
-                768
-            } else {
-                1280
-            }
-        );
-        if stopped_critique.is_some() {
-            assert_eq!(store.task(&task).unwrap()["task"]["answer"], "first answer");
+        if let Some(untrusted_reply) = stopped_critique {
+            assert!(!store
+                .task(&task)
+                .unwrap()
+                .to_string()
+                .contains(untrusted_reply));
         }
         assert!(store.recover_revision_result(&task, true).is_err());
         drop(store);

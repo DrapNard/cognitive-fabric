@@ -34,10 +34,11 @@ impl InferenceBackend for GateBackend {
     fn generate_for<'a>(
         &'a self,
         _task: &'a str,
-        _role: &'a str,
+        role: &'a str,
         _prompt: &'a str,
         _tokens: usize,
     ) -> Pin<Box<dyn Future<Output = Result<Generation>> + Send + 'a>> {
+        assert_eq!(role, "interface");
         let active = self.active.clone();
         let started = self.started.clone();
         let release = self.release.clone();
@@ -82,7 +83,7 @@ async fn wait_started(backend: &GateBackend, count: usize) {
 fn call(broker: Arc<Broker>, prompt: &'static str) -> tokio::task::JoinHandle<Result<Generation>> {
     tokio::spawn(async move {
         broker
-            .generate_for(&uuid::Uuid::new_v4().to_string(), "solver", prompt, 128)
+            .generate_for(&uuid::Uuid::new_v4().to_string(), "interface", prompt, 128)
             .await
     })
 }

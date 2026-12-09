@@ -726,8 +726,11 @@ mod tests {
     }
     #[tokio::test]
     async fn demo_is_identified() {
-        let cfg = Config::load(None, Some("demo".into())).unwrap();
-        assert!(generate(&cfg, "solver", "anything", 30)
+        let cfg = Config {
+            backend: "demo".into(),
+            ..Config::default()
+        };
+        assert!(generate(&cfg, "interface", "anything", 30)
             .await
             .unwrap()
             .contains("No generative"));

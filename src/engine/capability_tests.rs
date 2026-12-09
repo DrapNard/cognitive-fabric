@@ -22,7 +22,7 @@ impl InferenceBackend for Backend {
                 .expect("Unexpected inference");
             assert_eq!(role, expected);
             if role == "interface" {
-                assert!(prompt.contains("domain.sort"));
+                assert!(prompt.contains("Sort the original values"));
                 registry::register(&self.store, &self.replacement).unwrap();
                 registry::activate(&self.store, &self.replacement.id, &self.replacement.version)
                     .unwrap();
@@ -33,7 +33,7 @@ impl InferenceBackend for Backend {
             }
             Ok(Generation {
                 text: text.into(),
-                model: "fixture/v1".into(),
+                model: "language-fixture/v1".into(),
                 input_tokens: Some(10),
                 output_tokens: Some(5),
                 elapsed_ms: 1.0,
@@ -57,22 +57,17 @@ async fn interpreted_alias_routes_its_pinned_provider_without_granting_capabilit
         version: "1.0.0".into(),
     }];
     let backend=Arc::new(Backend{store:store.clone(),replacement,script:Mutex::new(vec![
-        ("interface",r#"{"objective":"Sort the original values","constraints":[],"required_capabilities":["domain.sort"],"clarification":null}"#),
-        ("solver","Optional unverified advice"),("planner","Plan"),("solver","[1,2,3]")].into())});
-    let outcome = Engine::with_backend(
-        Config {
-            backend: "openai-local".into(),
-            interpret_goals: true,
-            ..Config::default()
-        },
-        store.clone(),
-        backend.clone(),
-    )
-    .run(r#"sort:{"values":[3,1,2]}"#, "deep")
-    .await
-    .unwrap();
-    assert_eq!(outcome.status, "completed");
-    assert_eq!(outcome.calls, 4);
+        ("interface",r#"{"objective":"Sort the original values","constraints":[],"required_capabilities":["domain.sort"],"clarification":null,"compiled_solver_request":{"kind":"integer_sort","input":{"values":[3,1,2]}}}"#),
+        ("synthesizer","Sorted values: 1, 2, 3.")].into())});
+    let cfg = Config::default()
+        .language_network_noesis_only("language-fixture/v1".into(), 1, 1)
+        .unwrap();
+    let outcome = Engine::with_backend(cfg, store.clone(), backend.clone())
+        .run("Sort the original values", "deep")
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, "unverified");
+    assert_eq!(outcome.calls, 2);
     assert_eq!(outcome.skills, vec![manifest.id]);
     assert!(backend.script.lock().unwrap().is_empty());
     let trace = store.task(&outcome.task_id).unwrap();
@@ -88,9 +83,12 @@ async fn interpreted_alias_routes_its_pinned_provider_without_granting_capabilit
     assert_eq!(binding["capability_version"], "2.1.0");
     assert_eq!(binding["selected"], true);
     assert_eq!(binding["permissions_granted"], false);
-    assert!(events.iter().any(|e| e["kind"] == "expert_dispatch"
-        && e["payload"]["version"] == "1.0.0"
-        && e["payload"]["admitted"] == true));
+    assert!(events.iter().any(
+        |e| e["kind"] == "schedule" && e["payload"]["decision"] == "skip_model_backed_experts"
+    ));
+    assert!(outcome
+        .evidence
+        .contains(&"translation_semantics_not_independently_verified".into()));
     assert!(crate::security::authorize("praxis", "shell.execute").is_err());
     assert!(!events
         .iter()
@@ -106,23 +104,29 @@ async fn interpreted_alias_routes_its_pinned_provider_without_granting_capabilit
 }
 
 #[tokio::test]
-async fn large_capability_metadata_skips_optional_interpretation_without_losing_solver() {
-    struct Solver;
-    impl InferenceBackend for Solver {
+async fn large_capability_metadata_does_not_block_a_compiled_solver() {
+    struct Language(Mutex<VecDeque<(&'static str, &'static str)>>);
+    impl InferenceBackend for Language {
         fn generate<'a>(
             &'a self,
             role: &'a str,
             _: &'a str,
             _: usize,
         ) -> Pin<Box<dyn Future<Output = Result<Generation>> + Send + 'a>> {
+            let (expected, text) = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("Unexpected inference");
+            assert_eq!(role, expected);
             Box::pin(async move {
-                assert!(matches!(role, "planner" | "solver"));
                 Ok(Generation {
-                    text: if role == "planner" { "Plan" } else { "[1,2,3]" }.into(),
-                    model: "fixture/v1".into(),
-                    input_tokens: Some(10),
+                    text: text.into(),
+                    model: "language-fixture/v1".into(),
+                    input_tokens: Some(5),
                     output_tokens: Some(5),
-                    elapsed_ms: 1.0,
+                    elapsed_ms: 0.0,
                     queue_wait_ms: None,
                     provider_metrics: None,
                 })
@@ -139,27 +143,52 @@ async fn large_capability_metadata_skips_optional_interpretation_without_losing_
             )
             .unwrap();
     }
+    let language = Arc::new(Language(Mutex::new(vec![
+        (
+            "interface",
+            r#"{"objective":"Sort the original values","constraints":[],"required_capabilities":[],"clarification":null,"compiled_solver_request":{"kind":"integer_sort","input":{"values":[3,1,2]}}}"#,
+        ),
+        ("synthesizer", "Sorted values: 1, 2, 3."),
+    ]
+    .into())));
     let outcome = Engine::with_backend(
-        Config {
-            backend: "openai-local".into(),
-            interpret_goals: true,
-            ..Config::default()
-        },
+        Config::default()
+            .language_network_noesis_only("language-fixture/v1".into(), 1, 1)
+            .unwrap(),
         store.clone(),
-        Arc::new(Solver),
+        language.clone(),
     )
-    .run(r#"sort:{"values":[3,1,2]}"#, "deep")
+    .run("Sort the original values", "deep")
     .await
     .unwrap();
-    assert_eq!(outcome.status, "completed");
+    assert_eq!(
+        outcome.status,
+        "unverified",
+        "trace={}",
+        store.task(&outcome.task_id).unwrap()
+    );
     assert_eq!(outcome.calls, 2);
+    assert_eq!(outcome.answer, "Sorted values: 1, 2, 3.");
+    assert!(outcome
+        .evidence
+        .contains(&"translation_semantics_not_independently_verified".into()));
     assert!(store.task(&outcome.task_id).unwrap()["events"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["kind"] == "schedule"
-            && e["payload"]["decision"] == "skip_interpretation"
-            && e["payload"]["required_prompt_bytes"].as_u64().unwrap() > 32000));
+        .any(|event| event["kind"] == "verification" && event["payload"]["verified"] == true));
+    assert!(language.0.lock().unwrap().is_empty());
+    assert!(!store.task(&outcome.task_id).unwrap()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| {
+            e["kind"] == "model_dispatch"
+                && matches!(
+                    e["payload"]["role"].as_str(),
+                    Some("planner" | "solver" | "explorer" | "critic" | "reflector")
+                )
+        }));
 }
 
 #[tokio::test]
@@ -182,7 +211,7 @@ async fn capability_binding_audit_distinguishes_available_from_route_selected() 
                 assert_eq!(role, expected);
                 Ok(Generation {
                     text: text.into(),
-                    model: "fixture/v1".into(),
+                    model: "language-fixture/v1".into(),
                     input_tokens: Some(10),
                     output_tokens: Some(5),
                     elapsed_ms: 1.0,
@@ -198,22 +227,23 @@ async fn capability_binding_audit_distinguishes_available_from_route_selected() 
         registry::register(&store, &manifest).unwrap();
         registry::activate(&store, &manifest.id, &manifest.version).unwrap();
     }
-    let backend=Arc::new(Script(Mutex::new(vec![("interface",r#"{"objective":"Sort original values","constraints":[],"required_capabilities":["domain.cap0","domain.cap1","domain.cap2","domain.cap3","domain.cap4","domain.missing"],"clarification":null}"#),("planner","Plan"),("solver","[1,2,3]")].into())));
+    let backend=Arc::new(Script(Mutex::new(vec![
+        ("interface",r#"{"objective":"Sort original values","constraints":[],"required_capabilities":["domain.cap0","domain.cap1","domain.cap2","domain.cap3","domain.cap4","domain.missing"],"clarification":null,"compiled_solver_request":{"kind":"integer_sort","input":{"values":[3,1,2]}}}"#),
+        ("synthesizer","Sorted values: 1, 2, 3.")].into())));
+    let query = "Sort original values";
     let outcome = Engine::with_backend(
-        Config {
-            backend: "openai-local".into(),
-            interpret_goals: true,
-            ..Config::default()
-        },
+        Config::default()
+            .language_network_noesis_only("language-fixture/v1".into(), 1, 1)
+            .unwrap(),
         store.clone(),
         backend.clone(),
     )
-    .run(r#"sort:{"values":[3,1,2]}"#, "deep")
+    .run(query, "deep")
     .await
     .unwrap();
-    assert_eq!(outcome.status, "completed");
+    assert_eq!(outcome.status, "unverified");
     assert_eq!(outcome.skills.len(), 4);
-    assert_eq!(outcome.calls, 3);
+    assert_eq!(outcome.calls, 2);
     let trace = store.task(&outcome.task_id).unwrap();
     let event = trace["events"]
         .as_array()

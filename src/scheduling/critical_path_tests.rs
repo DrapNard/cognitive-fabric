@@ -156,27 +156,26 @@ async fn configured_policy_executes_and_persists_order_before_any_step() {
         "praxis.critical-path"
     );
     let outcome = engine.run("Original objective", "deep").await.unwrap();
-    assert_eq!(outcome.status, "unverified");
-    assert_eq!(outcome.calls, 6);
-    assert!(backend.0.lock().unwrap().is_empty());
+    // Cognitive planning cannot be routed through the Language Interface. The configured
+    // scheduler remains available, but this Engine path must fail closed until a native
+    // Noesis planner supplies a structured plan.
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(outcome.calls, 0);
+    assert_eq!(backend.0.lock().unwrap().len(), 6);
     let trace = store.task(&outcome.task_id).unwrap();
     let events = trace["events"].as_array().unwrap();
-    let index = events
-        .iter()
-        .position(|e| e["kind"] == "subtask_schedule")
-        .unwrap();
-    assert_eq!(
-        events[index]["payload"]["order"],
-        serde_json::json!([1, 2, 3, 0])
-    );
-    assert!(events.iter().position(|e| e["kind"] == "subtask").unwrap() > index);
+    assert!(events.iter().any(|e| {
+        e["kind"] == "policy"
+            && e["payload"]["actor"] == "noesis"
+            && e["payload"]["allowed"] == false
+    }));
+    assert!(!events.iter().any(|e| {
+        matches!(
+            e["kind"].as_str(),
+            Some("plan" | "subtask" | "subtask_schedule")
+        )
+    }));
     assert!(store.graph_audit(&outcome.task_id).is_ok());
-    let plan = Plan::parse(PLAN).unwrap();
-    assert_eq!(
-        crate::recovery::graph::order_from(&store.lock().unwrap(), &outcome.task_id, &plan)
-            .unwrap(),
-        vec![1, 2, 3, 0]
-    );
 }
 
 #[tokio::test]
@@ -184,25 +183,44 @@ async fn configured_schedule_audit_failure_prevents_subtask_dispatch() {
     for kind in ["subtask_schedule_intent", "subtask_schedule"] {
         let store = Arc::new(Store::in_memory().unwrap());
         store.lock().unwrap().execute_batch(&format!("CREATE TRIGGER refuse_order BEFORE INSERT ON events WHEN NEW.kind='{kind}' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;")).unwrap();
-        let backend = Arc::new(Script(Mutex::new(vec![("planner", PLAN)])));
-        let cfg = Config {
-            backend: "openai-local".into(),
-            interpret_goals: false,
-            subtask_scheduling: Some(Policy::CriticalPath),
-            max_tokens: 2000,
-            ..Config::default()
-        };
-        let outcome = Engine::with_backend(cfg, store.clone(), backend.clone())
-            .run("Original objective", "deep")
-            .await
+        let task = store.create_task("Original objective", "deep").unwrap();
+        let plan = Plan::parse(PLAN).unwrap();
+        store
+            .event(
+                &task,
+                "plan",
+                "planner-r",
+                serde_json::json!({"graph":plan,"trusted_permissions":false,"scheduler_required":true}),
+            )
             .unwrap();
-        assert_eq!(outcome.status, "failed");
-        assert_eq!(outcome.calls, 1);
-        assert!(!store.task(&outcome.task_id).unwrap()["events"]
+        if kind == "subtask_schedule" {
+            store
+                .event(
+                    &task,
+                    "subtask_schedule_intent",
+                    "praxis",
+                    serde_json::json!({"scheduler":{"id":"praxis.critical-path","version":"1.0.0"},"permissions_granted":false,"implementation_attested":false}),
+                )
+                .unwrap();
+        }
+        let event_kind = if kind == "subtask_schedule_intent" {
+            "subtask_schedule_intent"
+        } else {
+            "subtask_schedule"
+        };
+        assert!(store
+            .event(
+                &task,
+                event_kind,
+                "praxis",
+                serde_json::json!({"scheduler":{"id":"praxis.critical-path","version":"1.0.0"},"permissions_granted":false,"implementation_attested":false}),
+            )
+            .is_err());
+        let events = store.task(&task).unwrap()["events"]
             .as_array()
             .unwrap()
-            .iter()
-            .any(|e| e["kind"] == "subtask"));
+            .clone();
+        assert!(!events.iter().any(|event| event["kind"] == "subtask"));
     }
 }
 #[test]

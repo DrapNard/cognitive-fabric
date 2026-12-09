@@ -14,9 +14,9 @@ slice; it is not evidence that the final architecture has been selected.
 
 | Research line | Mechanism and reported evidence | Relevance to Jev | Limit / decision |
 | --- | --- | --- | --- |
-| HRM | Two recurrent modules update at different time scales. The paper reports strong results on structured puzzle, maze and ARC tasks from small task-specific datasets. [Paper](https://arxiv.org/abs/2506.21734), [Apache-2.0 code](https://github.com/sapientinc/HRM) | Compare hierarchical recurrence and adaptive stopping for Noesis planning. | Existing implementation is PyTorch/CUDA-oriented; published task results do not establish general reasoning. Reproduce only after establishing our own data and budget baselines. |
-| TRM | A small shared recursive network repeatedly updates latent state and candidate output. The paper reports 7M parameters and ARC benchmark results. [Paper](https://arxiv.org/abs/2510.04871), [MIT code](https://github.com/SamsungSAILMontreal/TinyRecursiveModels) | Compare parameter sharing and recursive refinement against a fixed-depth graph model. | Official training recipes include GPU-intensive experiments; evaluate a small ablation rather than assume the reported scaling transfers. |
-| Neural Algorithmic Reasoning / CLRS | Models learn algorithmic procedures through structured inputs, outputs and intermediate hints. CLRS provides graph and algorithm tasks, with train/test sizes intended to measure generalization. [Paper](https://arxiv.org/abs/2205.15659), [Apache-2.0 code](https://github.com/google-deepmind/clrs) | Initial official Noesis benchmark direction for structured reasoning and size generalization. | One DAG shortest-path task is now imported and measured; current evidence does not establish reflection or general reasoning. Add other tasks and models. |
+| HRM | Two recurrent modules update at different time scales; the inspected implementation has fast/slow carries, nested H/L cycles, and ACT-style halt/continue Q heads. The paper reports structured puzzle, maze and ARC results. [Paper](https://arxiv.org/abs/2506.21734), [Apache-2.0 repository](https://github.com/sapientinc/HRM), [ACT model source](https://github.com/sapientinc/HRM/blob/main/models/hrm/hrm_act_v1.py) | Compare hierarchical recurrence, persistent workspace and adaptive stopping for Noesis planning. | PyTorch/CUDA-oriented and substantially larger than the first local budget; published task results do not establish general reasoning. Our global-workspace candidate reuses the mechanism concept, not their code or weights. |
+| TRM | A shared recursive model repeatedly updates a latent and candidate answer with deep supervision; the paper reports a 7M-parameter model and ARC benchmark results. [Paper](https://arxiv.org/abs/2510.04871), [MIT repository](https://github.com/SamsungSAILMontreal/TinyRecursiveModels) | Compare parameter sharing and recursive refinement against fixed-depth graph models. | The upstream repository is archived/read-only; its GPU-oriented recipe does not transfer directly to the local budget. No code or weights were copied. |
+| Neural Algorithmic Reasoning / CLRS | Models learn algorithmic procedures through structured inputs, outputs and intermediate hints. We inspected the official graph processors (DeepSets, MPNN, PGN and attention variants). [Paper](https://arxiv.org/abs/2205.15659), [Apache-2.0 repository](https://github.com/google-deepmind/clrs), [processors.py](https://github.com/google-deepmind/clrs/blob/master/clrs/_src/processors.py) | Initial official Noesis benchmark for structured reasoning and size generalization. | One DAG shortest-path task is trained and measured; paired hop-count uses the same graph split and is not an independent benchmark. Current evidence does not establish reflection or general reasoning. |
 | JEPA / world models | Predict target representations from context representations instead of reconstructing raw observations. I-JEPA starts with image representations; V-JEPA2 extends to video and action-conditioned prediction. [I-JEPA paper](https://arxiv.org/abs/2301.08243), [V-JEPA2 code](https://github.com/facebookresearch/vjepa2) | Possible future learned transition/world model when CGF has validated typed observations and action outcomes. | Current models and image/video datasets are oversized and modality-specific for this first symbolic path. No image, audio or video model is introduced here. |
 | COCONUT / continuous latent reasoning | Reuses a language model's hidden states as continuous thought representations. [Paper](https://arxiv.org/abs/2412.06769), [MIT code](https://github.com/facebookresearch/coconut) | Useful reference for iterative latent state and teacher-distillation experiments. | The implementation is coupled to a causal language model and language-formatted reasoning data; it cannot be the deployed Noesis model. |
 | DeepCritic, Reflexion, Self-Refine, PRefLexOR | Critique, feedback and revision improve selected LLM tasks; Reflexion and Self-Refine retain textual feedback while making repeated model calls. DeepCritic uses teacher-generated critique data and process scoring; PRefLexOR uses preference optimization. [DeepCritic](https://arxiv.org/abs/2505.00662), [Reflexion](https://arxiv.org/abs/2303.11366), [Self-Refine](https://arxiv.org/abs/2303.17651), [PRefLexOR](https://arxiv.org/abs/2410.12375) | Study error labels, alternative generation, confidence and stopping objectives for a learned Noesis critic/reflector. | Repeating an LLM call or storing verbal feedback is not a learned cognitive reflection capability. A native critic needs non-linguistic state labels and an independent held-out test. |
@@ -179,6 +179,266 @@ also a material cost for this tiny model and needs investigation before scaling.
 This is one structured task with algorithmically generated benchmark graphs;
 it does not establish general reasoning, reflection, memory or cooperation.
 
+### Corrected feature and resource-profile rerun
+
+The transition input previously exposed both the precomputed candidate distance
+and its signed difference from the target distance. Those two answer-encoding
+features are now removed. The model receives eight operands/structural features;
+the iteration feature is now supplied consistently during rollout. The signed
+margin is retained only outside model input to score the deterministic
+`candidate < target_distance` sign baseline. This makes the experiment a local
+comparison-classification baseline, not a cognitive model: the sign rule
+already solves its per-edge target exactly.
+
+On 9 December 2026, the corrected model was run in debug and release using the
+same official dataset manifest, first 1,000 training graphs, all 32 validation
+and 32 held-out 64-node test graphs, seed `5354029053163933001`, 12 epochs,
+batch size 256, Adam learning rate `0.003`, and Burn Flex CPU. The model has 354
+parameters. Results were identical across build profiles at the task-metric
+level:
+
+| Metric | Debug | Release |
+| --- | ---: | ---: |
+| Learned validation transition-label accuracy | 99.21% | 99.21% |
+| Validation exact-distance agreement | 29/32 (90.63%) | 29/32 (90.63%) |
+| Learned held-out transition-label accuracy | 99.38% | 99.38% |
+| Deterministic sign-baseline transition accuracy | 100% | 100% |
+| Learned held-out exact-distance agreement | 8/32 (25.00%) | 8/32 (25.00%) |
+| Exact solver held-out exact-distance agreement | 32/32 (100%) | 32/32 (100%) |
+| Training / evaluation time | 24.75 s / 0.83 s | 0.89 s / 0.012 s |
+| End-to-end wall time (excluding compilation) | 25.88 s | 0.94 s |
+| Peak process RSS | 45,864 KiB | 36,768 KiB |
+
+The phase RSS sampler samples `/proc/self/statm` every 2 ms and reports the
+absolute process RSS peak observed during each phase, including allocations
+retained from earlier phases. Input loading peaked at 13,428 KiB (debug) and
+7,928 KiB (release); dataset preparation at 31,152 KiB and 25,240 KiB; training
+at 46,144 KiB and 36,988 KiB; and evaluation/inference at 38,620 KiB and
+29,336 KiB. These phase values are process RSS observations, not isolated
+backend allocator totals; brief peaks can be missed, and accelerator memory was
+not used or measured. This paired run did not reproduce the earlier multi-GiB
+measurement, whose cause remains unresolved; the code and workload changed, so
+the two measurements are not a controlled comparison. The learned rollout's
+low exact score despite high local accuracy further disqualifies this
+classifier as a Noesis foundation.
+
+Reproduce the paired runs by building the lab binary with and without
+`--release`, then running the same command with distinct output paths:
+
+```sh
+cargo run --manifest-path research/jev-lab/Cargo.toml -- train-clrs \
+  --dataset-dir /tmp/jev-clrs30-dag --output /tmp/noesis-debug \
+  --graphs 1000 --epochs 12 --batch-size 256 --learning-rate 0.003 \
+  --seed 5354029053163933001
+cargo run --release --manifest-path research/jev-lab/Cargo.toml -- train-clrs \
+  --dataset-dir /tmp/jev-clrs30-dag --output /tmp/noesis-release \
+  --graphs 1000 --epochs 12 --batch-size 256 --learning-rate 0.003 \
+  --seed 5354029053163933001
+```
+
+## Recurrent, stateless and hierarchical Noesis comparisons
+
+Three learned approaches now run separately from the deployed Engine. The
+recurrent message-passing model and the fixed-depth stateless GNN used the same
+official CLRS split, 512 train graphs, 12 epochs, seed 41, and 12,288 optimizer
+updates across shortest-path and paired derived hop-count targets. The stateless
+model used 5,497 parameters versus 5,409 for the recurrent model (1.6% larger).
+They did not have equal FLOPs: the stateless model used three fixed unshared
+message-passing layers, while the recurrent model trained through 16 updates and
+used adaptive-stability inference capped at 64 steps.
+
+| Candidate | Parameters | Training | Held-out shortest path | Held-out paired hop count | Exact algorithm |
+| --- | ---: | ---: | --- | --- | --- |
+| Recurrent graph state (`recurrent_noesis.rs`) | 5,409 | 21.9 s | 0/32 exact graphs; <0.6% exact nodes; reached 64-step cap | 0/32 exact graphs; <0.6% exact nodes; reached cap | 32/32 graphs and 100% nodes on both tasks |
+| Stateless fixed-depth GNN (`stateless_gnn_control.rs`) | 5,497 | 5.49 s | 0/32 exact graphs, 0/879 exact nodes, MAE 0.2647 | 0/32 graphs, 8/879 nodes exact (0.91%), MAE 0.3848 | 32/32 graphs and 100% nodes on both tasks |
+| Fast/slow global workspace (`jev_hierarchical_noesis.rs`) | 1,202 | 11.98 s | 64-node MAE 0.2416 fixed / 0.2403 adaptive; 13.99% / 14.11% within 0.05 | Not evaluated | Bellman–Ford 32/32 graphs |
+
+All three are experimental. The graph-state recurrent model did not outperform
+the fixed-depth control on the current split, and neither learned model solved
+the held-out shortest-path task. The hierarchical model's adaptive inference
+reduced mean cycles from 8 to 3.94, but absolute output quality remained low.
+The paired unweighted-hop task is derived from the DAG graph inputs and is not
+an independent official CLRS BFS evaluation. Recurrent training used 21.9 s and
+11.7 MiB high-water RSS; phase-boundary RSS samples were 4.1→6.4 MiB during
+preparation, 6.8→10.7 MiB in training, and 10.7→11.7 MiB in held-out
+evaluation. The stateless run used 10.5 MiB high-water RSS; its held-out
+evaluation took about 40 ms (about 20 ms per task in model forward time). The
+latest rerun took 5.49 s to train; an earlier same-seed run took 3.63 s under
+different host contention, with identical task metrics. The hierarchical run used 1,000 train graphs,
+12 epochs, 11.98 s training, 0.014 s evaluation, and boundary RSS snapshots of
+4.0→8.4 MiB after preparation, 8.7 MiB after training, and 11.7 MiB after
+inference. Snapshots/high-water values are process-level; they do not isolate
+Burn/CubeCL backend allocator usage.
+
+## Learned reflection/critic experiment
+
+`research/jev-lab/src/bin/jev_reflection_critic.rs` trains a 3,523-parameter
+graph critic with error, reachability and corrected-distance heads. It sees
+only graph structure and a proposed state; CLRS answer distances supply labels
+for training and final scoring. Training corruption types were clean, distance
+offset, and reachability flip; node-swap corruption was reserved for test. A
+fixed 0.5 critic threshold and a no-reflection control using the same critic
+forward pass were used. Exact Bellman–Ford was recomputed from graph edges and
+matched all official labels. This remains a controlled synthetic corruption
+experiment, not correction of a learned Noesis trajectory.
+
+Two seeds show that reflection is not reliable yet:
+
+| Corruption / metric | Seed `5354029053163933001` | Seed `13` |
+| --- | ---: | ---: |
+| Clean false-positive / changed-node rate | 0.44%; graph exact 75% | 2.29%; graph exact fell 100%→97.71% |
+| Offset detector AUROC / precision / recall | 0.897 / 0.857 / 0.762 | 0.945 / 0.563 / 0.783 |
+| Offset node exact, no-reflection→reflection | 96.92%→98.14%; repaired 52.4% | 96.68%→96.48%; repaired 56.5% |
+| Reachability-flip AUROC / P / R | 1.0 / 0.64 / 1.0 | 0.947 / 0.333 / 0.750 |
+| Reachability-flip node exact, no-reflection→reflection | 98.44%→98.63%; repaired 68.8% | 98.44%→96.83%; repaired 46.9% |
+| Held-out swap AUROC / P / R | 0.728 / 0.20 / 0.033 | 0.850 / 0.128 / 0.100 |
+| Held-out swap node exact, no-reflection→reflection | 97.27%→96.88%; repaired 6.7% | 97.56%→95.56%; repaired 16.7% |
+
+Both runs used 256 official training graphs for six epochs and required about
+0.95–1.79 seconds to train, with roughly 17.7 MiB peak process RSS. On the
+first and second seeds, checkpoint SHA-256 values were
+`6a0ba8d1e94b510f664feb96ac41712892062ecbc70b8d4171e2f0d54282e81d` and
+`3372d0b3e190841fc2f15c1b72fe681e86793403f9c388c054fe62842eaa64e6`;
+the dataset manifest and split hashes are embedded in each JSON report. On the
+known offset/flip corruption family, one seed showed modest correction lift.
+The held-out swap type and clean controls reveal false positives and regressions;
+the second seed worsened all reported correction categories. This candidate
+must not be integrated or described as a reliable learned reflector. The result
+does show that a trainable critic can detect some seeded synthetic corruption,
+while also quantifying the cost of miscorrection.
+
+## Praxis policy control
+
+`research/jev-lab/src/bin/praxis_policy.rs` trains a 485-parameter recurrent
+policy and an equally sized stateless latent-reset control from identical
+initialization, examples, minibatch order and update counts. The 2,048 training
+episodes are synthetic graph/sequence orchestration tasks; held-out sets include
+clean, corrupted and shifted episodes. The recurrent policy improved action
+accuracy over the stateless control on clean, corruption and shift splits, but
+both models had zero task success on the harder shifted family. This establishes
+an implementation and a small imitation benchmark, not useful general Praxis
+decision-making or communication with Noesis. No model is integrated.
+
+The recorded run used seed `5787760318567624753`, 2,048 training episodes, 50
+epochs and batch size 64. Its dataset hash was
+`a22b734a4c682665a28ac114cf582a6e11bc1ab9647b498d38b1e252a232ec80`; the
+recurrent checkpoint hash was
+`552c80cdcc0911f8450ce17f2f72317d679112b4dda6c6b8748d1b64100543e4`. The
+recurrent/stateless policies each have 485 parameters (970 total trained across
+both models). Clean action accuracy was 92.81%/89.55%, clean success
+18.36%/17.38%, and utility 0.1016/0.0920; the teacher reached 18.75% success
+and 0.1055 utility. On paired clean episodes, the recurrent policy beat the
+teacher in 71 cases, tied in 382, and lost in 59. Corrupted action accuracy was
+93.00%/88.74%, with success 11.33%/9.18%/5.86% and utility
+0.0342/0.0122/−0.0206 for recurrent/stateless/teacher. Shifted action
+accuracy was 81.87%/71.97%, but all three policies had 0/512 success and
+approximately −0.097 utility. Training both models took about 2.02 s, and
+process peak RSS was 8,424 KiB. These values measure teacher imitation in a
+small simulator, not independent problem-solving.
+
+## Learned Noesis–Praxis communication ablation
+
+`research/jev-lab/src/bin/jev_coordination.rs` gives Noesis and Praxis separate
+recurrent state and action heads. Noesis sends an 8D learned latent, confidence,
+and a 5-way structured proposal; Praxis consumes the message to choose Plan,
+Execute, Explore, Verify or Stop. Three separately trained pairs compare the
+full message, structured-only message and zero-message control, all using the
+same episodes, initialization policy, updates and rollout RNG. Each pair has
+262 Noesis plus 485 Praxis parameters. A Noesis auxiliary head is trained on
+hidden simulator state, so this is teacher/simulator supervision rather than
+independent problem solving.
+
+Run with seed `5351778699350855506`, 2,048 training episodes (499 corrupted),
+1,600 updates per variant, and 512 each of clean, corrupted and shifted held-out
+episodes. The dataset SHA-256 is
+`2df386fdeb8de99d2e0937bfcae4a8407b62eaf781ded925ad13b22791f286ec`. Training
+the three pairs took about 5.4–5.9 s, evaluation 0.45–0.52 s, and process peak
+RSS about 9.8–9.97 MiB. No provider calls occurred.
+
+| Held-out split | Full latent + structured | Structured-only | Zero-message |
+| --- | --- | --- | --- |
+| Clean success / utility / action accuracy | 20.51% / 0.1240 / 93.00% | 19.53% / 0.1141 / 93.26% | 20.31% / 0.1219 / 93.33% |
+| Corrupted success / utility / action accuracy | 15.82% / 0.0778 / 92.51% | 15.23% / 0.0717 / 92.77% | 14.84% / 0.0679 / 91.76% |
+| Shifted success / utility / action accuracy | 0% / −0.0972 / 82.45% | 0% / −0.0973 / 82.10% | 0% / −0.0974 / 78.55% |
+
+Paired clean utility for the full message beat structured-only 45 times, tied
+454 and lost 13; on corrupted episodes it won 65, tied 438 and lost 9. The full
+message showed a small utility advantage on corrupted simulator episodes and
+no success on the high-difficulty shifted family. This supports a narrow
+learned-communication experiment, not robust cognitive cooperation or
+production Praxis/Noesis capability. Permissions remain outside both models.
+
+## EMA-target latent prediction (JEPA-inspired)
+
+`research/jev-lab/src/bin/jev_latent_world_model.rs` trains a graph encoder and
+action-conditioned predictor to forecast the EMA target encoder's latent after
+revealing one hidden edge. It has no reconstruction decoder and does not use
+CLRS distance labels. The target encoder has 880 parameters and is updated with
+0.99 EMA decay; the action and matched zero-action models each have 1,200
+trainable parameters. Both variants use the same initialization, transitions,
+target latents, optimizer configuration and update count. The transitions come
+from the same CLRS DAG family, so this is not an independent world-model task.
+
+Two release seeds used 128 training graphs ×4 transitions, 8 epochs, 128
+validation transitions and 128 held-out 64-node transitions. The dataset
+manifest SHA-256 is
+`35d67bd505c11cab6acd4d789c505845cc5589c170c56834f80c036cebbeae82`; train,
+validation and test split hashes are recorded in the source report and match
+the DAG experiment above.
+
+| Seed | Validation MSE action / no-action | 64-node held-out MSE action / no-action | Train time | Process HWM |
+| --- | --- | --- | ---: | ---: |
+| A | 2.61e-5 / 1.99e-5 | 0.002108 / 0.001803 | 603 ms | 14,628 KiB |
+| B | 2.09e-5 / 1.61e-5 | 0.003991 / 0.003329 | 633 ms | 14,732 KiB |
+
+The no-action control predicted target latents better on both splits for both
+seeds. Target and predicted dimension spread remained nonzero, so the loss was
+not explained by complete latent collapse. The action-conditioned objective
+did not demonstrate useful action prediction; this is negative evidence for
+this representation/objective pairing, not evidence against all JEPA-style
+approaches. The implementation and focused tests do not establish persistent
+memory, planning, causal world understanding, or cross-family transfer.
+
+## Independent official CLRS BFS task
+
+`research/jev-lab/tools/export_clrs_bfs.py` imports the official 1,000-train,
+32-validation and 32-test CLRS-30 BFS examples. It verifies the pinned archive
+SHA-256, bounds the input and outputs, validates one-hot source markers,
+undirected binary adjacency, predecessor ranges and final reachability targets,
+and records raw and exported split hashes. The archive SHA-256 is
+`7743b2f14459c34eb25f1eb6a70047924634bfd00f2ddf5872456b75f73c93b3`; manifest
+SHA-256 is
+`bf3194bd57c8f4a35d46e80371546b4e6f179e21fca95e1bc892976c6a6c3efc`.
+Train/validation/test exported split hashes are
+`59c4b1130c9fd3f45d6ae1f568ee7ce8812613039ea0c7680bff6239012eb6da`,
+`d0a76e77a094adab8290026ef00e24f67a4f529cfa44c790e82b94f7940ca568`, and
+`6ed10d367ddb7d25dc312adaf12c26227d4426349191ecd427f9ad01a62b103a`.
+The upstream data license must be reviewed separately before redistribution;
+the dataset itself is not checked in.
+
+`research/jev-lab/src/bin/clrs_bfs_noesis.rs` is a 5,378-parameter recurrent
+message-passing candidate with separate predecessor and reachability heads. It
+receives only the source marker and adjacency matrix; targets are used for
+training and held-out scoring. The predeclared release run used seed 13, 512
+graphs per epoch and 12 epochs, taking 15.8 s with 16,212 KiB process peak RSS.
+The immutable checkpoint SHA-256 is
+`34b6353a472f40066d2361d2872a770efa0f98787f3dcafdc9d574897acdb466`.
+
+| Held-out split | Learned predecessor accuracy | Learned reachability accuracy | Learned exact graphs | Queue BFS valid forests | Queue BFS reachability | Queue BFS official-parent label agreement |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16-node validation | 42.8% | 2.5% | 0/32 | 32/32 | 100% | 94.0% |
+| 64-node untouched test | 20.1% | 0% | 0/32 | 32/32 | 100% | 98.8% |
+
+The queue solver's official-parent exact graph agreement was 40.6%/62.5% on
+validation/test because the official output and this queue traversal may choose
+different valid parents under ties. It independently passed the semantic
+shortest-path-forest validator on every graph. Thus parent-label agreement is
+reported separately from solver validity. The learned model's failure on both
+validation reachability and 64-node generalization is a negative result; no
+test-driven tuning occurred. This is the first independent algorithm-family
+benchmark beyond DAG shortest paths, but it does not demonstrate generalized
+reasoning or valid learned BFS planning.
+
 Reproduce after exporting the pinned dataset:
 
 ```sh
@@ -212,21 +472,32 @@ cargo run --manifest-path research/jev-lab/Cargo.toml -- train-clrs \
 
 ## Open work and acceptance gates
 
-1. **Partial:** official CLRS-30 import, split hashes, a CPU training run, and
-   exact-solver comparison exist for DAG shortest paths. Add algorithms and
-   repeatable resource profiling before making broader claims.
-2. **Partial:** CLRS canonical validation/test and an exact-solver baseline are
-   measured. Add matched local-feature and architecture baselines plus repeated
-   seeds before comparing candidate models.
-3. Train a separate learned critic to detect injected state/transition errors;
-   measure correction lift, false alarms and confidence calibration at equal
-   compute. Do not call the current transition classifier a reflector.
-4. Compare recurrence and graph message passing; add held-out topologies and
-   weight distributions.
-5. Train a Praxis policy and Noesis role/expert models independently, then test
-   learned latent coordination against isolated models and no-communication
-   controls.
-6. Add a versioned typed latent-memory protocol and safe candidate lifecycle.
+1. **Partial:** official CLRS-30 imports, split hashes, CPU training, resource
+   snapshots and exact-solver comparisons exist for DAG shortest paths and
+   BFS. The BFS candidate failed; add further algorithm families and stronger
+   matched controls without tuning on held-out test splits.
+2. **Partial:** the corrected transition classifier and two recurrent graph
+   architectures have exact-solver comparisons. A parameter/update-count
+   matched stateless GNN control is also measured; the recurrence candidate did
+   not solve the current held-out task. Add repeated seeds and topology/weight
+   distribution shifts before claiming architecture differences.
+3. **Experimental:** a learned critic was trained on clean and synthetic
+   corruptions and tested on a held-out corruption type with fixed-threshold
+   calibration metrics and a no-reflection control. Two seeds expose unstable
+   correction and clean-state regressions. Expand to model-generated reasoning
+   traces and more independent corruption regimes; do not integrate yet.
+4. **Experimental:** a recurrent Praxis policy beats its matched stateless
+   control on imitation action accuracy in synthetic graph/sequence episodes,
+   but both have zero success on the harder shifted family. Use realistic
+   multi-task problem contexts and validated utility before claiming decisions.
+5. **Experimental:** a paired Praxis–Noesis simulator model exchanges a learned
+   latent plus structured fields, compared against structured-only and
+   zero-message controls. The pair is jointly trained, not independently
+   pretrained; shifted-task success is zero. Independent training, specialized
+   experts and cross-family communication generalization remain unimplemented.
+6. **Not implemented:** versioned typed latent memory, retention/retrieval
+   objectives, and an auditable immutable candidate lifecycle for these research
+   candidates.
 7. Integrate only models that pass independent benchmarks into the Engine, then
-   remove legacy cognitive LLM routes. Until then, a provider-free task may still
-   be limited to the currently implemented exact solvers.
+   remove legacy cognitive LLM routes. Until then, provider-free tasks remain
+   limited to currently available deterministic solvers and tools.

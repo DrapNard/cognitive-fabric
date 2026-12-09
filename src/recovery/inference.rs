@@ -702,7 +702,10 @@ mod tests {
         assert_eq!(report["recorded_results"], outcome.calls);
         assert_eq!(report["results_not_recorded"], 0);
         assert_eq!(report["reported_usage_complete"], false);
-        assert_eq!(report["remaining_inference_admission"]["calls"], 0);
+        assert_eq!(
+            report["remaining_inference_admission"]["calls"],
+            1_u64.saturating_sub(outcome.calls as u64)
+        );
         assert_eq!(report["remaining_inference_admission"]["cycles"], 0);
     }
 }

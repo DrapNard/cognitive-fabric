@@ -194,7 +194,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn custom_escalator_can_stop_unverified_or_rejected_work_without_changing_evidence() {
+    async fn custom_escalation_cannot_authorize_cognitive_provider_dispatch() {
         for structured in [false, true] {
             let store = Arc::new(Store::in_memory().unwrap());
             let policy = Arc::new(Policy {
@@ -203,29 +203,30 @@ mod tests {
                 invalid: false,
                 store: store.clone(),
             });
-            let backend = Arc::new(Script(Mutex::new(
-                vec![
-                    ("planner", "invalid plan"),
-                    (
-                        "solver",
-                        if structured {
-                            "[3,2,1]"
-                        } else {
-                            "unverified answer"
-                        },
-                    ),
-                ]
-                .into(),
-            )));
-            let cfg = Config {
-                backend: "openai-local".into(),
-                interpret_goals: false,
-                max_tokens: 3000,
-                ..Config::default()
-            };
-            let engine = Engine::with_backend(cfg, store.clone(), backend)
-                .with_escalation_policy(policy.clone())
-                .unwrap();
+            let script = vec![
+                ("planner", "invalid plan"),
+                (
+                    "solver",
+                    if structured {
+                        "[3,2,1]"
+                    } else {
+                        "unverified answer"
+                    },
+                ),
+            ];
+            let backend = Arc::new(Script(Mutex::new(script.into())));
+            let engine = Engine::with_backend(
+                Config {
+                    backend: "openai-local".into(),
+                    interpret_goals: false,
+                    max_tokens: 3000,
+                    ..Config::default()
+                },
+                store.clone(),
+                backend.clone(),
+            )
+            .with_escalation_policy(policy.clone())
+            .unwrap();
             let outcome = engine
                 .run(
                     if structured {
@@ -237,32 +238,22 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(outcome.calls, 2);
-            assert_eq!(outcome.cycles, 1);
-            assert_eq!(outcome.stop_reason, "escalation_declined");
-            assert_ne!(outcome.status, "completed");
-            assert_eq!(policy.calls.load(Ordering::Acquire), 1);
-            let trace = store.task(&outcome.task_id).unwrap();
-            let events = trace["events"].as_array().unwrap();
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|e| e["kind"] == "escalation_policy")
-                    .count(),
-                1
-            );
-            assert!(events.iter().any(|e| e["kind"] == "escalation_intent"));
-            assert!(events.iter().any(|e| e["kind"] == "escalation_decision"
-                && e["payload"]["decision"]["allow"] == false));
-            assert!(!events.iter().any(|e| e["kind"] == "reasoning"
-                && matches!(
-                    e["payload"]["node"]["role"].as_str(),
-                    Some("critic" | "reflector")
-                )));
+            crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+            assert_eq!(backend.0.lock().unwrap().len(), 2);
+            assert_eq!(policy.calls.load(Ordering::Acquire), 0);
+            let events = store.task(&outcome.task_id).unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert!(!events.iter().any(|e| matches!(
+                e["kind"].as_str(),
+                Some("escalation_intent" | "escalation_decision")
+            )));
+            assert!(outcome.evidence.is_empty());
         }
     }
     #[tokio::test]
-    async fn kernel_budget_refusal_precedes_custom_escalator_and_invalid_decisions_fail_closed() {
+    async fn provider_denial_precedes_custom_escalation_for_all_budgets() {
         for enough in [false, true] {
             let store = Arc::new(Store::in_memory().unwrap());
             let policy = Arc::new(Policy {
@@ -274,29 +265,37 @@ mod tests {
             let backend = Arc::new(Script(Mutex::new(
                 vec![("planner", "invalid plan"), ("solver", "answer")].into(),
             )));
-            let cfg = Config {
-                backend: "openai-local".into(),
-                interpret_goals: false,
-                max_calls: if enough { 6 } else { 2 },
-                max_tokens: 3000,
-                ..Config::default()
-            };
-            let outcome = Engine::with_backend(cfg, store, backend)
-                .with_escalation_policy(policy.clone())
+            let outcome = Engine::with_backend(
+                Config {
+                    backend: "openai-local".into(),
+                    interpret_goals: false,
+                    max_calls: if enough { 6 } else { 2 },
+                    max_tokens: 3000,
+                    ..Config::default()
+                },
+                store.clone(),
+                backend.clone(),
+            )
+            .with_escalation_policy(policy.clone())
+            .unwrap()
+            .run("Explain ownership", "deep")
+            .await
+            .unwrap();
+            crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+            assert_eq!(backend.0.lock().unwrap().len(), 2);
+            assert_eq!(policy.calls.load(Ordering::Acquire), 0);
+            assert!(store.task(&outcome.task_id).unwrap()["events"]
+                .as_array()
                 .unwrap()
-                .run("Explain ownership", "deep")
-                .await
-                .unwrap();
-            assert_eq!(outcome.calls, 2);
-            assert_ne!(outcome.status, "completed");
-            assert_eq!(policy.calls.load(Ordering::Acquire), usize::from(enough));
-            if enough {
-                assert_eq!(outcome.status, "failed");
-            }
+                .iter()
+                .all(|e| !matches!(
+                    e["kind"].as_str(),
+                    Some("escalation_intent" | "escalation_decision")
+                )));
         }
     }
     #[tokio::test]
-    async fn audited_allowance_preserves_policy_identity_and_audit_failure_blocks_dispatch() {
+    async fn escalation_audit_failures_cannot_bypass_provider_denial() {
         for fail in [None, Some("escalation_intent"), Some("escalation_decision")] {
             let store = Arc::new(Store::in_memory().unwrap());
             if let Some(kind) = fail {
@@ -327,7 +326,7 @@ mod tests {
                     ..Config::default()
                 },
                 store.clone(),
-                backend,
+                backend.clone(),
             );
             let configured = original
                 .clone()
@@ -339,20 +338,21 @@ mod tests {
                 "fixture.escalator"
             );
             let outcome = configured.run("Explain ownership", "deep").await.unwrap();
-            assert_eq!(outcome.calls, if fail.is_some() { 2 } else { 3 });
-            assert_eq!(
-                policy.calls.load(Ordering::Acquire),
-                usize::from(fail != Some("escalation_intent"))
-            );
-            if fail.is_some() {
-                assert_eq!(outcome.status, "failed");
-            } else {
-                assert_eq!(outcome.stop_reason, "no_useful_revision");
-            }
+            crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+            assert_eq!(backend.0.lock().unwrap().len(), 3);
+            assert_eq!(policy.calls.load(Ordering::Acquire), 0);
+            assert!(store.task(&outcome.task_id).unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| !matches!(
+                    e["kind"].as_str(),
+                    Some("escalation_intent" | "escalation_decision")
+                )));
         }
     }
     #[tokio::test]
-    async fn independent_success_and_recursive_ablation_do_not_invoke_custom_escalation() {
+    async fn custom_escalation_does_not_grant_independent_or_recursive_cognition() {
         for baseline in [false, true] {
             let store = Arc::new(Store::in_memory().unwrap());
             let policy = Arc::new(Policy {
@@ -372,7 +372,7 @@ mod tests {
             } else {
                 vec![("planner", "invalid plan"), ("solver", "[1,2,3]")]
             };
-            let backend = Arc::new(Script(Mutex::new(script.into())));
+            let backend = Arc::new(Script(Mutex::new(script.clone().into())));
             let engine = Engine::with_backend(
                 Config {
                     backend: "openai-local".into(),
@@ -381,7 +381,7 @@ mod tests {
                     ..Config::default()
                 },
                 store.clone(),
-                backend,
+                backend.clone(),
             )
             .with_escalation_policy(policy.clone())
             .unwrap();
@@ -400,24 +400,13 @@ mod tests {
                     .await
                     .unwrap()
             };
+            crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+            assert_eq!(backend.0.lock().unwrap().len(), script.len());
             assert_eq!(policy.calls.load(Ordering::Acquire), 0);
-            assert_eq!(outcome.calls, 2);
-            assert_eq!(
-                outcome.status,
-                if baseline { "unverified" } else { "completed" }
-            );
-            if baseline {
-                assert!(store.task(&outcome.task_id).unwrap()["events"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|e| e["kind"] == "escalation_policy"
-                        && e["payload"]["policy"]["id"] == "praxis.budget"));
-            }
         }
     }
     #[tokio::test]
-    async fn rejected_answer_without_future_verification_budget_never_buys_another_solver() {
+    async fn verification_budget_does_not_bypass_cognitive_provider_denial() {
         let store = Arc::new(Store::in_memory().unwrap());
         let policy = Arc::new(Policy {
             calls: AtomicUsize::new(0),
@@ -436,8 +425,8 @@ mod tests {
                 max_tool_calls: 1,
                 ..Config::default()
             },
-            store,
-            backend,
+            store.clone(),
+            backend.clone(),
         )
         .with_escalation_policy(policy.clone())
         .unwrap()
@@ -448,12 +437,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(outcome.calls, 2);
-        assert_eq!(outcome.cycles, 1);
-        assert_eq!(outcome.resources.tool_calls, 1);
-        assert_eq!(outcome.stop_reason, "insufficient_revision_budget");
-        assert_ne!(outcome.status, "completed");
+        crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
+        assert_eq!(backend.0.lock().unwrap().len(), 2);
         assert_eq!(policy.calls.load(Ordering::Acquire), 0);
+        assert!(outcome.evidence.is_empty());
     }
     #[test]
     fn policy_versions_and_reason_codes_are_bounded() {

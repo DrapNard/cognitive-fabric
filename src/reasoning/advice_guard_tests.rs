@@ -287,31 +287,19 @@ fn cfg() -> Config {
 }
 #[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
-async fn repeated_timeouts_skip_planning_without_spending_solver_resources() {
+async fn repeated_attempts_never_route_noesis_to_the_provider() {
     let store = Arc::new(Store::in_memory().unwrap());
     let backend = Arc::new(SlowPlanner {
         planners: AtomicUsize::new(0),
         solvers: AtomicUsize::new(0),
     });
     let engine = crate::engine::Engine::with_backend(cfg(), store.clone(), backend.clone());
-    for attempt in 0..3 {
+    for _ in 0..3 {
         let outcome = engine
             .run(r#"sort:{"values":[3,2,1]}"#, "deep")
             .await
             .unwrap();
-        assert_eq!(outcome.status, "completed");
-        assert_eq!(outcome.calls, if attempt < 2 { 2 } else { 1 });
-        let trace = store.task(&outcome.task_id).unwrap();
-        let events = trace["events"].as_array().unwrap();
-        let decision = events
-            .iter()
-            .find(|e| e["kind"] == "advice_guard_decision")
-            .unwrap();
-        assert_eq!(decision["payload"]["allow"], attempt < 2);
-        if attempt == 2 {
-            assert!(!events.iter().any(|e| e["kind"] == "planning_phase_budget"));
-            assert_eq!(outcome.resources.reserved_output_tokens, 384);
-        }
+        crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
     }
     let separate = engine
         .run_profile(
@@ -321,13 +309,13 @@ async fn repeated_timeouts_skip_planning_without_spending_solver_resources() {
         )
         .await
         .unwrap();
-    assert_eq!(separate.calls, 2);
-    assert_eq!(backend.planners.load(Ordering::SeqCst), 3);
-    assert_eq!(backend.solvers.load(Ordering::SeqCst), 4);
+    crate::reasoning::assert_noesis_engine_denied(&store, &separate);
+    assert_eq!(backend.planners.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.solvers.load(Ordering::SeqCst), 0);
 }
 #[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
-async fn observations_survive_reopen_and_model_scope_change_restarts_warmup() {
+async fn reopening_and_model_scope_changes_do_not_enable_noesis_provider_calls() {
     let path = std::env::temp_dir().join(format!("fabric-advice-{}", uuid::Uuid::new_v4()));
     let mut config = cfg();
     config.home = path.clone();
@@ -340,20 +328,22 @@ async fn observations_survive_reopen_and_model_scope_change_restarts_warmup() {
             config.model = "different-model".into();
         }
         let store = Arc::new(Store::open(&config.db()).unwrap());
-        let engine = crate::engine::Engine::with_backend(config.clone(), store, backend.clone());
+        let engine =
+            crate::engine::Engine::with_backend(config.clone(), store.clone(), backend.clone());
         let outcome = engine
             .run(r#"sort:{"values":[3,2,1]}"#, "deep")
             .await
             .unwrap();
-        assert_eq!(outcome.calls, if attempt == 2 { 1 } else { 2 });
-        assert_eq!(outcome.status, "completed");
+        crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
     }
+    assert_eq!(backend.planners.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.solvers.load(Ordering::SeqCst), 0);
     std::fs::remove_dir_all(path).unwrap();
 }
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn decision_and_observation_audit_failures_prevent_followup_inference() {
-    struct Fast(Mutex<Vec<&'static str>>);
+async fn advice_guard_audit_triggers_cannot_bypass_provider_denial() {
+    struct Fast(Mutex<Vec<String>>);
     impl InferenceBackend for Fast {
         fn generate<'a>(
             &'a self,
@@ -361,38 +351,30 @@ async fn decision_and_observation_audit_failures_prevent_followup_inference() {
             _: &'a str,
             _: usize,
         ) -> Pin<Box<dyn Future<Output = Result<Generation>> + Send + 'a>> {
-            assert_eq!(role, "planner");
-            self.0.lock().unwrap().push("planner");
-            Box::pin(async {
-                Ok(Generation {
-                    text: "invalid".into(),
-                    model: "fixture".into(),
-                    input_tokens: Some(1),
-                    output_tokens: Some(1),
-                    elapsed_ms: 0.0,
-                    queue_wait_ms: Some(0.0),
-                    provider_metrics: None,
-                })
-            })
+            self.0.lock().unwrap().push(role.to_owned());
+            Box::pin(async { bail!("Noesis provider dispatch should be denied") })
         }
     }
     for kind in ["advice_guard_decision", "advice_phase_observation"] {
         let store = Arc::new(Store::in_memory().unwrap());
-        store.lock().unwrap().execute_batch(&format!("CREATE TRIGGER refuse_guard BEFORE INSERT ON events WHEN NEW.kind='{kind}' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;")).unwrap();
+        store.lock().unwrap().execute_batch(&format!("CREATE TRIGGER refuse_guard BEFORE INSERT ON events WHEN NEW.kind='{kind}' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;" )).unwrap();
         let backend = Arc::new(Fast(Mutex::new(Vec::new())));
-        let outcome = crate::engine::Engine::with_backend(cfg(), store, backend)
+        let outcome = crate::engine::Engine::with_backend(cfg(), store.clone(), backend.clone())
             .run(r#"sort:{"values":[3,2,1]}"#, "deep")
             .await
             .unwrap();
         assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.calls, 0);
         assert_eq!(
-            outcome.calls,
-            if kind == "advice_guard_decision" {
-                0
-            } else {
-                1
-            }
+            store.inference_audit(&outcome.task_id).unwrap()["reserved_calls"],
+            0
         );
+        assert!(!store.task(&outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "model_dispatch"));
+        assert!(backend.0.lock().unwrap().is_empty());
     }
 }
 
@@ -445,57 +427,30 @@ fn exact_thresholds_and_completed_work_exceeding_current_budget_count_as_cost_fa
 }
 #[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
-async fn exploration_history_does_not_suppress_successful_planning() {
-    struct SlowExplorer;
+async fn exploration_history_does_not_grant_noesis_provider_access() {
+    struct SlowExplorer(AtomicUsize);
     impl InferenceBackend for SlowExplorer {
         fn generate<'a>(
             &'a self,
-            role: &'a str,
+            _: &'a str,
             _: &'a str,
             _: usize,
         ) -> Pin<Box<dyn Future<Output = Result<Generation>> + Send + 'a>> {
-            Box::pin(async move {
-                if role == "explorer" {
-                    std::future::pending::<()>().await;
-                }
-                let text = match role {
-                    "planner" => "invalid",
-                    "solver" => "[1,2,3]",
-                    _ => panic!("Unexpected role"),
-                };
-                Ok(Generation {
-                    text: text.into(),
-                    model: "fixture".into(),
-                    input_tokens: Some(1),
-                    output_tokens: Some(1),
-                    elapsed_ms: 0.0,
-                    queue_wait_ms: Some(0.0),
-                    provider_metrics: None,
-                })
-            })
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { bail!("Noesis provider dispatch should be denied") })
         }
     }
     let store = Arc::new(Store::in_memory().unwrap());
-    let engine = crate::engine::Engine::with_backend(cfg(), store.clone(), Arc::new(SlowExplorer));
-    for attempt in 0..3 {
+    let backend = Arc::new(SlowExplorer(AtomicUsize::new(0)));
+    let engine = crate::engine::Engine::with_backend(cfg(), store.clone(), backend.clone());
+    for _ in 0..3 {
         let outcome = engine
             .run(r#"sort:{"values":[3,2,1]}"#, "research")
             .await
             .unwrap();
-        assert_eq!(outcome.status, "completed");
-        assert_eq!(outcome.calls, if attempt < 2 { 3 } else { 2 });
-        let trace = store.task(&outcome.task_id).unwrap();
-        let decisions = trace["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|e| e["kind"] == "advice_guard_decision")
-            .collect::<Vec<_>>();
-        assert_eq!(decisions.len(), 2);
-        assert_eq!(decisions[0]["payload"]["phase"], "planning");
-        assert_eq!(decisions[0]["payload"]["allow"], true);
-        assert_eq!(decisions[1]["payload"]["allow"], attempt < 2);
+        crate::reasoning::assert_noesis_engine_denied(&store, &outcome);
     }
+    assert_eq!(backend.0.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -506,8 +461,14 @@ async fn expired_phase_ticket_dispatches_no_inference_and_creates_no_success_obs
         planners: AtomicUsize::new(0),
         solvers: AtomicUsize::new(0),
     });
-    let mut session =
-        Session::new(cfg(), store.clone(), backend.clone(), task.clone(), "deep").unwrap();
+    let mut session = Session::new_legacy_recovery_fixture(
+        cfg(),
+        store.clone(),
+        backend.clone(),
+        task.clone(),
+        "deep",
+    )
+    .unwrap();
     for phase in [Phase::Planning, Phase::Exploration] {
         let ticket = Ticket {
             phase,

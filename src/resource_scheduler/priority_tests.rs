@@ -21,7 +21,10 @@ fn pool(slots: u32, bypasses: u16) -> Arc<ResourcePool> {
             max_wait_ms: 5000,
             max_execution_ms: 5000,
             scheduling: Some(PriorityScheduling {
-                role_priorities: BTreeMap::from([("solver".into(), 15), ("critic".into(), 1)]),
+                role_priorities: BTreeMap::from([
+                    ("interface".into(), 15),
+                    ("synthesizer".into(), 1),
+                ]),
                 max_bypasses: bypasses,
             }),
         },
@@ -199,7 +202,7 @@ fn validates_operator_policy_preserves_fifo_bytes_and_binds_recovery_audits() {
                 q.role_priorities.insert("shell".into(), 1);
             }
             3 => {
-                q.role_priorities.insert("solver".into(), 16);
+                q.role_priorities.insert("interface".into(), 16);
             }
             _ => q.role_priorities.clear(),
         };
@@ -211,11 +214,11 @@ fn validates_operator_policy_preserves_fifo_bytes_and_binds_recovery_audits() {
     assert!(bytes.get("scheduling").is_none());
     assert_eq!(serde_json::from_value::<Settings>(bytes).unwrap(), fifo);
     assert!(settings
-        .validate_queue_audit("solver", &json!({"queue_priority":15}), false)
+        .validate_queue_audit("interface", &json!({"queue_priority":15}), false)
         .is_ok());
     assert!(settings
         .validate_queue_audit(
-            "solver",
+            "interface",
             &json!({"queue_priority":15,"queue_bypasses":2}),
             true
         )
@@ -226,13 +229,15 @@ fn validates_operator_policy_preserves_fifo_bytes_and_binds_recovery_audits() {
         json!({"queue_priority":15,"queue_bypasses":3}),
         json!({"queue_priority":15,"queue_bypasses":null}),
     ] {
-        assert!(settings.validate_queue_audit("solver", &bad, true).is_err());
+        assert!(settings
+            .validate_queue_audit("interface", &bad, true)
+            .is_err());
     }
     assert!(fifo
-        .validate_queue_audit("solver", &json!({}), true)
+        .validate_queue_audit("interface", &json!({}), true)
         .is_ok());
     assert!(fifo
-        .validate_queue_audit("solver", &json!({"queue_priority":null}), true)
+        .validate_queue_audit("interface", &json!({"queue_priority":null}), true)
         .is_err());
     assert!(ResourcePool::new("praxis", p.store.clone(), settings).is_err());
 }
@@ -245,7 +250,7 @@ async fn actual_role_dispatch_records_priority_before_provider_and_validates_liv
     let id = task.clone();
     p.execute(
         &task,
-        "solver",
+        "interface",
         allocation(10),
         || Ok(None),
         || async move {
@@ -282,12 +287,12 @@ async fn actual_role_dispatch_records_priority_before_provider_and_validates_liv
         .as_mut()
         .unwrap()
         .role_priorities
-        .insert("solver".into(), 14);
+        .insert("interface".into(), 14);
     assert!(!p.matches(&p.store, &configuration));
 }
 
 #[tokio::test]
-async fn real_role_classification_changes_waiting_dispatch_order() {
+async fn real_language_role_classification_changes_waiting_dispatch_order() {
     let p = pool(1, 2);
     let initial_task = task(&p);
     let p0 = p.clone();
@@ -298,7 +303,7 @@ async fn real_role_classification_changes_waiting_dispatch_order() {
     let running = tokio::spawn(async move {
         p0.execute(
             &initial_task,
-            "explorer",
+            "interface",
             allocation(10),
             || Ok(None),
             || async move {
@@ -309,10 +314,12 @@ async fn real_role_classification_changes_waiting_dispatch_order() {
         )
         .await
     });
-    entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
     let order = Arc::new(Mutex::new(Vec::new()));
     let mut handles = Vec::new();
-    for (index, role) in ["critic", "solver"].into_iter().enumerate() {
+    for (index, role) in ["synthesizer", "interface"].into_iter().enumerate() {
         let worker = p.clone();
         let id = task(&worker);
         let order = order.clone();
@@ -337,7 +344,7 @@ async fn real_role_classification_changes_waiting_dispatch_order() {
     for handle in handles {
         handle.await.unwrap().unwrap();
     }
-    assert_eq!(*order.lock().unwrap(), vec!["solver", "critic"]);
+    assert_eq!(*order.lock().unwrap(), vec!["interface", "synthesizer"]);
 }
 #[tokio::test]
 async fn priority_audit_denial_never_invokes_provider_or_retains_unstarted_allocation() {
@@ -349,7 +356,7 @@ async fn priority_audit_denial_never_invokes_provider_or_retains_unstarted_alloc
         let result = p
             .execute(
                 &id,
-                "solver",
+                "interface",
                 allocation(10),
                 || Ok(None),
                 || async {

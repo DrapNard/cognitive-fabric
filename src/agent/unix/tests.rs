@@ -47,14 +47,23 @@ fn grant(task: &str, stream: &UnixStream) -> Grant {
     )
     .unwrap()
 }
+fn scoped_transport_grant(task: &str, stream: &UnixStream) -> Grant {
+    Grant::test_scoped_transport(
+        task,
+        stream.peer_cred().unwrap().uid(),
+        std::process::id(),
+        limits(),
+    )
+    .unwrap()
+}
 #[tokio::test]
 async fn native_connected_worker_preserves_tool_proposals_and_audits_one_use() {
     let store = Arc::new(Store::in_memory().unwrap());
     let task = store.create_task("Native IPC", "fast").unwrap();
     let backend = Arc::new(Fixed(AtomicUsize::new(0)));
     let (host, worker) = UnixStream::pair().unwrap();
-    let host_grant = grant(&task, &host);
-    let authority = grant(&task, &worker);
+    let host_grant = scoped_transport_grant(&task, &host);
+    let authority = scoped_transport_grant(&task, &worker);
     let adapter = UnixChat::connected(host, host_grant).unwrap();
     let serving = tokio::spawn(serve_connected(
         worker,
@@ -81,12 +90,16 @@ async fn native_connected_worker_preserves_tool_proposals_and_audits_one_use() {
 }
 #[tokio::test]
 async fn forged_tasks_peers_and_ceilings_fail_before_generation() {
-    for variant in 0..4 {
+    for variant in 0..5 {
         let store = Arc::new(Store::in_memory().unwrap());
         let task = store.create_task("Native denial", "fast").unwrap();
         let backend = Arc::new(Fixed(AtomicUsize::new(0)));
         let (mut host, worker) = UnixStream::pair().unwrap();
-        let mut authority = grant(&task, &worker);
+        let mut authority = if variant == 4 {
+            grant(&task, &worker)
+        } else {
+            scoped_transport_grant(&task, &worker)
+        };
         if variant == 0 {
             authority.pid += 1;
             assert!(serve_connected(
@@ -133,6 +146,22 @@ async fn forged_tasks_peers_and_ceilings_fail_before_generation() {
             .unwrap();
         assert!(serving.await.unwrap().is_err());
         assert_eq!(backend.0.load(Ordering::SeqCst), 0);
+        if variant == 4 {
+            let events = store.task(&task).unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert!(events
+                .iter()
+                .any(|event| event["payload"]["state"] == "denied"));
+            assert!(!events
+                .iter()
+                .any(|event| event["payload"]["state"] == "authorized"));
+            assert!(events.iter().any(|event| {
+                event["payload"]["state"] == "session_failed"
+                    && event["payload"]["charged_calls"] == 0
+            }));
+        }
     }
 }
 
@@ -146,7 +175,7 @@ async fn audit_failure_and_pipelined_bytes_prevent_backend_construction() {
             store.lock().unwrap().execute_batch("CREATE TRIGGER deny_native_audit BEFORE INSERT ON events WHEN NEW.kind='worker.audit' AND json_extract(NEW.payload,'$.state')='authorized' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;").unwrap();
         }
         let (mut host, worker) = UnixStream::pair().unwrap();
-        let authority = grant(&task, &worker);
+        let authority = scoped_transport_grant(&task, &worker);
         let packet = Packet {
             identity: Identity {
                 correlation: uuid::Uuid::new_v4().to_string(),
@@ -217,8 +246,8 @@ async fn disconnect_and_shutdown_drop_pending_inference_and_keep_charges() {
             dropped: AtomicUsize::new(0),
         });
         let (host, worker) = UnixStream::pair().unwrap();
-        let host_grant = grant(&task, &host);
-        let authority = grant(&task, &worker);
+        let host_grant = scoped_transport_grant(&task, &host);
+        let authority = scoped_transport_grant(&task, &worker);
         let adapter = Arc::new(UnixChat::connected(host, host_grant).unwrap());
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let serving = tokio::spawn(serve_connected(
@@ -263,7 +292,7 @@ async fn forged_response_identity_and_undeclared_tools_consume_connection() {
         let store = Arc::new(Store::in_memory().unwrap());
         let task = store.create_task("Native forged response", "fast").unwrap();
         let (host, mut worker) = UnixStream::pair().unwrap();
-        let adapter = UnixChat::connected(host, grant(&task, &worker)).unwrap();
+        let adapter = UnixChat::connected(host, scoped_transport_grant(&task, &worker)).unwrap();
         let responder = tokio::spawn(async move {
             let packet = read(&mut worker, Instant::now() + Duration::from_secs(2))
                 .await

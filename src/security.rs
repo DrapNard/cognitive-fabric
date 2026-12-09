@@ -6,6 +6,8 @@ use std::{fs, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 pub struct TaskPolicy {
     task: String,
     grants: std::collections::BTreeSet<(String, String)>,
+    #[cfg(test)]
+    legacy_recovery_fixture: bool,
 }
 
 impl TaskPolicy {
@@ -68,13 +70,32 @@ impl TaskPolicy {
         Ok(Self {
             task: task.into(),
             grants: approved,
+            #[cfg(test)]
+            legacy_recovery_fixture: false,
         })
+    }
+
+    /// Fixture-only authority for constructing historical persisted traces in
+    /// recovery tests. This is absent from production builds and must never be
+    /// used to execute a deployed Noesis model/provider route.
+    #[cfg(test)]
+    pub(crate) fn legacy_recovery_fixture(task: &str) -> Result<Self> {
+        let mut policy = Self::reasoning_with_finite_search(task)?;
+        policy
+            .grants
+            .insert(("noesis".into(), "llm.generate".into()));
+        policy.legacy_recovery_fixture = true;
+        Ok(policy)
     }
 
     pub fn authorize(&self, task: &str, actor: &str, capability: &str) -> Result<()> {
         let actor = canonical_actor(actor);
         if task != self.task || !self.grants.contains(&(actor.into(), capability.into())) {
             bail!("Denied: capability is outside the task/actor scope")
+        }
+        #[cfg(test)]
+        if self.legacy_recovery_fixture && actor == "noesis" && capability == "llm.generate" {
+            return Ok(());
         }
         authorize(actor, capability)
     }
