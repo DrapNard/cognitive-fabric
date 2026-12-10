@@ -1,5 +1,43 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Multitask Noesis and learned revision pilot — 2026-12-10
+
+**Multitask Noesis training: Experimental.** `research/jev-lab/src/bin/jev_multitask_noesis.rs`
+trains the shared `cogfabric-jev-model::NoesisModel` with eight-step recurrent
+episode loss and BPTT across five generated families: relational reachability,
+constraint coloring, prefix arithmetic/program execution, delayed associative
+memory, and grid abstraction. Trained checkpoints use the shared versioned
+artifact format. The held-out split combines two separately trained grid
+operations and shifts graph/memory sizes. It is not evidence of arbitrary task
+transfer. The task-DAG runner remains a coordination regression.
+
+At 141K parameters, 4,096 updates on 1,024 examples reached 58.6% held-out
+node accuracy initially; learned-critic feedback remained at 58.6% and 14.1%
+exact episode success (critic recall 0.005%). At 545K parameters, 4,096 updates
+on 512 examples reached 59.0% initial node accuracy and 59.8% with learned-
+critic feedback, versus 49.8% after eight equal-compute self-refinement steps.
+Yet exact episode success fell from 13.4% initially to 12.5% with the critic.
+The critic's test recall was 5.6%.
+Each is one seed and a generated binary-label benchmark; the larger model used
+fewer examples, so this is not a controlled scaling curve. Eight-step exact
+verifier feedback reached 100% because the task supplies a perfect error bit;
+this is an oracle ceiling, not a learned capability. The artifacts and full
+reports remain in the local research cache.
+
+**Resource boundary: Experimental.** The 545K run used 2.21 GB sampled process
+VRAM on an RTX 3060 under the configured 4 GiB soft monitor. A 2.14M candidate
+was stopped at the batch boundary after sampled peaks exceeded the cap, even
+at batch size one. This Burn/CUDA setup has not yet established a feasible
+multi-million parameter training recipe under the local limit.
+
+**Reflection and memory: Not demonstrated.** The learned critic is trained
+from model-generated errors and can feed a signed error estimate back into
+recurrent state, but it misses most test errors. Delayed-memory task accuracy
+remains weak (48.4% at 545K). There is no multi-candidate alternative generator,
+learned backtracking policy, held-out RL/self-play objective, or measurable
+memory transfer. Praxis has not yet been pretrained on the same multitask
+suite. No broad reasoning or reflection claim is made.
+
 ## Shared Jev artifacts and recurrent Praxis–Noesis execution — 2026-12-10
 
 **Shared model library: Implemented experimentally.**

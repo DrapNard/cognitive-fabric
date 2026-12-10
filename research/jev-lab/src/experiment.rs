@@ -403,7 +403,11 @@ impl CudaBudgetMonitor {
 
     pub fn check_batch_boundary(&self) -> Result<()> {
         if self.exceeded.load(Ordering::Acquire) {
-            bail!("CUDA process memory exceeded the configured cap at a batch boundary");
+            bail!(
+                "CUDA process memory exceeded the configured cap at a batch boundary (sampled peak {} bytes, cap {} bytes)",
+                self.peak_bytes(),
+                self.cap_bytes
+            );
         }
         if self.started.elapsed() > Duration::from_secs(60 * 60 * 24) {
             bail!("CUDA monitor exceeded its 24-hour hard runtime bound");

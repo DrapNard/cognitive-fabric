@@ -2,6 +2,105 @@
 
 **Status: active research; no general cognitive capability is claimed.**
 
+## Shared multitask Noesis and model-generated revision — 10 December 2026
+
+`research/jev-lab/src/bin/jev_multitask_noesis.rs` trains the production-shared
+`NoesisModel` from `cogfabric-jev-model`, not a second lab-only network. The
+model uses masked relational attention, per-entity recurrent latent state and
+eight recurrent steps. Training loss is computed over complete generated
+episodes with backpropagation through those eight steps. Five task families
+share the same model: directed reachability, bipartite constraint coloring,
+prefix-XOR programs, delayed associative memory and binary-grid transforms.
+Train/validation/test data use disjoint generator seeds; test data also shifts
+graph and memory sizes and composes horizontal and vertical reflection, whose
+individual operations occur in training.
+
+This is a fixed-depth candidate: learned adaptive halting, explicit learned
+memory read/write, and Praxis multitask pretraining are not implemented in
+this runner. The reflection pilot supplies each later recurrent step with the
+model's own previous answer. Its critic head is trained on the verifier's
+binary correctness labels for those model-generated decisions, using
+class-weighted BCE. During the learned-critic arm, only its signed estimate is
+fed back. The no-feedback arm gets the same eight recurrent steps and previous
+candidate but no error signal; this is the equal-compute self-refinement
+control. A perfect binary verifier-feedback arm estimates the correctable
+candidate ceiling. It does not evaluate free-form diagnosis or alternative
+generation. The critic threshold is selected on validation by end-of-task
+accuracy; test labels are not used to select it.
+
+Two RTX 3060 runs (seed 73131, 4,096 optimizer updates each) completed within
+the 4 GiB soft process-VRAM monitor:
+
+| Hidden width | Parameters | Training examples | Train loss | Train time | Peak sampled process VRAM | Test first pass (node / exact episode) | 8-step self-refinement (node / exact episode) | Learned-critic feedback (node / exact episode) | Verifier ceiling |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 141,459 | 1,024 | 0.9486 → 0.1018 | 91.3 s | 3.21 GB | 58.6% / 14.1% | 52.9% / 14.1% | 58.6% / 14.1% | 100% |
+| 256 | 545,043 | 512 | 0.9482 → 0.0975 | 88.1 s | 2.21 GB | 59.0% / 13.4% | 49.8% / 10.0% | 59.8% / 12.5% | 100% |
+
+The 545K model improves aggregate test node accuracy by 10.0 percentage points
+over its eight-step self-refinement control and by 0.8 points over its first
+pass, but exact episode success is 0.9 points below its first pass and 2.5
+points above equal-compute self-refinement. The 141K model does not change exact
+episode success. The critic detects only 5.6% of test errors at its
+validation-selected threshold (precision 51.1%). Per-task critic accuracy was
+60.7% constraint coloring, 46.9% delayed memory, 52.4% grid composition, 53.5%
+prefix XOR and 74.9% relational reachability; the 8-step no-feedback arm ranged
+from 37.6% to 60.7%. The smaller run's calibrated critic effectively made no
+revisions. These results indicate the learned signal sometimes prevents
+destructive self-refinement, but do not yet establish robust learned
+self-correction. The 100% verifier arm uses a perfect error bit and should be
+read only as an oracle-assisted ceiling. Delayed-memory performance is weak,
+and the binary node-output contract allows task families to share labels more
+easily than an open-ended reasoning workload.
+
+This comparison is preliminary rather than a scaling curve: the 545K model saw
+half as many training examples, both widths have one seed, and the task suite
+is procedurally generated. The 545K artifact SHA-256 is
+`ea6184c110d3e9cd8ffd0539b39a0ad68e390ccc7e46c152972f91d794631b4d`; the 141K
+artifact SHA-256 is
+`55d9863b9ef206b3c5e49b1ef0a349e77ed1a5335d62a132a0ae345c3e1caaf6`. Dataset
+hashes are `0d17950215e124dd8dd3ff141837f5e151b9f2ff2d74a526c96f743b1f30cc48`
+and `66a6362384983346de85367739751c01e62f8693daa33a93aeb4bd3590b335c1`,
+respectively. Reports
+and immutable model artifacts are kept outside the repository at
+`/home/DrapNard/.cache/cgf-research-data/jev-multitask-noesis-{141k-cuda-v4,560k-cuda-v3}`.
+
+Reproduce the 545K run with:
+
+```bash
+cargo run --release --manifest-path research/jev-lab/Cargo.toml --features cuda \
+  --bin jev_multitask_noesis -- --device cuda --gpu-index 0 --max-vram-mib 4096 \
+  --train-examples 512 --epochs 64 --batch-size 8 --hidden-width 256 \
+  --seed 73131 --output-dir /path/to/private-output
+```
+
+A 2.14M candidate (width 512) exceeded the configured monitor cap and stopped
+at batch boundaries even with batch size one; the largest sampled peak was
+4.80 GB. It produced no checkpoint. The cap remains a soft 25-ms sampler plus
+preflight and batch-boundary stop, not driver-enforced isolation. Do not infer
+that million-parameter training is categorically impossible: the next work is
+reducing recurrent attention/workspace memory or using a smaller sequence
+batch, then measuring again below the same cap.
+
+This replaces a task-DAG-centered run agenda but does not remove that benchmark;
+task-DAG stays a narrow communication/regression test. The complete task-DAG
+observation audit found that both roles receive the full graph, including tool
+qualities/costs and dependency information. Its current benchmark therefore
+does not create complementary information that requires communication.
+Designing a true specialization benchmark and independently pretraining
+Praxis/Noesis remain open.
+
+Relevant mechanisms being adapted rather than treated as evidence of general
+capability include [TRM's recursive latent refinement and verifier-oriented
+training](https://github.com/SamsungSAILMontreal/TinyRecursiveModels),
+[HRM's fast/slow recurrent state and adaptive computation](https://github.com/sapientinc/HRM),
+and [CLRS's algorithmic reasoning tasks](https://github.com/google-deepmind/clrs).
+The current multitask model adopts recurrence and masked relational inputs but
+not TRM's full recursive objective or HRM-style learned halting. Those are
+candidate comparisons still to implement. All five tasks above remain
+generated; imported datasets, independent task-family transfer, few-shot
+adaptation, learned alternatives/backtracking, multi-seed reflection, and a
+trained Praxis model remain unverified.
+
 ## Concurrent episode semantics and relational Engine inputs — 10 December 2026
 
 The initial task-DAG sequence trainer had a training/runtime discrepancy: it
