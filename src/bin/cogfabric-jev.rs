@@ -49,11 +49,36 @@ enum Command {
         #[arg(long)]
         state_out: Option<PathBuf>,
     },
+    /// Run Praxis against a variable-size Noesis graph with per-entity state.
+    RunGraph {
+        #[arg(long)]
+        praxis_manifest: PathBuf,
+        #[arg(long)]
+        noesis_manifest: PathBuf,
+        #[arg(long)]
+        praxis_observation: PathBuf,
+        #[arg(long)]
+        noesis_observations: PathBuf,
+        #[arg(long)]
+        entity_ids: PathBuf,
+        #[arg(long)]
+        attention_mask: PathBuf,
+        #[arg(long)]
+        state: Option<PathBuf>,
+        #[arg(long)]
+        state_out: Option<PathBuf>,
+    },
 }
 
 #[derive(Serialize)]
 struct CliOutput {
     result: cogfabric::engine::ExperimentalJevPairOutcome,
+    state_out: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+struct CliGraphOutput {
+    result: cogfabric::engine::ExperimentalJevGraphPairOutcome,
     state_out: Option<PathBuf>,
 }
 
@@ -113,6 +138,76 @@ async fn run() -> Result<()> {
                 serde_json::to_string_pretty(&CliOutput { result, state_out })?
             );
         }
+        Command::RunGraph {
+            praxis_manifest,
+            noesis_manifest,
+            praxis_observation,
+            noesis_observations,
+            entity_ids,
+            attention_mask,
+            state,
+            state_out,
+        } => {
+            let praxis = load_artifact(&praxis_manifest, CognitiveRole::Praxis)?;
+            let noesis = load_artifact(&noesis_manifest, CognitiveRole::Noesis)?;
+            let praxis_observation =
+                read_vector(&praxis_observation, praxis.manifest.observation_width)?;
+            let entity_ids: Vec<String> = read_json_array(&entity_ids, 64 * 1024)?;
+            anyhow::ensure!(
+                !entity_ids.is_empty() && entity_ids.len() <= 512,
+                "Invalid entity count"
+            );
+            let noesis_observations = read_float_values(
+                &noesis_observations,
+                entity_ids.len() * noesis.manifest.observation_width,
+            )?;
+            let attention_mask: Vec<u8> = read_json_array(&attention_mask, 1024 * 1024)?;
+            anyhow::ensure!(
+                attention_mask.len() == entity_ids.len() * entity_ids.len(),
+                "Attention mask must contain one byte per entity pair"
+            );
+            let state = match state {
+                Some(path) => {
+                    let bytes = security::read_regular_bytes(&path, 256 * 1024)?;
+                    serde_json::from_slice::<PersistentCognitiveState>(&bytes)?
+                }
+                None => PersistentCognitiveState::initialize_graph(
+                    &praxis,
+                    &noesis,
+                    entity_ids.clone(),
+                )?,
+            };
+            state.validate(&praxis, &noesis)?;
+            anyhow::ensure!(
+                state.entity_ids == entity_ids,
+                "State entity IDs do not match this graph"
+            );
+
+            let store = Arc::new(Store::in_memory()?);
+            store::bootstrap(&store)?;
+            let mut artifacts = std::collections::BTreeMap::new();
+            artifacts.insert(Role::Praxis, praxis_manifest);
+            artifacts.insert(Role::Noesis, noesis_manifest);
+            let engine = Engine::new(Config::default(), store)
+                .with_experimental_jev_artifacts(artifacts, true)?;
+            let result = engine
+                .infer_experimental_jev_graph_pair(
+                    praxis_observation,
+                    noesis_observations,
+                    entity_ids,
+                    attention_mask,
+                    state,
+                    std::future::pending::<()>(),
+                )
+                .await?;
+            if let Some(path) = state_out.as_ref() {
+                write_new_private_file(path, &serde_json::to_vec_pretty(&result.state)?)?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&CliGraphOutput { result, state_out })?
+            );
+        }
     }
     Ok(())
 }
@@ -132,9 +227,18 @@ fn load_artifact(path: &Path, role: CognitiveRole) -> Result<LoadedJevArtifact> 
 }
 
 fn read_vector(path: &Path, expected_width: usize) -> Result<Vec<f32>> {
+    let vector = read_float_values(path, expected_width)?;
+    if vector.len() != expected_width {
+        bail!("Observation vector has invalid width")
+    }
+    Ok(vector)
+}
+
+fn read_float_values(path: &Path, maximum_width: usize) -> Result<Vec<f32>> {
     let bytes = security::read_regular_bytes(path, 64 * 1024)?;
     let vector: Vec<f32> = serde_json::from_slice(&bytes)?;
-    if vector.len() != expected_width
+    if vector.is_empty()
+        || vector.len() > maximum_width
         || vector
             .iter()
             .any(|value| !value.is_finite() || value.abs() > 32.0)
@@ -142,6 +246,11 @@ fn read_vector(path: &Path, expected_width: usize) -> Result<Vec<f32>> {
         bail!("Observation vector has invalid width or values")
     }
     Ok(vector)
+}
+
+fn read_json_array<T: serde::de::DeserializeOwned>(path: &Path, maximum_bytes: usize) -> Result<T> {
+    let bytes = security::read_regular_bytes(path, maximum_bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<()> {

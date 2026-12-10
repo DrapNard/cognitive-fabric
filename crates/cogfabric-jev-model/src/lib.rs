@@ -390,6 +390,7 @@ pub struct NoesisModel {
     pub core: JevCore,
     pointer_query: Linear,
     pointer_key: Linear,
+    relational_update: Linear,
     reachability_head: Linear,
     criticism_head: Linear,
     planning_head: Linear,
@@ -418,6 +419,7 @@ impl NoesisModel {
             core: JevCore::new(observation_width, hidden_width, message_width, device)?,
             pointer_query: LinearConfig::new(hidden_width, hidden_width).init(device),
             pointer_key: LinearConfig::new(hidden_width, hidden_width).init(device),
+            relational_update: LinearConfig::new(hidden_width * 2, hidden_width).init(device),
             reachability_head: LinearConfig::new(hidden_width, 1).init(device),
             criticism_head: LinearConfig::new(hidden_width, 1).init(device),
             planning_head: LinearConfig::new(hidden_width, 1).init(device),
@@ -434,17 +436,59 @@ impl NoesisModel {
         state: Tensor<2>,
         peer_message: Tensor<2>,
     ) -> Result<NoesisOutput> {
+        let rows = observation.shape()[0];
+        let device = observation.device();
+        let mut self_mask = vec![0.0; rows * rows];
+        for row in 0..rows {
+            self_mask[row * rows + row] = 1.0;
+        }
+        self.forward_graph(
+            observation,
+            state,
+            peer_message,
+            Tensor::from_data(TensorData::new(self_mask, [rows, rows]), &device),
+        )
+    }
+
+    /// One recurrent update followed by learned, mask-constrained relational
+    /// attention over entities in the current graph batch.
+    pub fn forward_graph(
+        &self,
+        observation: Tensor<2>,
+        state: Tensor<2>,
+        peer_message: Tensor<2>,
+        attention_mask: Tensor<2>,
+    ) -> Result<NoesisOutput> {
+        let rows = observation.shape()[0];
+        ensure!(
+            rows > 0 && attention_mask.dims() == [rows, rows],
+            "Noesis graph attention mask dimensions are invalid"
+        );
+        let mask_values = attention_mask.clone().into_data().try_to_vec::<f32>()?;
+        ensure!(
+            mask_values
+                .iter()
+                .all(|value| *value == 0.0 || *value == 1.0)
+                && (0..rows).all(|row| mask_values[row * rows + row] == 1.0),
+            "Noesis graph attention mask must be binary with self attention enabled"
+        );
         let latent = self.core.step(observation, state, peer_message)?;
         let query = self.pointer_query.forward(latent.clone());
         let key = self.pointer_key.forward(latent.clone());
-        let pointer_logits =
-            query.matmul(key.transpose()) / (self.core.hidden_width() as f32).sqrt();
+        let raw_logits = query.matmul(key.transpose()) / (self.core.hidden_width() as f32).sqrt();
+        let pointer_logits = raw_logits + (attention_mask.ones_like() - attention_mask) * -1.0e9;
+        let attention = activation::softmax(pointer_logits.clone(), 1);
+        let attended = attention.matmul(latent.clone());
+        let relational = activation::tanh(
+            self.relational_update
+                .forward(Tensor::cat(vec![latent, attended], 1)),
+        );
         Ok(NoesisOutput {
             pointer_logits,
-            reachability_logits: self.reachability_head.forward(latent.clone()),
-            criticism_logits: self.criticism_head.forward(latent.clone()),
-            planning_logits: self.planning_head.forward(latent.clone()),
-            latent,
+            reachability_logits: self.reachability_head.forward(relational.clone()),
+            criticism_logits: self.criticism_head.forward(relational.clone()),
+            planning_logits: self.planning_head.forward(relational.clone()),
+            latent: relational,
         })
     }
 
@@ -452,6 +496,7 @@ impl NoesisModel {
         self.core.parameter_count()
             + self.pointer_query.num_params()
             + self.pointer_key.num_params()
+            + self.relational_update.num_params()
             + self.reachability_head.num_params()
             + self.criticism_head.num_params()
             + self.planning_head.num_params()
@@ -519,7 +564,7 @@ impl PraxisModel {
 }
 
 pub const ARTIFACT_FORMAT_VERSION: u16 = 1;
-pub const ARTIFACT_ARCHITECTURE_ID: &str = "jev_shared_recurrent_v1";
+pub const ARTIFACT_ARCHITECTURE_ID: &str = "jev_shared_recurrent_graph_v2";
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn cpu_device() -> Device {
@@ -565,7 +610,7 @@ impl ArtifactManifest {
             format_version: ARTIFACT_FORMAT_VERSION,
             model_id: model_id.into(),
             architecture_id: ARTIFACT_ARCHITECTURE_ID.into(),
-            architecture_revision: "1".into(),
+            architecture_revision: "2".into(),
             role: CognitiveRole::Noesis,
             observation_width: model.core.observation_width(),
             hidden_width: model.core.hidden_width(),
@@ -587,7 +632,7 @@ impl ArtifactManifest {
             format_version: ARTIFACT_FORMAT_VERSION,
             model_id: model_id.into(),
             architecture_id: ARTIFACT_ARCHITECTURE_ID.into(),
-            architecture_revision: "1".into(),
+            architecture_revision: "2".into(),
             role: CognitiveRole::Praxis,
             observation_width: model.core.observation_width(),
             hidden_width: model.core.hidden_width(),
@@ -611,7 +656,7 @@ impl ArtifactManifest {
         ensure!(
             self.format_version == ARTIFACT_FORMAT_VERSION
                 && self.architecture_id == ARTIFACT_ARCHITECTURE_ID
-                && self.architecture_revision == "1"
+                && self.architecture_revision == "2"
                 && !self.model_id.is_empty()
                 && self.model_id.len() <= 128
                 && self
@@ -659,6 +704,13 @@ pub struct CognitiveOutput {
 pub struct PersistentCognitiveState {
     pub format_version: u16,
     pub cycle: u64,
+    pub praxis_model_id: String,
+    pub praxis_artifact_sha256: String,
+    pub noesis_model_id: String,
+    pub noesis_artifact_sha256: String,
+    pub architecture_id: String,
+    pub architecture_revision: String,
+    pub entity_ids: Vec<String>,
     pub praxis_latent: Vec<f32>,
     pub noesis_latent: Vec<f32>,
     pub praxis_to_noesis: Vec<f32>,
@@ -667,6 +719,14 @@ pub struct PersistentCognitiveState {
 
 impl PersistentCognitiveState {
     pub fn initialize(praxis: &LoadedJevArtifact, noesis: &LoadedJevArtifact) -> Result<Self> {
+        Self::initialize_graph(praxis, noesis, vec!["root".into()])
+    }
+
+    pub fn initialize_graph(
+        praxis: &LoadedJevArtifact,
+        noesis: &LoadedJevArtifact,
+        entity_ids: Vec<String>,
+    ) -> Result<Self> {
         ensure!(
             praxis.role() == CognitiveRole::Praxis,
             "Praxis artifact required"
@@ -679,23 +739,38 @@ impl PersistentCognitiveState {
             praxis.manifest.message_width == noesis.manifest.message_width,
             "Praxis and Noesis message widths must match"
         );
+        validate_entity_ids(&entity_ids)?;
         Ok(Self {
-            format_version: 1,
+            format_version: 2,
             cycle: 0,
+            praxis_model_id: praxis.manifest.model_id.clone(),
+            praxis_artifact_sha256: praxis.manifest.checkpoint_sha256.clone(),
+            noesis_model_id: noesis.manifest.model_id.clone(),
+            noesis_artifact_sha256: noesis.manifest.checkpoint_sha256.clone(),
+            architecture_id: ARTIFACT_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            entity_ids: entity_ids.clone(),
             praxis_latent: vec![0.0; praxis.manifest.hidden_width],
-            noesis_latent: vec![0.0; noesis.manifest.hidden_width],
+            noesis_latent: vec![0.0; noesis.manifest.hidden_width * entity_ids.len()],
             praxis_to_noesis: vec![0.0; noesis.manifest.message_width],
             noesis_to_praxis: vec![0.0; praxis.manifest.message_width],
         })
     }
 
     pub fn validate(&self, praxis: &LoadedJevArtifact, noesis: &LoadedJevArtifact) -> Result<()> {
+        validate_entity_ids(&self.entity_ids)?;
         ensure!(
-            self.format_version == 1
+            self.format_version == 2
                 && praxis.role() == CognitiveRole::Praxis
                 && noesis.role() == CognitiveRole::Noesis
+                && self.praxis_model_id == praxis.manifest.model_id
+                && self.noesis_model_id == noesis.manifest.model_id
+                && self.praxis_artifact_sha256 == praxis.manifest.checkpoint_sha256
+                && self.noesis_artifact_sha256 == noesis.manifest.checkpoint_sha256
+                && self.architecture_id == ARTIFACT_ARCHITECTURE_ID
+                && self.architecture_revision == "2"
                 && self.praxis_latent.len() == praxis.manifest.hidden_width
-                && self.noesis_latent.len() == noesis.manifest.hidden_width
+                && self.noesis_latent.len() == noesis.manifest.hidden_width * self.entity_ids.len()
                 && self.praxis_to_noesis.len() == noesis.manifest.message_width
                 && self.noesis_to_praxis.len() == praxis.manifest.message_width
                 && praxis.manifest.message_width == noesis.manifest.message_width,
@@ -712,6 +787,24 @@ impl PersistentCognitiveState {
         );
         Ok(())
     }
+}
+
+fn validate_entity_ids(entity_ids: &[String]) -> Result<()> {
+    ensure!(
+        !entity_ids.is_empty() && entity_ids.len() <= 512,
+        "Jev graph entity count must be in 1..=512"
+    );
+    let mut unique = std::collections::BTreeSet::new();
+    ensure!(
+        entity_ids.iter().all(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && !id.chars().any(char::is_control)
+                && unique.insert(id)
+        }),
+        "Jev graph entity ids must be unique, bounded, and printable"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -891,6 +984,105 @@ impl LoadedJevArtifact {
                 })
             }
         }
+    }
+
+    /// Execute a variable-entity Noesis graph update. Each row owns a persistent
+    /// latent state; the learned query/key attention is constrained by the
+    /// caller's binary relation/attention mask. Praxis messages are broadcast
+    /// across the graph and per-entity learned messages are returned.
+    pub fn infer_graph_step(
+        &self,
+        observations: &[f32],
+        state: &[f32],
+        peer_message: &[f32],
+        entity_count: usize,
+        attention_mask: &[u8],
+    ) -> Result<Vec<CognitiveOutput>> {
+        ensure!(
+            self.role() == CognitiveRole::Noesis,
+            "Graph-batched inference requires a Noesis artifact"
+        );
+        ensure!(
+            (1..=512).contains(&entity_count)
+                && observations.len() == entity_count * self.manifest.observation_width
+                && state.len() == entity_count * self.manifest.hidden_width
+                && peer_message.len() == self.manifest.message_width
+                && attention_mask.len() == entity_count * entity_count,
+            "Jev graph inference dimensions exceed the artifact contract"
+        );
+        ensure!(
+            observations
+                .iter()
+                .chain(state)
+                .chain(peer_message)
+                .all(|value| value.is_finite() && value.abs() <= 32.0)
+                && attention_mask
+                    .iter()
+                    .all(|value| *value == 0 || *value == 1)
+                && (0..entity_count)
+                    .all(|entity| attention_mask[entity * entity_count + entity] == 1),
+            "Jev graph inference contains invalid values or a missing self edge"
+        );
+        let RoleWeights::Noesis(model) = &self.weights else {
+            unreachable!("role was checked above")
+        };
+        let peer = peer_message.to_vec().repeat(entity_count);
+        let observations = Tensor::from_data(
+            TensorData::new(
+                observations.to_vec(),
+                [entity_count, self.manifest.observation_width],
+            ),
+            &self.device,
+        );
+        let state = Tensor::from_data(
+            TensorData::new(state.to_vec(), [entity_count, self.manifest.hidden_width]),
+            &self.device,
+        );
+        let peer = Tensor::from_data(
+            TensorData::new(peer, [entity_count, self.manifest.message_width]),
+            &self.device,
+        );
+        let mask = Tensor::from_data(
+            TensorData::new(
+                attention_mask.iter().map(|value| *value as f32).collect(),
+                [entity_count, entity_count],
+            ),
+            &self.device,
+        );
+        let output = model.forward_graph(observations, state, peer, mask)?;
+        let latent = output.latent.to_data().try_to_vec::<f32>()?;
+        let messages = model
+            .core
+            .communicate(Tensor::from_data(
+                TensorData::new(latent.clone(), [entity_count, self.manifest.hidden_width]),
+                &self.device,
+            ))?
+            .to_data()
+            .try_to_vec::<f32>()?;
+        let pointer = output.pointer_logits.to_data().try_to_vec::<f32>()?;
+        let reachability = output.reachability_logits.to_data().try_to_vec::<f32>()?;
+        let criticism = output.criticism_logits.to_data().try_to_vec::<f32>()?;
+        let planning = output.planning_logits.to_data().try_to_vec::<f32>()?;
+        let mut results = Vec::with_capacity(entity_count);
+        for entity in 0..entity_count {
+            let hidden_range =
+                entity * self.manifest.hidden_width..(entity + 1) * self.manifest.hidden_width;
+            let message_range =
+                entity * self.manifest.message_width..(entity + 1) * self.manifest.message_width;
+            let relation_range = entity * entity_count..(entity + 1) * entity_count;
+            results.push(CognitiveOutput {
+                role: CognitiveRole::Noesis,
+                latent: latent[hidden_range].to_vec(),
+                peer_message: messages[message_range].to_vec(),
+                proposal_logits: Vec::new(),
+                value: None,
+                pointer_logits: pointer[relation_range].to_vec(),
+                reachability_logits: vec![reachability[entity]],
+                criticism_logits: vec![criticism[entity]],
+                planning_logits: vec![planning[entity]],
+            });
+        }
+        Ok(results)
     }
 }
 
@@ -1125,5 +1317,70 @@ mod tests {
         assert_eq!(actual.peer_message.len(), 3);
         assert_eq!(loaded.manifest.model_id, "praxis.test.v1");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn graph_batch_deployment_matches_training_forward_for_same_state_and_mask() {
+        let device = Device::flex();
+        device.seed(41);
+        let model = NoesisModel::new(5, 8, 3, &device).unwrap();
+        let checkpoint = checkpoint_bytes(&model).unwrap();
+        let manifest = ArtifactManifest::for_noesis("noesis.graph.test", &model, 19, &checkpoint);
+        let loaded = LoadedJevArtifact::load_bytes(
+            &manifest.to_json_bytes().unwrap(),
+            &checkpoint,
+            CognitiveRole::Noesis,
+            device.clone(),
+        )
+        .unwrap();
+        let observations = vec![
+            0.1, 0.2, 0.3, 0.4, 0.5, -0.1, 0.0, 0.7, 0.2, -0.4, 0.8, 0.1, -0.2, 0.6, 0.3,
+        ];
+        let state = vec![0.05; 3 * 8];
+        let peer = [0.2, -0.1, 0.4];
+        let attention = [1_u8, 1, 0, 1, 1, 1, 0, 1, 1];
+        let expected = model
+            .forward_graph(
+                Tensor::from_data(TensorData::new(observations.clone(), [3, 5]), &device),
+                Tensor::from_data(TensorData::new(state.clone(), [3, 8]), &device),
+                Tensor::from_data(TensorData::new(peer.to_vec().repeat(3), [3, 3]), &device),
+                Tensor::from_data(
+                    TensorData::new(
+                        attention.iter().map(|value| *value as f32).collect(),
+                        [3, 3],
+                    ),
+                    &device,
+                ),
+            )
+            .unwrap();
+        let actual = loaded
+            .infer_graph_step(&observations, &state, &peer, 3, &attention)
+            .unwrap();
+        let expected_latent = expected.latent.to_data().try_to_vec::<f32>().unwrap();
+        let expected_pointer = expected
+            .pointer_logits
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let expected_planning = expected
+            .planning_logits
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        for entity in 0..3 {
+            assert_eq!(
+                actual[entity].latent,
+                expected_latent[entity * 8..(entity + 1) * 8]
+            );
+            assert_eq!(
+                actual[entity].pointer_logits,
+                expected_pointer[entity * 3..(entity + 1) * 3]
+            );
+            assert_eq!(
+                actual[entity].planning_logits,
+                vec![expected_planning[entity]]
+            );
+        }
+        assert!(actual[0].pointer_logits[2] < -1.0e8);
     }
 }

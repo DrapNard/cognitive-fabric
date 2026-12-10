@@ -11,22 +11,25 @@ checkpoint SHA-256; Engine inference loads the exact training checkpoints.
 `cogfabric-jev run` exercised newly trained Praxis and Noesis artifacts through
 the Engine on CPU and wrote a private, versioned recurrent-state snapshot.
 
-**Cooperative recurrent training: Experimental.** The task-DAG candidate now
-has separate Praxis and Noesis parameters, learned messages in both directions,
-three recurrent exchange rounds per decision and carried role state over each
-episode. A 13,319-parameter CPU run trained for 2,112 updates. On one shifted
-same-schema test seed, full latent-plus-structured communication reached 92.97%
-critical-task success; structured-only reached 92.19%, zero-message 83.59%, and
-shuffled graph input 88.28%. This does not reproduce the earlier 98.4% figure;
-the corrected recurrent experiment has lower performance, only one seed, and
-does not demonstrate cross-family generalization. Both roles are still jointly
-optimized, not independently pretrained before joint optimization.
+**Episode-level cooperative training: Experimental.** Trainer and Engine now
+use the same one-cycle semantics: Praxis and Noesis run concurrently from their
+prior role states and prior-cycle peer messages, then carry their new latent
+states and messages into the next cycle. The trainer uses variable-length
+episode batches with three-step truncated backpropagation through time. A
+multi-step same-checkpoint equivalence test compares role outputs, messages,
+and recurrent states between the lab forward path and loaded deployment
+artifacts. This establishes implementation equivalence for that history, not
+behavioral quality.
 
-The identical CUDA seed/configuration completed on an RTX 3060: sampled process
-VRAM peaked at 213,909,504 bytes (the 4 GiB guard is a soft monitor), with
-92.97% shifted success for full pair, 89.06% structured-only, 56.25%
-zero-message, and 85.94% shuffled input. CPU/CUDA metrics are close enough for a
-pilot but do not replace multi-seed confidence intervals.
+A corrected 14,351-parameter CPU pilot (512 episodes, 384 updates) reached
+84.38% exact critical-task success on a shifted same-schema test; the exact
+oracle reached 100%. The identical seed/configuration on an RTX 3060 reached
+86.72%, with 222,298,112 sampled process VRAM bytes under the soft 4 GiB
+monitor. CPU/CUDA training took 3.2/10.0 seconds; CUDA validation and shifted
+evaluation were also slower on this small workload. Communication ablations
+were within about one percentage point of the full pair in both runs. These
+single-seed results do not establish a cooperation benefit or cross-family
+generalization. The roles are jointly trained, not independently pretrained.
 
 **Runtime controls: Partial.** CPU execution is bounded by the Engine's local
 native-compute semaphore, optional resource-pool slots/host-memory reservation,
@@ -36,8 +39,12 @@ already running blocking Burn kernel cannot be preempted. State persistence is
 caller-managed using validated versioned snapshots, not yet stored as a durable
 Engine session. CUDA model loading and GPU resource admission are not yet wired
 into this Engine path; the research trainer's CUDA monitoring does not count as
-runtime GPU scheduling. The task-DAG Noesis model currently receives one node
-vector per Engine invocation, so full graph-batch serving is not implemented.
+runtime GPU scheduling. `infer_experimental_jev_graph_pair` accepts one
+variable-size entity set per call (up to 512), a binary relation/attention mask,
+and one persistent latent state per entity. It does not yet batch multiple
+independent graphs per invocation or provide durable Engine-managed sessions.
+Resource admission estimates model, activation and attention workspace bytes;
+these estimates are not allocator-measured hard limits.
 
 **Validation:** shared library tests and Engine artifact execution pass; the
 research run's report and artifacts are in the local cache, not committed. The
@@ -120,16 +127,17 @@ budget; retrieval is skipped and native sorting still verifies.
 `cargo check --workspace --all-targets`, and `cargo clippy --workspace
 --all-targets -- -D warnings` pass. The new focused lab tests pass: BFS 6/6,
 adaptive recursive/FastSlow 4/4, relational memory 3/3, and Praxis task-DAG 2/2.
-The full research-lab `cargo test --all-targets` passes 58/58, and strict lab
+The full research-lab `cargo test --all-targets` passes 59/59, and strict lab
 Clippy passes after replacing one manual membership scan with `contains`.
 Experimental Engine and security tests pass 4/4. The full
 `cargo test --workspace --all-targets` run with a short `TMPDIR` completed with
-exit 101: 891 passed, 11 failed, 1 ignored. Nine failures are legacy
+exit 101: 892 passed, 11 failed, 1 ignored. The added episode/runtime-equivalence
+test passes. Nine failures are legacy
 provider-backed cognitive workflow/profile expectations that conflict with the
 current language-only provider boundary; two worker-cleanup fixtures still
 hardcode `/tmp`, causing a cross-device move and quota failure in this
 environment. The Unix socket path failures from a longer `TMPDIR` disappear
-with the short path. The full suite is not green and the v1.0 gate is not met;
+with the short path. The full suite remains incomplete and the v1.0 gate is not met;
 no security policy or test threshold was weakened. Earlier focused finite-search
 and resource checks remain recorded below.
 Provider-backed checkpoint paths remain blocked pending native cognitive

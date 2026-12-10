@@ -53,6 +53,20 @@ pub struct ExperimentalJevPairOutcome {
     pub elapsed_ms: f64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExperimentalJevGraphPairOutcome {
+    pub format_version: u16,
+    pub task_id: String,
+    pub state: cogfabric_jev_model::PersistentCognitiveState,
+    pub praxis: cogfabric_jev_model::CognitiveOutput,
+    pub noesis_entities: Vec<cogfabric_jev_model::CognitiveOutput>,
+    pub status: String,
+    pub verified: bool,
+    pub calls: u32,
+    pub cycles: u32,
+    pub elapsed_ms: f64,
+}
+
 fn ensure_observation(
     model: &cogfabric_jev_model::LoadedJevArtifact,
     observation: &[f32],
@@ -439,6 +453,9 @@ impl Engine {
             .context("A Noesis artifact is required for cooperative inference")?
             .clone();
         state.validate(&praxis.model, &noesis.model)?;
+        if state.cycle >= self.cfg.max_cycles as u64 {
+            bail!("Praxis-Noesis recurrent session exhausted its cycle budget")
+        }
         ensure_observation(&praxis.model, &praxis_observation)?;
         ensure_observation(&noesis.model, &noesis_observation)?;
 
@@ -624,12 +641,13 @@ impl Engine {
             )
         }
         let next_state = cogfabric_jev_model::PersistentCognitiveState {
-            format_version: 1,
+            format_version: 2,
             cycle: state.cycle.saturating_add(1),
             praxis_latent: praxis_output.latent.clone(),
             noesis_latent: noesis_output.latent.clone(),
             praxis_to_noesis: praxis_output.peer_message.clone(),
             noesis_to_praxis: noesis_output.peer_message.clone(),
+            ..state
         };
         next_state.validate(&praxis.model, &noesis.model)?;
         self.store.event(
@@ -659,6 +677,302 @@ impl Engine {
             state: next_state,
             praxis: praxis_output,
             noesis: noesis_output,
+            status: "unverified".into(),
+            verified: false,
+            calls: 2,
+            cycles: 1,
+            elapsed_ms: elapsed.as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Execute a variable-entity Noesis graph and one Praxis graph decision.
+    /// The relation mask bounds learned attention; per-entity Noesis state is
+    /// carried across calls and both roles consume only previous-cycle messages.
+    pub async fn infer_experimental_jev_graph_pair<F>(
+        &self,
+        praxis_observation: Vec<f32>,
+        noesis_observations: Vec<f32>,
+        entity_ids: Vec<String>,
+        attention_mask: Vec<u8>,
+        state: cogfabric_jev_model::PersistentCognitiveState,
+        cancel: F,
+    ) -> Result<ExperimentalJevGraphPairOutcome>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        self.cfg.validate()?;
+        if self.cfg.max_calls < 2 || self.cfg.max_cycles == 0 {
+            bail!("Praxis-Noesis graph cycle exceeds configured call or cycle limits")
+        }
+        let models = self
+            .experimental_jev_models
+            .as_ref()
+            .context("Experimental Jev inference is not enabled on this Engine")?;
+        let praxis = models
+            .get(&crate::jev::Role::Praxis)
+            .context("A Praxis artifact is required for cooperative inference")?
+            .clone();
+        let noesis = models
+            .get(&crate::jev::Role::Noesis)
+            .context("A Noesis artifact is required for cooperative inference")?
+            .clone();
+        state.validate(&praxis.model, &noesis.model)?;
+        if state.cycle >= self.cfg.max_cycles as u64 {
+            bail!("Praxis-Noesis recurrent session exhausted its cycle budget")
+        }
+        let entity_count = entity_ids.len();
+        anyhow::ensure!(
+            (1..=512).contains(&entity_count)
+                && entity_ids == state.entity_ids
+                && noesis_observations.len()
+                    == entity_count * noesis.model.manifest.observation_width
+                && attention_mask.len() == entity_count * entity_count
+                && noesis_observations
+                    .iter()
+                    .all(|value| value.is_finite() && value.abs() <= 32.0)
+                && attention_mask
+                    .iter()
+                    .all(|value| *value == 0 || *value == 1)
+                && (0..entity_count)
+                    .all(|entity| attention_mask[entity * entity_count + entity] == 1)
+                && noesis_observations.len() * std::mem::size_of::<f32>() + attention_mask.len()
+                    <= 1024 * 1024,
+            "Variable-sized Jev graph input is malformed or exceeds its byte limit"
+        );
+        ensure_observation(&praxis.model, &praxis_observation)?;
+
+        tokio::pin!(cancel);
+        let admission_timeout =
+            std::time::Duration::from_secs(self.cfg.timeout_seconds.min(self.cfg.max_wall_seconds));
+        let _slot = tokio::select! {
+            biased;
+            _ = &mut cancel => bail!("Praxis-Noesis graph inference cancelled before admission"),
+            slot = tokio::time::timeout(
+                admission_timeout,
+                self.experimental_jev_slots.clone().acquire_owned(),
+            ) => slot.context("Praxis-Noesis graph admission timed out")?
+                .context("Praxis-Noesis local compute admission is closed")?,
+        };
+        let task = self
+            .store
+            .create_task("Experimental cooperative Jev graph inference", "fast")?;
+        let praxis_policy = crate::security::TaskPolicy::experimental_jev(&task, "praxis")?;
+        let noesis_policy = crate::security::TaskPolicy::experimental_jev(&task, "noesis")?;
+        praxis_policy.authorize(&task, "praxis", "cognitive.infer")?;
+        noesis_policy.authorize(&task, "noesis", "cognitive.infer")?;
+        let input_digest = crate::store::sha256(&serde_json::to_vec(&(
+            &praxis_observation,
+            &noesis_observations,
+            &entity_ids,
+            &attention_mask,
+            &state,
+        ))?);
+        self.store.event(
+            &task,
+            "execution_settings",
+            "runtime",
+            json!({
+                "format_version":2,
+                "execution":"experimental_jev_variable_graph_pair/v1",
+                "entity_count":entity_count,
+                "call_limit":2,
+                "cycle_limit":1,
+                "provider_calls":0,
+                "llm_slots_used":0,
+                "verified":false,
+            }),
+        )?;
+        self.store.event(
+            &task,
+            "policy_snapshot",
+            "security-kernel",
+            json!({"praxis":praxis_policy.snapshot(),"noesis":noesis_policy.snapshot()}),
+        )?;
+
+        let parameters = praxis.model.parameter_count() + noesis.model.parameter_count();
+        let activation_bytes = entity_count
+            .saturating_mul(
+                noesis.model.manifest.observation_width
+                    + noesis.model.manifest.hidden_width * 3
+                    + noesis.model.manifest.message_width,
+            )
+            .saturating_add(entity_count.saturating_mul(entity_count))
+            .saturating_mul(std::mem::size_of::<f32>());
+        let estimated_bytes = parameters
+            .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_mul(2)
+            .saturating_add(activation_bytes.saturating_mul(3));
+        let pool = self.configured_resource_pool()?;
+        let resource = if let Some(pool) = pool.as_ref() {
+            let allocation = crate::resource_scheduler::Allocation {
+                compute_slots: 2,
+                host_memory_bytes: estimated_bytes as u64,
+                device_memory_bytes: 0,
+            };
+            tokio::select! {
+                biased;
+                _ = &mut cancel => {
+                    self.store.finish_task(&task, "cancelled", "Cancelled before graph resource admission")?;
+                    bail!("Praxis-Noesis graph inference cancelled during resource admission")
+                },
+                result = pool.acquire_native_jev(&task, allocation) => Some(result?),
+            }
+        } else {
+            None
+        };
+        self.store.event(
+            &task,
+            "jev_resource_reservation",
+            "security-kernel",
+            json!({
+                "format_version":1,
+                "roles":["praxis","noesis"],
+                "compute_slots":2,
+                "entity_count":entity_count,
+                "estimated_host_bytes":estimated_bytes,
+                "configured_pool":pool.is_some(),
+                "input_sha256":input_digest,
+                "admitted":true,
+            }),
+        )?;
+        self.store.event(
+            &task,
+            "jev_pair_dispatch",
+            "cognitive-fabric",
+            json!({
+                "format_version":2,
+                "praxis_model_id":praxis.model.manifest.model_id,
+                "noesis_model_id":noesis.model.manifest.model_id,
+                "praxis_artifact_sha256":praxis.artifact_sha256,
+                "noesis_artifact_sha256":noesis.artifact_sha256,
+                "parallel_roles":true,
+                "communication":"previous-cycle bidirectional messages; per-entity Noesis state",
+                "entity_count":entity_count,
+                "external_effect":false,
+            }),
+        )?;
+        let praxis_model = praxis.model.clone();
+        let noesis_model = noesis.model.clone();
+        let praxis_state = state.praxis_latent.clone();
+        let noesis_state = state.noesis_latent.clone();
+        let praxis_peer = state.noesis_to_praxis.clone();
+        let noesis_peer = state.praxis_to_noesis.clone();
+        let entity_observations = noesis_observations;
+        let node_attention = attention_mask;
+        if let Some(resource) = resource.as_ref() {
+            if let Err(error) = resource.dispatch() {
+                self.store.finish_task(
+                    &task,
+                    "failed",
+                    "Native Jev graph resource dispatch was rejected",
+                )?;
+                return Err(error);
+            }
+        }
+        let started = Instant::now();
+        let mut praxis_task = tokio::task::spawn_blocking(move || {
+            praxis_model.infer_step(&praxis_observation, &praxis_state, &praxis_peer)
+        });
+        let mut noesis_task = tokio::task::spawn_blocking(move || {
+            noesis_model.infer_graph_step(
+                &entity_observations,
+                &noesis_state,
+                &noesis_peer,
+                entity_count,
+                &node_attention,
+            )
+        });
+        let work = async { tokio::join!(&mut praxis_task, &mut noesis_task) };
+        tokio::pin!(work);
+        let deadline = std::time::Duration::from_secs(self.cfg.max_wall_seconds);
+        let mut cancelled = false;
+        let mut timed_out = false;
+        let joined = tokio::select! {
+            biased;
+            _ = &mut cancel => { cancelled = true; work.await },
+            _ = tokio::time::sleep(deadline) => { timed_out = true; work.await },
+            result = &mut work => result,
+        };
+        if let Some(resource) = resource {
+            resource.release()?;
+        }
+        let praxis_result = joined
+            .0
+            .context("Praxis native worker panicked")
+            .and_then(|result| result);
+        let noesis_result = joined
+            .1
+            .context("Noesis graph worker panicked")
+            .and_then(|result| result);
+        let (praxis_output, noesis_outputs) = match (praxis_result, noesis_result) {
+            (Ok(praxis), Ok(noesis)) => (praxis, noesis),
+            (praxis, noesis) => {
+                self.store
+                    .finish_task(&task, "failed", "One or more native graph roles failed")?;
+                return Err(praxis
+                    .err()
+                    .or_else(|| noesis.err())
+                    .context("Praxis-Noesis graph inference failed")?);
+            }
+        };
+        let elapsed = started.elapsed();
+        if cancelled || timed_out || elapsed > deadline {
+            self.store.finish_task(
+                &task,
+                if cancelled { "cancelled" } else { "failed" },
+                if cancelled {
+                    "Cancelled after bounded graph cycle"
+                } else {
+                    "Graph cycle exceeded its wall-clock budget"
+                },
+            )?;
+            bail!(
+                "Praxis-Noesis graph inference {}",
+                if cancelled { "cancelled" } else { "timed out" }
+            );
+        }
+        let mut noesis_latent =
+            Vec::with_capacity(entity_count * noesis.model.manifest.hidden_width);
+        let mut noesis_messages = vec![0.0; noesis.model.manifest.message_width];
+        for output in &noesis_outputs {
+            noesis_latent.extend_from_slice(&output.latent);
+            for (sum, value) in noesis_messages.iter_mut().zip(&output.peer_message) {
+                *sum += *value / entity_count as f32;
+            }
+        }
+        let next_state = cogfabric_jev_model::PersistentCognitiveState {
+            cycle: state.cycle.saturating_add(1),
+            praxis_latent: praxis_output.latent.clone(),
+            noesis_latent,
+            praxis_to_noesis: praxis_output.peer_message.clone(),
+            noesis_to_praxis: noesis_messages,
+            ..state
+        };
+        next_state.validate(&praxis.model, &noesis.model)?;
+        self.store.event(
+            &task,
+            "jev_pair_result",
+            "cognitive-fabric",
+            json!({
+                "format_version":2,
+                "cycle":next_state.cycle,
+                "entity_count":entity_count,
+                "state_sha256":crate::store::sha256(&serde_json::to_vec(&next_state)?),
+                "verified":false,
+                "provider_calls":0,
+            }),
+        )?;
+        self.store.finish_task(
+            &task,
+            "unverified",
+            "Native Jev graph proposals require independent verification",
+        )?;
+        Ok(ExperimentalJevGraphPairOutcome {
+            format_version: 1,
+            task_id: task,
+            state: next_state,
+            praxis: praxis_output,
+            noesis_entities: noesis_outputs,
             status: "unverified".into(),
             verified: false,
             calls: 2,
@@ -3597,6 +3911,120 @@ mod execution_settings_tests {
         assert!(events
             .iter()
             .any(|event| event["kind"] == "jev_pair_result"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn experimental_jev_graph_pair_matches_shared_inference_and_keeps_entity_states() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        store::bootstrap(&store).unwrap();
+        let root = std::env::temp_dir().join(format!("engine-jev-graph-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let device = cogfabric_jev_model::cpu_device();
+        let praxis = cogfabric_jev_model::PraxisModel::new(8, 16, 4, 5, &device).unwrap();
+        let noesis = cogfabric_jev_model::NoesisModel::new(5, 16, 4, &device).unwrap();
+        let praxis_bytes = cogfabric_jev_model::checkpoint_bytes(&praxis).unwrap();
+        let noesis_bytes = cogfabric_jev_model::checkpoint_bytes(&noesis).unwrap();
+        let praxis_manifest = cogfabric_jev_model::ArtifactManifest::for_praxis(
+            "praxis.graph-test.v1",
+            &praxis,
+            7,
+            &praxis_bytes,
+        );
+        let noesis_manifest = cogfabric_jev_model::ArtifactManifest::for_noesis(
+            "noesis.graph-test.v1",
+            &noesis,
+            7,
+            &noesis_bytes,
+        );
+        let praxis_path = root.join("praxis.manifest.json");
+        let noesis_path = root.join("noesis.manifest.json");
+        std::fs::write(&praxis_path, praxis_manifest.to_json_bytes().unwrap()).unwrap();
+        std::fs::write(&noesis_path, noesis_manifest.to_json_bytes().unwrap()).unwrap();
+        std::fs::write(praxis_path.with_extension("bpk"), &praxis_bytes).unwrap();
+        std::fs::write(noesis_path.with_extension("bpk"), &noesis_bytes).unwrap();
+        let praxis_loaded = cogfabric_jev_model::LoadedJevArtifact::load_bytes(
+            &praxis_manifest.to_json_bytes().unwrap(),
+            &praxis_bytes,
+            cogfabric_jev_model::CognitiveRole::Praxis,
+            device.clone(),
+        )
+        .unwrap();
+        let noesis_loaded = cogfabric_jev_model::LoadedJevArtifact::load_bytes(
+            &noesis_manifest.to_json_bytes().unwrap(),
+            &noesis_bytes,
+            cogfabric_jev_model::CognitiveRole::Noesis,
+            device,
+        )
+        .unwrap();
+        let entity_ids = vec!["task-a".into(), "task-b".into(), "task-c".into()];
+        let state = cogfabric_jev_model::PersistentCognitiveState::initialize_graph(
+            &praxis_loaded,
+            &noesis_loaded,
+            entity_ids.clone(),
+        )
+        .unwrap();
+        let praxis_observation = vec![0.1; 8];
+        let noesis_observations = vec![
+            0.2, 0.1, -0.3, 0.4, 0.5, -0.1, 0.8, 0.0, 0.2, 0.3, 0.1, -0.2, 0.4, 0.0, 0.1,
+        ];
+        let attention = vec![1, 1, 0, 1, 1, 1, 0, 1, 1];
+        let expected_praxis = praxis_loaded
+            .infer_step(
+                &praxis_observation,
+                &state.praxis_latent,
+                &state.noesis_to_praxis,
+            )
+            .unwrap();
+        let expected_noesis = noesis_loaded
+            .infer_graph_step(
+                &noesis_observations,
+                &state.noesis_latent,
+                &state.praxis_to_noesis,
+                entity_ids.len(),
+                &attention,
+            )
+            .unwrap();
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert(crate::jev::Role::Praxis, praxis_path);
+        paths.insert(crate::jev::Role::Noesis, noesis_path);
+        let engine = Engine::new(Config::default(), store.clone())
+            .with_experimental_jev_artifacts(paths, true)
+            .unwrap();
+        let result = engine
+            .infer_experimental_jev_graph_pair(
+                praxis_observation,
+                noesis_observations,
+                entity_ids.clone(),
+                attention,
+                state,
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.state.cycle, 1);
+        assert_eq!(result.state.entity_ids, entity_ids);
+        assert_eq!(result.noesis_entities.len(), 3);
+        assert_eq!(
+            result.state.noesis_latent.len(),
+            3 * noesis.core.hidden_width()
+        );
+        assert_eq!(result.praxis.latent, expected_praxis.latent);
+        assert_eq!(
+            result.praxis.proposal_logits,
+            expected_praxis.proposal_logits
+        );
+        for (actual, expected) in result.noesis_entities.iter().zip(expected_noesis) {
+            assert_eq!(actual.latent, expected.latent);
+            assert_eq!(actual.peer_message, expected.peer_message);
+            assert_eq!(actual.pointer_logits, expected.pointer_logits);
+        }
+        let trace = store.task(&result.task_id).unwrap();
+        let events = trace["events"].as_array().unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event["kind"] == "jev_pair_result"));
+        assert!(!events.iter().any(|event| event["kind"] == "model_dispatch"));
         let _ = std::fs::remove_dir_all(root);
     }
 

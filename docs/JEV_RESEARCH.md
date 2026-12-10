@@ -2,7 +2,57 @@
 
 **Status: active research; no general cognitive capability is claimed.**
 
+## Concurrent episode semantics and relational Engine inputs — 10 December 2026
+
+The initial task-DAG sequence trainer had a training/runtime discrepancy: it
+fed Noesis's current output to Praxis within the same decision. Engine execution
+is concurrent and both roles consume only messages from the prior cycle. This
+was corrected. Each training cycle now computes both role outputs from the
+previous persistent role states/messages, then saves the new states/messages
+for the next cycle. Variable-length episode batches retain role state across
+decisions and detach recurrent state every three steps for truncated BPTT.
+
+`episode_training_forward_matches_loaded_engine_role_steps_for_same_history`
+passes with identical checkpoints, structured observations, attention masks,
+and state/message history. It checks outputs, values, per-entity latent state,
+planner logits, and both role messages at each step. The shared model library
+also tests graph-batch deployment against its training forward path. Engine
+`infer_experimental_jev_graph_pair` supports up to 512 entity observations with
+entity IDs, binary attention/relation masks, and persistent per-entity Noesis
+state. The graph API executes one graph per request; multi-graph batching,
+durable Engine-managed sessions, production GPU loading/scheduling, hard
+activation/workspace accounting, and preemption of an executing Burn kernel
+remain unimplemented.
+
+Corrected pilot command (CPU):
+
+```bash
+cargo run --release --manifest-path research/jev-lab/Cargo.toml --bin praxis_task_dag -- \
+  --train-episodes 512 --epochs 24 --batch-size 32 --seed 73129 \
+  --output-dir /home/DrapNard/.cache/cgf-research-data/praxis-noesis-episode-v2-cpu-corrected
+```
+
+CPU results: 14,351 parameters (Noesis 6,279; Praxis 8,072), 384 updates,
+training loss 1.5817 → 1.1214, 3.2 seconds training, and 99,968 KiB peak RSS.
+On 256 shifted same-schema episodes, exact critical-task success was 84.38%
+with full communication, 84.38% with Praxis→Noesis only, 84.38% with Noesis→Praxis
+only, 84.38% with zero messages, and 84.38% with shuffled messages. Exact oracle
+success was 100%. The identical seed/configuration on an RTX 3060 completed in
+10.0 seconds of training and reached 86.72% full-pair shifted success; its
+sampled process VRAM peak was 222,298,112 bytes (the 4-GiB threshold is a soft
+monitor). CUDA's validation/test took about 10.7/11.1 seconds, slower than CPU
+for this small experiment. CUDA ablations ranged from 86.72% to 87.50%, showing
+no measured communication benefit at this sample size. These are one-seed
+results from one generated task family; they do not establish generalization,
+reflection, memory competence, or effective cooperation. The reports and
+checkpoints remain in the local research cache and are not committed.
+
 ## Shared training/runtime model and persistent pair pilot — 10 December 2026
+
+This is the earlier three-round experiment, retained as historical evidence.
+Its message timing and independent-decision loss were superseded by the
+concurrent episode-level experiment above; do not treat its metrics as the
+current training/runtime-equivalent result.
 
 `crates/cogfabric-jev-model/` is now the common implementation for research
 training and opt-in Engine inference. The lab re-exports this crate; it no longer

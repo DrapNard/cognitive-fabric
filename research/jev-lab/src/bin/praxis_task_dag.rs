@@ -34,7 +34,7 @@ const GRAPH_INPUTS: usize = MAX_TASKS * NODE_INPUTS + MAX_TASKS * MAX_TASKS;
 const HIDDEN: usize = 24;
 const MESSAGE: usize = 12;
 const ACTIONS: usize = MAX_TASKS * TOOLS + 1;
-const INNER_STEPS: usize = 3;
+const BPTT_STEPS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum DeviceChoice {
@@ -97,6 +97,7 @@ struct DecisionExample {
     action_mask: [f32; ACTIONS],
     optimal_action: i32,
     planner_targets: [f32; MAX_TASKS],
+    attention_mask: [u8; MAX_TASKS * MAX_TASKS],
     value_target: f32,
 }
 
@@ -109,7 +110,8 @@ struct Plan {
 #[derive(Clone, Copy, Debug)]
 enum MessageMode {
     Full,
-    StructuredOnly,
+    PraxisToNoesisOnly,
+    NoesisToPraxisOnly,
     Zero,
     Shuffled,
 }
@@ -118,7 +120,8 @@ impl MessageMode {
     fn label(self) -> &'static str {
         match self {
             Self::Full => "latent_plus_structured",
-            Self::StructuredOnly => "structured_only",
+            Self::PraxisToNoesisOnly => "praxis_to_noesis_only",
+            Self::NoesisToPraxisOnly => "noesis_to_praxis_only",
             Self::Zero => "zero_message",
             Self::Shuffled => "shuffled_peer_message",
         }
@@ -150,7 +153,7 @@ impl CognitivePair {
             noesis: NoesisPlanner::new(device)?,
             // Both roles exchange the same learned latent width. Planner scores
             // travel as typed structured input alongside the graph observation.
-            praxis: PraxisModel::new(GRAPH_INPUTS + MAX_TASKS, HIDDEN, MESSAGE, ACTIONS, device)?,
+            praxis: PraxisModel::new(GRAPH_INPUTS, HIDDEN, MESSAGE, ACTIONS, device)?,
         })
     }
 
@@ -158,6 +161,7 @@ impl CognitivePair {
         &self,
         node_features: Tensor<2>,
         graph_features: Tensor<2>,
+        attention_mask: Tensor<2>,
         state: PairLatentState,
         device: &Device,
         mode: MessageMode,
@@ -168,57 +172,62 @@ impl CognitivePair {
             "model batch dimensions disagree"
         );
         let rows = batch * MAX_TASKS;
-        let mut noesis_state = state.noesis;
-        let mut praxis_state = state.praxis;
-        let mut praxis_to_noesis = state.praxis_to_noesis;
-        let mut noesis_to_praxis = state.noesis_to_praxis;
-        let mut task_scores = Tensor::zeros([batch, MAX_TASKS], device);
-        let mut output = None;
-        for _ in 0..INNER_STEPS {
-            let noesis_peer = praxis_to_noesis
-                .clone()
-                .reshape([batch, 1, MESSAGE])
-                .repeat_dim(1, MAX_TASKS)
-                .reshape([rows, MESSAGE]);
-            let noesis_peer = if matches!(mode, MessageMode::Full | MessageMode::Shuffled) {
-                noesis_peer
-            } else {
-                Tensor::zeros([rows, MESSAGE], device)
-            };
-            let noesis_output =
-                self.noesis
-                    .model
-                    .forward(node_features.clone(), noesis_state, noesis_peer)?;
-            noesis_state = noesis_output.latent;
-            task_scores = noesis_output.planning_logits.reshape([batch, MAX_TASKS]);
-            noesis_to_praxis = self
-                .noesis
-                .model
-                .core
-                .communicate(noesis_state.clone())?
-                .reshape([batch, MAX_TASKS, MESSAGE])
-                .mean_dim(1)
-                .reshape([batch, MESSAGE]);
-            if matches!(mode, MessageMode::StructuredOnly | MessageMode::Zero) {
-                noesis_to_praxis = Tensor::zeros([batch, MESSAGE], device);
-            }
-            let structured = if matches!(mode, MessageMode::Zero) {
-                Tensor::zeros([batch, MAX_TASKS], device)
-            } else {
-                activation::sigmoid(task_scores.clone())
-            };
-            let praxis_observation = Tensor::cat(vec![graph_features.clone(), structured], 1);
-            let praxis_output =
-                self.praxis
-                    .forward(praxis_observation, praxis_state, noesis_to_praxis.clone())?;
-            praxis_state = praxis_output.latent.clone();
-            praxis_to_noesis = self.praxis.core.communicate(praxis_state.clone())?;
-            output = Some(praxis_output);
-        }
-        let output = output.context("Praxis-Noesis recurrent cycle did not execute")?;
+        // Both models consume only previous-cycle state/messages. Their current
+        // outputs are independent and become available together after this step.
+        let noesis_peer = state
+            .praxis_to_noesis
+            .clone()
+            .reshape([batch, 1, MESSAGE])
+            .repeat_dim(1, MAX_TASKS)
+            .reshape([rows, MESSAGE]);
+        let noesis_peer = if matches!(
+            mode,
+            MessageMode::Full | MessageMode::PraxisToNoesisOnly | MessageMode::Shuffled
+        ) {
+            noesis_peer
+        } else {
+            Tensor::zeros([rows, MESSAGE], device)
+        };
+        let noesis_output = self.noesis.model.forward_graph(
+            node_features,
+            state.noesis,
+            noesis_peer,
+            attention_mask,
+        )?;
+        let noesis_state = noesis_output.latent;
+        let task_scores = noesis_output.planning_logits.reshape([batch, MAX_TASKS]);
+        // Praxis consumes the previous-cycle Noesis message, exactly as the
+        // Engine does. The current Noesis output is produced concurrently and
+        // is stored only for the next cycle.
+        let praxis_peer = if matches!(
+            mode,
+            MessageMode::Full | MessageMode::NoesisToPraxisOnly | MessageMode::Shuffled
+        ) {
+            state.noesis_to_praxis.clone()
+        } else {
+            Tensor::zeros([batch, MESSAGE], device)
+        };
+        let praxis_output = self
+            .praxis
+            .forward(graph_features, state.praxis, praxis_peer)?;
+        let praxis_state = praxis_output.latent.clone();
+        let praxis_message = self.praxis.core.communicate(praxis_state.clone())?;
+        let noesis_messages = self.noesis.model.core.communicate(noesis_state.clone())?;
+        let noesis_to_praxis = noesis_messages
+            .reshape([batch, MAX_TASKS, MESSAGE])
+            .mean_dim(1)
+            .reshape([batch, MESSAGE]);
+        let praxis_to_noesis = if matches!(
+            mode,
+            MessageMode::Full | MessageMode::PraxisToNoesisOnly | MessageMode::Shuffled
+        ) {
+            praxis_message
+        } else {
+            Tensor::zeros([batch, MESSAGE], device)
+        };
         Ok(PolicyOutput {
-            logits: output.action_logits,
-            values: output.value,
+            logits: praxis_output.action_logits,
+            values: praxis_output.value,
             planner_scores: task_scores,
             state: PairLatentState {
                 noesis: noesis_state,
@@ -265,11 +274,23 @@ struct PairLatentState {
     noesis_to_praxis: Tensor<2>,
 }
 
+impl PairLatentState {
+    fn detach(self) -> Self {
+        Self {
+            noesis: self.noesis.detach(),
+            praxis: self.praxis.detach(),
+            praxis_to_noesis: self.praxis_to_noesis.detach(),
+            noesis_to_praxis: self.noesis_to_praxis.detach(),
+        }
+    }
+}
+
 struct InferenceInput<'a> {
     nodes: &'a [f32; MAX_TASKS * NODE_INPUTS],
     graph: &'a [f32; GRAPH_INPUTS],
     mask: &'a [f32; ACTIONS],
     decoy_nodes: &'a [f32; MAX_TASKS * NODE_INPUTS],
+    attention_mask: &'a [u8; MAX_TASKS * MAX_TASKS],
 }
 
 #[derive(Serialize)]
@@ -350,7 +371,8 @@ fn main() -> Result<()> {
     let shifted_test = (0..256)
         .map(|index| make_episode(args.seed ^ 0x5445_5354_5f53_4545 ^ index as u64, true))
         .collect::<Vec<_>>();
-    let train_examples = build_examples(&train)?;
+    let train_sequences = build_sequences(&train)?;
+    let train_decisions = train_sequences.iter().map(Vec::len).sum::<usize>();
     let data_sha256 = hash_json(&(&train, &validation, &shifted_test))?;
     let data_preparation_millis = data_started.elapsed().as_millis();
 
@@ -373,7 +395,7 @@ fn main() -> Result<()> {
     let (noesis_parameters, praxis_parameters, total_parameters) = model.parameter_count();
     let monitor = if matches!(args.device, DeviceChoice::Cuda) {
         let estimate =
-            estimate_training_memory(total_parameters, args.batch_size, HIDDEN, INNER_STEPS)?;
+            estimate_training_memory(total_parameters, args.batch_size, HIDDEN, BPTT_STEPS)?;
         Some(CudaBudgetMonitor::start(
             args.max_vram_mib * 1024 * 1024,
             estimate,
@@ -389,9 +411,15 @@ fn main() -> Result<()> {
     let mut nonzero_first = 0;
     let mut nonzero_last = 0;
     let mut optimizer_updates = 0;
-    let mut order = (0..train_examples.len()).collect::<Vec<_>>();
-    let initial_loss =
-        mean_training_loss(&model, &train_examples, args.batch_size, &train_device, &ce)?;
+    let mut order = (0..train_sequences.len()).collect::<Vec<_>>();
+    let initial_loss = mean_sequence_loss(
+        &model,
+        &train_sequences,
+        args.batch_size,
+        BPTT_STEPS,
+        &train_device,
+        &ce,
+    )?;
     let train_start = Instant::now();
     for epoch in 0..args.epochs {
         shuffle(&mut order, args.seed.wrapping_add(epoch as u64));
@@ -399,8 +427,11 @@ fn main() -> Result<()> {
             if let Some(monitor) = &monitor {
                 monitor.check_batch_boundary()?;
             }
-            let batch = batch_tensors(&train_examples, indices, &train_device);
-            let loss = training_loss(&model, batch, &train_device, &ce)?;
+            let sequences = indices
+                .iter()
+                .map(|&index| train_sequences[index].as_slice())
+                .collect::<Vec<_>>();
+            let loss = sequence_training_loss(&model, &sequences, BPTT_STEPS, &train_device, &ce)?;
             let gradients = GradientsParams::from_grads(loss.backward(), &model);
             let (gradient_l2, nonzero) = gradient_summary(&model, &gradients);
             if !gradient_l2.is_finite() || gradient_l2 <= 0.0 || nonzero == 0 {
@@ -417,8 +448,14 @@ fn main() -> Result<()> {
         }
     }
     let training_millis = train_start.elapsed().as_millis();
-    let final_loss =
-        mean_training_loss(&model, &train_examples, args.batch_size, &train_device, &ce)?;
+    let final_loss = mean_sequence_loss(
+        &model,
+        &train_sequences,
+        args.batch_size,
+        BPTT_STEPS,
+        &train_device,
+        &ce,
+    )?;
     if let Some(monitor) = &monitor {
         monitor.check_batch_boundary()?;
     }
@@ -474,7 +511,7 @@ fn main() -> Result<()> {
         train_episodes: train.len(),
         validation_episodes: validation.len(),
         shifted_test_episodes: shifted_test.len(),
-        train_decisions: train_examples.len(),
+        train_decisions,
         epochs: args.epochs,
         batch_size: args.batch_size,
         optimizer_updates,
@@ -524,93 +561,160 @@ fn main() -> Result<()> {
 struct BatchTensors {
     node_features: Tensor<2>,
     graph_features: Tensor<2>,
+    attention_mask: Tensor<2>,
     action_mask: Vec<f32>,
     actions: Vec<i32>,
     planner_targets: Vec<f32>,
     values: Vec<f32>,
+    active: Vec<f32>,
 }
 
-fn training_loss(
+fn sequence_training_loss(
     model: &CognitivePair,
-    batch: BatchTensors,
+    sequences: &[&[DecisionExample]],
+    bptt_steps: usize,
     device: &Device,
     ce: &burn::nn::loss::CrossEntropyLoss,
 ) -> Result<Tensor<1>> {
-    let rows = batch.actions.len();
-    let output = model.forward(
-        batch.node_features,
-        batch.graph_features,
-        model.initial_state(rows, device)?,
-        device,
-        MessageMode::Full,
-    )?;
-    let mask = Tensor::from_data(TensorData::new(batch.action_mask, [rows, ACTIONS]), device);
-    let masked_logits = output.logits + (mask.ones_like() - mask) * -1.0e9;
-    let actions = Tensor::from_data(TensorData::new(batch.actions, [rows]), device);
-    let action_loss = ce.forward(masked_logits, actions).mean();
-    let planner_targets = Tensor::from_data(
-        TensorData::new(batch.planner_targets, [rows, MAX_TASKS]),
-        device,
+    anyhow::ensure!(
+        !sequences.is_empty() && bptt_steps > 0,
+        "episode training batch and BPTT horizon must be nonempty"
     );
-    let planner_prob = activation::sigmoid(output.planner_scores);
-    let planner_loss = (planner_prob - planner_targets).powf_scalar(2.0).mean();
-    let value_targets = Tensor::from_data(TensorData::new(batch.values, [rows, 1]), device);
-    let value_loss = (output.values - value_targets).powf_scalar(2.0).mean();
-    Ok(action_loss + planner_loss * 0.15 + value_loss * 0.1)
+    let max_steps = sequences
+        .iter()
+        .map(|sequence| sequence.len())
+        .max()
+        .unwrap_or(0);
+    anyhow::ensure!(max_steps > 0, "episode training sequence is empty");
+    let mut state = model.initial_state(sequences.len(), device)?;
+    let mut total_loss = Tensor::zeros([1], device);
+    for step in 0..max_steps {
+        let batch = sequence_step_tensors(sequences, step, device);
+        let rows = sequences.len();
+        let output = model.forward(
+            batch.node_features,
+            batch.graph_features,
+            batch.attention_mask,
+            state,
+            device,
+            MessageMode::Full,
+        )?;
+        state = output.state;
+        let active = Tensor::from_data(TensorData::new(batch.active, [rows]), device);
+        let active_count = active.clone().sum().clamp_min(1.0);
+        let mask = Tensor::from_data(TensorData::new(batch.action_mask, [rows, ACTIONS]), device);
+        let masked_logits = output.logits + (mask.ones_like() - mask) * -1.0e9;
+        let actions = Tensor::from_data(TensorData::new(batch.actions, [rows]), device);
+        let action_loss =
+            (ce.forward(masked_logits, actions) * active.clone()).sum() / active_count.clone();
+        let planner_targets = Tensor::from_data(
+            TensorData::new(batch.planner_targets, [rows, MAX_TASKS]),
+            device,
+        );
+        let planner_loss = ((activation::sigmoid(output.planner_scores) - planner_targets)
+            .powf_scalar(2.0)
+            .mean_dim(1)
+            .reshape([rows])
+            * active.clone())
+        .sum()
+            / active_count.clone();
+        let value_targets = Tensor::from_data(TensorData::new(batch.values, [rows, 1]), device);
+        let value_loss = ((output.values - value_targets)
+            .powf_scalar(2.0)
+            .reshape([rows])
+            * active)
+            .sum()
+            / active_count;
+        total_loss = total_loss + action_loss + planner_loss * 0.15 + value_loss * 0.1;
+        if (step + 1) % bptt_steps == 0 {
+            state = state.detach();
+        }
+    }
+    Ok(total_loss / max_steps as f32)
 }
 
-fn mean_training_loss(
+fn mean_sequence_loss(
     model: &CognitivePair,
-    examples: &[DecisionExample],
+    sequences: &[Vec<DecisionExample>],
     batch_size: usize,
+    bptt_steps: usize,
     device: &Device,
     ce: &burn::nn::loss::CrossEntropyLoss,
 ) -> Result<f64> {
-    let mut weighted_sum = 0.0_f64;
-    let mut count = 0_usize;
-    for start in (0..examples.len()).step_by(batch_size) {
-        let end = (start + batch_size).min(examples.len());
-        let indices = (start..end).collect::<Vec<_>>();
-        let batch = batch_tensors(examples, &indices, device);
-        let loss = training_loss(model, batch, device, ce)?
+    let mut sum = 0.0_f64;
+    let mut batches = 0_usize;
+    for chunk in sequences.chunks(batch_size) {
+        let refs = chunk.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let loss = sequence_training_loss(model, &refs, bptt_steps, device, ce)?
             .into_data()
             .try_to_vec::<f32>()?[0] as f64;
-        weighted_sum += loss * (end - start) as f64;
-        count += end - start;
+        sum += loss;
+        batches += 1;
     }
-    anyhow::ensure!(count > 0, "training loss requested for an empty dataset");
-    Ok(weighted_sum / count as f64)
+    anyhow::ensure!(batches > 0, "training loss requested for an empty dataset");
+    Ok(sum / batches as f64)
 }
 
-fn batch_tensors(data: &[DecisionExample], indices: &[usize], device: &Device) -> BatchTensors {
-    let mut nodes = Vec::with_capacity(indices.len() * MAX_TASKS * NODE_INPUTS);
-    let mut graph = Vec::with_capacity(indices.len() * GRAPH_INPUTS);
-    let mut masks = Vec::with_capacity(indices.len() * ACTIONS);
-    let mut actions = Vec::with_capacity(indices.len());
-    let mut planner_targets = Vec::with_capacity(indices.len() * MAX_TASKS);
-    let mut values = Vec::with_capacity(indices.len());
-    for &index in indices {
-        let example = &data[index];
-        nodes.extend_from_slice(&example.node_features);
-        graph.extend_from_slice(&example.graph_features);
-        masks.extend_from_slice(&example.action_mask);
-        actions.push(example.optimal_action);
-        planner_targets.extend_from_slice(&example.planner_targets);
-        values.push(example.value_target);
+fn sequence_step_tensors(
+    sequences: &[&[DecisionExample]],
+    step: usize,
+    device: &Device,
+) -> BatchTensors {
+    let rows = sequences.len();
+    let mut nodes = vec![0.0; rows * MAX_TASKS * NODE_INPUTS];
+    let mut graph = vec![0.0; rows * GRAPH_INPUTS];
+    let mut relation = vec![0.0; rows * MAX_TASKS * rows * MAX_TASKS];
+    let mut masks = vec![0.0; rows * ACTIONS];
+    let mut actions = vec![(ACTIONS - 1) as i32; rows];
+    let mut planner_targets = vec![0.0; rows * MAX_TASKS];
+    let mut values = vec![0.0; rows];
+    let mut active = vec![0.0; rows];
+    for (batch_index, sequence) in sequences.iter().enumerate() {
+        let relation_base = batch_index * MAX_TASKS * rows * MAX_TASKS + batch_index * MAX_TASKS;
+        for entity in 0..MAX_TASKS {
+            relation[relation_base + entity * rows * MAX_TASKS + entity] = 1.0;
+        }
+        masks[batch_index * ACTIONS + ACTIONS - 1] = 1.0;
+        let Some(example) = sequence.get(step) else {
+            continue;
+        };
+        active[batch_index] = 1.0;
+        let node_base = batch_index * MAX_TASKS * NODE_INPUTS;
+        nodes[node_base..node_base + MAX_TASKS * NODE_INPUTS]
+            .copy_from_slice(&example.node_features);
+        let graph_base = batch_index * GRAPH_INPUTS;
+        graph[graph_base..graph_base + GRAPH_INPUTS].copy_from_slice(&example.graph_features);
+        for row in 0..MAX_TASKS {
+            for col in 0..MAX_TASKS {
+                let target = batch_index * MAX_TASKS * rows * MAX_TASKS
+                    + row * rows * MAX_TASKS
+                    + batch_index * MAX_TASKS
+                    + col;
+                relation[target] = f32::from(example.attention_mask[row * MAX_TASKS + col]);
+            }
+        }
+        masks[batch_index * ACTIONS..(batch_index + 1) * ACTIONS]
+            .copy_from_slice(&example.action_mask);
+        actions[batch_index] = example.optimal_action;
+        planner_targets[batch_index * MAX_TASKS..(batch_index + 1) * MAX_TASKS]
+            .copy_from_slice(&example.planner_targets);
+        values[batch_index] = example.value_target;
     }
     BatchTensors {
         node_features: Tensor::from_data(
-            TensorData::new(nodes, [indices.len() * MAX_TASKS, NODE_INPUTS]),
+            TensorData::new(nodes, [rows * MAX_TASKS, NODE_INPUTS]),
             device,
         ),
-        graph_features: Tensor::from_data(
-            TensorData::new(graph, [indices.len(), GRAPH_INPUTS]),
+        graph_features: Tensor::from_data(TensorData::new(graph, [rows, GRAPH_INPUTS]), device),
+        attention_mask: Tensor::from_data(
+            TensorData::new(relation, [rows * MAX_TASKS, rows * MAX_TASKS]),
             device,
         ),
         action_mask: masks,
         actions,
         planner_targets,
         values,
+        active,
     }
 }
 
@@ -691,49 +795,76 @@ fn make_episode(seed: u64, shifted: bool) -> Episode {
     }
 }
 
-fn build_examples(episodes: &[Episode]) -> Result<Vec<DecisionExample>> {
+fn build_sequences(episodes: &[Episode]) -> Result<Vec<Vec<DecisionExample>>> {
+    anyhow::ensure!(!episodes.is_empty(), "training episode set is empty");
+    episodes.iter().map(build_episode_sequence).collect()
+}
+
+fn build_episode_sequence(episode: &Episode) -> Result<Vec<DecisionExample>> {
     let mut examples = Vec::new();
-    for episode in episodes {
-        let mut state = State {
+    let mut state = State {
+        done: 0,
+        budget: episode.initial_budget,
+    };
+    let mut oracle_steps = 0;
+    loop {
+        let plan = optimal_action(episode, state);
+        let legal = legal_mask(episode, state);
+        if plan.action < ACTIONS - 1 && legal[plan.action] == 0.0 {
+            bail!("oracle returned an illegal task-DAG action")
+        }
+        let (nodes, graph) = encode_state(episode, state);
+        let attention_mask = episode_attention_mask(episode);
+        let mut action_mask = legal;
+        action_mask[ACTIONS - 1] = 1.0;
+        let mut planner_targets = [0.0; MAX_TASKS];
+        if plan.action < ACTIONS - 1 {
+            planner_targets[plan.action / TOOLS] = 1.0;
+        }
+        examples.push(DecisionExample {
+            node_features: nodes,
+            graph_features: graph,
+            action_mask,
+            optimal_action: plan.action as i32,
+            planner_targets,
+            attention_mask,
+            value_target: (plan.utility / (MAX_TASKS as f32 * 1.5)).clamp(-1.0, 1.0),
+        });
+        if plan.action == ACTIONS - 1 {
+            break;
+        }
+        state = transition(episode, state, plan.action)?;
+        oracle_steps += 1;
+        if oracle_steps > MAX_TASKS {
+            bail!("oracle episode exceeded task-count horizon")
+        }
+    }
+    Ok(examples)
+}
+
+fn episode_attention_mask(episode: &Episode) -> [u8; MAX_TASKS * MAX_TASKS] {
+    let (_, graph) = encode_state(
+        episode,
+        State {
             done: 0,
             budget: episode.initial_budget,
-        };
-        let mut oracle_steps = 0;
-        loop {
-            let plan = optimal_action(episode, state);
-            let legal = legal_mask(episode, state);
-            if plan.action < ACTIONS - 1 && legal[plan.action] == 0.0 {
-                bail!("oracle returned an illegal task-DAG action")
-            }
-            let (nodes, graph) = encode_state(episode, state);
-            let mut action_mask = legal;
-            action_mask[ACTIONS - 1] = 1.0;
-            let mut planner_targets = [0.0; MAX_TASKS];
-            if plan.action < ACTIONS - 1 {
-                planner_targets[plan.action / TOOLS] = 1.0;
-            }
-            examples.push(DecisionExample {
-                node_features: nodes,
-                graph_features: graph,
-                action_mask,
-                optimal_action: plan.action as i32,
-                planner_targets,
-                value_target: (plan.utility / (MAX_TASKS as f32 * 1.5)).clamp(-1.0, 1.0),
-            });
-            if plan.action == ACTIONS - 1 {
-                break;
-            }
-            state = transition(episode, state, plan.action)?;
-            oracle_steps += 1;
-            if oracle_steps > MAX_TASKS {
-                bail!("oracle episode exceeded task-count horizon")
+        },
+    );
+    let mut mask = [0_u8; MAX_TASKS * MAX_TASKS];
+    for entity in 0..MAX_TASKS {
+        mask[entity * MAX_TASKS + entity] = 1;
+    }
+    for task_index in 0..episode.tasks.len() {
+        for related_entity in 0..episode.tasks.len() {
+            let related =
+                graph[MAX_TASKS * NODE_INPUTS + task_index * MAX_TASKS + related_entity] == 1.0;
+            if related {
+                mask[task_index * MAX_TASKS + related_entity] = 1;
+                mask[related_entity * MAX_TASKS + task_index] = 1;
             }
         }
     }
-    if examples.is_empty() {
-        bail!("task-DAG training set generated no decisions")
-    }
-    Ok(examples)
+    mask
 }
 
 fn encode_state(
@@ -895,7 +1026,8 @@ fn evaluate_modes(
 ) -> Result<Vec<ModeReport>> {
     [
         MessageMode::Full,
-        MessageMode::StructuredOnly,
+        MessageMode::PraxisToNoesisOnly,
+        MessageMode::NoesisToPraxisOnly,
         MessageMode::Zero,
         MessageMode::Shuffled,
     ]
@@ -942,6 +1074,7 @@ fn evaluate_mode(
                     graph: &graph,
                     mask: &legal_mask(episode, state),
                     decoy_nodes: &decoy_nodes,
+                    attention_mask: &episode_attention_mask(episode),
                 },
                 device,
                 mode,
@@ -1016,6 +1149,10 @@ fn inference(
         ),
         Tensor::from_data(
             TensorData::new(input.graph.to_vec(), [1, GRAPH_INPUTS]),
+            device,
+        ),
+        Tensor::from_data(
+            TensorData::new(input.attention_mask.to_vec(), [MAX_TASKS, MAX_TASKS]),
             device,
         ),
         std::mem::replace(recurrent, model.initial_state(1, device)?),
@@ -1110,6 +1247,9 @@ fn peak_rss_kib() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cogfabric_jev_lab::jev_model::{
+        CognitiveRole, LoadedJevArtifact, PersistentCognitiveState,
+    };
 
     #[test]
     fn exact_task_dag_oracle_returns_only_legal_resource_feasible_actions() {
@@ -1152,32 +1292,21 @@ mod tests {
         let episodes = (0..3)
             .map(|index| make_episode(10_000 + index, false))
             .collect::<Vec<_>>();
-        let examples = build_examples(&episodes).unwrap();
-        let indices = (0..examples.len()).collect::<Vec<_>>();
-        let batch = batch_tensors(&examples, &indices, &train_device);
+        let sequences = build_sequences(&episodes).unwrap();
+        let refs = sequences.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let mut model = CognitivePair::new(&train_device).unwrap();
         let mut optimizer = AdamConfig::new().init();
         let ce = CrossEntropyLossConfig::new().init(&train_device);
-        let initial = training_loss(
-            &model,
-            batch_tensors(&examples, &indices, &train_device),
-            &train_device,
-            &ce,
-        )
-        .unwrap()
-        .into_data()
-        .try_to_vec::<f32>()
-        .unwrap()[0];
+        let initial = sequence_training_loss(&model, &refs, BPTT_STEPS, &train_device, &ce)
+            .unwrap()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
         let mut first_gradient = 0.0;
         let mut last_gradient = 0.0;
         for update in 0..100 {
-            let loss = training_loss(
-                &model,
-                batch_tensors(&examples, &indices, &train_device),
-                &train_device,
-                &ce,
-            )
-            .unwrap();
+            let loss =
+                sequence_training_loss(&model, &refs, BPTT_STEPS, &train_device, &ce).unwrap();
             let gradients = GradientsParams::from_grads(loss.backward(), &model);
             let (norm, nonzero) = gradient_summary(&model, &gradients);
             assert!(norm.is_finite() && norm > 0.0);
@@ -1191,7 +1320,7 @@ mod tests {
             last_gradient = norm;
             model = optimizer.step(0.01, model, gradients);
         }
-        let final_loss = training_loss(&model, batch, &train_device, &ce)
+        let final_loss = sequence_training_loss(&model, &refs, BPTT_STEPS, &train_device, &ce)
             .unwrap()
             .into_data()
             .try_to_vec::<f32>()
@@ -1201,5 +1330,223 @@ mod tests {
             final_loss < initial * 0.65,
             "loss did not fall: {initial} -> {final_loss}"
         );
+    }
+
+    #[test]
+    fn episode_training_forward_matches_loaded_engine_role_steps_for_same_history() {
+        let device = Device::flex();
+        device.seed(713);
+        let model = CognitivePair::new(&device).unwrap();
+        let praxis_checkpoint = cogfabric_jev_model::checkpoint_bytes(&model.praxis).unwrap();
+        let noesis_checkpoint = cogfabric_jev_model::checkpoint_bytes(&model.noesis.model).unwrap();
+        let praxis_manifest = ArtifactManifest::for_praxis(
+            "praxis.equivalence.v1",
+            &model.praxis,
+            3,
+            &praxis_checkpoint,
+        );
+        let noesis_manifest = ArtifactManifest::for_noesis(
+            "noesis.equivalence.v1",
+            &model.noesis.model,
+            3,
+            &noesis_checkpoint,
+        );
+        let praxis_runtime = LoadedJevArtifact::load_bytes(
+            &praxis_manifest.to_json_bytes().unwrap(),
+            &praxis_checkpoint,
+            CognitiveRole::Praxis,
+            device.clone(),
+        )
+        .unwrap();
+        let noesis_runtime = LoadedJevArtifact::load_bytes(
+            &noesis_manifest.to_json_bytes().unwrap(),
+            &noesis_checkpoint,
+            CognitiveRole::Noesis,
+            device.clone(),
+        )
+        .unwrap();
+        let episode = make_episode(812_001, false);
+        let examples = build_episode_sequence(&episode).unwrap();
+        let ids = (0..MAX_TASKS)
+            .map(|index| format!("task-{index}"))
+            .collect::<Vec<_>>();
+        let mut persisted =
+            PersistentCognitiveState::initialize_graph(&praxis_runtime, &noesis_runtime, ids)
+                .unwrap();
+        let mut recurrent = model.initial_state(1, &device).unwrap();
+        for example in examples {
+            let previous_praxis = recurrent
+                .praxis
+                .clone()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            let previous_noesis = recurrent
+                .noesis
+                .clone()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            let previous_praxis_message = recurrent
+                .praxis_to_noesis
+                .clone()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            let previous_noesis_message = recurrent
+                .noesis_to_praxis
+                .clone()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            assert_eq!(previous_praxis, persisted.praxis_latent);
+            assert_eq!(previous_noesis, persisted.noesis_latent);
+            assert_eq!(previous_praxis_message, persisted.praxis_to_noesis);
+            assert_eq!(previous_noesis_message, persisted.noesis_to_praxis);
+
+            let praxis = praxis_runtime
+                .infer_step(
+                    &example.graph_features,
+                    &previous_praxis,
+                    &previous_noesis_message,
+                )
+                .unwrap();
+            let noesis_nodes = noesis_runtime
+                .infer_graph_step(
+                    &example.node_features,
+                    &previous_noesis,
+                    &previous_praxis_message,
+                    MAX_TASKS,
+                    &example.attention_mask,
+                )
+                .unwrap();
+            let output = model
+                .forward(
+                    Tensor::from_data(
+                        TensorData::new(example.node_features.to_vec(), [MAX_TASKS, NODE_INPUTS]),
+                        &device,
+                    ),
+                    Tensor::from_data(
+                        TensorData::new(example.graph_features.to_vec(), [1, GRAPH_INPUTS]),
+                        &device,
+                    ),
+                    Tensor::from_data(
+                        TensorData::new(
+                            example
+                                .attention_mask
+                                .iter()
+                                .map(|value| *value as f32)
+                                .collect(),
+                            [MAX_TASKS, MAX_TASKS],
+                        ),
+                        &device,
+                    ),
+                    recurrent,
+                    &device,
+                    MessageMode::Full,
+                )
+                .unwrap();
+            let praxis_latent = output
+                .state
+                .praxis
+                .clone()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            let noesis_latent = output
+                .state
+                .noesis
+                .clone()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            let praxis_message = output
+                .state
+                .praxis_to_noesis
+                .clone()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            let noesis_message = output
+                .state
+                .noesis_to_praxis
+                .clone()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            assert_close(&praxis.latent, &praxis_latent);
+            assert_close(&praxis.peer_message, &praxis_message);
+            assert_close(
+                &praxis.proposal_logits,
+                &output
+                    .logits
+                    .clone()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .unwrap(),
+            );
+            assert_eq!(
+                praxis.value,
+                Some(
+                    output
+                        .values
+                        .clone()
+                        .into_data()
+                        .try_to_vec::<f32>()
+                        .unwrap()[0]
+                )
+            );
+            assert_close(
+                &noesis_nodes
+                    .iter()
+                    .flat_map(|node| node.latent.clone())
+                    .collect::<Vec<_>>(),
+                &noesis_latent,
+            );
+            assert_close(
+                &noesis_nodes
+                    .iter()
+                    .map(|node| node.planning_logits[0])
+                    .collect::<Vec<_>>(),
+                &output
+                    .planner_scores
+                    .clone()
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .unwrap(),
+            );
+            let pooled_message = (0..MESSAGE)
+                .map(|index| {
+                    noesis_nodes
+                        .iter()
+                        .map(|node| node.peer_message[index])
+                        .sum::<f32>()
+                        / MAX_TASKS as f32
+                })
+                .collect::<Vec<_>>();
+            assert_close(&pooled_message, &noesis_message);
+            persisted = PersistentCognitiveState {
+                cycle: persisted.cycle + 1,
+                praxis_latent,
+                noesis_latent,
+                praxis_to_noesis: praxis_message,
+                noesis_to_praxis: noesis_message,
+                ..persisted
+            };
+            recurrent = output.state;
+        }
+        persisted
+            .validate(&praxis_runtime, &noesis_runtime)
+            .unwrap();
+    }
+
+    fn assert_close(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= 1.0e-6,
+                "{actual} != {expected}"
+            );
+        }
     }
 }
