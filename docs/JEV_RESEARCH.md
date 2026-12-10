@@ -85,6 +85,39 @@ small scaling curve, not a basis for a universal capacity claim. Reports store
 three split hashes, per-seed checkpoint hashes, resource profiles, and exact
 commands in the `jev-adaptive-core-final-*` artifacts.
 
+### Longer CUDA capacity, data-size and learning-rate sweep
+
+The weighted-DAG `shared_core_scale` runner now exposes learning rate as a
+validated command-line parameter and records it in the report. It was rebuilt
+with the CUDA feature and run on an RTX 3060 12 GiB device, using the existing
+soft 4 GiB device-memory monitor. The capacity sweep used 128 official training
+graphs, 8 epochs (1,024 updates), seed 41, learning rate 0.001 and the same
+validation split. At 9,881, 100,081, 997,921 and 5,004,937 parameters, validation
+MAE was 0.2332, 0.2535, 0.2764 and 0.3023; reachability accuracy was 96.09%,
+94.53%, 88.09% and 85.74%. Training took 19.0, 14.7, 15.8 and 30.4 seconds.
+Peak process VRAM was 119.5, 123.7, 165.7 and 356.5 MB; peak RSS was about
+285, 289, 294 and 322 MiB. Scaling parameters did not improve this fixed-update
+benchmark; validation selected the smallest model.
+
+At 100K parameters and the same 1,024-update budget, increasing data from 128
+graphs × 8 epochs to 512 × 2 and 1,000 × 1 yielded validation MAE 0.2535,
+0.2727 and 0.2859. This compares distinct data coverage with matched optimizer
+updates, not matched number of passes. At 128 graphs, learning rates 0.0003,
+0.001 and 0.003 produced MAE 0.2222, 0.2535 and 0.2542 (reachability 95.70%,
+94.53% and 84.96%). The lower learning rate was better on this validation set;
+this is not independently replicated across seeds.
+
+The validation-selected 9.9K model was evaluated on a fresh 32-graph Dijkstra
+holdout generated with seed 20261211: MAE 0.3371 and 99.41% reachability,
+versus the exact solver's MAE 0 and 100%. The holdout was not used for selection.
+This is encouraging within-family evidence, but remains far from exact distance
+prediction and does not transfer across task families. All these CUDA timings
+and memory measurements are single-run process observations, not power draws or
+hardware-enforced caps. Reports, checkpoint digests, and split hashes are in
+`scale-cuda-param-1k`, `scale-cuda-data512`, `scale-cuda-data1000`,
+`scale-cuda-lr0003`, `scale-cuda-lr003`, and
+`scale-cuda-selected-fresh20261211` under the local research cache.
+
 ### Noesis BFS reachability calibration and pointer alternatives
 
 `clrs_bfs_noesis` now evaluates a linear concatenation parent scorer, learned

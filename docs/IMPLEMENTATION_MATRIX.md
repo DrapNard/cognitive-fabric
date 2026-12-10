@@ -35,6 +35,11 @@ largest model used 356.5 MB process VRAM and 312,140 KiB peak RSS. The original
 official test split was not read by this corrected sweep; the earlier invalid
 unweighted run was discarded. The 4-GiB limit is monitored with a soft
 25-ms sampler, preflight and batch-boundary stop, not a driver-enforced cap.
+An extended CUDA sweep then used 1,024 updates per model and added dataset-size
+and learning-rate ablations. The 9.9K model again won validation (MAE 0.2332);
+the 5M model scored 0.3023 and used 356.5 MB process VRAM. A fresh holdout
+scored MAE 0.3371/99.41% reachability versus Dijkstra 0/100%. Larger models did
+not improve this task; see `docs/JEV_RESEARCH.md` for the ablations and caveats.
 
 The earlier recurrent, hierarchical, stateless and latent-prediction candidates
 remain weak or negative controls; no candidate is eligible for Engine
