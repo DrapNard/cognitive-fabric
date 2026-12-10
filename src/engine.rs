@@ -6,12 +6,38 @@ use crate::{
     reasoning::{Resources, Session},
     store::{self, Store},
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 #[cfg(test)]
 use std::time::Duration;
 use std::{sync::Arc, time::Instant};
+
+#[derive(Clone)]
+struct ExperimentalJevModel {
+    model: Arc<crate::jev::JevModel>,
+    artifact_sha256: String,
+}
+
+/// Explicit opt-in result from the isolated structured-input Jev inference path.
+/// It is an unverified cognitive proposal and carries no tool permissions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExperimentalJevOutcome {
+    pub format_version: u16,
+    pub task_id: String,
+    pub role: crate::jev::Role,
+    pub model_id: String,
+    pub model_format_version: u16,
+    pub model_training_steps: u64,
+    pub model_parameters: usize,
+    pub artifact_sha256: String,
+    pub decision: crate::jev::Decision,
+    pub status: String,
+    pub verified: bool,
+    pub calls: u32,
+    pub cycles: u32,
+    pub elapsed_ms: f64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Outcome {
@@ -106,6 +132,9 @@ pub struct Engine {
     native_lifecycle_digest: Option<String>,
     native_lifecycle_activation: Option<String>,
     native_lifecycle_config_digest: Option<String>,
+    experimental_jev_models:
+        Option<Arc<std::collections::BTreeMap<crate::jev::Role, ExperimentalJevModel>>>,
+    experimental_jev_slots: Arc<tokio::sync::Semaphore>,
 }
 impl Engine {
     pub fn new(cfg: Config, store: Arc<Store>) -> Self {
@@ -115,6 +144,175 @@ impl Engine {
         engine.process_inference = process_inference;
         engine.native_lifecycle_eligible = true;
         engine
+    }
+
+    /// Opt in to a fixed set of operator-selected Jev artifacts for
+    /// experimental structured inference. Artifacts are loaded and pinned in
+    /// memory here; this does not change `run`, client workflows, or provider
+    /// routing. Every role must have a trained, role-matched artifact.
+    pub fn with_experimental_jev_artifacts(
+        mut self,
+        artifact_paths: std::collections::BTreeMap<crate::jev::Role, std::path::PathBuf>,
+        human_approve: bool,
+    ) -> Result<Self> {
+        crate::security::authorize("human-cli", "model.select")?;
+        if !human_approve {
+            bail!("Experimental Jev artifacts require explicit operator approval")
+        }
+        if artifact_paths.is_empty() || artifact_paths.len() > 2 {
+            bail!("Experimental Jev requires one or two explicit role artifacts")
+        }
+        let mut models = std::collections::BTreeMap::new();
+        for (role, path) in artifact_paths {
+            let bytes = crate::security::read_regular_bytes(&path, 1_000_000)
+                .with_context(|| format!("read experimental {:?} artifact", role))?;
+            let model = crate::jev::JevModel::load_bytes(&bytes, role)?;
+            if model.format_version() != 1 || model.training_steps == 0 {
+                bail!("Experimental Jev artifact must be trained and use format version 1")
+            }
+            models.insert(
+                role,
+                ExperimentalJevModel {
+                    model: Arc::new(model),
+                    artifact_sha256: crate::store::sha256(&bytes),
+                },
+            );
+        }
+        self.experimental_jev_models = Some(Arc::new(models));
+        Ok(self)
+    }
+
+    /// Run one bounded native inference against a structured state. The API
+    /// deliberately creates an unverified task record and never dispatches to
+    /// an LLM, tool, verifier, or external effect.
+    pub async fn infer_experimental_jev(
+        &self,
+        role: crate::jev::Role,
+        state: crate::jev::CognitiveState,
+    ) -> Result<ExperimentalJevOutcome> {
+        self.cfg.validate()?;
+        state.validate()?;
+        if state.remaining_steps == 0 || self.cfg.max_calls == 0 || self.cfg.max_cycles == 0 {
+            bail!("Experimental Jev inference has no remaining call or step budget")
+        }
+        let models = self
+            .experimental_jev_models
+            .as_ref()
+            .context("Experimental Jev inference is not enabled on this Engine")?;
+        let pinned = models
+            .get(&role)
+            .with_context(|| format!("No approved experimental {:?} artifact is loaded", role))?
+            .clone();
+        let queue_timeout =
+            std::time::Duration::from_secs(self.cfg.timeout_seconds.min(self.cfg.max_wall_seconds));
+        let _slot = tokio::time::timeout(
+            queue_timeout,
+            self.experimental_jev_slots.clone().acquire_owned(),
+        )
+        .await
+        .context("Experimental Jev compute admission timed out")?
+        .context("Experimental Jev compute admission is closed")?;
+
+        let task = self
+            .store
+            .create_task("Experimental structured Jev inference", "fast")?;
+        let policy = crate::security::TaskPolicy::experimental_jev(&task, role.canonical_name())?;
+        self.store.event(
+            &task,
+            "execution_settings",
+            "runtime",
+            json!({
+                "format_version":1,
+                "execution":"experimental_jev_structured/v1",
+                "role":role,
+                "max_calls":1,
+                "max_cycles":1,
+                "max_wall_seconds":self.cfg.max_wall_seconds,
+                "provider_calls":0,
+                "verified":false
+            }),
+        )?;
+        self.store.event(
+            &task,
+            "policy_snapshot",
+            "security-kernel",
+            policy.snapshot(),
+        )?;
+        policy.authorize(&task, role.canonical_name(), "cognitive.infer")?;
+        let input_bytes = serde_json::to_vec(&state)?;
+        let input_sha256 = crate::store::sha256(&input_bytes);
+        let parameters = pinned.model.parameter_count();
+        let estimated_model_bytes = parameters.saturating_mul(std::mem::size_of::<f32>());
+        self.store.event(
+            &task,
+            "jev_resource_reservation",
+            "security-kernel",
+            json!({
+                "format_version":1,
+                "calls":1,
+                "cycles":1,
+                "estimated_model_parameter_bytes":estimated_model_bytes,
+                "input_bytes":input_bytes.len(),
+                "input_sha256":input_sha256,
+                "admitted":true
+            }),
+        )?;
+        self.store.event(
+            &task,
+            "jev_candidate_dispatch",
+            role.canonical_name(),
+            json!({
+                "format_version":1,
+                "role":role,
+                "model_id":pinned.model.model_id,
+                "model_format_version":pinned.model.format_version(),
+                "training_steps":pinned.model.training_steps,
+                "parameters":parameters,
+                "artifact_sha256":pinned.artifact_sha256,
+                "input_sha256":input_sha256,
+                "provider_dispatch":false,
+                "external_effect":false
+            }),
+        )?;
+        let started = Instant::now();
+        let decision = pinned.model.infer(&state)?;
+        let elapsed = started.elapsed();
+        if elapsed > std::time::Duration::from_secs(self.cfg.max_wall_seconds) {
+            self.store
+                .finish_task(&task, "failed", "Experimental Jev time budget exceeded")?;
+            bail!("Experimental Jev inference exceeded its wall-clock budget")
+        }
+        self.store.event(
+            &task,
+            "jev_candidate_result",
+            role.canonical_name(),
+            json!({
+                "format_version":1,
+                "model_id":pinned.model.model_id,
+                "action_index":decision.action_index,
+                "confidence":decision.confidence,
+                "verified":false,
+                "provider_calls":0
+            }),
+        )?;
+        self.store
+            .finish_task(&task, "unverified", &serde_json::to_string(&decision)?)?;
+        Ok(ExperimentalJevOutcome {
+            format_version: 1,
+            task_id: task,
+            role,
+            model_id: pinned.model.model_id.clone(),
+            model_format_version: pinned.model.format_version(),
+            model_training_steps: pinned.model.training_steps,
+            model_parameters: parameters,
+            artifact_sha256: pinned.artifact_sha256,
+            decision,
+            status: "unverified".into(),
+            verified: false,
+            calls: 1,
+            cycles: 1,
+            elapsed_ms: elapsed.as_secs_f64() * 1000.0,
+        })
     }
     pub fn with_backend(
         cfg: Config,
@@ -154,6 +352,8 @@ impl Engine {
             native_lifecycle_digest: None,
             native_lifecycle_activation: None,
             native_lifecycle_config_digest: None,
+            experimental_jev_models: None,
+            experimental_jev_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -2878,6 +3078,111 @@ mod execution_settings_tests {
             )
             .unwrap();
         assert_eq!(dispatches, 0);
+    }
+
+    #[tokio::test]
+    async fn experimental_jev_requires_operator_pinned_trained_artifact_and_stays_unverified() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        store::bootstrap(&store).unwrap();
+        let root = std::env::temp_dir().join(format!("engine-jev-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("noesis-v1.jev.json");
+        let mut model =
+            crate::jev::JevModel::initialize(crate::jev::Role::Noesis, "noesis.test.v1", 19)
+                .unwrap();
+        model
+            .train(
+                &crate::jev::smoke_training_set(crate::jev::Role::Noesis),
+                20,
+                0.04,
+            )
+            .unwrap();
+        model.save(&path).unwrap();
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert(crate::jev::Role::Noesis, path);
+        let engine = Engine::new(Config::default(), store.clone())
+            .with_experimental_jev_artifacts(paths, true)
+            .unwrap();
+        let mut features = [0.0; crate::jev::FEATURE_COUNT];
+        features[2] = 1.0;
+        let result = engine
+            .infer_experimental_jev(
+                crate::jev::Role::Noesis,
+                crate::jev::CognitiveState {
+                    features,
+                    memory: Vec::new(),
+                    evidence_ids: vec!["fixture.evidence".into()],
+                    remaining_steps: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.format_version, 1);
+        assert_eq!(result.model_format_version, 1);
+        assert_eq!(result.role, crate::jev::Role::Noesis);
+        assert_eq!(result.model_training_steps, 120);
+        assert_eq!(result.calls, 1);
+        assert_eq!(result.cycles, 1);
+        assert_eq!(result.status, "unverified");
+        assert!(!result.verified);
+        let trace = store.task(&result.task_id).unwrap();
+        let events = trace["events"].as_array().unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event["kind"] == "jev_candidate_dispatch"));
+        assert!(events
+            .iter()
+            .any(|event| event["kind"] == "jev_candidate_result"));
+        assert!(!events.iter().any(|event| event["kind"] == "model_dispatch"));
+        let grants = events
+            .iter()
+            .find(|event| event["kind"] == "policy_snapshot")
+            .unwrap()["payload"]["grants"]
+            .as_array()
+            .unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0]["actor"], "noesis");
+        assert_eq!(grants[0]["capability"], "cognitive.infer");
+        assert!(!events
+            .iter()
+            .any(|event| event.to_string().contains("fixture.evidence")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn experimental_jev_is_disabled_without_approval_or_loaded_models() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let engine = Engine::new(Config::default(), store);
+        let state = crate::jev::CognitiveState {
+            features: [0.0; crate::jev::FEATURE_COUNT],
+            memory: Vec::new(),
+            evidence_ids: Vec::new(),
+            remaining_steps: 1,
+        };
+        assert!(engine
+            .infer_experimental_jev(crate::jev::Role::Noesis, state.clone())
+            .await
+            .is_err());
+        let root = std::env::temp_dir().join(format!("engine-jev-deny-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("noesis-untrained.jev.json");
+        crate::jev::JevModel::initialize(crate::jev::Role::Noesis, "noesis.untrained", 5)
+            .unwrap()
+            .save(&path)
+            .unwrap();
+        let mut paths = std::collections::BTreeMap::new();
+        paths.insert(crate::jev::Role::Noesis, path);
+        assert!(
+            Engine::new(Config::default(), Arc::new(Store::in_memory().unwrap()))
+                .with_experimental_jev_artifacts(paths.clone(), false)
+                .is_err()
+        );
+        assert!(
+            Engine::new(Config::default(), Arc::new(Store::in_memory().unwrap()))
+                .with_experimental_jev_artifacts(paths, true)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

@@ -22,6 +22,13 @@ pub enum Role {
 }
 
 impl Role {
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Praxis => "praxis",
+            Self::Noesis => "noesis",
+        }
+    }
+
     fn outputs(self) -> usize {
         match self {
             Self::Praxis => 6,
@@ -162,6 +169,21 @@ struct ArtifactEnvelopeOutput<'a> {
 }
 
 impl JevModel {
+    /// Schema version of the serialized native Jev artifact.
+    pub fn format_version(&self) -> u16 {
+        self.format_version
+    }
+
+    /// Number of scalar trainable parameters in this serialized model.
+    pub fn parameter_count(&self) -> usize {
+        self.input_hidden.iter().map(Vec::len).sum::<usize>()
+            + self.memory_hidden.iter().map(Vec::len).sum::<usize>()
+            + self.hidden_bias.len()
+            + self.hidden_output.iter().map(Vec::len).sum::<usize>()
+            + self.peer_output.iter().map(Vec::len).sum::<usize>()
+            + self.output_bias.len()
+    }
+
     pub fn initialize(role: Role, model_id: impl Into<String>, seed: u64) -> Result<Self> {
         let model_id = model_id.into();
         if model_id.is_empty() || model_id.len() > 128 {
@@ -444,7 +466,17 @@ impl JevModel {
 
     pub fn load(path: &Path, expected_role: Role) -> Result<Self> {
         let raw = crate::security::read_regular_bytes(path, ARTIFACT_LIMIT as usize)?;
-        let envelope: ArtifactEnvelope = serde_json::from_slice(&raw)?;
+        Self::load_bytes(&raw, expected_role)
+    }
+
+    /// Validate and load an already bounded artifact snapshot. This lets a
+    /// caller hash and execute the exact same immutable bytes without a
+    /// pathname replacement race between separate reads.
+    pub fn load_bytes(raw: &[u8], expected_role: Role) -> Result<Self> {
+        if raw.len() as u64 > ARTIFACT_LIMIT {
+            bail!("Jev artifact exceeds size limit")
+        }
+        let envelope: ArtifactEnvelope = serde_json::from_slice(raw)?;
         if envelope.checksum_sha256 != format!("{:x}", Sha256::digest(envelope.model.get())) {
             bail!("Jev artifact checksum mismatch")
         }

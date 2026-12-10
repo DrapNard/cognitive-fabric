@@ -68,6 +68,8 @@ struct Args {
     train_graphs: usize,
     #[arg(long, default_value_t = 2)]
     epochs: usize,
+    #[arg(long, default_value_t = 0.001)]
+    learning_rate: f64,
     #[arg(long, default_value_t = 17)]
     seed: u64,
 }
@@ -515,6 +517,7 @@ struct RunReport {
     epochs: usize,
     graphs_per_epoch: usize,
     optimizer_updates: usize,
+    learning_rate: f64,
     seed: u64,
     objective: &'static str,
     dataset_preparation_ms: u128,
@@ -562,7 +565,13 @@ fn main() -> Result<()> {
     if args.held_out.is_some() && args.held_out_seed.is_some() {
         bail!("choose either a provided held-out JSONL or a generated holdout seed");
     }
-    if args.train_graphs == 0 || args.train_graphs > MAX_GRAPHS || args.epochs == 0 {
+    if args.train_graphs == 0
+        || args.train_graphs > MAX_GRAPHS
+        || args.epochs == 0
+        || !args.learning_rate.is_finite()
+        || !(0.0..=0.1).contains(&args.learning_rate)
+        || args.learning_rate == 0.0
+    {
         bail!("invalid train graph or epoch count");
     }
     if args.max_vram_mib > 4096 {
@@ -681,7 +690,7 @@ fn main() -> Result<()> {
                 }
                 last_gradient_l2 = gradient_l2;
                 nonzero_gradient_tensors = nonzero;
-                model = optimizer.step(0.001, model, gradients);
+                model = optimizer.step(args.learning_rate, model, gradients);
                 updates += 1;
                 if let Some(monitor) = &monitor {
                     monitor.check_batch_boundary()?;
@@ -712,7 +721,7 @@ fn main() -> Result<()> {
             let limits = TrainingLimits {
                 epochs: args.epochs,
                 batch_size: 1,
-                learning_rate: 0.001,
+                learning_rate: args.learning_rate,
                 max_updates: updates,
                 max_recurrent_steps: max_steps,
                 max_trainable_parameters: params,
@@ -756,6 +765,7 @@ fn main() -> Result<()> {
         reports.push(RunReport {
             target_parameters: target, hidden_width: width, actual_parameters: params,
             epochs: args.epochs, graphs_per_epoch: train.len(), optimizer_updates: updates,
+            learning_rate: args.learning_rate,
             seed: args.seed, objective: "final distance regression over reachable nodes + final reachability binary classification",
             dataset_preparation_ms, training_ms, validation_ms, test_ms: None,
             peak_rss_kib: peak_rss.or(rss_before), dataset_peak_rss_kib,

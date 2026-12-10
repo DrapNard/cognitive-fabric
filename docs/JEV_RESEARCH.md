@@ -45,6 +45,141 @@ and learned memory. Compare each against exact algorithmic solvers and fixed
 compute budgets. The runtime keeps time, memory, call and tool ceilings outside
 all trainable models.
 
+## Extended architecture and scaling experiments — 10 December 2026
+
+These are research candidates and measured task results, not evidence that Jev
+has broad cognitive competence. All datasets and checkpoints below are local
+research artifacts under `/home/DrapNard/.cache/cgf-research-data`; generated
+weights and datasets are not committed. Tests verify implementation and
+small-set overfit, while held-out metrics evaluate only the stated tasks.
+
+### Recursive and fast/slow inference with learned halting
+
+`research/jev-lab/src/bin/jev_adaptive_core_sweep.rs` compares an 8,621-parameter
+recursive `(z, y)` model with an 8,557-parameter fast/slow model. Each has a
+learned halt head supervised using exact closure depth, and a reachability head
+whose logit threshold is selected on validation. The main comparison used
+three seeds, 2,048 generated eight-node DAG training graphs per seed and 4,096
+optimizer updates/model at learning rate 0.001. The held-out split has 512
+graphs from the same generator family at changed density. Mean exact-graph
+accuracy was 48.0% for adaptive recursive inference versus 44.5% at fixed depth,
+and 45.8% for adaptive fast/slow versus 43.9% fixed. The all-reachable baseline
+scored 16.0%; exact transitive closure scored 100%. Adaptive inference averaged
+3.34 model updates instead of 7 for recursive, and 5.55 instead of 12 for
+fast/slow (two fast and one slow update per cycle). Learned halt classification
+was only 63–74% accurate. It reduced measured computation and gave small
+accuracy lifts on this split, but neither result establishes useful general
+adaptive reasoning.
+
+Both candidates overfit an eight-graph slice (BCE 0.84→0.03 recursive and
+0.85→0.05 fast/slow), with finite nonzero gradients and noncollapsed latent
+variance. CPU peak RSS was approximately 12 MiB; training was about 5–7 seconds
+per model for a seed. Increasing updates alone was not consistently helpful:
+with 512 graphs/seed 41, recursive adaptive exact held-out accuracy fell from
+32.4% at 4,096 updates to 26.6% at 16,384; with 2,048 graphs, 4,096→16,384
+updates moved recursive from 50.6% to 45.5% and fast/slow from 49.2% to 48.8%.
+Changing the learning rate to 0.0005 gave 50.0% recursive but 24.6% fast/slow
+on the 2,048-graph setting. More training data helped this experiment compared
+with the 512-graph setting; longer training did not reliably help. This is a
+small scaling curve, not a basis for a universal capacity claim. Reports store
+three split hashes, per-seed checkpoint hashes, resource profiles, and exact
+commands in the `jev-adaptive-core-final-*` artifacts.
+
+### Noesis BFS reachability calibration and pointer alternatives
+
+`clrs_bfs_noesis` now evaluates a linear concatenation parent scorer, learned
+query/key scorer, and full bilinear scorer. All use the same masked legal-edge
+pointer candidates, separate reachability logits, training graphs, and three
+seeds (512 graphs, 6,144 updates/seed). Query/key was selected on validation:
+11,553 parameters, about 30.3 seconds training on the measured run, versus
+approximately 85–92 seconds for full bilinear and 30.6–31.4 seconds for
+query/key. Validation reached 100% reachability accuracy and balanced accuracy
+for query/key across seeds; its semantic shortest-parent score varied more than
+the reachability score. The official 64-node CLRS test was read only after
+validation selection. Query/key seed 47 scored 100% reachability and 100%
+semantic shortest-parent validity on every test graph, but only 48.71% exact
+official parent labels; multiple valid BFS trees explain some label mismatch.
+It reached 0/32 exact official parent graphs and used the full 64 recurrent
+steps, so its learned halting is not yet demonstrated.
+
+Reachability threshold was calibrated using validation only. On 64 fresh
+64-node graphs (long paths up to 63 hops, sparse random, four disconnected
+components, and dense random), the validation cutoff of logit 7.082 yielded
+76.83% reachability accuracy and 85.22% balanced accuracy; default logit-zero
+threshold yielded 79.61% accuracy but only 52.88% balanced accuracy. The
+threshold therefore improves class balance substantially, while plain accuracy
+falls slightly. Fresh shortest-parent semantic validity was 97.74% per node and
+71.88% per graph; there were 71 invalid predicted parent edges across the
+distribution. This exposes topology-shift limits and is not overall BFS
+completion. Query/key is a practical validation choice over the slower bilinear
+variant; no scorer is yet eligible for integration. Fresh distribution seeds,
+hash, split hashes, scorer reports and checkpoint digests are recorded in
+`bfs-pointer-sweep/query-key-final-seed47-v2.json` and sibling reports.
+
+### Relational learned memory
+
+`jev_relational_memory` compares a 40,513-parameter dense MLP control with a
+14,947-parameter learned query/key/value memory over graph-edge and CSP-conflict
+lookups. Entity IDs are randomized so one-hot symbol identity cannot shortcut
+the task. On 512 training examples and 400 optimizer updates, both models
+overfit a small slice. The MLP training loss fell 0.693→0.039, with 46.1%
+validation and 51.6% fresh-test accuracy. The learned-memory model fell
+0.695→0.483, with 54.7% validation and 48.8% fresh-test accuracy; it trained
+for 54.4 seconds compared with 10.4 seconds for the MLP and peaked at 36,912
+KiB process RSS. This does not show a fresh-distribution generalization benefit
+from the current memory mechanism. The benchmark asks direct edge membership
+and one queried CSP conflict, not transitive graph reasoning or solving a full
+CSP. Report and split hashes are in `jev-relational-memory-jevcore-109731.json`.
+
+### Praxis–Noesis learned communication on task DAGs
+
+`praxis_task_dag` trains separately parameterized Noesis and Praxis models on
+small task-dependency episodes. An exhaustive dynamic-programming oracle rejects
+infeasible episodes; runtime action masks enforce task prerequisites and
+resource budgets. The pair has 12,363 trainable parameters (Noesis 3,853;
+Praxis 8,510), 512 training episodes, three seeds and 2,112 optimizer updates
+per seed. Every generated episode is oracle-solvable; all model parameter
+tensors showed finite nonzero gradients. On fresh denser DAGs with 5–6 tasks,
+the oracle achieved 100% critical-task success. Across the final three report
+files, latent-plus-structured communication achieved 96.9–100% (98.4% pooled
+mean) critical-task success, compared with about 80.4% pooled for zero-message
+and 91.6% for shuffled peer messages; it also reduced mean utility regret
+(pooled about 0.39 versus 2.52 zero-message and 1.31 shuffled). The result is a
+strong signal that task-specific latent communication helps in this controlled
+environment. Both models are jointly optimized on this one schema; independent
+pretraining, expert routing and transfer to unrelated domains remain open.
+Training took about 2.5 seconds/seed on CPU. The run reports/checkpoints are
+under `praxis-task-dag-finalv2-*`.
+
+### Isolated Engine inference boundary
+
+The Engine now exposes a versioned opt-in path to load operator-approved,
+role-matched native Jev artifacts and execute one structured inference. It
+requires trained format-v1 artifacts, records an artifact digest and input
+digest, authorizes only task-scoped `cognitive.infer`, executes one call and one
+cycle, performs no provider or tool dispatch, and records the output as
+`unverified`. Focused Engine/security tests pass 3/3. This path is not wired to
+`Engine::run` or client workflow routing. It has a local one-slot concurrency
+gate but does not reserve the configured provider `ResourcePool`; the synchronous
+native call's wall time is checked after it returns, so this API is an isolated
+prototype rather than the completed runtime inference path. No artifact is
+promoted and no current model is approved for production.
+
+### Current validation and runtime blockers
+
+On 10 December 2026, `cargo fmt --all -- --check`,
+`cargo check --workspace --all-targets`, and strict workspace Clippy passed.
+Focused new research tests passed: BFS 6/6, recursive/fast-slow 4/4, relational
+memory 3/3, and task-DAG 2/2. Full `cargo test --workspace --all-targets`
+completed with exit 101: 888 passed, 13 failed, 1 ignored. Failures cover
+legacy provider-backed cognitive workflow expectations, project-profile and
+convergence behavior, and environment-sensitive test fixtures. Two Unix socket
+fixture failures passed individually with a short temp directory; recovery
+fixture failures remain due hardcoded `/tmp` quota and cross-device assumptions.
+These failures are not bypassed by changing security policy or relaxing tests.
+The native model work remains experimental and the v1.0 readiness gate remains
+open.
+
 ## Corrected methodology and shared-core experiments — 10 December 2026
 
 The first shifted Praxis slice was not a valid generalization test: with six

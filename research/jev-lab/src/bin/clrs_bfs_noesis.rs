@@ -56,6 +56,9 @@ struct Args {
     /// Train final outputs, BFS-layer intermediate states, or a depth curriculum.
     #[arg(long, value_enum, default_value_t = Supervision::Intermediate)]
     supervision: Supervision,
+    /// Parent scoring mechanism to compare on the identical data and budget.
+    #[arg(long, value_enum, default_value_t = PointerKind::Concat)]
+    pointer: PointerKind,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum, Serialize)]
@@ -67,20 +70,87 @@ enum Supervision {
     Reinforce,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PointerKind {
+    /// Linear scorer over concatenated parent and child states.
+    #[default]
+    Concat,
+    /// Separately learned query/key projections with scaled dot-product score.
+    QueryKey,
+    /// Full bilinear form over the outer product of parent and child states.
+    Bilinear,
+}
+
+#[derive(Module, Debug)]
+struct ConcatPointer {
+    score: Linear,
+}
+
+#[derive(Module, Debug)]
+struct QueryKeyPointer {
+    query: Linear,
+    key: Linear,
+}
+
+#[derive(Module, Debug)]
+struct BilinearPointer {
+    score: Linear,
+}
+
+#[derive(Module, Debug)]
+enum PointerScorer {
+    Concat(ConcatPointer),
+    QueryKey(QueryKeyPointer),
+    Bilinear(BilinearPointer),
+}
+
+impl PointerScorer {
+    fn new(kind: PointerKind, device: &Device) -> Self {
+        match kind {
+            PointerKind::Concat => Self::Concat(ConcatPointer {
+                score: LinearConfig::new(HIDDEN * 2, 1).init(device),
+            }),
+            PointerKind::QueryKey => Self::QueryKey(QueryKeyPointer {
+                query: LinearConfig::new(HIDDEN, HIDDEN).init(device),
+                key: LinearConfig::new(HIDDEN, HIDDEN).init(device),
+            }),
+            PointerKind::Bilinear => Self::Bilinear(BilinearPointer {
+                score: LinearConfig::new(HIDDEN * HIDDEN, 1).init(device),
+            }),
+        }
+    }
+
+    fn score(&self, parent: Tensor<2>, child: Tensor<2>) -> Tensor<2> {
+        let pair_count = parent.shape()[0];
+        match self {
+            Self::Concat(scorer) => scorer.score.forward(Tensor::cat(vec![parent, child], 1)),
+            Self::QueryKey(scorer) => {
+                (scorer.query.forward(parent) * scorer.key.forward(child)).sum_dim(1)
+                    / (HIDDEN as f32).sqrt()
+            }
+            Self::Bilinear(scorer) => scorer.score.forward(
+                (parent.unsqueeze_dim::<3>(2) * child.unsqueeze_dim::<3>(1))
+                    .reshape([pair_count, HIDDEN * HIDDEN]),
+            ),
+        }
+    }
+}
+
 #[derive(Module, Debug)]
 struct NoesisBfs {
     message: Linear,
     core: JevCore,
-    pair_score: Linear,
+    pointer: PointerScorer,
     reachability: Linear,
 }
 
 impl NoesisBfs {
-    fn new(device: &Device) -> Self {
+    fn new(device: &Device, pointer: PointerKind) -> Self {
         Self {
             message: LinearConfig::new(HIDDEN, HIDDEN).init(device),
             core: JevCore::new(HIDDEN + 1, HIDDEN, HIDDEN, device).expect("valid Jev core widths"),
-            pair_score: LinearConfig::new(HIDDEN * 2, 1).init(device),
+            pointer: PointerScorer::new(pointer, device),
             reachability: LinearConfig::new(HIDDEN, 1).init(device),
         }
     }
@@ -101,9 +171,8 @@ impl NoesisBfs {
     fn outputs(&self, state: Tensor<2>, graph: &GraphTensors) -> (Tensor<2>, Tensor<2>) {
         let parent_states = graph.parent_pairs.clone().matmul(state.clone());
         let child_states = graph.child_pairs.clone().matmul(state.clone());
-        let pair_features = Tensor::cat(vec![parent_states, child_states], 1);
         (
-            self.pair_score.forward(pair_features),
+            self.pointer.score(parent_states, child_states),
             self.reachability.forward(state),
         )
     }
@@ -112,7 +181,7 @@ impl NoesisBfs {
         &self,
         graph: &Graph,
         device: &Device,
-    ) -> (Vec<usize>, Vec<bool>, usize, f64, f64, f64, f64, f64, bool) {
+    ) -> (Vec<usize>, Vec<f32>, usize, f64, f64, f64, f64, f64, bool) {
         let context = graph_tensors(graph, device);
         let mut state = Tensor::zeros([graph.nodes, HIDDEN], device);
         let mut previous: Option<Vec<f32>> = None;
@@ -170,7 +239,6 @@ impl NoesisBfs {
             }
             previous = Some(pair.iter().chain(reach.iter()).copied().collect());
         }
-        let reachable: Vec<bool> = reach.iter().map(|value| *value >= 0.5).collect();
         let mut parent = vec![0; graph.nodes];
         for child in 0..graph.nodes {
             if child == graph.source {
@@ -191,7 +259,7 @@ impl NoesisBfs {
         }
         (
             parent,
-            reachable,
+            reach,
             steps,
             latent_variance,
             pointer_variance,
@@ -268,6 +336,12 @@ struct Metrics {
     mean_latent_feature_variance: f64,
     mean_pointer_output_variance: f64,
     mean_reachability_output_variance: f64,
+    /// Logit threshold selected on validation by balanced accuracy.
+    reachability_threshold_logit: f32,
+    reachability_balanced_accuracy: Option<f64>,
+    /// Sigmoid's conventional p>=0.5 decision (`logit >= 0`) before calibration.
+    reachability_accuracy_at_logit_zero: f64,
+    reachability_balanced_accuracy_at_logit_zero: Option<f64>,
     mean_final_state_delta: f64,
     mean_final_output_delta: f64,
     early_stability_stop_rate: f64,
@@ -291,6 +365,7 @@ struct Report {
     official_train_graphs: usize,
     epochs: usize,
     supervision: Supervision,
+    pointer: PointerKind,
     parameter_count: usize,
     parameter_comparison: &'static str,
     training_millis: u128,
@@ -316,6 +391,9 @@ struct Report {
     validation: Metrics,
     training: Metrics,
     untouched_official_test_64_nodes: Option<Metrics>,
+    fresh_graph_distribution: Option<Metrics>,
+    fresh_graph_distribution_sha256: Option<String>,
+    fresh_graph_distribution_description: &'static str,
     exact_baseline: &'static str,
 }
 
@@ -340,13 +418,23 @@ fn main() -> Result<()> {
     if validation.len() != 32 || (!args.validation_only && test.len() != 32) {
         bail!("official CLRS BFS validation/test split counts changed")
     }
+    let fresh_graphs = if args.validation_only {
+        Vec::new()
+    } else {
+        fresh_graph_distribution(args.seed ^ 0x4652_4553_485f_4253)
+    };
+    let fresh_graph_distribution_sha256 = if args.validation_only {
+        None
+    } else {
+        Some(hex(&Sha256::digest(serde_json::to_vec(&fresh_graphs)?)))
+    };
     let dataset_profile = phase_profile(dataset_start, dataset_before);
 
     let device = Device::flex();
     device.seed(args.seed);
     let training_before = current_rss_kib();
     let training_start = Instant::now();
-    let mut model = NoesisBfs::new(&device.clone().autodiff());
+    let mut model = NoesisBfs::new(&device.clone().autodiff(), args.pointer);
     let mut optimizer = AdamConfig::new().init();
     let initial_training_loss = mean_training_loss(
         &model.clone().valid(),
@@ -403,17 +491,28 @@ fn main() -> Result<()> {
 
     let validation_before = current_rss_kib();
     let validation_start = Instant::now();
-    let validation_metrics = evaluate(&model, &validation, &device)?;
+    let reachability_threshold = calibrate_reachability_threshold(&model, &validation, &device)?;
+    let validation_metrics = evaluate(&model, &validation, &device, reachability_threshold)?;
     let validation_profile = phase_profile(validation_start, validation_before);
-    let training_metrics = evaluate(&model, &train, &device)?;
+    let training_metrics = evaluate(&model, &train, &device, reachability_threshold)?;
     let (test_metrics, test_profile) = if args.validation_only {
         (None, None)
     } else {
         let test_before = current_rss_kib();
         let test_start = Instant::now();
-        let metrics = evaluate(&model, &test, &device)?;
+        let metrics = evaluate(&model, &test, &device, reachability_threshold)?;
         let profile = phase_profile(test_start, test_before);
         (Some(metrics), Some(profile))
+    };
+    let fresh_metrics = if args.validation_only {
+        None
+    } else {
+        Some(evaluate(
+            &model,
+            &fresh_graphs,
+            &device,
+            reachability_threshold,
+        )?)
     };
     let report = Report {
         candidate: "noesis_recurrent_graph_bfs_v0",
@@ -423,6 +522,7 @@ fn main() -> Result<()> {
         official_train_graphs: manifest.splits["train"].graphs,
         epochs: args.epochs,
         supervision: args.supervision,
+        pointer: args.pointer,
         parameter_count,
         parameter_comparison: "9,506 parameters; the shared JevCore has a task-specific pairwise pointer and reachability head; no same-task architecture control is claimed",
         training_millis,
@@ -448,6 +548,9 @@ fn main() -> Result<()> {
         validation: validation_metrics,
         training: training_metrics,
         untouched_official_test_64_nodes: test_metrics,
+        fresh_graph_distribution: fresh_metrics,
+        fresh_graph_distribution_sha256,
+        fresh_graph_distribution_description: "64 deterministic, independently generated undirected graphs: 16 long paths, 16 sparse random graphs, 16 disconnected multi-component graphs, and 16 denser random graphs, all with 64 nodes; labels generated by queue BFS after model selection",
         exact_baseline: "Queue-based BFS over supplied undirected input_A; reachability is checked against official labels, while predecessor targets are checked as valid shortest-path-tree edges (tie-breaking can differ)",
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -781,7 +884,63 @@ fn flat_variance(values: &[f32]) -> f64 {
         / values.len() as f64
 }
 
-fn evaluate(model: &NoesisBfs, graphs: &[Graph], device: &Device) -> Result<Metrics> {
+fn calibrate_reachability_threshold(
+    model: &NoesisBfs,
+    graphs: &[Graph],
+    device: &Device,
+) -> Result<f32> {
+    if graphs.is_empty() {
+        bail!("cannot calibrate reachability on an empty validation set")
+    }
+    let mut scores = Vec::new();
+    let mut labels = Vec::new();
+    for graph in graphs {
+        let (_, logits, ..) = model.infer(graph, device);
+        scores.extend(logits);
+        labels.extend(graph.reachable.iter().map(|value| *value == 1));
+    }
+    if scores.len() != labels.len() || !scores.iter().all(|score| score.is_finite()) {
+        bail!("reachability calibration received invalid logits")
+    }
+    let positives = labels.iter().filter(|label| **label).count();
+    let negatives = labels.len().saturating_sub(positives);
+    if positives == 0 || negatives == 0 {
+        bail!("reachability calibration requires both classes")
+    }
+    let mut thresholds = scores.clone();
+    thresholds.sort_by(f32::total_cmp);
+    thresholds.dedup_by(|left, right| left.to_bits() == right.to_bits());
+    let min_score = scores.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_score = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let epsilon = ((max_score - min_score).abs() * 1e-5).max(1e-6);
+    thresholds.insert(0, min_score - epsilon);
+    thresholds.push(max_score + epsilon);
+    let mut best = (f64::NEG_INFINITY, f32::INFINITY, 0.0_f32);
+    for threshold in thresholds {
+        let mut true_positive = 0_usize;
+        let mut true_negative = 0_usize;
+        for (score, label) in scores.iter().zip(&labels) {
+            match (*score >= threshold, *label) {
+                (true, true) => true_positive += 1,
+                (false, false) => true_negative += 1,
+                _ => {}
+            }
+        }
+        let balanced_accuracy = 0.5
+            * (true_positive as f64 / positives as f64 + true_negative as f64 / negatives as f64);
+        if balanced_accuracy > best.0 || (balanced_accuracy == best.0 && threshold.abs() < best.1) {
+            best = (balanced_accuracy, threshold.abs(), threshold);
+        }
+    }
+    Ok(best.2)
+}
+
+fn evaluate(
+    model: &NoesisBfs,
+    graphs: &[Graph],
+    device: &Device,
+    reachability_threshold: f32,
+) -> Result<Metrics> {
     let mut reachable_correct = 0;
     let mut reachable_total = 0;
     let mut parent_correct = 0;
@@ -806,13 +965,19 @@ fn evaluate(model: &NoesisBfs, graphs: &[Graph], device: &Device) -> Result<Metr
     let mut state_delta_sum = 0.0;
     let mut final_delta_sum = 0.0;
     let mut early_stops = 0;
+    let mut reach_true_positive = 0;
+    let mut reach_true_negative = 0;
+    let mut zero_true_positive = 0;
+    let mut zero_true_negative = 0;
+    let mut reach_positive_count = 0;
+    let mut reach_negative_count = 0;
     let mut steps = 0;
     let mut inference_micros = 0;
     for graph in graphs {
         let inference_start = Instant::now();
         let (
             predicted_parent,
-            predicted_reach,
+            reach_logits,
             graph_steps,
             latent_variance,
             pointer_variance,
@@ -821,6 +986,10 @@ fn evaluate(model: &NoesisBfs, graphs: &[Graph], device: &Device) -> Result<Metr
             final_delta,
             early_stop,
         ) = model.infer(graph, device);
+        let predicted_reach = reach_logits
+            .iter()
+            .map(|value| *value >= reachability_threshold)
+            .collect::<Vec<_>>();
         inference_micros += inference_start.elapsed().as_micros();
         steps += graph_steps;
         latent_variance_sum += latent_variance;
@@ -845,7 +1014,23 @@ fn evaluate(model: &NoesisBfs, graphs: &[Graph], device: &Device) -> Result<Metr
         for node in 0..graph.nodes {
             let expected_reach = graph.reachable[node] == 1;
             let reach_match = predicted_reach[node] == expected_reach;
+            let zero_match = (reach_logits[node] >= 0.0) == expected_reach;
+            match (zero_match, expected_reach) {
+                (true, true) => zero_true_positive += 1,
+                (true, false) => zero_true_negative += 1,
+                _ => {}
+            }
             reach_correct += usize::from(reach_match);
+            match (reach_match, expected_reach) {
+                (true, true) => reach_true_positive += 1,
+                (true, false) => reach_true_negative += 1,
+                _ => {}
+            }
+            if expected_reach {
+                reach_positive_count += 1;
+            } else {
+                reach_negative_count += 1;
+            }
             node_total += 1;
             if !reach_match {
                 graph_joint_correct = false;
@@ -913,6 +1098,20 @@ fn evaluate(model: &NoesisBfs, graphs: &[Graph], device: &Device) -> Result<Metr
         mean_latent_feature_variance: latent_variance_sum / graphs.len() as f64,
         mean_pointer_output_variance: pointer_variance_sum / graphs.len() as f64,
         mean_reachability_output_variance: reach_variance_sum / graphs.len() as f64,
+        reachability_threshold_logit: reachability_threshold,
+        reachability_balanced_accuracy: (reach_positive_count > 0 && reach_negative_count > 0)
+            .then(|| {
+                0.5 * (reach_true_positive as f64 / reach_positive_count as f64
+                    + reach_true_negative as f64 / reach_negative_count as f64)
+            }),
+        reachability_accuracy_at_logit_zero: (zero_true_positive + zero_true_negative) as f64
+            / node_total as f64,
+        reachability_balanced_accuracy_at_logit_zero: (reach_positive_count > 0
+            && reach_negative_count > 0)
+            .then(|| {
+                0.5 * (zero_true_positive as f64 / reach_positive_count as f64
+                    + zero_true_negative as f64 / reach_negative_count as f64)
+            }),
         mean_final_state_delta: state_delta_sum / graphs.len() as f64,
         mean_final_output_delta: final_delta_sum / graphs.len() as f64,
         early_stability_stop_rate: early_stops as f64 / graphs.len() as f64,
@@ -941,6 +1140,93 @@ fn queue_bfs(graph: &Graph) -> (Vec<usize>, Vec<u8>, Vec<Option<usize>>) {
         }
     }
     (parent, reachable, distance)
+}
+
+fn fresh_graph_distribution(seed: u64) -> Vec<Graph> {
+    const NODES: usize = 64;
+    const PER_FAMILY: usize = 16;
+    let mut rng = seed.max(1);
+    let mut graphs = Vec::with_capacity(PER_FAMILY * 4);
+    for family in 0..4 {
+        for _ in 0..PER_FAMILY {
+            let mut adjacency = vec![0_u8; NODES * NODES];
+            let source = if family == 0 {
+                0
+            } else {
+                (next_random(&mut rng) as usize) % NODES
+            };
+            let mut add_edge = |left: usize, right: usize| {
+                if left != right {
+                    adjacency[left * NODES + right] = 1;
+                    adjacency[right * NODES + left] = 1;
+                }
+            };
+            match family {
+                // A long chain forces information to travel 63 edges.
+                0 => {
+                    for node in 1..NODES {
+                        add_edge(node - 1, node);
+                    }
+                }
+                // Sparse Erdos-Renyi graphs include both connected and
+                // disconnected cases under this fixed probability.
+                1 => {
+                    for left in 0..NODES {
+                        for right in left + 1..NODES {
+                            if next_random(&mut rng) % 10_000 < 450 {
+                                add_edge(left, right);
+                            }
+                        }
+                    }
+                }
+                // Four components retain local paths while denying cross-
+                // component shortcuts; source reachability is nontrivial.
+                2 => {
+                    let component_width = NODES / 4;
+                    for left in 0..NODES {
+                        let end = ((left / component_width) + 1) * component_width;
+                        if left + 1 < end {
+                            add_edge(left, left + 1);
+                        }
+                        for right in left + 2..end {
+                            if next_random(&mut rng) % 10_000 < 300 {
+                                add_edge(left, right);
+                            }
+                        }
+                    }
+                }
+                // Denser graphs are a connectivity/control family.
+                _ => {
+                    for left in 0..NODES {
+                        for right in left + 1..NODES {
+                            if next_random(&mut rng) % 10_000 < 1_800 {
+                                add_edge(left, right);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut graph = Graph {
+                nodes: NODES,
+                source,
+                adjacency,
+                predecessor: (0..NODES).collect(),
+                reachable: vec![0; NODES],
+            };
+            let (predecessor, reachable, _) = queue_bfs(&graph);
+            graph.predecessor = predecessor;
+            graph.reachable = reachable;
+            graphs.push(graph);
+        }
+    }
+    graphs
+}
+
+fn next_random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
 }
 
 fn official_tree_is_valid(graph: &Graph, shortest_distance: &[Option<usize>]) -> bool {
@@ -1218,6 +1504,28 @@ mod tests {
     }
 
     #[test]
+    fn fresh_distribution_covers_long_sparse_disconnected_and_dense_graphs() {
+        let graphs = fresh_graph_distribution(0x4652_4553_485f_4253);
+        assert_eq!(graphs.len(), 64);
+        assert!(graphs.iter().all(|graph| graph.nodes == 64));
+        let first = &graphs[0];
+        let distances = queue_bfs(first).2;
+        assert_eq!(distances[63], Some(63), "path family must require 63 hops");
+        assert!(graphs[32..48].iter().all(|graph| graph
+            .reachable
+            .iter()
+            .filter(|value| **value == 1)
+            .count()
+            == 16));
+        assert!(graphs[48..]
+            .iter()
+            .all(|graph| graph.reachable.iter().all(|value| *value == 1)));
+        assert!(graphs
+            .iter()
+            .any(|graph| graph.reachable.contains(&0)));
+    }
+
+    #[test]
     fn targets_are_not_part_of_the_model_input_tensors() {
         let original = graph();
         let mut changed_labels = original.clone();
@@ -1277,7 +1585,7 @@ mod tests {
     #[test]
     fn model_has_recurrent_node_state_and_independent_pair_reach_heads() {
         let device = Device::flex();
-        let model = NoesisBfs::new(&device);
+        let model = NoesisBfs::new(&device, PointerKind::Concat);
         let graph = graph();
         let tensors = graph_tensors(&graph, &device);
         let first = model.step(Tensor::zeros([graph.nodes, HIDDEN], &device), &tensors);
@@ -1294,7 +1602,7 @@ mod tests {
         device.seed(41);
         let graph = graph();
         let model_device = device.clone().autodiff();
-        let mut model = NoesisBfs::new(&model_device);
+        let mut model = NoesisBfs::new(&model_device, PointerKind::Concat);
         let mut optimizer = AdamConfig::new().init();
         let initial_loss = training_loss(
             &model,
@@ -1347,7 +1655,10 @@ mod tests {
         assert!(first_gradient_l2.is_finite());
 
         let trained = model.valid();
-        let metrics = evaluate(&trained, std::slice::from_ref(&graph), &device).unwrap();
+        let threshold =
+            calibrate_reachability_threshold(&trained, std::slice::from_ref(&graph), &device)
+                .unwrap();
+        let metrics = evaluate(&trained, std::slice::from_ref(&graph), &device, threshold).unwrap();
         assert!(metrics.reachability_accuracy >= 0.8);
         assert!(metrics.predecessor_accuracy >= 0.5);
     }

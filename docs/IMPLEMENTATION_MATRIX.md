@@ -6,8 +6,10 @@
 has a shared trainable gated recurrent core, independently parameterized
 Praxis/Noesis heads, bounded recursive latent/candidate and fast/slow variants,
 and independent checkpoint round-trip tests. Praxis and the BFS Noesis candidate
-use the common core. These modules remain outside the Engine; the recursive and
-fast/slow variants have bounded-inference tests but are not yet trained.
+use the common core. Recursive and fast/slow variants now have trained,
+validation-calibrated halting heads and three-seed comparisons; evidence remains
+limited to synthetic eight-node DAG reachability. See the latest experiment
+entry in `docs/JEV_RESEARCH.md`.
 
 Noesis BFS methodology now compares final-output, intermediate BFS-frontier,
 curriculum and exact-verifier REINFORCE objectives across three seeds at 9,506
@@ -36,8 +38,22 @@ unweighted run was discarded. The 4-GiB limit is monitored with a soft
 
 The earlier recurrent, hierarchical, stateless and latent-prediction candidates
 remain weak or negative controls; no candidate is eligible for Engine
-integration. Details, commands, hashes, RSS/VRAM, and limitations are in
-`docs/JEV_RESEARCH.md`.
+integration. Additional experiments compare calibrated reachability and three
+parent-pointer scorers, learned relational memory, and independently parameterized
+Praxis/Noesis coordination. They improve selected narrow tasks but do not yet
+establish broad generalization or learned reflection. Details, commands, hashes,
+RSS/VRAM, and limitations are in `docs/JEV_RESEARCH.md`.
+
+**Versioned experimental Engine inference: Implemented; isolated opt-in API.**
+`Engine::with_experimental_jev_artifacts` pins small role-matched serialized
+artifacts after explicit operator approval; `infer_experimental_jev` accepts a
+bounded structured state, grants only task-scoped `cognitive.infer`, uses one
+local concurrent slot and one call/cycle, audits input by digest, and always
+returns `unverified`. It does not replace `Engine::run`, dispatch a provider or
+tool, or promote an artifact. Its one-slot gate is local to this API and does
+not reserve from the configured provider `ResourcePool`; the synchronous model
+call is checked against the wall budget after inference and is not preemptible.
+Promotion and production readiness remain separate and unimplemented.
 
 **Provider boundary: implemented; system suite remains incomplete.** Provider
 dispatch and diagnostics are restricted to Language Interface routes. Agent,
@@ -50,18 +66,20 @@ admitting optional reference retrieval. The regression passes at a two-call
 budget; retrieval is skipped and native sorting still verifies.
 
 **Checks on 2026-12-10:** `cargo fmt --all -- --check`,
-`cargo check --workspace --all-targets`, and strict workspace Clippy pass.
-The separate research lab passes all 52 tests and strict Clippy. Focused routing
-tests pass 12/12; input-token admission passes 7/7. The full
-`cargo test --workspace --all-targets --no-fail-fast -- --test-threads=4` run
-completed with exit 101 and 44 failing targets. Additional focused runs pass:
-finite search 10/10, finite-search pruning 6/6, finite-search witness recovery
-8/8, resource scheduling 1/1, and collective cleanup 1/1. Remaining failures
-cluster around legacy LLM-backed cognitive routes, model lifecycle and recovery,
-path-progress assumptions and server worker fixtures. Some timeout-based tests
-may also have been affected by concurrent test/build load. The full suite is not
-green and the v1.0 gate is not met; failures are being triaged without
-broadening LLM roles or weakening security. The lab BFS exporter tests pass 3/3.
+`cargo check --workspace --all-targets`, and `cargo clippy --workspace
+--all-targets -- -D warnings` pass. The new focused lab tests pass: BFS 6/6,
+adaptive recursive/FastSlow 4/4, relational memory 3/3, and Praxis task-DAG 2/2.
+The full research-lab `cargo test --all-targets` passes 62/62, and strict lab
+Clippy passes after replacing one manual membership scan with `contains`.
+Experimental Engine and security tests pass 3/3 when `TMPDIR` points to the
+writable cache volume. The full `cargo test --workspace --all-targets` run
+completed with exit 101: 888 passed, 13 failed, 1 ignored. Failures include
+legacy LLM-backed cognitive workflow expectations, environment-sensitive worker
+fixtures (hardcoded `/tmp` quota, cross-device move, or Unix socket path length),
+and existing project-profile/convergence expectations. The socket-path failures
+pass when run individually with a short temp directory. The full suite is not
+green and the v1.0 gate is not met; no security policy or test threshold was
+weakened. Earlier focused finite-search/resource checks remain recorded below.
 Provider-backed checkpoint paths remain blocked pending native cognitive
 execution: `finite_search_result_recovery` 0/9, `finite_search_resume` 0/3,
 `path_progress` 0/7, `path_progress_comparison` 0/1, `path_progress_resume`

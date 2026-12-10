@@ -42,6 +42,16 @@ impl TaskPolicy {
         Self::reasoning_scoped(task, true)
     }
 
+    /// Narrow task-scoped grant for the explicit experimental native Jev path.
+    /// This capability permits local structured model inference only; it does
+    /// not grant tools, provider dispatch, verification, or external effects.
+    pub(crate) fn experimental_jev(task: &str, role: &str) -> Result<Self> {
+        if !matches!(role, "praxis" | "noesis") {
+            bail!("Experimental Jev role is not recognized")
+        }
+        Self::scoped(task, &[(role, "cognitive.infer")])
+    }
+
     fn reasoning_scoped(task: &str, finite_search: bool) -> Result<Self> {
         let mut grants = vec![
             ("interface", "llm.generate"),
@@ -127,7 +137,10 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
     let principal = canonical_actor(principal);
     let allowed = match principal {
         "interface" => matches!(capability, "llm.generate"),
-        "noesis" => matches!(capability, "knowledge.search" | "math.evaluate"),
+        "noesis" => matches!(
+            capability,
+            "knowledge.search" | "math.evaluate" | "cognitive.infer"
+        ),
         "praxis" => matches!(
             capability,
             "knowledge.search"
@@ -138,6 +151,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "constraints.verify"
                 | "constraints.solve"
                 | "sql.query"
+                | "cognitive.infer"
         ),
         "human-cli" => matches!(
             capability,
@@ -255,6 +269,28 @@ mod tests {
         assert!(restricted
             .authorize(&task, "praxis", "math.evaluate")
             .is_err());
+    }
+
+    #[test]
+    fn experimental_jev_grant_is_role_and_task_scoped_without_external_capabilities() {
+        for (role, other) in [("praxis", "noesis"), ("noesis", "praxis")] {
+            let task = uuid::Uuid::new_v4().to_string();
+            let policy = TaskPolicy::experimental_jev(&task, role).unwrap();
+            policy.authorize(&task, role, "cognitive.infer").unwrap();
+            assert!(policy.authorize(&task, other, "cognitive.infer").is_err());
+            for capability in [
+                "llm.generate",
+                "shell.execute",
+                "network.connect",
+                "candidate.promote",
+                "path.verify",
+            ] {
+                assert!(policy.authorize(&task, role, capability).is_err());
+            }
+        }
+        assert!(
+            TaskPolicy::experimental_jev(&uuid::Uuid::new_v4().to_string(), "interface").is_err()
+        );
     }
 
     #[test]
