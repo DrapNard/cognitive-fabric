@@ -31,10 +31,11 @@ accuracy; test labels are not used to select it.
 Two RTX 3060 runs (seed 73131, 4,096 optimizer updates each) completed within
 the 4 GiB soft process-VRAM monitor:
 
-| Hidden width | Parameters | Training examples | Train loss | Train time | Peak sampled process VRAM | Test first pass (node / exact episode) | 8-step self-refinement (node / exact episode) | Learned-critic feedback (node / exact episode) | Verifier ceiling |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 128 | 141,459 | 1,024 | 0.9486 → 0.1018 | 91.3 s | 3.21 GB | 58.6% / 14.1% | 52.9% / 14.1% | 58.6% / 14.1% | 100% |
-| 256 | 545,043 | 512 | 0.9482 → 0.0975 | 88.1 s | 2.21 GB | 59.0% / 13.4% | 49.8% / 10.0% | 59.8% / 12.5% | 100% |
+| Hidden width | Parameters | Training examples | Updates | Train loss | Train time | Peak sampled process VRAM | Test first pass (node / exact episode) | 8-step self-refinement (node / exact episode) | Learned-critic feedback (node / exact episode) | Verifier ceiling |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 141,459 | 1,024 | 4,096 | 0.9486 → 0.1018 | 91.3 s | 3.21 GB | 58.6% / 14.1% | 52.9% / 14.1% | 58.6% / 14.1% | 100% |
+| 256 | 545,043 | 512 | 4,096 | 0.9482 → 0.0975 | 88.1 s | 2.21 GB | 59.0% / 13.4% | 49.8% / 10.0% | 59.8% / 12.5% | 100% |
+| 256 | 545,043 | 512 | 16,384 | 0.9482 → 0.0973 | 351.7 s | 2.21 GB | 50.0% / 13.1% | 49.9% / 11.9% | 50.0% / 13.4% | 100% |
 
 The 545K model improves aggregate test node accuracy by 10.0 percentage points
 over its eight-step self-refinement control and by 0.8 points over its first
@@ -54,15 +55,24 @@ easily than an open-ended reasoning workload.
 
 This comparison is preliminary rather than a scaling curve: the 545K model saw
 half as many training examples, both widths have one seed, and the task suite
-is procedurally generated. The 545K artifact SHA-256 is
+is procedurally generated. On the same seed and dataset as the 4,096-update
+545K run, extending to 16,384 updates left the training loss nearly unchanged
+(0.0975 to 0.0973), reduced first-pass node accuracy from 59.0% to 50.0%, and
+raised critic-guided exact episode success only from 13.1% to 13.4%; that is
+0.3 percentage points over its first pass and 1.5 points over equal-compute
+self-refinement. The longer run's validation critic gain did not translate to
+meaningful held-out success. This is negative evidence against assuming that
+more updates alone fix the learned critic. The 545K 4,096-update artifact
+SHA-256 is
 `ea6184c110d3e9cd8ffd0539b39a0ad68e390ccc7e46c152972f91d794631b4d`; the 141K
 artifact SHA-256 is
 `55d9863b9ef206b3c5e49b1ef0a349e77ed1a5335d62a132a0ae345c3e1caaf6`. Dataset
 hashes are `0d17950215e124dd8dd3ff141837f5e151b9f2ff2d74a526c96f743b1f30cc48`
 and `66a6362384983346de85367739751c01e62f8693daa33a93aeb4bd3590b335c1`,
-respectively. Reports
+respectively. The longer 16,384-update 545K artifact SHA-256 is
+`c258dd190404d62173c71a9757aca341c47d4d6d3066769290e4b5e8b60db3fc`. Reports
 and immutable model artifacts are kept outside the repository at
-`/home/DrapNard/.cache/cgf-research-data/jev-multitask-noesis-{141k-cuda-v4,560k-cuda-v3}`.
+`/home/DrapNard/.cache/cgf-research-data/jev-multitask-noesis-{141k-cuda-v4,560k-cuda-v3,560k-cuda-16k-v1}`.
 
 Reproduce the 545K run with:
 

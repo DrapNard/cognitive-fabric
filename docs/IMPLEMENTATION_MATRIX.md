@@ -24,6 +24,12 @@ verifier feedback reached 100% because the task supplies a perfect error bit;
 this is an oracle ceiling, not a learned capability. The artifacts and full
 reports remain in the local research cache.
 
+A same-seed 545K run on the identical 512-example dataset extended training to
+16,384 updates (351.7 s). Training loss changed only from 0.0975 to 0.0973,
+while held-out first-pass accuracy fell to 50.0% and critic-guided exact episode
+success was 13.4% versus 13.1% initially. This duration extension did not
+improve transfer or reflection.
+
 **Resource boundary: Experimental.** The 545K run used 2.21 GB sampled process
 VRAM on an RTX 3060 under the configured 4 GiB soft monitor. A 2.14M candidate
 was stopped at the batch boundary after sampled peaks exceeded the cap, even
