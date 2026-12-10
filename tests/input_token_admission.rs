@@ -36,6 +36,7 @@ type PreparationHook = Box<dyn FnMut(&str) + Send>;
 struct Fixture {
     base: String,
     requests: Arc<Mutex<Vec<(String, Value)>>>,
+    completion_answer: Arc<Mutex<String>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -53,6 +54,8 @@ impl Fixture {
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
+        let completion_answer = Arc::new(Mutex::new("fixture answer".to_owned()));
+        let answer_for_server = completion_answer.clone();
         let key = expected_key.map(str::to_string);
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
@@ -120,7 +123,8 @@ impl Fixture {
                     "/completion" => {
                         assert_eq!(body["prompt"], json!(vec![17u32; token_count]));
                         assert_eq!(body["cache_prompt"], false);
-                        json!({"model":"fixture-model","content":"fixture answer","truncated":false,"stop_type":"eos","tokens_evaluated":token_count,"tokens_predicted":1})
+                        let answer = answer_for_server.lock().unwrap().clone();
+                        json!({"model":"fixture-model","content":answer,"truncated":false,"stop_type":"eos","tokens_evaluated":token_count,"tokens_predicted":1})
                     }
                     _ => panic!("Unexpected native route: {path}"),
                 };
@@ -136,6 +140,7 @@ impl Fixture {
         Self {
             base,
             requests,
+            completion_answer,
             stop: Some(stop),
             handle: Some(handle),
         }
@@ -147,6 +152,9 @@ impl Fixture {
             .iter()
             .filter(|(path, _)| path == "/completion")
             .count()
+    }
+    fn set_completion_answer(&self, answer: &str) {
+        *self.completion_answer.lock().unwrap() = answer.to_owned();
     }
     async fn close(mut self) {
         let _ = self.stop.take().unwrap().send(());
@@ -190,11 +198,11 @@ async fn exact_ids_are_submitted_and_failed_generation_never_refunds_input() {
         let task = store.create_task("Count exact IDs", "fast").unwrap();
         let backend = LocalBackend(cfg);
         let first = backend
-            .generate_for(&task, "solver", "original objective", 16)
+            .generate_for(&task, "interface", "original objective", 16)
             .await;
         assert_eq!(first.is_ok(), !fails);
         assert!(backend
-            .generate_for(&task, "solver", "another attempt", 16)
+            .generate_for(&task, "interface", "another attempt", 16)
             .await
             .is_err());
         assert_eq!(fixture.completion_count(), 1);
@@ -208,7 +216,7 @@ async fn exact_ids_are_submitted_and_failed_generation_never_refunds_input() {
         assert_eq!(charges.len(), 1);
         assert_eq!(charges[0]["payload"]["cumulative_input_tokens"], 4);
         assert!(backend
-            .generate("solver", "unscoped bypass", 16)
+            .generate("interface", "unscoped bypass", 16)
             .await
             .is_err());
         fixture.close().await;
@@ -223,7 +231,7 @@ async fn context_exhaustion_refuses_before_generation_and_charge() {
     let store = Store::open(&cfg.db()).unwrap();
     let task = store.create_task("Context cap", "fast").unwrap();
     assert!(LocalBackend(cfg)
-        .generate_for(&task, "solver", "bounded goal", 16)
+        .generate_for(&task, "interface", "bounded goal", 16)
         .await
         .is_err());
     assert_eq!(fixture.completion_count(), 0);
@@ -242,6 +250,10 @@ async fn managed_worker_preserves_exact_budget_and_isolates_native_credentials()
         let key = authenticated.then_some("native-fixture-key-not-a-production-secret");
         let fixture = Fixture::new(4, key, false).await;
         let mut cfg = config(&root, &fixture, 32);
+        fixture.set_completion_answer(
+            r#"{"objective":"Explain the supplied goal","constraints":[],"required_capabilities":[],"clarification":"Please provide the goal."}"#,
+        );
+        cfg.interpret_goals = true;
         cfg.input_token_admission.as_mut().unwrap().authenticate = authenticated;
         cfg.inference_auth_scope = Some(fixture.base.clone());
         cfg.inference_process = true;
@@ -262,7 +274,7 @@ async fn managed_worker_preserves_exact_budget_and_isolates_native_credentials()
                     "ask",
                     "Explain the supplied goal",
                     "--mode",
-                    "fast",
+                    "standard",
                 ])
                 .env(
                     "COGFABRIC_INFERENCE_API_KEY",
@@ -280,11 +292,13 @@ async fn managed_worker_preserves_exact_budget_and_isolates_native_credentials()
         .unwrap();
         assert!(
             output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
         );
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(result["answer"], "fixture answer");
+        assert_eq!(result["answer"], "Please provide the goal.");
+        assert_eq!(result["status"], "needs_clarification");
         assert_eq!(fixture.completion_count(), 1);
         let store = Store::open(&cfg.db()).unwrap();
         let trace = store.task(result["task_id"].as_str().unwrap()).unwrap();
@@ -318,8 +332,8 @@ async fn concurrent_admissions_and_audit_failure_cannot_exceed_the_budget() {
         }
         let backend = LocalBackend(cfg);
         let (first, second) = tokio::join!(
-            backend.generate_for(&task, "solver", "first attempt", 16),
-            backend.generate_for(&task, "solver", "second attempt", 16)
+            backend.generate_for(&task, "interface", "first attempt", 16),
+            backend.generate_for(&task, "interface", "second attempt", 16)
         );
         assert_eq!(
             usize::from(first.is_ok()) + usize::from(second.is_ok()),
@@ -373,14 +387,14 @@ async fn missing_and_terminal_tasks_never_contact_native_preparation() {
     let backend = LocalBackend(cfg);
     let missing = uuid::Uuid::new_v4().to_string();
     assert!(backend
-        .generate_for(&missing, "solver", "private prompt", 16)
+        .generate_for(&missing, "interface", "private prompt", 16)
         .await
         .is_err());
     for status in ["completed", "cancelled", "failed", "interrupted"] {
         let task = store.create_task("Stopped task", "fast").unwrap();
         store.finish_task(&task, status, "").unwrap();
         assert!(backend
-            .generate_for(&task, "solver", "private prompt", 16)
+            .generate_for(&task, "interface", "private prompt", 16)
             .await
             .is_err());
         assert!(!store.task(&task).unwrap()["events"]
@@ -423,7 +437,7 @@ async fn task_stopped_during_preparation_cannot_obtain_a_completion_reservation(
     .await;
     cfg = config(&root, &fixture, 1000);
     assert!(LocalBackend(cfg)
-        .generate_for(&task, "solver", "original prompt", 16)
+        .generate_for(&task, "interface", "original prompt", 16)
         .await
         .is_err());
     assert_eq!(fixture.requests.lock().unwrap().len(), 2);

@@ -2,17 +2,42 @@
 
 ## Native Jev research alternatives and language-only provider boundary — 2026-12-10
 
-**Jev model research: Experimental; not integrated.** Separate recurrent graph,
-hierarchical fast/slow workspace, learned critic, Praxis policy, learned
-Praxis–Noesis communication, EMA latent prediction, stateless GNN control, and
-official CLRS BFS candidates are implemented and trained under
-`research/jev-lab/`. The corrected 354-parameter classifier remains a baseline.
-The official 64-node held-out results are weak: recurrent shortest path and BFS
-each score 0/32 exact graphs; hierarchical shortest path has MAE 0.2403 and
-14.11% within-0.05 agreement; Praxis and learned coordination fail the shifted
-task family; reflection is seed-sensitive and regresses on held-out swaps. None
-is eligible for Engine integration or a general reasoning claim. Details,
-commands, hashes, RSS and limitations are in `docs/JEV_RESEARCH.md`.
+**Jev model research: Experimental; not integrated.** `research/jev-lab/` now
+has a shared trainable gated recurrent core, independently parameterized
+Praxis/Noesis heads, bounded recursive latent/candidate and fast/slow variants,
+and independent checkpoint round-trip tests. Praxis and the BFS Noesis candidate
+use the common core. These modules remain outside the Engine; the recursive and
+fast/slow variants have bounded-inference tests but are not yet trained.
+
+Noesis BFS methodology now compares final-output, intermediate BFS-frontier,
+curriculum and exact-verifier REINFORCE objectives across three seeds at 9,506
+parameters/6,144 updates per run. Validation-selected intermediate supervision
+produced valid shortest-path forests and complete reachability on all 32
+held-out 64-node graphs, with 49.21% exact official parent-label agreement.
+Praxis's prior shifted benchmark was provably infeasible (0.483 maximum progress
+against a 0.55 threshold); all 512 redesigned episodes are feasible by exhaustive
+oracle. Shared-core Praxis succeeds on 63.1% of shifted episodes against 100% for
+the oracle. Latent-plus-structured communication reaches 57.0%, versus 19.7%
+structured-only and 28.7% zero-message. These are narrow benchmark results, not
+general reasoning claims.
+
+The model-generated reflection critic ranks node errors (three-seed held-out
+AUROC 0.766–0.808) but worsens mean error, selects no latent branches on the
+held-out split, and produces 0/32 exact graphs for every arm. A corrected
+shared-core capacity sweep trained weighted-DAG distance/reachability models at
+9,881, 100,081, 997,921 and 5,004,937 parameters on CUDA. Validation MAE was
+0.3305, 0.4148, 0.4593 and 0.3952 respectively; the validation-selected 9.9K
+model scored MAE 0.4946 and 91.6% reachability on a fresh seeded 32-graph holdout
+(Dijkstra: MAE 0, 100%). The sweep did not show a benefit from scaling. The
+largest model used 356.5 MB process VRAM and 312,140 KiB peak RSS. The original
+official test split was not read by this corrected sweep; the earlier invalid
+unweighted run was discarded. The 4-GiB limit is monitored with a soft
+25-ms sampler, preflight and batch-boundary stop, not a driver-enforced cap.
+
+The earlier recurrent, hierarchical, stateless and latent-prediction candidates
+remain weak or negative controls; no candidate is eligible for Engine
+integration. Details, commands, hashes, RSS/VRAM, and limitations are in
+`docs/JEV_RESEARCH.md`.
 
 **Provider boundary: implemented; system suite remains incomplete.** Provider
 dispatch and diagnostics are restricted to Language Interface routes. Agent,
@@ -25,15 +50,25 @@ admitting optional reference retrieval. The regression passes at a two-call
 budget; retrieval is skipped and native sorting still verifies.
 
 **Checks on 2026-12-10:** `cargo fmt --all -- --check`,
-`cargo check --workspace --all-targets`, and strict workspace Clippy passed.
-The complete Rust lab suite passed 35 tests; strict lab Clippy passed; the
-CLRS BFS exporter suite passed 3 Python tests. The full workspace test command
-was interrupted after a hanging `resource_route_selection` test exceeded 60
-seconds. Before interruption, the main library target reported 889 passed,
-9 failed, 1 ignored; additional integration targets failed. Remaining failures
-include legacy model-backed Engine/Noesis expectations, model lifecycle fixtures
-with cognitive provider routes, and finite-search/resource-recovery workflows.
-This is not a green workspace test result and the v1.0 gate is not met.
+`cargo check --workspace --all-targets`, and strict workspace Clippy pass.
+The separate research lab passes all 52 tests and strict Clippy. Focused routing
+tests pass 12/12; input-token admission passes 7/7. The full
+`cargo test --workspace --all-targets --no-fail-fast -- --test-threads=4` run
+completed with exit 101 and 44 failing targets. Additional focused runs pass:
+finite search 10/10, finite-search pruning 6/6, finite-search witness recovery
+8/8, resource scheduling 1/1, and collective cleanup 1/1. Remaining failures
+cluster around legacy LLM-backed cognitive routes, model lifecycle and recovery,
+path-progress assumptions and server worker fixtures. Some timeout-based tests
+may also have been affected by concurrent test/build load. The full suite is not
+green and the v1.0 gate is not met; failures are being triaged without
+broadening LLM roles or weakening security. The lab BFS exporter tests pass 3/3.
+Provider-backed checkpoint paths remain blocked pending native cognitive
+execution: `finite_search_result_recovery` 0/9, `finite_search_resume` 0/3,
+`path_progress` 0/7, `path_progress_comparison` 0/1, `path_progress_resume`
+0/4, `resource_resume` 0/8, and `resource_route_resume` 0/3. Server fixtures
+still needing a native-runtime migration include `http` (7/13), `native_worker`
+(0/8), and `workflow_policy` (0/1). These were left failing rather than
+fabricating solver history or dispatching a prohibited provider route.
 
 ## First separately trained Jev research alternatives — 2026-12-09
 

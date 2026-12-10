@@ -45,6 +45,119 @@ and learned memory. Compare each against exact algorithmic solvers and fixed
 compute budgets. The runtime keeps time, memory, call and tool ceilings outside
 all trainable models.
 
+## Corrected methodology and shared-core experiments — 10 December 2026
+
+The first shifted Praxis slice was not a valid generalization test: with six
+actions, mandatory verification, initial progress at most 0.16 and difficulty
+at least 0.62, its progress ceiling was
+`0.16 + 5 × 0.17 × (1 − 0.62) = 0.483`, below the 0.55 success threshold.
+Both Praxis and the coordination simulator now have exhaustive legal-action
+oracles, reject unaffordable actions without mutating state, and check every
+shifted held-out episode for oracle feasibility. The revised 512 episode split
+has oracle success 100% and utility 0.9375. Shared-core Praxis reaches 63.1%
+shifted success, versus 45.9% for its stateless ablation and 100% for the
+oracle. In the separate coordination ablation, latent-plus-structured messages
+reach 57.03% shifted success, structured-only 19.73%, zero-message 28.71%, and
+the oracle 100%. These results show the simulator is solvable and communication
+helps this synthetic task; the large oracle gap remains.
+
+The shared foundation in `research/jev-lab/src/jev_model.rs` provides a gated
+recurrent state transition, a learned latent-message projection, independent
+Praxis/Noesis task heads, a recursive `(z, y)` candidate update with bounded
+learned halt probability, and an HRM-inspired fast/slow state pair. Role
+checkpoints save and reload independently with identical inference outputs.
+Praxis's policy and the BFS Noesis candidate use the shared recurrent core.
+The recursive and fast/slow variants have bounded-inference tests only; their
+weights and halt heads have not yet been trained. The synthetic communication
+ablation uses an isolated paired model and does not establish common-core
+cross-role training. The runtime still has no Jev Engine integration.
+
+### Noesis BFS objectives and generalization
+
+`clrs_bfs_noesis` now uses a masked categorical parent-pointer objective (only
+actual graph edges are candidates) and binary reachability classification. It
+reports official tie-broken parent-label agreement separately from semantic
+shortest-parent validity and valid-forest checks. The source node's parent and
+unreachable-node parent labels are excluded from supervision. Four arms used
+the same 512 CLRS training graphs, 9,506 parameters and 6,144 optimizer updates
+per seed, with seeds 13, 29 and 47. The actions were final-only supervision,
+intermediate BFS-frontier supervision, a depth curriculum, and REINFORCE using
+sampled legal parent choices and an exact shortest-layer verifier reward.
+
+| Objective | Mean train loss | Train time | Peak RSS | Validation exact parent | Valid shortest parent | Reachability |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Final-output CE | 2.092 → 0.348 | 12.31 s | 9,431 KiB | 83.58% | 99.86% | 99.35% |
+| BFS-frontier intermediate CE | 2.105 → 0.395 | 24.09 s | 11,129 KiB | 83.58% | 98.72% | 99.61% |
+| Depth curriculum | 2.095 → 0.285 | 7.45 s | 9,332 KiB | 82.66% | 99.72% | 99.22% |
+| Verifier-reward REINFORCE | 0.515 → 0.0755 | 12.23 s | 9,437 KiB | 82.66% | 100% | 99.87% |
+
+All 10/10 parameter tensors had finite, nonzero first and last gradients. State
+and output variance remained nonzero, but every arm reached the 16-step cap;
+the learned model did not demonstrate adaptive early stopping. The tiny-graph
+overfit test passes. Validation selected intermediate supervision, seed 47.
+Only after selection was the official 64-node test evaluated: exact official
+parent match 49.21%, shortest-parent validity 100%, valid BFS forests 100%, and
+reachability 100%. Multiple shortest-path parents explain why exact official
+trace agreement is lower than semantic correctness. This is promising evidence
+of BFS generalization across graph size, not evidence of broad reasoning.
+Reports and checkpoint hashes are in `/tmp/jev_bfs_sweep_final/`; the selected
+checkpoint SHA-256 is
+`d87322b4c2bd405a0270419844764e6b0f519fa7f5b17f6a2fc478ad99deec51`.
+
+### Shared-core parameter sweep on CUDA
+
+`shared_core_scale` uses the common JevCore over weighted DAG inputs, with final
+distance regression and reachability classification. The first capacity run
+ignored edge weights and read the official test; it was invalidated and is not
+used as model evidence. The corrected run used the first 128 official training
+graphs (SHA-256
+`6f01d639b1d806823279fa7a7d7fc5d1dc559678972a270cb8e951ef3aee1d45`), the same
+32-graph validation split (SHA-256
+`3e0a01d56bb529d7a8089547b6e1f8e6d880a89dbab145982a212fc56727db0d`), 256
+updates per capacity, seed 41, and a fresh 32-graph exact-Dijkstra holdout
+generated with seed `20261210` (SHA-256
+`0a688840a7f4b073f7750c6d86496735fe6338adeedc3759ce6fa3555a53cc5e`). The
+corrected run did not read `test.jsonl`. It selected capacity by validation and
+scored the fresh holdout only for the selected checkpoint.
+
+| Parameters | Train time | Validation MAE | Validation reachability | Peak process VRAM | Peak RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 9,881 | 5.08 s | 0.3305 | 84.18% | 119.5 MB | 257,020 KiB |
+| 100,081 | 3.79 s | 0.4148 | 79.49% | 123.7 MB | 263,916 KiB |
+| 997,921 | 3.93 s | 0.4593 | 83.01% | 165.7 MB | 269,752 KiB |
+| 5,004,937 | 7.60 s | 0.3952 | 75.59% | 356.5 MB | 312,140 KiB |
+
+Validation selected the 9.9K model. On the fresh holdout it scored distance MAE
+0.4946 and 91.60% reachability; exact Dijkstra scored MAE 0 and 100%
+reachability. Initial→final train losses were 0.721→0.044, 0.684→0.033,
+0.696→0.163 and 0.705→0.088. All 10 gradient tensors were finite and nonzero.
+Latent variance was 0.2206, 0.0691, 0.0790 and 0.0995 respectively. Larger
+models did not improve validation; the 5M model's final gradient norm rose from
+1.80 to 5.87, so its training should be examined for instability. The run used
+an RTX 3060 12 GiB device with a configured 4 GiB cap. Process peaks were
+119.5, 123.7, 165.7 and 356.5 MB respectively, well below that ceiling, but
+enforcement is a soft preflight plus 25-ms `nvidia-smi` sampling and
+batch-boundary stop; it is not a driver-enforced allocation limit. The largest
+model peaked at 312,140 KiB RSS. Exact phase timings, split hashes and checkpoint
+hashes are in `/tmp/jev-scale-cuda-weighted-v2/scale-report.json`.
+
+### Learned reflection on actual model trajectories
+
+`jev_trajectory_critic` records recurrent Noesis proposals from an immutable
+checkpoint, trains a 3,521-parameter node-error critic using exact verifier
+labels, and compares final output, mean output, critic selection and an exact
+temporal oracle. It also forks midpoint hidden states into two deterministic
+unlearned `±0.15` latent perturbations; this is a branch-generation probe, not a
+learned exploration policy. Across three critic seeds, held-out AUROC was
+0.766–0.808 and Brier 0.0538–0.0567, but critic selection worsened mean error
+from 60.00 to 60.84–61.00 bad nodes, selected no branch on the held-out split,
+and every arm achieved 0/32 exact graphs. The exact temporal oracle also
+achieved 0/32, so the current producer does not contain a correct candidate to
+recover. The critic overfit a four-graph fixture (BCE 0.6804→0.1451, finite
+nonzero gradients, nonconstant output); labels were heavily imbalanced.
+Reflection is not validated as a useful capability. Three reports and
+checkpoints are in `/tmp/jev-trajectory-critic-branch-seed-*`.
+
 ## First executable slice: graph transition learning
 
 `research/jev-lab/src/lib.rs` defines a small autodiff model trained to classify whether

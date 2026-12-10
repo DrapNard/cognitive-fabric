@@ -3,12 +3,12 @@ use anyhow::{bail, Result};
 use cogfabric::{
     backend::{Generation, InferenceBackend, InferenceTarget, ModelTarget},
     config::Config,
-    engine::{Engine, ExecutionProfile},
+    engine::{Engine, ExecutionProfile, Outcome},
     fabric::{Availability, ModuleDescriptor},
     resource_scheduler::{Allocation, Configuration, ResidentAllocation, Settings, WorkingProfile},
     store::Store,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     future::Future,
@@ -98,17 +98,12 @@ fn home(label: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("cogfabric-route-{label}-{}", uuid::Uuid::new_v4()))
 }
 
-struct Call {
-    role: String,
-    model: Option<String>,
-}
-
 type Callback = Box<dyn FnOnce() + Send + 'static>;
 
 struct Backend {
     descriptor: ModuleDescriptor,
     targets: BTreeMap<String, Result<Option<InferenceTarget>, &'static str>>,
-    calls: Arc<Mutex<Vec<Call>>>,
+    calls: Arc<Mutex<usize>>,
     metadata_reads: Arc<AtomicUsize>,
     action: Mutex<Option<Callback>>,
     fail_generation: bool,
@@ -127,7 +122,7 @@ impl Backend {
         Arc::new(Self {
             descriptor,
             targets: targets.into_iter().collect(),
-            calls: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(0)),
             metadata_reads: Arc::new(AtomicUsize::new(0)),
             action: Mutex::new(None),
             fail_generation: false,
@@ -147,23 +142,11 @@ impl Backend {
     }
 
     fn generations(&self) -> usize {
-        self.calls.lock().unwrap().len()
+        *self.calls.lock().unwrap()
     }
 
     fn metadata_count(&self) -> usize {
         self.metadata_reads.load(Ordering::SeqCst)
-    }
-
-    fn generated_models(&self) -> Vec<Option<String>> {
-        self.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|call| {
-                let _role = &call.role;
-                call.model.clone()
-            })
-            .collect()
     }
 }
 
@@ -195,8 +178,8 @@ impl InferenceBackend for Backend {
         _max_tokens: usize,
     ) -> Pin<Box<dyn Future<Output = Result<Generation>> + Send + 'a>> {
         let model = match self.targets.get(role) {
-            Some(Ok(Some(InferenceTarget::LocalHttp(model)))) => Some(model.model.clone()),
-            _ => None,
+            Some(Ok(Some(InferenceTarget::LocalHttp(model)))) => model.model.clone(),
+            _ => "fixture-model".into(),
         };
         let answer = self
             .answer
@@ -210,10 +193,7 @@ impl InferenceBackend for Backend {
         let changed = self.changed.clone();
         let fail_generation = self.fail_generation;
         Box::pin(async move {
-            calls.lock().unwrap().push(Call {
-                role: role.into(),
-                model: model.clone(),
-            });
+            *calls.lock().unwrap() += 1;
             if let Some(started) = started {
                 started.add_permits(1);
             }
@@ -228,7 +208,7 @@ impl InferenceBackend for Backend {
             }
             Ok(Generation {
                 text: answer,
-                model: model.unwrap_or_else(|| "fixture-model".into()),
+                model,
                 input_tokens: Some(1),
                 output_tokens: Some(2),
                 elapsed_ms: 0.0,
@@ -311,6 +291,27 @@ fn assert_failed_task_is_not_orphaned(store: &Store, task: &str) {
     assert_eq!(store.task(task).unwrap()["task"]["status"], "failed");
 }
 
+fn assert_cognitive_route_denied_without_side_effects(
+    outcome: &Outcome,
+    trace: &Value,
+    backends: &[&Backend],
+) {
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(outcome.calls, 0);
+    assert_eq!(outcome.resources.calls, 0);
+    assert_eq!(outcome.resources.reserved_output_tokens, 0);
+    assert_eq!(outcome.resources.prompt_bytes, 0);
+    assert!(events(trace, "model_dispatch").is_empty());
+    assert!(events(trace, "resource_dispatch").is_empty());
+    assert!(events(trace, "resource_admitted").is_empty());
+    assert!(events(trace, "policy").iter().any(|event| {
+        event["payload"]["actor"] == "noesis"
+            && event["payload"]["capability"] == "llm.generate"
+            && event["payload"]["allowed"] == false
+    }));
+    assert!(backends.iter().all(|backend| backend.generations() == 0));
+}
+
 fn cleanup(engine: Engine, store: Arc<Store>, home: std::path::PathBuf) {
     drop(engine);
     drop(store);
@@ -318,7 +319,7 @@ fn cleanup(engine: Engine, store: Arc<Store>, home: std::path::PathBuf) {
 }
 
 #[tokio::test]
-async fn ranked_unlisted_candidate_is_skipped_and_eligible_lower_rank_runs_under_original_budget() {
+async fn ranked_unlisted_candidate_is_skipped_before_cognitive_route_denial() {
     let allocation = allocation(2, 700, 900);
     let (engine, store, _, home) = engine_with_resource_routes(resources(vec![working_profile(
         "solver.good",
@@ -349,16 +350,8 @@ async fn ranked_unlisted_candidate_is_skipped_and_eligible_lower_rank_runs_under
         .run_profile(QUERY, "fast", ExecutionProfile::Collective)
         .await
         .unwrap();
-    assert_eq!(result.status, "completed");
-    assert_eq!(
-        result.calls, 1,
-        "route selection must not add inference calls"
-    );
-    assert_eq!(result.resources.reserved_output_tokens, 384);
-    assert_eq!(bad.generations(), 0);
-    assert_eq!(good.generated_models(), vec![Some("good-model".into())]);
-
     let trace = store.task(&result.task_id).unwrap();
+    assert_cognitive_route_denied_without_side_effects(&result, &trace, &[&bad, &good]);
     let intents = events(&trace, "routing_resource_intent");
     let selections = events(&trace, "routing_resource_selection");
     assert_eq!(intents.len(), 1);
@@ -384,9 +377,8 @@ async fn ranked_unlisted_candidate_is_skipped_and_eligible_lower_rank_runs_under
     assert_eq!(snapshot["payload"]["resource_routing_version"], 1);
     let dispatches = events(&trace, "resource_dispatch");
     let admitted = events(&trace, "resource_admitted");
-    assert_eq!(dispatches.len(), 1);
-    assert_eq!(admitted.len(), 1);
-    assert_eq!(admitted[0]["payload"]["allocation"], json!(allocation));
+    assert!(dispatches.is_empty());
+    assert!(admitted.is_empty());
     assert!(!selection["permissions_granted"].as_bool().unwrap());
     assert!(!selection["weights_attested"].as_bool().unwrap());
     assert!(!selection["physical_limits_enforced"].as_bool().unwrap());
@@ -395,7 +387,7 @@ async fn ranked_unlisted_candidate_is_skipped_and_eligible_lower_rank_runs_under
 }
 
 #[tokio::test]
-async fn role_map_can_pin_distinct_eligible_modules_for_planner_and_solver() {
+async fn role_map_pins_distinct_cognitive_modules_before_provider_denial() {
     let allocation = allocation(1, 600, 800);
     let (engine, store, _, home) = engine_with_resource_routes(resources(vec![
         working_profile("planner.profile", "planner", "planner-model", allocation),
@@ -424,26 +416,23 @@ async fn role_map_can_pin_distinct_eligible_modules_for_planner_and_solver() {
         .run_profile(QUERY, "standard", ExecutionProfile::Collective)
         .await
         .unwrap();
-    assert_eq!(result.status, "completed");
-    let selection = &events(
-        &store.task(&result.task_id).unwrap(),
-        "routing_resource_selection",
-    )[0]["payload"];
+    let trace = store.task(&result.task_id).unwrap();
+    assert_cognitive_route_denied_without_side_effects(&result, &trace, &[&planner, &solver]);
+    let selection = &events(&trace, "routing_resource_selection")[0]["payload"];
     let routes = selection["routes"].as_array().unwrap();
     assert_eq!(routes.len(), 2);
     assert_eq!(routes[0]["role"], "planner");
     assert_eq!(routes[0]["module_id"], "fixture.planner");
     assert_eq!(routes[1]["role"], "solver");
     assert_eq!(routes[1]["module_id"], "fixture.solver");
-    assert_eq!(planner.generations(), 1);
-    assert!(solver.generations() >= 1);
+    assert!(selection["eligible"].as_bool().unwrap());
     cleanup(engine, store, home);
 }
 
 #[tokio::test]
 async fn unknown_deterministic_and_metadata_error_candidates_are_redacted_and_fall_through() {
     let allocation = allocation(1, 500, 600);
-    for (label, value, reason) in [
+    for (_label, value, reason) in [
         ("unknown", Ok(None), "unknown_target"),
         (
             "deterministic",
@@ -482,10 +471,8 @@ async fn unknown_deterministic_and_metadata_error_candidates_are_redacted_and_fa
             .run_profile(QUERY, "fast", ExecutionProfile::Collective)
             .await
             .unwrap();
-        assert_eq!(result.status, "completed", "{label}");
-        assert_eq!(bad.generations(), 0, "{label}");
-        assert_eq!(good.generations(), 1, "{label}");
         let trace = store.task(&result.task_id).unwrap();
+        assert_cognitive_route_denied_without_side_effects(&result, &trace, &[&bad, &good]);
         let serialized = serde_json::to_string(&trace).unwrap();
         assert!(!serialized.contains("SENTINEL_ROUTE_METADATA_SECRET"));
         let selection = &events(&trace, "routing_resource_selection")[0]["payload"];
@@ -509,7 +496,7 @@ async fn unknown_deterministic_and_metadata_error_candidates_are_redacted_and_fa
 }
 
 #[tokio::test]
-async fn resident_miss_is_skipped_in_favor_of_a_declared_consumer() {
+async fn resident_miss_is_skipped_and_declared_consumer_is_pinned_before_denial() {
     let resident = ResidentAllocation {
         id: "shared.backbone".into(),
         version: "1.0.0".into(),
@@ -542,10 +529,8 @@ async fn resident_miss_is_skipped_in_favor_of_a_declared_consumer() {
         .run_profile(QUERY, "fast", ExecutionProfile::Collective)
         .await
         .unwrap();
-    assert_eq!(result.status, "completed");
-    assert_eq!(miss.generations(), 0);
-    assert_eq!(match_.generations(), 1);
     let trace = store.task(&result.task_id).unwrap();
+    assert_cognitive_route_denied_without_side_effects(&result, &trace, &[&miss, &match_]);
     let selection = &events(&trace, "routing_resource_selection")[0]["payload"];
     assert!(selection["excluded_candidates"]
         .as_array()
@@ -593,7 +578,7 @@ async fn all_ineligible_candidates_fail_model_tasks_without_orphaning_but_inline
     let selection = &events(&trace, "routing_resource_selection")[0]["payload"];
     assert_eq!(selection["eligible"], false);
     assert!(selection["routes"].as_array().unwrap().is_empty());
-    assert_eq!(events(&trace, "model_dispatch").len(), 1);
+    assert!(events(&trace, "model_dispatch").is_empty());
     assert!(events(&trace, "resource_dispatch").is_empty());
 
     let math = engine
@@ -692,7 +677,8 @@ async fn eligibility_callbacks_can_reenter_registry_and_store_without_locks_held
     .await
     .expect("registry and Store must be unlocked while callbacks run")
     .unwrap();
-    assert_eq!(result.status, "completed");
+    let trace = store.task(&result.task_id).unwrap();
+    assert_cognitive_route_denied_without_side_effects(&result, &trace, &[&backend]);
     assert_eq!(backend.metadata_count(), 1);
     cleanup(engine, store, home);
 }
@@ -760,7 +746,7 @@ async fn registry_replacement_or_shutdown_inside_metadata_callback_fails_before_
 }
 
 #[tokio::test]
-async fn active_task_keeps_original_role_map_after_registry_replacement() {
+async fn unsupported_cognitive_resource_routes_fail_before_provider_admission() {
     let selected = allocation(1, 500, 600);
     let home = home("active-route");
     let mut resource_config = resources(vec![
@@ -772,10 +758,7 @@ async fn active_task_keeps_original_role_map_after_registry_replacement() {
     cfg.subtask_parallelism = Some(2);
     let store = Arc::new(Store::open(&cfg.db()).unwrap());
     let engine = Engine::with_backend(cfg, store.clone(), base_backend());
-    let started = Arc::new(Semaphore::new(0));
-    let release = Arc::new(Semaphore::new(0));
-    let changed = Arc::new(Notify::new());
-    let mut pinned = Backend::new(
+    let pinned = Backend::new(
         descriptor("fixture.stable", &["planner", "solver"]),
         ["planner", "solver"].into_iter().map(|role| {
             (
@@ -783,44 +766,21 @@ async fn active_task_keeps_original_role_map_after_registry_replacement() {
                 Ok(Some(InferenceTarget::LocalHttp(target("solver-model")))),
             )
         }),
-        r#"{"steps":[{"id":"a","objective":"Subgoal A","depends_on":[]},{"id":"b","objective":"Subgoal B","depends_on":[]}] }"#,
+        "unused",
     );
-    Arc::get_mut(&mut pinned).unwrap().started = Some(started.clone());
-    Arc::get_mut(&mut pinned).unwrap().release = Some(release.clone());
-    Arc::get_mut(&mut pinned).unwrap().changed = Some(changed);
     let first = pinned;
     engine
         .broker
         .register_candidate(first.descriptor.clone(), first.clone(), 1)
         .unwrap();
     let first_engine = engine.clone();
-    let first_task = tokio::spawn(async move {
-        first_engine
-            .run_profile(QUERY, "standard", ExecutionProfile::Collective)
-            .await
-    });
-    started.acquire().await.unwrap().forget();
-    release.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(3), async {
-        started.acquire().await.unwrap().forget();
-        loop {
-            let pool = engine.configured_resource_pool().unwrap().unwrap();
-            if pool
-                .snapshot()
-                .unwrap()
-                .reservations
-                .iter()
-                .any(|reservation| {
-                    reservation.phase == cogfabric::resource_scheduler::Phase::Waiting
-                })
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        first_engine.run_profile(QUERY, "standard", ExecutionProfile::Collective),
+    )
     .await
-    .expect("second parallel solver call should wait for the shared allocation");
+    .expect("denied cognitive routes must terminate without waiting for a provider")
+    .unwrap();
 
     let mut replacement_descriptor = descriptor("fixture.stable", &["planner", "solver"]);
     replacement_descriptor.version = "2.0.0".into();
@@ -838,28 +798,24 @@ async fn active_task_keeps_original_role_map_after_registry_replacement() {
         .broker
         .register_candidate(replacement.descriptor.clone(), replacement.clone(), 1)
         .unwrap();
-    release.add_permits(8);
-    let result = tokio::time::timeout(Duration::from_secs(3), first_task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(result.status, "completed");
-    assert!(first.generations() >= 4);
+    assert_eq!(result.status, "failed");
+    assert_eq!(result.calls, 0);
+    assert_eq!(first.generations(), 0);
     assert_eq!(replacement.generations(), 0);
     let trace = store.task(&result.task_id).unwrap();
     let selection = &events(&trace, "routing_resource_selection")[0]["payload"];
-    assert_eq!(selection["routes"].as_array().unwrap().len(), 2);
-    assert!(selection["routes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|route| route["module_version"] == "1.0.0"));
+    let routes = selection["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 2);
+    assert!(routes.iter().all(|route| {
+        route["module_version"] == "1.0.0"
+            && matches!(route["role"].as_str(), Some("planner" | "solver"))
+    }));
+    assert!(events(&trace, "model_dispatch").is_empty());
     cleanup(engine, store, home);
 }
 
 #[tokio::test]
-async fn selected_backend_failure_does_not_fall_back_to_lower_rank_candidate() {
+async fn selected_cognitive_route_is_not_replaced_by_a_lower_rank_candidate() {
     let (engine, store, _, home) = engine_with_resource_routes(resources(vec![working_profile(
         "solver.profile",
         "solver",
@@ -888,13 +844,11 @@ async fn selected_backend_failure_does_not_fall_back_to_lower_rank_candidate() {
     let result = engine
         .run_profile(QUERY, "fast", ExecutionProfile::Collective)
         .await;
-    assert!(
-        result.is_err()
-            || result
-                .as_ref()
-                .is_ok_and(|outcome| outcome.status != "completed")
-    );
-    assert_eq!(primary.generations(), 1);
+    let result = result.unwrap();
+    let trace = store.task(&result.task_id).unwrap();
+    assert_cognitive_route_denied_without_side_effects(&result, &trace, &[&primary, &fallback]);
+    let selection = &events(&trace, "routing_resource_selection")[0]["payload"];
+    assert_eq!(selection["routes"][0]["module_id"], "fixture.primary");
     assert_eq!(fallback.generations(), 0);
     cleanup(engine, store, home);
 }
@@ -946,17 +900,15 @@ async fn route_scope_changes_when_same_profile_selects_a_different_target() {
         .run_profile(QUERY, "fast", ExecutionProfile::Collective)
         .await
         .unwrap();
-    assert_eq!(result_a.status, "completed");
-    assert_eq!(result_b.status, "completed");
     let trace_a = store.task(&result_a.task_id).unwrap();
     let trace_b = store.task(&result_b.task_id).unwrap();
+    assert_cognitive_route_denied_without_side_effects(&result_a, &trace_a, &[&first]);
+    assert_cognitive_route_denied_without_side_effects(&result_b, &trace_b, &[&second]);
     let scope_a =
         &events(&trace_a, "routing_resource_selection")[0]["payload"]["route_scope_sha256"];
     let scope_b =
         &events(&trace_b, "routing_resource_selection")[0]["payload"]["route_scope_sha256"];
     assert_ne!(scope_a, scope_b);
-    assert_eq!(first.generations(), 1);
-    assert_eq!(second.generations(), 1);
     cleanup(engine, store, home);
 }
 
@@ -1005,8 +957,9 @@ async fn empty_resource_catalog_preserves_legacy_module_snapshot_and_events() {
         .run_profile(QUERY, "fast", ExecutionProfile::Collective)
         .await
         .unwrap();
-    assert_eq!(result.status, "completed");
+    assert_eq!(result.status, "failed");
     let trace = store.task(&result.task_id).unwrap();
+    assert_cognitive_route_denied_without_side_effects(&result, &trace, &[&backend]);
     assert!(events(&trace, "routing_resource_intent").is_empty());
     assert!(events(&trace, "routing_resource_selection").is_empty());
     let snapshot = events(&trace, "module_snapshot").remove(0);
@@ -1014,6 +967,5 @@ async fn empty_resource_catalog_preserves_legacy_module_snapshot_and_events() {
     assert!(snapshot["payload"]
         .get("resource_routing_version")
         .is_none());
-    assert_eq!(backend.generations(), 1);
     cleanup(engine, store, home);
 }

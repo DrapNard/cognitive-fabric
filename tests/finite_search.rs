@@ -2,7 +2,7 @@ use anyhow::Result;
 use cogfabric::{
     backend::{Generation, InferenceBackend},
     config::Config,
-    engine::{Engine, ExecutionProfile},
+    engine::{Engine, ExecutionProfile, Outcome},
     reasoning::finite_search::Settings,
     store::Store,
 };
@@ -97,6 +97,20 @@ fn finite_search_event(trace: &Value) -> Value {
     matches[0].clone()
 }
 
+fn assert_legacy_cognitive_provider_denied(outcome: &Outcome, trace: &Value) {
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(outcome.calls, 0);
+    assert_eq!(outcome.resources.calls, 0);
+    assert_eq!(outcome.resources.reserved_output_tokens, 0);
+    assert_eq!(outcome.resources.prompt_bytes, 0);
+    assert!(event(trace, "model_dispatch").is_empty());
+    assert!(event(trace, "policy").iter().any(|entry| {
+        entry["payload"]["actor"] == "noesis"
+            && entry["payload"]["capability"] == "llm.generate"
+            && entry["payload"]["allowed"] == false
+    }));
+}
+
 fn remove_home(cfg: &Config) {
     let _ = std::fs::remove_dir_all(&cfg.home);
 }
@@ -164,7 +178,7 @@ async fn exhaustive_search_reports_unsatisfiable_as_rejected_without_witness() {
 }
 
 #[tokio::test]
-async fn node_limit_falls_back_to_existing_solver_and_keeps_search_charge() {
+async fn node_limit_preserves_search_charge_and_denies_legacy_solver_fallback() {
     let cfg = config(Some(1));
     let script = Arc::new(Script::new(vec![("solver", WITNESS)]));
     let (engine, store) = engine(&cfg, script.clone());
@@ -174,10 +188,9 @@ async fn node_limit_falls_back_to_existing_solver_and_keeps_search_charge() {
     let search = finite_search_event(&trace);
     let reservations = event(&trace, "tool_reservation");
 
-    assert_eq!(outcome.status, "completed");
-    assert_eq!(outcome.answer, WITNESS);
-    assert_eq!(outcome.calls, 1);
-    assert_eq!(outcome.resources.tool_calls, 3);
+    assert_legacy_cognitive_provider_denied(&outcome, &trace);
+    assert_eq!(script.remaining(), 1);
+    assert_eq!(outcome.resources.tool_calls, 2);
     assert_eq!(search["payload"]["outcome"], "limit_reached");
     assert_eq!(search["payload"]["max_nodes"], 1);
     assert!(reservations
@@ -188,9 +201,8 @@ async fn node_limit_falls_back_to_existing_solver_and_keeps_search_charge() {
             .iter()
             .filter(|reservation| reservation["payload"]["capability"] == "constraints.verify")
             .count(),
-        1
+        0
     );
-    assert_eq!(script.remaining(), 0);
 
     remove_home(&cfg);
 }
@@ -206,9 +218,8 @@ async fn insufficient_remaining_tool_budget_skips_search_and_preserves_normal_ch
     let trace = store.task(&outcome.task_id).unwrap();
     let reservations = event(&trace, "tool_reservation");
 
-    assert_eq!(outcome.status, "completed");
-    assert_eq!(outcome.calls, 1);
-    assert_eq!(outcome.resources.tool_calls, 2);
+    assert_legacy_cognitive_provider_denied(&outcome, &trace);
+    assert_eq!(script.remaining(), 1);
     assert!(event(&trace, "finite_search").is_empty());
     assert!(!reservations
         .iter()
@@ -218,9 +229,8 @@ async fn insufficient_remaining_tool_budget_skips_search_and_preserves_normal_ch
             .iter()
             .filter(|reservation| reservation["payload"]["capability"] == "constraints.verify")
             .count(),
-        1
+        0
     );
-    assert_eq!(script.remaining(), 0);
 
     remove_home(&cfg);
 }
@@ -282,7 +292,7 @@ async fn ready_cancellation_prevents_search_and_tool_reservations() {
 }
 
 #[tokio::test]
-async fn absent_search_setting_preserves_model_solver_path() {
+async fn absent_search_setting_does_not_enable_search_or_legacy_provider_inference() {
     let cfg = config(None);
     let script = Arc::new(Script::new(vec![("solver", WITNESS)]));
     let (engine, store) = engine(&cfg, script.clone());
@@ -290,11 +300,9 @@ async fn absent_search_setting_preserves_model_solver_path() {
     let outcome = engine.run(SAT, "fast").await.unwrap();
     let trace = store.task(&outcome.task_id).unwrap();
 
-    assert_eq!(outcome.status, "completed");
-    assert_eq!(outcome.calls, 1);
-    assert_eq!(outcome.resources.tool_calls, 2); // knowledge.search and verification
+    assert_legacy_cognitive_provider_denied(&outcome, &trace);
     assert!(event(&trace, "finite_search").is_empty());
-    assert_eq!(script.remaining(), 0);
+    assert_eq!(script.remaining(), 1);
 
     remove_home(&cfg);
 }
@@ -311,11 +319,10 @@ async fn alone_profile_does_not_use_or_charge_opt_in_search() {
         .unwrap();
     let trace = store.task(&outcome.task_id).unwrap();
 
-    assert_eq!(outcome.status, "unverified");
-    assert_eq!(outcome.calls, 1);
+    assert_legacy_cognitive_provider_denied(&outcome, &trace);
     assert_eq!(outcome.resources.tool_calls, 0);
     assert!(event(&trace, "finite_search").is_empty());
-    assert_eq!(script.remaining(), 0);
+    assert_eq!(script.remaining(), 1);
 
     remove_home(&cfg);
 }
@@ -332,11 +339,9 @@ async fn enabled_finite_search_does_not_intercept_other_verification_criteria() 
         .unwrap();
     let trace = store.task(&outcome.task_id).unwrap();
 
-    assert_eq!(outcome.status, "completed");
-    assert_eq!(outcome.calls, 1);
-    assert_eq!(outcome.resources.tool_calls, 2); // knowledge.search and sorting verification
+    assert_legacy_cognitive_provider_denied(&outcome, &trace);
     assert!(event(&trace, "finite_search").is_empty());
-    assert_eq!(script.remaining(), 0);
+    assert_eq!(script.remaining(), 1);
 
     remove_home(&cfg);
 }

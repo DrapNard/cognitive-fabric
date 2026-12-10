@@ -13,7 +13,7 @@
   "model_training_use": false,
   "live_model_evaluated": true,
   "independent_live_study_completed": false,
-  "oracle_scope": "Small-domain satisfiability and exact solution counts for public diagnostic tasks; does not measure Jev-R progress-policy benefit or general reasoning quality.",
+  "oracle_scope": "Small-domain satisfiability and exact solution counts for public diagnostic tasks; does not measure Noesis progress-policy benefit or general reasoning quality.",
   "cases": [
     {
       "id": "csp.linear_eq_pair",

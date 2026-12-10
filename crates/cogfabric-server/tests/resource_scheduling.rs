@@ -27,11 +27,11 @@ async fn provider(State(state): State<Arc<Provider>>) -> Json<Value> {
     state.changed.notify_one();
     state.finish.acquire().await.unwrap().forget();
     Json(
-        json!({"model":"fixture/v1","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Fixture answer"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}),
+        json!({"model":"fixture/language","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"{\"objective\":\"Interpret the request\",\"constraints\":[],\"required_capabilities\":[],\"clarification\":\"Please clarify.\"}"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}),
     )
 }
 #[tokio::test]
-async fn real_http_native_and_collective_requests_share_configured_capacity() {
+async fn real_http_language_interface_requests_share_configured_capacity() {
     let state = Arc::new(Provider {
         entered: AtomicUsize::new(0),
         changed: Notify::new(),
@@ -48,35 +48,33 @@ async fn real_http_native_and_collective_requests_share_configured_capacity() {
         )
         .into_future(),
     );
-    let cfg = Config {
-        backend: "openai-local".into(),
-        api_base: format!("http://{address}/v1"),
-        interpret_goals: false,
-        max_calls: 1,
-        resource_admission: Some(Configuration {
-            residents: serde_json::from_value(json!([{"id":"backbone.http_fixture","version":"1.0.0","weights_sha256":"a".repeat(64),"host_memory_bytes":65,"device_memory_bytes":65,"consumers":[{"api_base":format!("http://{address}/v1"),"model":"local-model"}]}])).unwrap(),
-            settings: Settings {
-                label: "gpu.main".into(),
-                capacity: Allocation {
-                    compute_slots: 2,
-                    host_memory_bytes: 100,
-                    device_memory_bytes: 100,
-                },
-                max_pending: 4,
-                max_wait_ms: 3000,
-                max_execution_ms: 3000,
-                scheduling: None,
+    let mut cfg = Config::default()
+        .language_network_noesis_only("fixture/language".into(), 1, 1)
+        .unwrap();
+    cfg.api_base = format!("http://{address}/v1");
+    cfg.resource_admission = Some(Configuration {
+        residents: serde_json::from_value(json!([{"id":"backbone.http_fixture","version":"1.0.0","weights_sha256":"a".repeat(64),"host_memory_bytes":65,"device_memory_bytes":65,"consumers":[{"api_base":format!("http://{address}/v1"),"model":"fixture/language"}]}])).unwrap(),
+        settings: Settings {
+            label: "gpu.main".into(),
+            capacity: Allocation {
+                compute_slots: 2,
+                host_memory_bytes: 100,
+                device_memory_bytes: 100,
             },
-            allocation: Allocation {
-                compute_slots: 1,
-                host_memory_bytes: 20,
-                device_memory_bytes: 20,
-            },
-            working_profiles: Vec::new(),
-            gpu_observation: None,
-        }),
-        ..Config::default()
-    };
+            max_pending: 4,
+            max_wait_ms: 3000,
+            max_execution_ms: 3000,
+            scheduling: None,
+        },
+        allocation: Allocation {
+            compute_slots: 1,
+            host_memory_bytes: 20,
+            device_memory_bytes: 20,
+        },
+        working_profiles: Vec::new(),
+        gpu_observation: None,
+    });
+    cfg.validate().unwrap();
     let store = Arc::new(Store::in_memory().unwrap());
     let engine = Engine::new(cfg.clone(), store.clone());
     let pool = engine.configured_resource_pool().unwrap().unwrap();
@@ -108,15 +106,15 @@ async fn real_http_native_and_collective_requests_share_configured_capacity() {
                 .unwrap()
         })
     };
-    let first = request("cogfabric-agent");
+    let mut first = request("cogfabric-fast");
     tokio::time::timeout(Duration::from_secs(3), state.changed.notified())
         .await
         .unwrap();
-    let second = request("cogfabric-fast");
+    let mut second = request("cogfabric-fast");
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let s = pool.snapshot().unwrap();
-            if s.reservations.len() == 2 {
+            let snapshot = pool.snapshot().unwrap();
+            if snapshot.reservations.len() == 2 {
                 break;
             }
             tokio::task::yield_now().await;
@@ -127,7 +125,10 @@ async fn real_http_native_and_collective_requests_share_configured_capacity() {
     assert_eq!(state.entered.load(Ordering::SeqCst), 1);
     assert_eq!(pool.snapshot().unwrap().allocated.compute_slots, 1);
     state.finish.add_permits(1);
-    let first = first.await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), &mut first)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         first.status().is_success(),
         "{}",
@@ -145,7 +146,10 @@ async fn real_http_native_and_collective_requests_share_configured_capacity() {
     .await
     .unwrap();
     state.finish.add_permits(1);
-    let second = second.await.unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(3), &mut second)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         second.status().is_success(),
         "{}",

@@ -7,12 +7,13 @@
 
 use anyhow::{bail, Context, Result};
 use burn::{
-    module::Module,
+    module::{Module, ModuleVisitor, Param},
     nn::{Linear, LinearConfig},
-    optim::AdamConfig,
+    optim::{AdamConfig, GradientsParams},
     tensor::{activation, Device, Tensor, TensorData},
 };
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+use cogfabric_jev_lab::jev_model::JevCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -49,12 +50,27 @@ struct Args {
     learning_rate: f64,
     #[arg(long, default_value_t = 13)]
     seed: u64,
+    /// Train/select using validation only; do not load or score test labels.
+    #[arg(long)]
+    validation_only: bool,
+    /// Train final outputs, BFS-layer intermediate states, or a depth curriculum.
+    #[arg(long, value_enum, default_value_t = Supervision::Intermediate)]
+    supervision: Supervision,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Supervision {
+    Final,
+    Intermediate,
+    Curriculum,
+    Reinforce,
 }
 
 #[derive(Module, Debug)]
 struct NoesisBfs {
     message: Linear,
-    update: Linear,
+    core: JevCore,
     pair_score: Linear,
     reachability: Linear,
 }
@@ -63,7 +79,7 @@ impl NoesisBfs {
     fn new(device: &Device) -> Self {
         Self {
             message: LinearConfig::new(HIDDEN, HIDDEN).init(device),
-            update: LinearConfig::new(HIDDEN * 2 + 1, HIDDEN * 2).init(device),
+            core: JevCore::new(HIDDEN + 1, HIDDEN, HIDDEN, device).expect("valid Jev core widths"),
             pair_score: LinearConfig::new(HIDDEN * 2, 1).init(device),
             reachability: LinearConfig::new(HIDDEN, 1).init(device),
         }
@@ -73,15 +89,13 @@ impl NoesisBfs {
         let edge_sources = graph.source_incidence.clone().matmul(state.clone());
         let messages = self.message.forward(edge_sources).tanh();
         let incoming = graph.target_incidence.clone().matmul(messages) / graph.degree.clone();
-        let input = Tensor::cat(
-            vec![state.clone(), incoming, graph.source_marker.clone()],
-            1,
-        );
-        let gates = self.update.forward(input);
-        let n = state.shape()[0];
-        let gate = activation::sigmoid(gates.clone().slice([0..n, 0..HIDDEN]));
-        let candidate = gates.slice([0..n, HIDDEN..HIDDEN * 2]).tanh();
-        gate.clone() * state + (gate.ones_like() - gate) * candidate
+        let observation = Tensor::cat(vec![incoming, graph.source_marker.clone()], 1);
+        let peer_message = Tensor::zeros([state.shape()[0], HIDDEN], &state.device());
+        // This isolated BFS task has no peer model. Peer messages are zero;
+        // communication is evaluated separately in the cooperation study.
+        self.core
+            .step(observation, state, peer_message)
+            .expect("validated BFS core shapes")
     }
 
     fn outputs(&self, state: Tensor<2>, graph: &GraphTensors) -> (Tensor<2>, Tensor<2>) {
@@ -94,7 +108,11 @@ impl NoesisBfs {
         )
     }
 
-    fn infer(&self, graph: &Graph, device: &Device) -> (Vec<usize>, Vec<bool>, usize) {
+    fn infer(
+        &self,
+        graph: &Graph,
+        device: &Device,
+    ) -> (Vec<usize>, Vec<bool>, usize, f64, f64, f64, f64, f64, bool) {
         let context = graph_tensors(graph, device);
         let mut state = Tensor::zeros([graph.nodes, HIDDEN], device);
         let mut previous: Option<Vec<f32>> = None;
@@ -102,8 +120,29 @@ impl NoesisBfs {
         let mut steps = 0;
         let mut pair = Vec::new();
         let mut reach = Vec::new();
+        let mut latent_variance = 0.0;
+        let mut final_output_delta = 0.0;
+        let mut final_state_delta = 0.0;
+        let mut pointer_variance = 0.0;
+        let mut reach_variance = 0.0;
+        let mut previous_state: Option<Vec<f32>> = None;
         for _ in 0..graph.nodes.min(MAX_STEPS) {
             state = self.step(state, &context);
+            let state_values = state
+                .clone()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap_or_default();
+            latent_variance = feature_variance(&state_values, graph.nodes, HIDDEN);
+            if let Some(old) = &previous_state {
+                final_state_delta = state_values
+                    .iter()
+                    .zip(old)
+                    .map(|(new, old)| (new - old).abs() as f64)
+                    .sum::<f64>()
+                    / state_values.len() as f64;
+            }
+            previous_state = Some(state_values);
             let (pair_tensor, reach_tensor) = self.outputs(state.clone(), &context);
             pair = pair_tensor
                 .into_data()
@@ -113,6 +152,8 @@ impl NoesisBfs {
                 .into_data()
                 .try_to_vec::<f32>()
                 .unwrap_or_default();
+            pointer_variance = flat_variance(&pair);
+            reach_variance = flat_variance(&reach);
             steps += 1;
             if let Some(old) = &previous {
                 let delta = pair
@@ -121,6 +162,7 @@ impl NoesisBfs {
                     .zip(old)
                     .map(|(new, old)| (new - old).abs())
                     .fold(0.0_f32, f32::max);
+                final_output_delta = delta as f64;
                 stable = if delta < 1e-4 { stable + 1 } else { 0 };
                 if steps >= 2 && stable >= 2 {
                     break;
@@ -147,7 +189,17 @@ impl NoesisBfs {
             }
             parent[child] = best.map_or(child, |(node, _)| node);
         }
-        (parent, reachable, steps)
+        (
+            parent,
+            reachable,
+            steps,
+            latent_variance,
+            pointer_variance,
+            reach_variance,
+            final_state_delta,
+            final_output_delta,
+            stable >= 2,
+        )
     }
 }
 
@@ -158,6 +210,7 @@ struct GraphTensors {
     degree: Tensor<2>,
     parent_pairs: Tensor<2>,
     child_pairs: Tensor<2>,
+    parent_edge_mask: Tensor<2>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -210,6 +263,15 @@ struct Metrics {
     exact_bfs_reachability_accuracy: f64,
     exact_bfs_official_parent_graph_agreement: f64,
     exact_bfs_valid_forest_graph_accuracy: f64,
+    shortest_parent_accuracy: f64,
+    shortest_parent_graph_accuracy: f64,
+    mean_latent_feature_variance: f64,
+    mean_pointer_output_variance: f64,
+    mean_reachability_output_variance: f64,
+    mean_final_state_delta: f64,
+    mean_final_output_delta: f64,
+    early_stability_stop_rate: f64,
+    invalid_parent_edge_count: usize,
 }
 
 #[derive(Serialize)]
@@ -228,15 +290,23 @@ struct Report {
     train_graphs_per_epoch: usize,
     official_train_graphs: usize,
     epochs: usize,
+    supervision: Supervision,
     parameter_count: usize,
     parameter_comparison: &'static str,
     training_millis: u128,
+    final_training_loss: f64,
+    initial_training_loss: f64,
+    optimizer_updates: usize,
+    last_gradient_l2: f64,
+    first_gradient_l2: f64,
+    nonzero_gradient_tensors: usize,
+    first_nonzero_gradient_tensors: usize,
     total_wall_millis: u128,
     peak_rss_kib: Option<u64>,
     dataset_preparation_profile: PhaseProfile,
     training_profile: PhaseProfile,
     validation_profile: PhaseProfile,
-    held_out_test_profile: PhaseProfile,
+    held_out_test_profile: Option<PhaseProfile>,
     checkpoint: String,
     checkpoint_sha256: String,
     manifest_sha256: String,
@@ -244,7 +314,8 @@ struct Report {
     raw_split_sha256: BTreeMap<String, String>,
     exported_split_sha256: BTreeMap<String, String>,
     validation: Metrics,
-    untouched_official_test_64_nodes: Metrics,
+    training: Metrics,
+    untouched_official_test_64_nodes: Option<Metrics>,
     exact_baseline: &'static str,
 }
 
@@ -257,11 +328,16 @@ fn main() -> Result<()> {
     }
     let dataset_before = current_rss_kib();
     let dataset_start = Instant::now();
-    let (manifest_hash, manifest, raw_hashes, exported_hashes) = verify_manifest(&args.dataset)?;
+    let (manifest_hash, manifest, raw_hashes, exported_hashes) =
+        verify_manifest(&args.dataset, !args.validation_only)?;
     let train = read_split(&args.dataset.join("train.jsonl"), args.graphs, TRAIN_NODES)?;
     let validation = read_split(&args.dataset.join("val.jsonl"), usize::MAX, TRAIN_NODES)?;
-    let test = read_split(&args.dataset.join("test.jsonl"), usize::MAX, TEST_NODES)?;
-    if validation.len() != 32 || test.len() != 32 {
+    let test = if args.validation_only {
+        Vec::new()
+    } else {
+        read_split(&args.dataset.join("test.jsonl"), usize::MAX, TEST_NODES)?
+    };
+    if validation.len() != 32 || (!args.validation_only && test.len() != 32) {
         bail!("official CLRS BFS validation/test split counts changed")
     }
     let dataset_profile = phase_profile(dataset_start, dataset_before);
@@ -272,33 +348,52 @@ fn main() -> Result<()> {
     let training_start = Instant::now();
     let mut model = NoesisBfs::new(&device.clone().autodiff());
     let mut optimizer = AdamConfig::new().init();
-    for _epoch in 0..args.epochs {
+    let initial_training_loss = mean_training_loss(
+        &model.clone().valid(),
+        &train,
+        args.supervision,
+        0,
+        args.epochs,
+        &device,
+    );
+    let mut last_gradient_l2 = 0.0_f64;
+    let mut first_gradient_l2 = 0.0_f64;
+    let mut nonzero_gradient_tensors = 0_usize;
+    let mut first_nonzero_gradient_tensors = 0_usize;
+    let mut optimizer_updates = 0_usize;
+    for epoch in 0..args.epochs {
         for graph in &train {
-            let context = graph_tensors(graph, &device.clone().autodiff());
-            let (reach_target, reach_mask, parent_target, parent_mask) =
-                training_targets(graph, &device.clone().autodiff());
-            let mut state = Tensor::zeros([graph.nodes, HIDDEN], &device.clone().autodiff());
-            let mut losses = Vec::new();
-            for _ in 0..graph.nodes {
-                state = model.step(state, &context);
-                let (parent, reach) = model.outputs(state.clone(), &context);
-                let reach_loss =
-                    ((reach - reach_target.clone()).powf_scalar(2.0) * reach_mask.clone()).sum()
-                        / reach_mask.clone().sum();
-                let parent_loss =
-                    ((parent - parent_target.clone()).powf_scalar(2.0) * parent_mask.clone()).sum()
-                        / parent_mask.clone().sum();
-                losses.push(reach_loss + parent_loss);
+            let loss = training_loss(
+                &model,
+                graph,
+                args.supervision,
+                epoch,
+                args.epochs,
+                &device.clone().autodiff(),
+            );
+            let gradients = GradientsParams::from_grads(loss.backward(), &model);
+            let (gradient_l2, nonzero) = gradient_summary(&model, &gradients);
+            if !gradient_l2.is_finite() {
+                bail!("non-finite gradient norm during BFS training")
             }
-            let loss = losses
-                .into_iter()
-                .reduce(|left, right| left + right)
-                .expect("non-empty recurrent trajectory")
-                / graph.nodes as f32;
-            let gradients = burn::optim::GradientsParams::from_grads(loss.backward(), &model);
+            last_gradient_l2 = gradient_l2;
+            nonzero_gradient_tensors = nonzero;
+            if optimizer_updates == 0 {
+                first_gradient_l2 = gradient_l2;
+                first_nonzero_gradient_tensors = nonzero;
+            }
             model = optimizer.step(args.learning_rate, model, gradients);
+            optimizer_updates += 1;
         }
     }
+    let final_training_loss = mean_training_loss(
+        &model.clone().valid(),
+        &train,
+        args.supervision,
+        args.epochs - 1,
+        args.epochs,
+        &device,
+    );
     let training_millis = training_start.elapsed().as_millis();
     let training_profile = phase_profile(training_start, training_before);
     let model = model.valid();
@@ -310,10 +405,16 @@ fn main() -> Result<()> {
     let validation_start = Instant::now();
     let validation_metrics = evaluate(&model, &validation, &device)?;
     let validation_profile = phase_profile(validation_start, validation_before);
-    let test_before = current_rss_kib();
-    let test_start = Instant::now();
-    let test_metrics = evaluate(&model, &test, &device)?;
-    let test_profile = phase_profile(test_start, test_before);
+    let training_metrics = evaluate(&model, &train, &device)?;
+    let (test_metrics, test_profile) = if args.validation_only {
+        (None, None)
+    } else {
+        let test_before = current_rss_kib();
+        let test_start = Instant::now();
+        let metrics = evaluate(&model, &test, &device)?;
+        let profile = phase_profile(test_start, test_before);
+        (Some(metrics), Some(profile))
+    };
     let report = Report {
         candidate: "noesis_recurrent_graph_bfs_v0",
         scope: "Official CLRS-30 BFS predecessor/reachability task; experimental candidate, no broad reasoning claim",
@@ -321,9 +422,17 @@ fn main() -> Result<()> {
         train_graphs_per_epoch: train.len(),
         official_train_graphs: manifest.splits["train"].graphs,
         epochs: args.epochs,
+        supervision: args.supervision,
         parameter_count,
-        parameter_comparison: "5,378 parameters versus the existing 5,409-parameter recurrent DAG candidate; parameter scale is matched, but no same-task control is claimed",
+        parameter_comparison: "9,506 parameters; the shared JevCore has a task-specific pairwise pointer and reachability head; no same-task architecture control is claimed",
         training_millis,
+        final_training_loss,
+        initial_training_loss,
+        optimizer_updates,
+        last_gradient_l2,
+        first_gradient_l2,
+        nonzero_gradient_tensors,
+        first_nonzero_gradient_tensors,
         total_wall_millis: total_start.elapsed().as_millis(),
         peak_rss_kib: peak_rss_kib(),
         dataset_preparation_profile: dataset_profile,
@@ -337,6 +446,7 @@ fn main() -> Result<()> {
         raw_split_sha256: raw_hashes,
         exported_split_sha256: exported_hashes,
         validation: validation_metrics,
+        training: training_metrics,
         untouched_official_test_64_nodes: test_metrics,
         exact_baseline: "Queue-based BFS over supplied undirected input_A; reachability is checked against official labels, while predecessor targets are checked as valid shortest-path-tree edges (tie-breaking can differ)",
     };
@@ -370,11 +480,15 @@ fn graph_tensors(graph: &Graph, device: &Device) -> GraphTensors {
     source_marker[graph.source] = 1.0;
     let mut parent_pairs = vec![0.0; n * n * n];
     let mut child_pairs = vec![0.0; n * n * n];
+    let mut parent_edge_mask = vec![0.0_f32; n * n];
     for child in 0..n {
         for parent in 0..n {
             let pair = child * n + parent;
             parent_pairs[pair * n + parent] = 1.0;
             child_pairs[pair * n + child] = 1.0;
+            if graph.adjacency[parent * n + child] == 1 {
+                parent_edge_mask[pair] = 1.0;
+            }
         }
     }
     GraphTensors {
@@ -384,37 +498,287 @@ fn graph_tensors(graph: &Graph, device: &Device) -> GraphTensors {
         degree: Tensor::from_data(TensorData::new(degree, [n, 1]), device),
         parent_pairs: Tensor::from_data(TensorData::new(parent_pairs, [n * n, n]), device),
         child_pairs: Tensor::from_data(TensorData::new(child_pairs, [n * n, n]), device),
+        parent_edge_mask: Tensor::from_data(TensorData::new(parent_edge_mask, [n, n]), device),
     }
+}
+
+fn training_loss(
+    model: &NoesisBfs,
+    graph: &Graph,
+    supervision: Supervision,
+    epoch: usize,
+    epochs: usize,
+    device: &Device,
+) -> Tensor<1> {
+    let context = graph_tensors(graph, device);
+    let distances = queue_bfs(graph).2;
+    let rollout_depth = match supervision {
+        Supervision::Final | Supervision::Intermediate | Supervision::Reinforce => graph.nodes,
+        Supervision::Curriculum => {
+            (((epoch + 1) * graph.nodes).div_ceil(epochs)).clamp(1, graph.nodes)
+        }
+    };
+    let mut state = Tensor::zeros([graph.nodes, HIDDEN], device);
+    let mut losses = Vec::new();
+    for step in 0..rollout_depth {
+        state = model.step(state, &context);
+        if matches!(supervision, Supervision::Intermediate) || step + 1 == rollout_depth {
+            let target_depth = match supervision {
+                Supervision::Intermediate => Some(step + 1),
+                Supervision::Final | Supervision::Curriculum | Supervision::Reinforce => None,
+            };
+            losses.push(if matches!(supervision, Supervision::Reinforce) {
+                verifier_policy_gradient_loss(
+                    model,
+                    state.clone(),
+                    &context,
+                    graph,
+                    &distances,
+                    epoch,
+                    device,
+                )
+            } else {
+                supervised_loss(
+                    model,
+                    state.clone(),
+                    &context,
+                    graph,
+                    &distances,
+                    target_depth,
+                    device,
+                )
+            });
+        }
+    }
+    let loss_count = losses.len();
+    losses
+        .into_iter()
+        .reduce(|left, right| left + right)
+        .expect("non-empty recurrent trajectory")
+        / loss_count as f32
+}
+
+fn mean_training_loss(
+    model: &NoesisBfs,
+    graphs: &[Graph],
+    mode: Supervision,
+    epoch: usize,
+    epochs: usize,
+    device: &Device,
+) -> f64 {
+    graphs
+        .iter()
+        .map(|graph| {
+            training_loss(model, graph, mode, epoch, epochs, device)
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap_or_default()
+                .first()
+                .copied()
+                .unwrap_or(f32::NAN) as f64
+        })
+        .sum::<f64>()
+        / graphs.len() as f64
 }
 
 fn training_targets(
     graph: &Graph,
+    distances: &[Option<usize>],
+    depth: Option<usize>,
     device: &Device,
-) -> (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<2>) {
+) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
     let n = graph.nodes;
     let mut reach_target = Vec::with_capacity(n);
-    for value in &graph.reachable {
-        reach_target.push(*value as f32);
-    }
-    let reach_mask = vec![1.0_f32; n];
     let mut parent_target = vec![0.0_f32; n * n];
-    let mut parent_mask = vec![0.0_f32; n * n];
+    let mut parent_mask = vec![0.0_f32; n];
     for child in 0..n {
-        if graph.reachable[child] == 1 {
+        let reached = graph.reachable[child] == 1
+            && depth.is_none_or(|limit| distances[child].is_some_and(|distance| distance <= limit));
+        reach_target.push(f32::from(reached));
+        if reached && child != graph.source {
             parent_target[child * n + graph.predecessor[child]] = 1.0;
-            if child != graph.source {
-                for parent in 0..n {
-                    parent_mask[child * n + parent] = 1.0;
-                }
-            }
+            parent_mask[child] = 1.0;
         }
     }
     (
         Tensor::from_data(TensorData::new(reach_target, [n, 1]), device),
-        Tensor::from_data(TensorData::new(reach_mask, [n, 1]), device),
-        Tensor::from_data(TensorData::new(parent_target, [n * n, 1]), device),
-        Tensor::from_data(TensorData::new(parent_mask, [n * n, 1]), device),
+        Tensor::from_data(TensorData::new(parent_target, [n, n]), device),
+        Tensor::from_data(TensorData::new(parent_mask, [n, 1]), device),
     )
+}
+
+fn supervised_loss(
+    model: &NoesisBfs,
+    state: Tensor<2>,
+    context: &GraphTensors,
+    graph: &Graph,
+    distances: &[Option<usize>],
+    depth: Option<usize>,
+    device: &Device,
+) -> Tensor<1> {
+    let (parent_logits, reach_logits) = model.outputs(state, context);
+    let (reach_target, parent_target, parent_mask) =
+        training_targets(graph, distances, depth, device);
+    let n = graph.nodes;
+    // Pointer CE only normalizes over real incoming edges. The source node's
+    // predecessor is intentionally ignored because its self-parent is a root convention.
+    let valid_edges = context.parent_edge_mask.clone();
+    let invalid_edges = valid_edges.ones_like() - valid_edges;
+    let masked_logits = parent_logits.reshape([n, n]) + invalid_edges * -1.0e9;
+    let parent_log_probability = activation::log_softmax(masked_logits, 1);
+    let per_child_loss = (parent_target * parent_log_probability).sum_dim(1).neg();
+    let parent_loss =
+        (per_child_loss * parent_mask.clone()).sum() / parent_mask.sum().clamp_min(1.0);
+    let reach_probability = activation::sigmoid(reach_logits).clamp(1e-6, 1.0 - 1e-6);
+    let one = reach_probability.ones_like();
+    let reach_loss = -((reach_target.clone() * reach_probability.clone().log())
+        + ((one.clone() - reach_target) * (one - reach_probability).log()))
+    .mean();
+    parent_loss + reach_loss
+}
+
+/// A small REINFORCE baseline with exact shortest-path-forest rewards.
+/// One parent action is sampled for each reachable non-source node; sampled
+/// legal edges receive +1 when they advance one shortest-path layer, else 0.
+/// The fixed 0.5 baseline makes this a stochastic policy-gradient objective,
+/// while the reachability head remains supervised by exact BFS labels.
+fn verifier_policy_gradient_loss(
+    model: &NoesisBfs,
+    state: Tensor<2>,
+    context: &GraphTensors,
+    graph: &Graph,
+    distances: &[Option<usize>],
+    epoch: usize,
+    device: &Device,
+) -> Tensor<1> {
+    let (parent_logits, reach_logits) = model.outputs(state, context);
+    let n = graph.nodes;
+    let raw_logits = parent_logits
+        .clone()
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap_or_default();
+    let mut sampled_actions = vec![0.0_f32; n * n];
+    let mut advantages = vec![0.0_f32; n];
+    let mut rng = graph
+        .adjacency
+        .iter()
+        .fold(0x9e37_79b9_u64 ^ epoch as u64, |h, bit| {
+            h.rotate_left(5) ^ (*bit as u64).wrapping_add(0x517c_c1b7)
+        });
+    for child in 0..n {
+        if child == graph.source || graph.reachable[child] == 0 {
+            continue;
+        }
+        let valid: Vec<usize> = (0..n)
+            .filter(|&parent| graph.adjacency[parent * n + child] == 1)
+            .collect();
+        if valid.is_empty() {
+            continue;
+        }
+        let max_logit = valid
+            .iter()
+            .map(|&parent| raw_logits[child * n + parent])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f64> = valid
+            .iter()
+            .map(|&parent| (raw_logits[child * n + parent] - max_logit).exp() as f64)
+            .collect();
+        let total: f64 = weights.iter().sum();
+        // Deterministic xorshift sampling keeps runs reproducible without adding
+        // a random-number dependency; the selected action still uses policy log p.
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let threshold = (rng as f64 / u64::MAX as f64) * total;
+        let mut cumulative = 0.0;
+        let mut selected = *valid.last().expect("nonempty legal parent set");
+        for (&candidate, weight) in valid.iter().zip(weights) {
+            cumulative += weight;
+            if threshold <= cumulative {
+                selected = candidate;
+                break;
+            }
+        }
+        sampled_actions[child * n + selected] = 1.0;
+        let valid_shortest = distances[selected].is_some()
+            && distances[child] == distances[selected].map(|distance| distance + 1);
+        advantages[child] = f32::from(valid_shortest) - 0.5;
+    }
+    let valid_edges = context.parent_edge_mask.clone();
+    let masked_logits =
+        parent_logits.reshape([n, n]) + (valid_edges.ones_like() - valid_edges) * -1.0e9;
+    let log_probability = activation::log_softmax(masked_logits, 1);
+    let action_target = Tensor::from_data(TensorData::new(sampled_actions, [n, n]), device);
+    let advantage = Tensor::from_data(TensorData::new(advantages, [n, 1]), device);
+    let policy_loss = -((action_target * log_probability).sum_dim(1) * advantage).mean();
+    let (reach_target, _, _) = training_targets(graph, distances, None, device);
+    let reach_probability = activation::sigmoid(reach_logits).clamp(1e-6, 1.0 - 1e-6);
+    let one = reach_probability.ones_like();
+    let reach_loss = -((reach_target.clone() * reach_probability.clone().log())
+        + ((one.clone() - reach_target) * (one - reach_probability).log()))
+    .mean();
+    policy_loss + reach_loss
+}
+
+fn gradient_summary(model: &NoesisBfs, gradients: &GradientsParams) -> (f64, usize) {
+    struct GradientVisitor<'a> {
+        gradients: &'a GradientsParams,
+        squared_norm: f64,
+        nonzero: usize,
+    }
+    impl ModuleVisitor for GradientVisitor<'_> {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            if let Some(gradient) = self.gradients.get::<D>(param.id) {
+                let values = gradient.into_data().try_to_vec::<f32>().unwrap_or_default();
+                self.nonzero += usize::from(values.iter().any(|value| *value != 0.0));
+                self.squared_norm += values
+                    .iter()
+                    .map(|value| (*value as f64).powi(2))
+                    .sum::<f64>();
+            }
+        }
+    }
+    let mut visitor = GradientVisitor {
+        gradients,
+        squared_norm: 0.0,
+        nonzero: 0,
+    };
+    model.visit(&mut visitor);
+    (visitor.squared_norm.sqrt(), visitor.nonzero)
+}
+
+fn feature_variance(values: &[f32], nodes: usize, width: usize) -> f64 {
+    if nodes == 0 || width == 0 || values.len() != nodes * width {
+        return 0.0;
+    }
+    let mut total = 0.0_f64;
+    for feature in 0..width {
+        let mean = (0..nodes)
+            .map(|node| values[node * width + feature] as f64)
+            .sum::<f64>()
+            / nodes as f64;
+        total += (0..nodes)
+            .map(|node| {
+                let delta = values[node * width + feature] as f64 - mean;
+                delta * delta
+            })
+            .sum::<f64>()
+            / nodes as f64;
+    }
+    total / width as f64
+}
+
+fn flat_variance(values: &[f32]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mean = values.iter().map(|value| *value as f64).sum::<f64>() / values.len() as f64;
+    values
+        .iter()
+        .map(|value| (*value as f64 - mean).powi(2))
+        .sum::<f64>()
+        / values.len() as f64
 }
 
 fn evaluate(model: &NoesisBfs, graphs: &[Graph], device: &Device) -> Result<Metrics> {
@@ -432,13 +796,39 @@ fn evaluate(model: &NoesisBfs, graphs: &[Graph], device: &Device) -> Result<Metr
     let mut exact_reach_nodes = 0;
     let mut official_parent_nodes = 0;
     let mut exact_reach_nodes_total = 0;
+    let mut shortest_parent_correct = 0;
+    let mut shortest_parent_total = 0;
+    let mut shortest_parent_graphs = 0;
+    let mut invalid_parent_edge_count = 0;
+    let mut latent_variance_sum = 0.0;
+    let mut pointer_variance_sum = 0.0;
+    let mut reach_variance_sum = 0.0;
+    let mut state_delta_sum = 0.0;
+    let mut final_delta_sum = 0.0;
+    let mut early_stops = 0;
     let mut steps = 0;
     let mut inference_micros = 0;
     for graph in graphs {
         let inference_start = Instant::now();
-        let (predicted_parent, predicted_reach, graph_steps) = model.infer(graph, device);
+        let (
+            predicted_parent,
+            predicted_reach,
+            graph_steps,
+            latent_variance,
+            pointer_variance,
+            reach_variance,
+            state_delta,
+            final_delta,
+            early_stop,
+        ) = model.infer(graph, device);
         inference_micros += inference_start.elapsed().as_micros();
         steps += graph_steps;
+        latent_variance_sum += latent_variance;
+        pointer_variance_sum += pointer_variance;
+        reach_variance_sum += reach_variance;
+        state_delta_sum += state_delta;
+        final_delta_sum += final_delta;
+        early_stops += usize::from(early_stop);
         let (solver_parent, solver_reach, solver_distance) = queue_bfs(graph);
         if solver_reach != graph.reachable
             || !official_tree_is_valid(graph, &solver_distance)
@@ -451,6 +841,7 @@ fn evaluate(model: &NoesisBfs, graphs: &[Graph], device: &Device) -> Result<Metr
         let mut graph_joint_correct = true;
         let mut exact_graph_parent = true;
         let mut exact_graph_reach = true;
+        let mut valid_shortest_graph = true;
         for node in 0..graph.nodes {
             let expected_reach = graph.reachable[node] == 1;
             let reach_match = predicted_reach[node] == expected_reach;
@@ -472,6 +863,15 @@ fn evaluate(model: &NoesisBfs, graphs: &[Graph], device: &Device) -> Result<Metr
                     let match_parent = predicted_parent[node] == graph.predecessor[node];
                     parent_correct += usize::from(match_parent);
                     graph_parent_correct &= match_parent;
+                    shortest_parent_total += 1;
+                    let predicted = predicted_parent[node];
+                    let valid_shortest = predicted < graph.nodes
+                        && graph.adjacency[predicted * graph.nodes + node] == 1
+                        && solver_distance[predicted].is_some()
+                        && solver_distance[node] == solver_distance[predicted].map(|d| d + 1);
+                    shortest_parent_correct += usize::from(valid_shortest);
+                    invalid_parent_edge_count += usize::from(!valid_shortest);
+                    valid_shortest_graph &= valid_shortest;
                 }
                 if solver_parent[node] != graph.predecessor[node] {
                     exact_graph_parent = false;
@@ -484,6 +884,7 @@ fn evaluate(model: &NoesisBfs, graphs: &[Graph], device: &Device) -> Result<Metr
             }
         }
         parent_graphs += usize::from(graph_parent_correct);
+        shortest_parent_graphs += usize::from(valid_shortest_graph);
         joint_graphs += usize::from(graph_joint_correct && graph_parent_correct);
         exact_joint += usize::from(exact_graph_parent && exact_graph_reach);
     }
@@ -507,6 +908,15 @@ fn evaluate(model: &NoesisBfs, graphs: &[Graph], device: &Device) -> Result<Metr
         exact_bfs_reachability_accuracy: exact_reach_nodes as f64 / exact_reach_nodes_total as f64,
         exact_bfs_official_parent_graph_agreement: exact_joint as f64 / graphs.len() as f64,
         exact_bfs_valid_forest_graph_accuracy: valid_forest_graphs as f64 / graphs.len() as f64,
+        shortest_parent_accuracy: shortest_parent_correct as f64 / shortest_parent_total as f64,
+        shortest_parent_graph_accuracy: shortest_parent_graphs as f64 / graphs.len() as f64,
+        mean_latent_feature_variance: latent_variance_sum / graphs.len() as f64,
+        mean_pointer_output_variance: pointer_variance_sum / graphs.len() as f64,
+        mean_reachability_output_variance: reach_variance_sum / graphs.len() as f64,
+        mean_final_state_delta: state_delta_sum / graphs.len() as f64,
+        mean_final_output_delta: final_delta_sum / graphs.len() as f64,
+        early_stability_stop_rate: early_stops as f64 / graphs.len() as f64,
+        invalid_parent_edge_count,
     })
 }
 
@@ -639,7 +1049,7 @@ fn read_split(path: &Path, max_graphs: usize, expected_nodes: usize) -> Result<V
     Ok(graphs)
 }
 
-fn verify_manifest(dir: &Path) -> Result<VerifiedManifest> {
+fn verify_manifest(dir: &Path, verify_test_file: bool) -> Result<VerifiedManifest> {
     let path = dir.join("manifest.json");
     let bytes = fs::read(&path)?;
     if bytes.len() > 16_384 {
@@ -689,7 +1099,7 @@ fn verify_manifest(dir: &Path) -> Result<VerifiedManifest> {
             bail!("official {name} raw/exported digest does not match the pinned archive export")
         }
         let split_path = dir.join(format!("{name}.jsonl"));
-        if hash_file(&split_path)? != split.export_sha256 {
+        if (name != "test" || verify_test_file) && hash_file(&split_path)? != split.export_sha256 {
             bail!("exported {name} split hash mismatch")
         }
         raw.insert(name.to_string(), split.raw_sha256.clone());
@@ -839,6 +1249,32 @@ mod tests {
     }
 
     #[test]
+    fn pointer_candidates_are_edge_masked_and_source_has_no_parent_target() {
+        let graph = graph();
+        let device = Device::flex();
+        let tensors = graph_tensors(&graph, &device);
+        let mask = tensors
+            .parent_edge_mask
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let n = graph.nodes;
+        assert_eq!(mask[n], 1.0, "edge 0 -> 1 is a legal parent candidate");
+        assert_eq!(mask[n + 4], 0.0, "non-edge 4 -> 1 must be excluded");
+        let distances = queue_bfs(&graph).2;
+        let (_, _, pointer_mask) = training_targets(&graph, &distances, None, &device);
+        let pointer_mask = pointer_mask.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(
+            pointer_mask[graph.source], 0.0,
+            "the source root's self-parent is ignored"
+        );
+        assert_eq!(
+            pointer_mask[4], 0.0,
+            "unreachable nodes have no parent target"
+        );
+    }
+
+    #[test]
     fn model_has_recurrent_node_state_and_independent_pair_reach_heads() {
         let device = Device::flex();
         let model = NoesisBfs::new(&device);
@@ -850,5 +1286,69 @@ mod tests {
         assert_eq!(pair.shape(), [graph.nodes * graph.nodes, 1].into());
         assert_eq!(reach.shape(), [graph.nodes, 1].into());
         assert!(model.num_params() > 5_000);
+    }
+
+    #[test]
+    fn categorical_pointer_and_reachability_objectives_overfit_a_tiny_graph_set() {
+        let device = Device::flex();
+        device.seed(41);
+        let graph = graph();
+        let model_device = device.clone().autodiff();
+        let mut model = NoesisBfs::new(&model_device);
+        let mut optimizer = AdamConfig::new().init();
+        let initial_loss = training_loss(
+            &model,
+            &graph,
+            Supervision::Intermediate,
+            0,
+            1,
+            &model_device,
+        )
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap()[0];
+        let mut first_gradient_l2 = 0.0;
+        for _ in 0..80 {
+            let loss = training_loss(
+                &model,
+                &graph,
+                Supervision::Intermediate,
+                0,
+                1,
+                &model_device,
+            );
+            let gradients = GradientsParams::from_grads(loss.backward(), &model);
+            let (gradient_l2, nonzero_tensors) = gradient_summary(&model, &gradients);
+            assert!(gradient_l2.is_finite() && gradient_l2 > 0.0);
+            assert!(
+                nonzero_tensors >= 4,
+                "all cognitive heads/core should learn"
+            );
+            if first_gradient_l2 == 0.0 {
+                first_gradient_l2 = gradient_l2;
+            }
+            model = optimizer.step(0.01, model, gradients);
+        }
+        let final_loss = training_loss(
+            &model,
+            &graph,
+            Supervision::Intermediate,
+            0,
+            1,
+            &model_device,
+        )
+        .into_data()
+        .try_to_vec::<f32>()
+        .unwrap()[0];
+        assert!(
+            final_loss < initial_loss * 0.75,
+            "tiny-set loss failed to fall: initial={initial_loss}, final={final_loss}"
+        );
+        assert!(first_gradient_l2.is_finite());
+
+        let trained = model.valid();
+        let metrics = evaluate(&trained, std::slice::from_ref(&graph), &device).unwrap();
+        assert!(metrics.reachability_accuracy >= 0.8);
+        assert!(metrics.predecessor_accuracy >= 0.5);
     }
 }

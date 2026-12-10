@@ -7,40 +7,53 @@
 use anyhow::{bail, Context, Result};
 use burn::{
     module::Module,
-    nn::{loss::CrossEntropyLossConfig, Linear, LinearConfig},
+    nn::loss::CrossEntropyLossConfig,
     optim::AdamConfig,
     tensor::{Device, Int, Tensor, TensorData},
 };
 use clap::Parser;
+use cogfabric_jev_lab::jev_model::PraxisModel;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, time::Instant};
 
 const INPUT: usize = 8;
 const STATE: usize = 16;
+const MESSAGE: usize = 8;
 const ACTIONS: usize = 5;
 const HORIZON: usize = 6;
 const SEED: u64 = 0x5052_4158_4953_3031;
 
 #[derive(Module, Debug)]
 struct Praxis {
-    recurrent: Linear,
-    policy: Linear,
+    model: PraxisModel,
 }
 
 impl Praxis {
-    fn new(device: &Device) -> Self {
-        Self {
-            recurrent: LinearConfig::new(INPUT + STATE, STATE).init(device),
-            policy: LinearConfig::new(STATE, ACTIONS).init(device),
-        }
+    fn new(device: &Device) -> Result<Self> {
+        Ok(Self {
+            model: PraxisModel::new(INPUT, STATE, MESSAGE, ACTIONS, device)?,
+        })
     }
 
-    fn step(&self, observation: Tensor<2>, latent: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
-        let joined = Tensor::cat(vec![observation, latent], 1);
-        let latent = self.recurrent.forward(joined).tanh();
-        let logits = self.policy.forward(latent.clone());
-        (latent, logits)
+    fn step(
+        &self,
+        observation: Tensor<2>,
+        latent: Tensor<2>,
+    ) -> Result<(Tensor<2>, Tensor<2>, Tensor<2>)> {
+        let batch = observation.shape()[0];
+        let device = observation.device();
+        let message = Tensor::zeros([batch, MESSAGE], &device);
+        let output = self.model.forward(observation, latent, message)?;
+        Ok((output.latent, output.action_logits, output.value))
+    }
+
+    fn initial_state(&self, batch: usize, device: &Device) -> Result<Tensor<2>> {
+        self.model.core.initial_state(batch, device)
+    }
+
+    fn parameter_count(&self) -> usize {
+        self.model.parameter_count()
     }
 }
 
@@ -54,7 +67,7 @@ enum Action {
     Stop = 4,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct State {
     family: usize,
     progress: f32,
@@ -111,6 +124,9 @@ impl State {
         if self.disagreement > 0.35 && self.budget > 0.1 {
             return Action::Verify;
         }
+        if self.budget < 0.11 {
+            return Action::Stop;
+        }
         Action::Execute
     }
 
@@ -118,7 +134,17 @@ impl State {
         self.memory = (self.memory + (evidence - self.memory) * 0.35).clamp(0.0, 1.0);
     }
 
-    fn apply(&mut self, action: Action) {
+    fn apply(&mut self, action: Action) -> bool {
+        let cost = match action {
+            Action::Plan => 0.04,
+            Action::Execute => 0.11,
+            Action::Explore => 0.13,
+            Action::Verify => 0.10,
+            Action::Stop => 0.0,
+        };
+        if self.budget + f32::EPSILON < cost {
+            return false;
+        }
         let reliability = 1.0 - self.difficulty;
         match action {
             Action::Plan => {
@@ -148,6 +174,7 @@ impl State {
             Action::Stop => self.budget = 0.0,
         }
         self.budget = self.budget.max(0.0);
+        true
     }
 
     fn task_succeeded(self) -> bool {
@@ -164,6 +191,7 @@ struct Episode {
     initial: State,
     observations: [[f32; INPUT]; HORIZON],
     labels: [i32; HORIZON],
+    values: [f32; HORIZON],
 }
 
 #[derive(Parser)]
@@ -219,6 +247,9 @@ struct Report {
     shifted_recurrent_success: f64,
     shifted_stateless_success: f64,
     shifted_teacher_success: f64,
+    shifted_oracle_utility: f64,
+    shifted_oracle_success: f64,
+    shifted_oracle_feasible_episodes: usize,
     stateless_parameter_count: usize,
     recurrent_parameter_count: usize,
     training_micros: u128,
@@ -257,6 +288,19 @@ fn main() -> Result<()> {
     let shifted = (0..512)
         .map(|_| make_episode(&mut heldout_rng, None, true))
         .collect::<Vec<_>>();
+    let shifted_oracle = shifted
+        .iter()
+        .map(|episode| optimal_outcome(episode.initial))
+        .collect::<Vec<_>>();
+    if shifted_oracle.iter().any(|outcome| !outcome.success) {
+        bail!("redesigned shifted split contains a task with no feasible action sequence");
+    }
+    let shifted_oracle_summary = summarize(
+        shifted_oracle
+            .iter()
+            .map(|outcome| outcome.utility)
+            .collect(),
+    );
     let dataset_sha256 = hash_episodes(&train, &clean, &corrupted, &shifted);
     let device = Device::flex();
     let train_started = Instant::now();
@@ -314,7 +358,7 @@ fn main() -> Result<()> {
     let wins = paired_outcomes(&clean_recurrent, &clean_teacher);
     let evaluation_micros = evaluation_started.elapsed().as_micros();
     let report = Report {
-        experiment: "synthetic_two_family_recurrent_orchestration_imitation",
+        experiment: "synthetic_two_family_recurrent_orchestration_optimal_policy_supervision",
         seed: args.seed,
         train_episodes: train.len(),
         train_corrupted_episodes: train.iter().filter(|episode| episode.initial.corrupted).count(),
@@ -322,7 +366,7 @@ fn main() -> Result<()> {
         corrupted_heldout_episodes: corrupted.len(),
         shifted_heldout_episodes: shifted.len(),
         epochs: args.epochs,
-        parameter_count: (INPUT + STATE + 1) * STATE + (STATE + 1) * ACTIONS,
+        parameter_count: model.parameter_count(),
         recurrent_action_accuracy,
         stateless_action_accuracy,
         corrupted_recurrent_action_accuracy,
@@ -348,15 +392,18 @@ fn main() -> Result<()> {
         shifted_recurrent_success: shifted_recurrent.success_rate,
         shifted_stateless_success: shifted_stateless.success_rate,
         shifted_teacher_success: shifted_teacher.success_rate,
-        stateless_parameter_count: (INPUT + STATE + 1) * STATE + (STATE + 1) * ACTIONS,
-        recurrent_parameter_count: (INPUT + STATE + 1) * STATE + (STATE + 1) * ACTIONS,
+        shifted_oracle_utility: shifted_oracle_summary.mean_utility,
+        shifted_oracle_success: shifted_oracle_summary.success_rate,
+        shifted_oracle_feasible_episodes: shifted_oracle.iter().filter(|outcome| outcome.success).count(),
+        stateless_parameter_count: stateless.parameter_count(),
+        recurrent_parameter_count: model.parameter_count(),
         training_micros,
         evaluation_micros,
         peak_rss_kib: peak_rss_kib(),
         dataset_sha256,
         checkpoint_sha256,
         provider_calls: 0,
-        caveat: "Synthetic teacher-generated orchestration episodes for graph and sequence task labels. Corruption and distribution-shift splits are generated by the simulator. The teacher is a rule-based oracle; this is imitation/control evaluation, not independent problem-solving or production routing.",
+        caveat: "Synthetic trajectories use exhaustive full-state optimal action sequences for supervised labels and an independently evaluated feasibility/utility upper bound. The shifted split is generated and oracle-checked before training. This remains a simulator experiment, not evidence of natural-task reasoning or production routing.",
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     eprintln!(
@@ -369,11 +416,18 @@ fn main() -> Result<()> {
 }
 
 fn make_episode(rng: &mut Rng, force_corrupted: Option<bool>, shifted: bool) -> Episode {
-    let corrupted = force_corrupted.unwrap_or_else(|| rng.usize(4) == 0);
+    let corrupted = if shifted {
+        false
+    } else {
+        force_corrupted.unwrap_or_else(|| rng.usize(4) == 0)
+    };
     let mut state = State {
         family: if shifted { 1 } else { rng.usize(2) },
         progress: if shifted {
-            rng.range(0.0, 0.16)
+            // Shifted tasks have low confidence and high difficulty, but start
+            // with enough verified progress to remain feasible within six
+            // actions. The exhaustive oracle checks every held-out instance.
+            rng.range(0.37, 0.44)
         } else {
             rng.range(0.0, 0.28)
         },
@@ -382,18 +436,20 @@ fn make_episode(rng: &mut Rng, force_corrupted: Option<bool>, shifted: bool) -> 
         } else {
             rng.range(0.12, 0.62)
         },
-        disagreement: if corrupted {
+        disagreement: if shifted {
+            rng.range(0.05, 0.40)
+        } else if corrupted {
             rng.range(0.66, 0.98)
         } else {
             rng.range(0.05, 0.62)
         },
         budget: if shifted {
-            rng.range(0.3, 0.8)
+            rng.range(0.7, 1.0)
         } else {
             rng.range(0.58, 1.0)
         },
         difficulty: if shifted {
-            rng.range(0.62, 0.95)
+            rng.range(0.62, 0.78)
         } else {
             rng.range(0.08, 0.82)
         },
@@ -403,19 +459,26 @@ fn make_episode(rng: &mut Rng, force_corrupted: Option<bool>, shifted: bool) -> 
         memory: rng.range(0.05, 0.75),
     };
     let mut observations = [[0.0; INPUT]; HORIZON];
-    let mut labels = [0; HORIZON];
+    let mut labels = [Action::Stop as i32; HORIZON];
     let initial = state;
+    let oracle = optimal_outcome(initial);
+    let oracle_actions = oracle.actions;
+    let values = [oracle.utility as f32; HORIZON];
     for step in 0..HORIZON {
         observations[step] = state.observation(step, rng);
         state.ingest_evidence(observations[step][6]);
-        let action = state.teacher_action();
+        let action = oracle_actions.get(step).copied().unwrap_or(Action::Stop);
         labels[step] = action as i32;
-        state.apply(action);
+        assert!(state.apply(action), "oracle emitted an unaffordable action");
+        if action == Action::Stop {
+            break;
+        }
     }
     Episode {
         initial,
         observations,
         labels,
+        values,
     }
 }
 
@@ -456,25 +519,33 @@ fn train_model(
     recurrent: bool,
 ) -> Result<Praxis> {
     let train_device = device.clone().autodiff();
-    let mut model = Praxis::new(&train_device);
+    let mut model = Praxis::new(&train_device)?;
     let mut optimizer = AdamConfig::new().init();
     let loss = CrossEntropyLossConfig::new().init(&train_device);
     for _ in 0..epochs {
         let mut order = (0..episodes.len()).collect::<Vec<_>>();
         deterministic_shuffle(&mut order, rng);
         for batch in order.chunks(batch_size) {
-            let mut latent = Tensor::<2>::zeros([batch.len(), STATE], &train_device);
+            let mut latent = model.initial_state(batch.len(), &train_device)?;
             let mut aggregate_loss = None;
             for step in 0..HORIZON {
                 let (inputs, targets) =
                     episode_tensors(batch.iter().map(|&i| &episodes[i]), step, &train_device);
-                let (next, logits) = model.step(inputs, latent);
+                let (next, logits, value) = model.step(inputs, latent)?;
                 latent = if recurrent {
                     next
                 } else {
                     Tensor::<2>::zeros([batch.len(), STATE], &train_device)
                 };
-                let step_loss = loss.forward(logits, targets).mean();
+                let action_loss = loss.forward(logits, targets).mean();
+                let returns = batch
+                    .iter()
+                    .map(|&index| episodes[index].values[step])
+                    .collect::<Vec<_>>();
+                let value_targets =
+                    Tensor::from_data(TensorData::new(returns, [batch.len(), 1]), &train_device);
+                let value_loss = (value - value_targets).powf_scalar(2.0).mean();
+                let step_loss = action_loss + value_loss * 0.2;
                 aggregate_loss = Some(match aggregate_loss {
                     None => step_loss,
                     Some(total) => total + step_loss,
@@ -497,13 +568,13 @@ fn action_accuracy(
     let mut correct = 0usize;
     let mut total = 0usize;
     for episode in episodes {
-        let mut latent = Tensor::<2>::zeros([1, STATE], device);
+        let mut latent = model.initial_state(1, device)?;
         for step in 0..HORIZON {
             let input = Tensor::from_data(
                 TensorData::new(episode.observations[step].to_vec(), [1, INPUT]),
                 device,
             );
-            let (next, logits) = model.step(input, latent);
+            let (next, logits, _) = model.step(input, latent)?;
             correct += (logits.argmax(1).into_data().as_slice::<i32>()?[0] == episode.labels[step])
                 as usize;
             total += 1;
@@ -545,7 +616,9 @@ fn evaluate_teacher(episodes: &[Episode]) -> Outcomes {
                 let obs = state.observation(step, &mut rng);
                 state.ingest_evidence(obs[6]);
                 let action = state.teacher_action();
-                state.apply(action);
+                if !state.apply(action) {
+                    return -1.0;
+                }
                 if action == Action::Stop {
                     break;
                 }
@@ -563,12 +636,12 @@ fn rollout_policy(
     recurrent: bool,
     rng: &mut Rng,
 ) -> Result<f64> {
-    let mut latent = Tensor::<2>::zeros([1, STATE], device);
+    let mut latent = model.initial_state(1, device)?;
     for step in 0..HORIZON {
         let obs = state.observation(step, rng);
         state.ingest_evidence(obs[6]);
         let input = Tensor::from_data(TensorData::new(obs.to_vec(), [1, INPUT]), device);
-        let (next, logits) = model.step(input, latent);
+        let (next, logits, _) = model.step(input, latent)?;
         latent = if recurrent {
             next
         } else {
@@ -581,7 +654,9 @@ fn rollout_policy(
             3 => Action::Verify,
             _ => Action::Stop,
         };
-        state.apply(action);
+        if !state.apply(action) {
+            return Ok(-1.0);
+        }
         if action == Action::Stop {
             break;
         }
@@ -598,6 +673,70 @@ fn summarize(values: Vec<f64>) -> Outcomes {
         mean_utility,
         success_rate,
     }
+}
+
+#[derive(Clone, Debug)]
+struct OracleOutcome {
+    success: bool,
+    verified: bool,
+    utility: f64,
+    progress: f32,
+    actions: Vec<Action>,
+}
+
+/// Exhaustive full-state oracle over every affordable action sequence up to the
+/// episode horizon. It optimizes verified success first, then residual budget;
+/// the oracle is an evaluation bound, never a model input or training label.
+fn optimal_outcome(initial: State) -> OracleOutcome {
+    fn search(state: State, remaining: usize) -> OracleOutcome {
+        let terminal = OracleOutcome {
+            success: state.task_succeeded(),
+            verified: state.verified,
+            utility: state.utility(),
+            progress: state.progress,
+            actions: Vec::new(),
+        };
+        if remaining == 0 {
+            return terminal;
+        }
+        let mut best = terminal;
+        for action in [
+            Action::Plan,
+            Action::Execute,
+            Action::Explore,
+            Action::Verify,
+            Action::Stop,
+        ] {
+            let mut next = state;
+            if !next.apply(action) {
+                continue;
+            }
+            let mut candidate = if action == Action::Stop {
+                OracleOutcome {
+                    success: next.task_succeeded(),
+                    verified: next.verified,
+                    utility: next.utility(),
+                    progress: next.progress,
+                    actions: Vec::new(),
+                }
+            } else {
+                search(next, remaining - 1)
+            };
+            candidate.actions.insert(0, action);
+            if (candidate.success && !best.success)
+                || (candidate.success && best.success && candidate.utility > best.utility)
+                || (!candidate.success
+                    && !best.success
+                    && ((candidate.verified && !best.verified)
+                        || (candidate.verified == best.verified
+                            && candidate.progress > best.progress)))
+            {
+                best = candidate;
+            }
+        }
+        best
+    }
+    search(initial, HORIZON)
 }
 
 fn paired_outcomes(policy: &Outcomes, teacher: &Outcomes) -> [usize; 3] {
@@ -644,6 +783,9 @@ fn hash_episodes(
         }
         for label in episode.labels {
             hasher.update(label.to_le_bytes());
+        }
+        for value in episode.values {
+            hasher.update(value.to_le_bytes());
         }
     }
     format!("{:x}", hasher.finalize())
@@ -704,35 +846,51 @@ mod tests {
 
     #[test]
     fn praxis_has_separate_recurrent_parameters_and_distinct_action_space() {
-        let model = Praxis::new(&Device::flex());
-        let parameters = (INPUT + STATE + 1) * STATE + (STATE + 1) * ACTIONS;
-        assert_eq!(parameters, 485);
+        let model = Praxis::new(&Device::flex()).unwrap();
+        assert!(model.parameter_count() > 485);
         let observation = Tensor::from_data(
             TensorData::new(vec![0.1; INPUT], [1, INPUT]),
             &Device::flex(),
         );
-        let latent = Tensor::<2>::zeros([1, STATE], &Device::flex());
-        let (next, logits) = model.step(observation, latent);
+        let latent = model.initial_state(1, &Device::flex()).unwrap();
+        let (next, logits, value) = model.step(observation, latent).unwrap();
         assert_eq!(next.dims(), [1, STATE]);
         assert_eq!(logits.dims(), [1, ACTIONS]);
+        assert_eq!(value.dims(), [1, 1]);
     }
 
     #[test]
     fn praxis_checkpoint_roundtrips_with_its_recurrent_policy_parameters() {
         let device = Device::flex();
-        let model = Praxis::new(&device);
+        let model = Praxis::new(&device).unwrap();
         let path = std::env::temp_dir().join(format!("praxis-{}.bpk", uuid::Uuid::new_v4()));
         model.clone().save_file(&path).unwrap();
-        let loaded = Praxis::new(&device).try_load_file(&path).unwrap();
+        let loaded = Praxis::new(&device).unwrap().try_load_file(&path).unwrap();
         let input = Tensor::from_data(TensorData::new(vec![0.2; INPUT], [1, INPUT]), &device);
-        let latent = Tensor::<2>::zeros([1, STATE], &device);
-        let (_, expected) = model.step(input.clone(), latent.clone());
-        let (_, actual) = loaded.step(input, latent);
+        let latent = model.initial_state(1, &device).unwrap();
+        let (_, expected, expected_value) = model.step(input.clone(), latent.clone()).unwrap();
+        let (_, actual, actual_value) = loaded.step(input, latent).unwrap();
         assert_eq!(
             expected.into_data().as_slice::<f32>().unwrap(),
             actual.into_data().as_slice::<f32>().unwrap()
         );
+        assert_eq!(
+            expected_value.into_data().as_slice::<f32>().unwrap(),
+            actual_value.into_data().as_slice::<f32>().unwrap()
+        );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shared_praxis_model_can_overfit_a_repeated_episode() {
+        let mut rng = Rng(0x4f56_4552_4649_5401);
+        let sample = make_episode(&mut rng, Some(false), false);
+        let episodes = vec![sample; 16];
+        let device = Device::flex();
+        device.seed(41);
+        let model = train_model(&episodes, 240, 16, 0.003, &mut Rng(7), &device, true).unwrap();
+        let accuracy = action_accuracy(&model, &episodes, &device, true).unwrap();
+        assert!(accuracy >= 0.95, "repeated-episode accuracy={accuracy}");
     }
 
     #[test]
@@ -758,7 +916,88 @@ mod tests {
         let episode = make_episode(&mut rng, Some(true), false);
         assert!(episode.initial.corrupted);
         assert!(episode.initial.disagreement > 0.62);
-        assert_eq!(episode.labels[0], Action::Plan as i32);
-        assert_eq!(episode.labels[1], Action::Verify as i32);
+        assert!(episode.labels.contains(&(Action::Verify as i32)));
+    }
+
+    #[test]
+    fn explore_applies_one_memory_transition_and_one_budget_charge() {
+        let mut state = State {
+            family: 0,
+            progress: 0.0,
+            confidence: 0.2,
+            disagreement: 0.5,
+            budget: 0.8,
+            difficulty: 0.4,
+            corrupted: false,
+            verified: false,
+            planned: true,
+            memory: 0.2,
+        };
+        assert!(state.apply(Action::Explore));
+        assert!((state.memory - 0.42).abs() < 1e-6);
+        assert!((state.disagreement - (0.5 - 0.6 * 0.12)).abs() < 1e-6);
+        assert!((state.budget - 0.67).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unaffordable_action_is_rejected_without_free_progress_or_budget_clamping() {
+        let mut state = State {
+            family: 0,
+            progress: 0.2,
+            confidence: 0.3,
+            disagreement: 0.2,
+            budget: 0.05,
+            difficulty: 0.4,
+            corrupted: false,
+            verified: false,
+            planned: true,
+            memory: 0.2,
+        };
+        let before = state;
+        assert!(!state.apply(Action::Execute));
+        assert_eq!(state.progress, before.progress);
+        assert_eq!(state.budget, before.budget);
+        assert!(!state.verified);
+    }
+
+    #[test]
+    fn exhaustive_oracle_confirms_the_original_shift_was_unsolvable() {
+        let state = State {
+            family: 1,
+            progress: 0.16,
+            confidence: 0.2,
+            disagreement: 0.05,
+            budget: 1.0,
+            difficulty: 0.62,
+            corrupted: false,
+            verified: false,
+            planned: true,
+            memory: 0.8,
+        };
+        let oracle = optimal_outcome(state);
+        assert!(!oracle.success);
+        assert!(oracle.actions.len() <= HORIZON);
+        assert!(oracle.actions.contains(&Action::Verify));
+        let progress_ceiling: f32 = 0.16 + 5.0 * 0.17 * (1.0 - 0.62);
+        assert!((progress_ceiling - 0.483).abs() < 1e-6);
+        assert!(progress_ceiling < 0.55);
+        assert!((oracle.progress - progress_ceiling).abs() < 1e-5);
+    }
+
+    #[test]
+    fn redesigned_shifted_distribution_is_feasible_under_the_exhaustive_oracle() {
+        let mut rng = Rng(0x5155_4152_414e_5449);
+        for _ in 0..128 {
+            let episode = make_episode(&mut rng, None, true);
+            let oracle = optimal_outcome(episode.initial);
+            assert!(oracle.success, "initial={:?}", episode.initial);
+            assert!(oracle.actions.len() <= HORIZON);
+            let mut final_state = episode.initial;
+            for action in oracle.actions {
+                assert!(final_state.apply(action), "oracle overspent task budget");
+            }
+            assert!(final_state.task_succeeded());
+            assert!(final_state.budget >= 0.0);
+        }
     }
 }

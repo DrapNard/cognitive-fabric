@@ -38,16 +38,14 @@ async fn collective_disconnect_and_immediate_shutdown_reap_owned_inference() {
             "fabric-collective-cleanup-{}-{shutdown_immediately}-{audit_failure}",
             std::process::id()
         ));
-        let cfg = Config {
-            home: home.clone(),
-            backend: "openai-local".into(),
-            model: "cleanup-fixture".into(),
-            api_base: format!("http://{upstream}/v1"),
-            inference_process: true,
-            max_wall_seconds: 30,
-            timeout_seconds: 25,
-            ..Config::default()
-        };
+        let mut cfg = Config::default()
+            .language_network_noesis_only("cleanup-language".into(), 1, 1)
+            .unwrap();
+        cfg.home = home.clone();
+        cfg.api_base = format!("http://{upstream}/v1");
+        cfg.inference_process = true;
+        cfg.max_wall_seconds = 30;
+        cfg.timeout_seconds = 25;
         cfg.save().unwrap();
         let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reserve.local_addr().unwrap();

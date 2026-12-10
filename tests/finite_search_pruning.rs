@@ -473,7 +473,9 @@ async fn early_duplicate_pruning_proves_pigeonhole_unsatisfiable() {
     assert_eq!(search["payload"]["outcome"], "unsatisfiable");
     assert_eq!(outcome.stop_reason, "proven_unsatisfiable");
     assert_eq!(legacy_explored, 31);
-    assert_eq!(explored, 11);
+    // The global-domain cardinality check proves the pigeonhole constraint at
+    // the root before descending into any partial assignment.
+    assert_eq!(explored, 1);
     assert!(explored < legacy_explored);
     remove_home(&cfg);
 }
@@ -557,7 +559,7 @@ async fn pruned_branches_leave_enough_of_the_node_cap_to_find_a_witness() {
 }
 
 #[tokio::test]
-async fn node_cap_still_counts_the_empty_root_and_falls_back_after_one_visit() {
+async fn node_cap_counts_the_empty_root_and_denies_model_fallback_after_one_visit() {
     let objective = Objective {
         variables: ["x", "y", "z"]
             .into_iter()
@@ -591,14 +593,30 @@ async fn node_cap_still_counts_the_empty_root_and_falls_back_after_one_visit() {
     };
     cfg.save().unwrap();
     let store = Arc::new(Store::open(&cfg.db()).unwrap());
-    let engine = Engine::with_backend(cfg.clone(), store.clone(), Arc::new(Solver::for_fallback()));
+    let solver = Arc::new(Solver::for_fallback());
+    let engine = Engine::with_backend(cfg.clone(), store.clone(), solver.clone());
     let outcome = engine.run(&input(&objective), "fast").await.unwrap();
     let trace = store.task(&outcome.task_id).unwrap();
     let search = event(&trace, "finite_search");
 
     assert_eq!(search["payload"]["outcome"], "limit_reached");
     assert_eq!(search["payload"]["explored_nodes"], 1);
-    assert_eq!(outcome.calls, 1);
-    assert!(independently_valid_witness(&objective, &outcome.answer));
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(outcome.calls, 0);
+    assert!(outcome.answer.contains("Denied"), "{}", outcome.answer);
+    assert_eq!(
+        solver.0.lock().unwrap().len(),
+        1,
+        "provider must not be called"
+    );
+    let audit = store.inference_audit(&outcome.task_id).unwrap();
+    assert_eq!(audit["reserved_calls"], 0);
+    assert_eq!(audit["reserved_output_tokens"], 0);
+    assert_eq!(audit["charged_prompt_bytes"], 0);
+    assert!(trace["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|event| { event["kind"] != "verification" && event["kind"] != "verified_result" }));
     remove_home(&cfg);
 }

@@ -25,6 +25,9 @@ use std::{
     time::Duration,
 };
 
+pub mod experiment;
+pub mod jev_model;
+
 const INPUT_WIDTH: usize = 8;
 const HIDDEN_WIDTH: usize = 32;
 const TRAIN_MIN_NODES: usize = 5;

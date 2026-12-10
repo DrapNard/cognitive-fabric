@@ -118,7 +118,7 @@ enum Action {
     Stop = 4,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct SimState {
     family: usize,
     progress: f32,
@@ -168,6 +168,9 @@ impl SimState {
         if self.disagreement > 0.35 && self.budget > 0.1 {
             return Action::Verify;
         }
+        if self.budget < 0.11 {
+            return Action::Stop;
+        }
         Action::Execute
     }
 
@@ -189,7 +192,17 @@ impl SimState {
             (self.evidence_memory + (evidence - self.evidence_memory) * 0.35).clamp(0.0, 1.0);
     }
 
-    fn apply(&mut self, action: Action) {
+    fn apply(&mut self, action: Action) -> bool {
+        let cost = match action {
+            Action::Plan => 0.04,
+            Action::Execute => 0.11,
+            Action::Explore => 0.13,
+            Action::Verify => 0.10,
+            Action::Stop => 0.0,
+        };
+        if self.budget + f32::EPSILON < cost {
+            return false;
+        }
         let reliability = 1.0 - self.difficulty;
         match action {
             Action::Plan => {
@@ -221,6 +234,7 @@ impl SimState {
             Action::Stop => self.budget = 0.0,
         }
         self.budget = self.budget.max(0.0);
+        true
     }
 
     fn success(self) -> bool {
@@ -300,6 +314,9 @@ struct VariantReport {
     shifted_success: f64,
     shifted_teacher_utility: f64,
     shifted_teacher_success: f64,
+    shifted_oracle_utility: f64,
+    shifted_oracle_success: f64,
+    shifted_oracle_feasible_episodes: usize,
     paired_clean_wins_ties_losses_vs_teacher: [usize; 3],
     noesis_checkpoint_sha256: String,
     praxis_checkpoint_sha256: String,
@@ -361,6 +378,19 @@ fn main() -> Result<()> {
     let shifted = (0..512)
         .map(|_| make_episode(&mut test_rng, None, true))
         .collect::<Vec<_>>();
+    let shifted_oracle = shifted
+        .iter()
+        .map(|episode| optimal_outcome(episode.initial))
+        .collect::<Vec<_>>();
+    if shifted_oracle.iter().any(|outcome| !outcome.success) {
+        bail!("redesigned coordination split contains an infeasible held-out task");
+    }
+    let shifted_oracle_utility = mean(
+        &shifted_oracle
+            .iter()
+            .map(|outcome| outcome.utility)
+            .collect::<Vec<_>>(),
+    );
     let data_sha256 = hash_data(&[&train, &clean, &corrupt, &shifted]);
     let device = Device::flex();
     let mut training_micros = 0u128;
@@ -415,6 +445,12 @@ fn main() -> Result<()> {
             shifted_success: success_rate(&shifted_values),
             shifted_teacher_utility: mean(&shifted_teacher),
             shifted_teacher_success: success_rate(&shifted_teacher),
+            shifted_oracle_utility,
+            shifted_oracle_success: 1.0,
+            shifted_oracle_feasible_episodes: shifted_oracle
+                .iter()
+                .filter(|outcome| outcome.success)
+                .count(),
             paired_clean_wins_ties_losses_vs_teacher: paired(&clean_values, &clean_teacher),
             noesis_checkpoint_sha256: hash_file(&noesis_path)?,
             praxis_checkpoint_sha256: hash_file(&praxis_path)?,
@@ -441,7 +477,7 @@ fn main() -> Result<()> {
         paired_full_vs_zero_corrupted: paired(&corrupt_outcomes[0], &corrupt_outcomes[2]),
         variants: results,
         provider_calls: 0,
-        caveat: "Synthetic simulator imitation with teacher-generated actions and hidden-state message targets. Communication ablations establish only task-specific simulator behavior, not independent reasoning, natural tasks, or production performance. Permissions and tool authority remain outside both models.",
+    caveat: "Synthetic simulator trajectories use exhaustive full-state optimal action sequences for task labels and a held-out feasibility/utility oracle. Communication ablations establish only simulator behavior, not independent reasoning, natural tasks, or production performance. Permissions and tool authority remain outside both models.",
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     eprintln!(
@@ -616,7 +652,9 @@ fn rollout(
                 let (next, logits) = praxis.step(obs, communication(&n, mode), ps);
                 ps = next;
                 let action = action_from(logits.argmax(1).into_data().as_slice::<i32>()?[0]);
-                state.apply(action);
+                if !state.apply(action) {
+                    return Ok(-1.0);
+                }
                 if action == Action::Stop {
                     break;
                 }
@@ -636,7 +674,9 @@ fn teacher_values(data: &[Episode]) -> Vec<f64> {
                 let obs = state.observe(step, &mut rng);
                 state.update_evidence(obs[6]);
                 let action = state.teacher();
-                state.apply(action);
+                if !state.apply(action) {
+                    return -1.0;
+                }
                 if action == Action::Stop {
                     break;
                 }
@@ -644,6 +684,69 @@ fn teacher_values(data: &[Episode]) -> Vec<f64> {
             state.utility()
         })
         .collect()
+}
+
+#[derive(Clone, Debug)]
+struct OracleOutcome {
+    success: bool,
+    verified: bool,
+    utility: f64,
+    progress: f32,
+    actions: Vec<Action>,
+}
+
+/// Full-state exhaustive feasibility and optimal-utility oracle. The bounded
+/// action tree is used only to audit benchmark feasibility and baseline scores.
+fn optimal_outcome(initial: SimState) -> OracleOutcome {
+    fn search(state: SimState, remaining: usize) -> OracleOutcome {
+        let terminal = OracleOutcome {
+            success: state.success(),
+            verified: state.verified,
+            utility: state.utility(),
+            progress: state.progress,
+            actions: Vec::new(),
+        };
+        if remaining == 0 {
+            return terminal;
+        }
+        let mut best = terminal;
+        for action in [
+            Action::Plan,
+            Action::Execute,
+            Action::Explore,
+            Action::Verify,
+            Action::Stop,
+        ] {
+            let mut next = state;
+            if !next.apply(action) {
+                continue;
+            }
+            let mut candidate = if action == Action::Stop {
+                OracleOutcome {
+                    success: next.success(),
+                    verified: next.verified,
+                    utility: next.utility(),
+                    progress: next.progress,
+                    actions: Vec::new(),
+                }
+            } else {
+                search(next, remaining - 1)
+            };
+            candidate.actions.insert(0, action);
+            if (candidate.success && !best.success)
+                || (candidate.success && best.success && candidate.utility > best.utility)
+                || (!candidate.success
+                    && !best.success
+                    && ((candidate.verified && !best.verified)
+                        || (candidate.verified == best.verified
+                            && candidate.progress > best.progress)))
+            {
+                best = candidate;
+            }
+        }
+        best
+    }
+    search(initial, HORIZON)
 }
 
 fn action_from(index: i32) -> Action {
@@ -657,11 +760,15 @@ fn action_from(index: i32) -> Action {
 }
 
 fn make_episode(rng: &mut Rng, force_corrupt: Option<bool>, shifted: bool) -> Episode {
-    let corrupted = force_corrupt.unwrap_or_else(|| rng.usize(4) == 0);
+    let corrupted = if shifted {
+        false
+    } else {
+        force_corrupt.unwrap_or_else(|| rng.usize(4) == 0)
+    };
     let mut state = SimState {
         family: if shifted { 1 } else { rng.usize(2) },
         progress: if shifted {
-            rng.range(0.0, 0.16)
+            rng.range(0.37, 0.44)
         } else {
             rng.range(0.0, 0.28)
         },
@@ -672,16 +779,18 @@ fn make_episode(rng: &mut Rng, force_corrupt: Option<bool>, shifted: bool) -> Ep
         },
         disagreement: if corrupted {
             rng.range(0.66, 0.98)
+        } else if shifted {
+            rng.range(0.05, 0.40)
         } else {
             rng.range(0.05, 0.62)
         },
         budget: if shifted {
-            rng.range(0.3, 0.8)
+            rng.range(0.7, 1.0)
         } else {
             rng.range(0.58, 1.0)
         },
         difficulty: if shifted {
-            rng.range(0.62, 0.95)
+            rng.range(0.62, 0.78)
         } else {
             rng.range(0.08, 0.82)
         },
@@ -692,15 +801,20 @@ fn make_episode(rng: &mut Rng, force_corrupt: Option<bool>, shifted: bool) -> Ep
     };
     let initial = state;
     let mut obs = [[0.0; OBS]; HORIZON];
-    let mut actions = [0; HORIZON];
+    let mut actions = [Action::Stop as i32; HORIZON];
     let mut messages = [[0.0; NOESIS_STATE]; HORIZON];
     let mut confidences = [0.0; HORIZON];
+    let oracle_actions = optimal_outcome(initial).actions;
     for step in 0..HORIZON {
         obs[step] = state.observe(step, rng);
         state.update_evidence(obs[step][6]);
-        actions[step] = state.teacher() as i32;
+        let action = oracle_actions.get(step).copied().unwrap_or(Action::Stop);
+        actions[step] = action as i32;
         messages[step] = state.target_message();
-        state.apply(action_from(actions[step]));
+        assert!(state.apply(action), "oracle emitted an unaffordable action");
+        if action == Action::Stop {
+            break;
+        }
     }
     let verified_outcome = state.success();
     confidences.fill(verified_outcome as u8 as f32);
@@ -842,6 +956,47 @@ mod tests {
     }
 
     #[test]
+    fn explore_applies_one_memory_transition_and_one_budget_charge() {
+        let mut state = SimState {
+            family: 0,
+            progress: 0.0,
+            confidence: 0.2,
+            disagreement: 0.5,
+            budget: 0.8,
+            difficulty: 0.4,
+            evidence_memory: 0.2,
+            planned: true,
+            verified: false,
+            corrupted: false,
+        };
+        assert!(state.apply(Action::Explore));
+        assert!((state.evidence_memory - 0.42).abs() < 1e-6);
+        assert!((state.disagreement - (0.5 - 0.6 * 0.12)).abs() < 1e-6);
+        assert!((state.budget - 0.67).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unaffordable_coordination_action_has_no_state_effect() {
+        let mut state = SimState {
+            family: 0,
+            progress: 0.2,
+            confidence: 0.3,
+            disagreement: 0.2,
+            budget: 0.05,
+            difficulty: 0.4,
+            evidence_memory: 0.2,
+            planned: true,
+            verified: false,
+            corrupted: false,
+        };
+        let before = state;
+        assert!(!state.apply(Action::Execute));
+        assert_eq!(state.progress, before.progress);
+        assert_eq!(state.budget, before.budget);
+        assert!(!state.verified);
+    }
+
+    #[test]
     fn communication_payloads_are_finite_and_bounded() {
         let device = Device::flex();
         let noesis = Noesis::new(&device);
@@ -912,5 +1067,40 @@ mod tests {
         );
         fs::remove_file(n_path).unwrap();
         fs::remove_file(p_path).unwrap();
+    }
+
+    #[test]
+    fn coordination_shifted_slice_is_feasible_and_original_boundary_was_not() {
+        let original = SimState {
+            family: 1,
+            progress: 0.16,
+            confidence: 0.2,
+            disagreement: 0.05,
+            budget: 1.0,
+            difficulty: 0.62,
+            evidence_memory: 0.8,
+            planned: true,
+            verified: false,
+            corrupted: false,
+        };
+        let original_oracle = optimal_outcome(original);
+        assert!(!original_oracle.success);
+        let original_ceiling: f32 = 0.16 + 5.0 * 0.17 * (1.0 - 0.62);
+        assert!((original_ceiling - 0.483).abs() < 1e-6);
+        assert!(original_ceiling < 0.55);
+        assert!((original_oracle.progress - original_ceiling).abs() < 1e-5);
+
+        let mut rng = Rng(0x434f_4f52_445f_4645);
+        for _ in 0..128 {
+            let episode = make_episode(&mut rng, None, true);
+            let oracle = optimal_outcome(episode.initial);
+            assert!(oracle.success, "initial={:?}", episode.initial);
+            assert!(oracle.actions.len() <= HORIZON);
+            let mut final_state = episode.initial;
+            for action in oracle.actions {
+                assert!(final_state.apply(action), "oracle overspent task budget");
+            }
+            assert!(final_state.success());
+        }
     }
 }
