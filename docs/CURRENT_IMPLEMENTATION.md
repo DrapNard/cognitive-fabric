@@ -1,5 +1,25 @@
 # Current Rust implementation
 
+## Reflection mismatch controls and bounded recurrent training — 2026-12-10
+
+The shared multitask Noesis trainer now compares independently trained
+no-feedback, scheduled process-diagnosis, and answer-oracle mismatch controls.
+On-policy sampling, process/outcome rewards, learned critic scoring and latent
+rollback are implemented experimentally. Two seeds show that critic training
+and feedback do not improve exact task success over the independent
+no-feedback control. The answer-oracle control reaches 97.8% with per-answer
+feedback but 11.9% without it, confirming target leakage in the prior setup.
+No learned reflection benefit is claimed.
+
+A configurable truncated-backpropagation window made a 2.14M parameter,
+width-512 CUDA training probe fit at a sampled 1.28 GB process VRAM peak under
+the 4 GiB soft cap. This was only 128 updates and does not demonstrate model
+quality. Noesis remains an eight-step binary-output model over five generated
+task families; adaptive reasoning, typed proposals, durable memory, Praxis
+multitask training and cooperative Engine execution are not delivered by this
+slice. Details and reproducible private artifact locations are in
+`docs/JEV_RESEARCH.md` and `docs/IMPLEMENTATION_MATRIX.md`.
+
 ## Native Jev research alternatives and provider-boundary verification — 2026-12-10
 
 Research now includes separate trained recurrent and stateless graph models,
@@ -21,14 +41,14 @@ verifier retain capacity. The durable-session fixture now reopens SQLite and
 checks its original charges, references and pinned profile before confirming a
 legacy resume is denied without a new provider call.
 
-2026-12-10 checks: workspace format, all-target check and strict Clippy passed;
-the lab passed 35 Rust tests, strict Clippy and 3 Python exporter tests. The full
-workspace test run is still red and incomplete: the library reported 889 passed,
-9 failed and 1 ignored, with additional integration failures; the run was stopped
-after `resource_route_selection::active_task_keeps_original_role_map_after_registry_replacement`
-ran past 60 seconds. Failures still include legacy model-backed reasoning,
-agent/residency and resource-recovery expectations. No neural model is integrated
-or promoted; no full release-readiness claim is made.
+2026-12-10 checks: workspace format, all-target check, and strict all-target
+Clippy passed; the lab passed 66 Rust tests across all targets. The full
+workspace test run remains red: 894 passed, 9 failed, and 1 was ignored in the
+library test target. Failures cover configured-project advice payloads, legacy
+engine convergence/reflection expectations, project/reference context,
+registered checker identity, and zero-tool-budget routing. Integration targets
+were not run because the library test target failed. No neural model is
+integrated or promoted; no full release-readiness claim is made.
 
 ## First separately trained Jev research alternatives — 2026-12-09
 

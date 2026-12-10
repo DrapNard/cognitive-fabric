@@ -5,7 +5,7 @@
 //! DAG runner remains a separate coordination regression. This binary trains
 //! the shared production Noesis architecture and emits a normal Jev artifact.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use burn::{
     module::{Module, ModuleVisitor, Param},
     optim::{AdamConfig, GradientsParams},
@@ -37,6 +37,18 @@ enum DeviceChoice {
     Cuda,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TrainingMode {
+    /// Train a separately initialized role model without critic or feedback.
+    NoFeedback,
+    /// Progressively replace aggregate process-checker cues with the learned critic.
+    #[default]
+    ScheduledDiagnosis,
+    /// Historical mismatch control: exposes per-output binary correctness.
+    AnswerOracleControl,
+}
+
 #[derive(Parser, Debug)]
 #[command(about = "Train a shared recurrent Noesis model across structured task families")]
 struct Args {
@@ -46,10 +58,15 @@ struct Args {
     epochs: usize,
     #[arg(long, default_value_t = 8)]
     batch_size: usize,
+    /// Number of recurrent steps to retain in each backward graph (1..=8).
+    #[arg(long, default_value_t = MAX_STEPS)]
+    tbptt_window: usize,
     #[arg(long, default_value_t = 128)]
     hidden_width: usize,
     #[arg(long, default_value_t = 0.001)]
     learning_rate: f64,
+    #[arg(long, value_enum, default_value_t = TrainingMode::ScheduledDiagnosis)]
+    training_mode: TrainingMode,
     #[arg(long, default_value_t = 20261211)]
     seed: u64,
     #[arg(long, value_enum, default_value_t = DeviceChoice::Flex)]
@@ -76,7 +93,8 @@ enum TaskFamily {
 enum FeedbackMode {
     None,
     LearnedCritic,
-    Verifier,
+    ProcessVerifier,
+    AnswerOracleControl,
 }
 
 impl TaskFamily {
@@ -140,6 +158,8 @@ struct Report {
     claim: &'static str,
     seed: u64,
     device: &'static str,
+    training_mode: TrainingMode,
+    training_objective: &'static str,
     hidden_width: usize,
     parameter_count: usize,
     train_examples: usize,
@@ -150,6 +170,7 @@ struct Report {
     test_withheld_grid_composition: &'static str,
     epochs: usize,
     batch_size: usize,
+    tbptt_window: usize,
     optimizer_updates: usize,
     train_loss_initial: f64,
     train_loss_final: f64,
@@ -168,11 +189,13 @@ struct Report {
     noesis_artifact_sha256: String,
     validation_equal_compute: Metrics,
     validation_with_learned_critic: Metrics,
-    validation_with_verifier_feedback: Metrics,
+    validation_with_process_diagnosis: Metrics,
+    validation_with_answer_oracle_control: Metrics,
     calibrated_critic_threshold: f32,
     test_equal_compute: Metrics,
     test_with_learned_critic: Metrics,
-    test_with_verifier_feedback: Metrics,
+    test_with_process_diagnosis: Metrics,
+    test_with_answer_oracle_control: Metrics,
     limitations: Vec<&'static str>,
 }
 
@@ -586,6 +609,7 @@ fn main() -> Result<()> {
         || !(1..=1000).contains(&args.epochs)
         || !(1..=32).contains(&args.batch_size)
         || args.batch_size > args.train_examples
+        || !(1..=MAX_STEPS).contains(&args.tbptt_window)
         || !(64..=1024).contains(&args.hidden_width)
         || !(0.00001..=0.1).contains(&args.learning_rate)
         || args.max_vram_mib == 0
@@ -656,13 +680,23 @@ fn main() -> Result<()> {
     };
 
     let data_hash = dataset_sha256.clone();
-    let train_loss_initial = mean_loss(&model, &train, args.batch_size, &train_device)?;
+    let train_loss_initial = mean_loss(
+        &model,
+        &train,
+        args.batch_size,
+        &train_device,
+        args.training_mode,
+        args.seed,
+        args.tbptt_window,
+    )?;
     let mut optimizer = AdamConfig::new().init();
     let mut order = (0..train.len()).collect::<Vec<_>>();
     let mut optimizer_updates = 0;
     let mut first_gradient_l2 = 0.0;
     let mut last_gradient_l2 = 0.0;
     let training_start = Instant::now();
+    let updates_per_epoch = train.len().div_ceil(args.batch_size);
+    let total_updates = updates_per_epoch * args.epochs;
     for epoch in 0..args.epochs {
         shuffle(&mut order, args.seed.wrapping_add(epoch as u64));
         for batch in order.chunks(args.batch_size) {
@@ -670,7 +704,16 @@ fn main() -> Result<()> {
                 monitor.check_batch_boundary()?;
             }
             let samples = batch.iter().map(|&index| &train[index]).collect::<Vec<_>>();
-            let loss = episode_loss(&model, &samples, &train_device)?;
+            let progress = optimizer_updates as f32 / total_updates.max(1) as f32;
+            let loss = episode_loss(
+                &model,
+                &samples,
+                &train_device,
+                args.training_mode,
+                progress,
+                args.seed ^ optimizer_updates as u64,
+                args.tbptt_window,
+            )?;
             let gradients = GradientsParams::from_grads(loss.backward(), &model);
             let gradient_l2 = gradient_norm(&model, &gradients);
             if !gradient_l2.is_finite() || gradient_l2 <= 0.0 {
@@ -685,7 +728,15 @@ fn main() -> Result<()> {
         }
     }
     let training_millis = training_start.elapsed().as_millis();
-    let train_loss_final = mean_loss(&model, &train, args.batch_size, &train_device)?;
+    let train_loss_final = mean_loss(
+        &model,
+        &train,
+        args.batch_size,
+        &train_device,
+        args.training_mode,
+        args.seed.wrapping_add(total_updates as u64),
+        args.tbptt_window,
+    )?;
     if let Some(monitor) = &monitor {
         monitor.check_batch_boundary()?;
     }
@@ -704,6 +755,7 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::None,
         calibrated_critic_threshold,
+        args.seed,
     )?;
     let learned_critic_validation = evaluate(
         &model,
@@ -711,13 +763,23 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::LearnedCritic,
         calibrated_critic_threshold,
+        args.seed,
     )?;
     let feedback_validation = evaluate(
         &model,
         &validation,
         &device,
-        FeedbackMode::Verifier,
+        FeedbackMode::ProcessVerifier,
         calibrated_critic_threshold,
+        args.seed,
+    )?;
+    let answer_oracle_validation = evaluate(
+        &model,
+        &validation,
+        &device,
+        FeedbackMode::AnswerOracleControl,
+        calibrated_critic_threshold,
+        args.seed,
     )?;
     let validation_millis = validation_start.elapsed().as_millis();
     let test_start = Instant::now();
@@ -727,6 +789,7 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::None,
         calibrated_critic_threshold,
+        args.seed,
     )?;
     let learned_critic_test = evaluate(
         &model,
@@ -734,13 +797,23 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::LearnedCritic,
         calibrated_critic_threshold,
+        args.seed,
     )?;
     let feedback_test = evaluate(
         &model,
         &test,
         &device,
-        FeedbackMode::Verifier,
+        FeedbackMode::ProcessVerifier,
         calibrated_critic_threshold,
+        args.seed,
+    )?;
+    let answer_oracle_test = evaluate(
+        &model,
+        &test,
+        &device,
+        FeedbackMode::AnswerOracleControl,
+        calibrated_critic_threshold,
+        args.seed,
     )?;
     let test_millis = test_start.elapsed().as_millis();
 
@@ -764,6 +837,12 @@ fn main() -> Result<()> {
             DeviceChoice::Flex => "flex",
             DeviceChoice::Cuda => "cuda",
         },
+        training_mode: args.training_mode,
+        training_objective: match args.training_mode {
+            TrainingMode::NoFeedback => "Sampled on-policy candidates; process/outcome reward baseline; no critic feedback",
+            TrainingMode::ScheduledDiagnosis => "Sampled on-policy candidates; aggregate process diagnosis linearly replaced by learned critic; process/outcome reward baseline",
+            TrainingMode::AnswerOracleControl => "Historical mismatch control with per-output correctness feedback",
+        },
         hidden_width: args.hidden_width,
         parameter_count: parameters,
         train_examples: train.len(),
@@ -775,6 +854,7 @@ fn main() -> Result<()> {
             "horizontal_reflection + vertical_reflection (both primitives trained alone)",
         epochs: args.epochs,
         batch_size: args.batch_size,
+        tbptt_window: args.tbptt_window,
         optimizer_updates,
         train_loss_initial,
         train_loss_final,
@@ -793,15 +873,18 @@ fn main() -> Result<()> {
         noesis_artifact_sha256,
         validation_equal_compute: no_feedback_validation,
         validation_with_learned_critic: learned_critic_validation,
-        validation_with_verifier_feedback: feedback_validation,
+        validation_with_process_diagnosis: feedback_validation,
+        validation_with_answer_oracle_control: answer_oracle_validation,
         calibrated_critic_threshold,
         test_equal_compute: no_feedback_test,
         test_with_learned_critic: learned_critic_test,
-        test_with_verifier_feedback: feedback_test,
+        test_with_process_diagnosis: feedback_test,
+        test_with_answer_oracle_control: answer_oracle_test,
         limitations: vec![
             "All task families are procedurally generated and share a binary node-output contract; this does not establish transfer to arbitrary reasoning tasks.",
             "The composed grid rule and larger-size split are held out; each primitive transform and the task family are present in training.",
-            "Verifier feedback is an exact binary error signal; this is narrower than free-form diagnosis or learned alternative-strategy generation.",
+            "Process diagnoses are aggregate constraint-violation rates; delayed memory and grid tasks receive no process-feedback cue.",
+            "Stochastic candidates permit learned ranking and latent rollback, but do not yet provide typed strategy proposals or structured backtracking operators.",
             "Praxis is not trained by this runner; the existing task-DAG model remains only the coordination regression.",
             "The CUDA memory limit is a soft monitor and the estimator includes a conservative attention workspace allowance, not allocator-level enforcement.",
         ],
@@ -813,7 +896,15 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn episode_loss(model: &NoesisModel, samples: &[&Example], device: &Device) -> Result<Tensor<1>> {
+fn episode_loss(
+    model: &NoesisModel,
+    samples: &[&Example],
+    device: &Device,
+    training_mode: TrainingMode,
+    progress: f32,
+    seed: u64,
+    tbptt_window: usize,
+) -> Result<Tensor<1>> {
     anyhow::ensure!(!samples.is_empty(), "episode batch cannot be empty");
     let batch = samples.len();
     let rows = batch * MAX_NODES;
@@ -822,6 +913,7 @@ fn episode_loss(model: &NoesisModel, samples: &[&Example], device: &Device) -> R
     let mut state = model.core.initial_state(rows, device)?;
     let mut previous = vec![0.0_f32; rows];
     let mut feedback = vec![0.0_f32; rows];
+    let mut random = Rng(seed.max(1));
     let mut total_loss = Tensor::zeros([1], device);
     for step in 0..MAX_STEPS {
         let (observation, targets, label_mask) = batch_step(samples, step, &previous, &feedback);
@@ -835,48 +927,228 @@ fn episode_loss(model: &NoesisModel, samples: &[&Example], device: &Device) -> R
         let target = Tensor::from_data(TensorData::new(targets.clone(), [rows]), device);
         let mask = Tensor::from_data(TensorData::new(label_mask.clone(), [rows]), device);
         let count = mask.clone().sum().clamp_min(1.0);
-        let predicted = activation::sigmoid(output.reachability_logits.clone()).reshape([rows]);
+        let logits = output.reachability_logits.reshape([rows]);
+        let predicted = activation::sigmoid(logits.clone());
         let task_loss = ((predicted.clone() - target.clone()).powf_scalar(2.0) * mask.clone())
             .sum()
             / count.clone();
 
-        let guesses = predicted.into_data().try_to_vec::<f32>()?;
-        let mut wrong = vec![0.0_f32; rows];
-        for row in 0..rows {
-            if label_mask[row] > 0.0 {
-                wrong[row] = f32::from((guesses[row] >= 0.5) != (targets[row] >= 0.5));
+        let probabilities = predicted.clone().into_data().try_to_vec::<f32>()?;
+        let candidate = sample_binary(&probabilities, &mut random);
+        let mut diagnostic_severity = vec![None; batch];
+        let mut episode_rewards = vec![0.0_f32; batch];
+        let mut process_failures = vec![None; batch];
+        for (sample_index, sample) in samples.iter().enumerate() {
+            let base = sample_index * MAX_NODES;
+            let sample_candidate = &candidate[base..base + MAX_NODES];
+            let severity = process_diagnostic(sample, sample_candidate);
+            diagnostic_severity[sample_index] = severity;
+            process_failures[sample_index] = severity.map(|value| f32::from(value > 0.0));
+            let mut labelled = 0_usize;
+            let mut correct = true;
+            for node in 0..MAX_NODES {
+                if label_mask[base + node] > 0.0 {
+                    labelled += 1;
+                    correct &= candidate[base + node] == targets[base + node];
+                }
+            }
+            let outcome_reward = if labelled > 0 && correct { 1.0 } else { 0.0 };
+            let process_reward = severity.map_or(0.5, |value| 1.0 - value);
+            episode_rewards[sample_index] = 0.5 * outcome_reward + 0.5 * process_reward;
+        }
+
+        let criticism_logits = output.criticism_logits.clone().reshape([rows]);
+        let value_logits = output.planning_logits.reshape([rows]);
+        let critic_target = match training_mode {
+            TrainingMode::NoFeedback => vec![0.0; rows],
+            TrainingMode::AnswerOracleControl => candidate
+                .iter()
+                .zip(&targets)
+                .zip(&label_mask)
+                .map(|((guess, truth), active)| {
+                    f32::from(*active > 0.0 && (*guess >= 0.5) != (*truth >= 0.5))
+                })
+                .collect(),
+            TrainingMode::ScheduledDiagnosis => {
+                let mut labels = vec![0.0; rows];
+                for (sample_index, failure) in process_failures.iter().enumerate() {
+                    if let Some(failure) = failure {
+                        let base = sample_index * MAX_NODES;
+                        for node in 0..MAX_NODES {
+                            if label_mask[base + node] > 0.0 {
+                                labels[base + node] = *failure;
+                            }
+                        }
+                    }
+                }
+                labels
+            }
+        };
+        let critic_mask = if matches!(training_mode, TrainingMode::NoFeedback) {
+            vec![0.0; rows]
+        } else if matches!(training_mode, TrainingMode::ScheduledDiagnosis) {
+            let mut applicable = vec![0.0; rows];
+            for (sample_index, severity) in diagnostic_severity.iter().enumerate() {
+                if severity.is_some() {
+                    let base = sample_index * MAX_NODES;
+                    applicable[base..base + MAX_NODES]
+                        .copy_from_slice(&label_mask[base..base + MAX_NODES]);
+                }
+            }
+            applicable
+        } else {
+            label_mask.clone()
+        };
+        let critic_target = Tensor::from_data(TensorData::new(critic_target, [rows]), device);
+        let critic_mask = Tensor::from_data(TensorData::new(critic_mask, [rows]), device);
+        let positive_count: f32 = (critic_target.clone() * critic_mask.clone())
+            .sum()
+            .into_scalar();
+        let total_critic_labels: f32 = critic_mask.clone().sum().into_scalar();
+        let negative_count = (total_critic_labels - positive_count).max(0.0);
+        let positive_weight = (negative_count / positive_count.max(1.0)).clamp(1.0, 10.0);
+        let critic_weights = (critic_target.clone() * (positive_weight - 1.0) + 1.0) * critic_mask;
+        let critic_normalizer = critic_weights.clone().sum().clamp_min(1.0);
+        let critic_bce = activation::softplus(criticism_logits.clone(), 1.0)
+            - criticism_logits * critic_target.clone();
+        let critic_loss = (critic_bce * critic_weights).sum() / critic_normalizer;
+
+        let mut reward_targets = vec![0.0; rows];
+        for (sample_index, reward) in episode_rewards.iter().enumerate() {
+            let base = sample_index * MAX_NODES;
+            for node in 0..MAX_NODES {
+                if label_mask[base + node] > 0.0 {
+                    reward_targets[base + node] = *reward;
+                }
             }
         }
-        let wrong_tensor = Tensor::from_data(TensorData::new(wrong.clone(), [rows]), device);
-        let criticism_logits = output.criticism_logits.reshape([rows]);
-        let positive_count = wrong.iter().sum::<f32>();
-        let negative_count = label_mask.iter().sum::<f32>() - positive_count;
-        let positive_weight = (negative_count / positive_count.max(1.0)).clamp(1.0, 10.0);
-        let critic_weights = (wrong_tensor.clone() * (positive_weight - 1.0) + 1.0) * mask;
-        let critic_normalizer = critic_weights.clone().sum().clamp_min(1.0);
-        let critic_bce =
-            activation::softplus(criticism_logits.clone(), 1.0) - criticism_logits * wrong_tensor;
-        let critic_loss = (critic_bce * critic_weights).sum() / critic_normalizer;
-        total_loss = total_loss + task_loss + critic_loss;
-        previous = guesses
-            .into_iter()
-            .map(|value| f32::from(value >= 0.5))
-            .collect();
-        feedback = wrong
-            .into_iter()
-            .enumerate()
-            .map(|(row, is_wrong)| {
-                if label_mask[row] == 0.0 {
-                    0.0
-                } else if is_wrong > 0.5 {
-                    1.0
-                } else {
-                    -1.0
+        let reward_targets = Tensor::from_data(TensorData::new(reward_targets, [rows]), device);
+        let value_loss =
+            ((value_logits.clone() - reward_targets.clone()).powf_scalar(2.0) * mask.clone()).sum()
+                / count.clone();
+        let sampled = Tensor::from_data(TensorData::new(candidate.clone(), [rows]), device);
+        let log_probability = -activation::softplus(-logits.clone(), 1.0) * sampled.clone()
+            - activation::softplus(logits, 1.0) * (sampled.ones_like() - sampled);
+        let advantage = (reward_targets - value_logits.detach()).detach();
+        let policy_loss = -(log_probability * advantage * mask).sum() / count;
+
+        total_loss = total_loss
+            + task_loss
+            + critic_loss * f32::from(!matches!(training_mode, TrainingMode::NoFeedback))
+            + value_loss * 0.1
+            + policy_loss * 0.05;
+
+        let critic_probabilities = activation::sigmoid(output.criticism_logits)
+            .reshape([rows])
+            .into_data()
+            .try_to_vec::<f32>()?;
+        feedback = vec![0.0; rows];
+        for (sample_index, sample) in samples.iter().enumerate() {
+            let base = sample_index * MAX_NODES;
+            let learned_feedback = critic_probabilities[base..base + MAX_NODES]
+                .iter()
+                .zip(&label_mask[base..base + MAX_NODES])
+                .map(|(value, active)| value * active)
+                .sum::<f32>()
+                / label_mask[base..base + MAX_NODES]
+                    .iter()
+                    .sum::<f32>()
+                    .max(1.0);
+            match training_mode {
+                TrainingMode::NoFeedback => {}
+                TrainingMode::AnswerOracleControl => {
+                    for node in 0..MAX_NODES {
+                        if label_mask[base + node] > 0.0 {
+                            feedback[base + node] = if (candidate[base + node] >= 0.5)
+                                != (targets[base + node] >= 0.5)
+                            {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                        }
+                    }
                 }
-            })
-            .collect();
+                TrainingMode::ScheduledDiagnosis => {
+                    if let Some(severity) = diagnostic_severity[sample_index] {
+                        let oracle_ratio = 1.0 - progress.clamp(0.0, 1.0);
+                        let signal =
+                            oracle_ratio * severity + (1.0 - oracle_ratio) * learned_feedback;
+                        feedback[base..base + sample.active_nodes].fill(signal);
+                    }
+                }
+            }
+        }
+        previous = candidate;
+        if (step + 1) % tbptt_window == 0 && step + 1 < MAX_STEPS {
+            state = state.detach();
+        }
     }
     Ok(total_loss / MAX_STEPS as f32)
+}
+
+fn sample_binary(probabilities: &[f32], rng: &mut Rng) -> Vec<f32> {
+    probabilities
+        .iter()
+        .map(|probability| f32::from(rng.unit() < *probability))
+        .collect()
+}
+
+/// Returns only a task-level violation rate. It does not expose a correct bit
+/// or identify which entity differs from the target. Tasks without a process
+/// constraint deliberately return `None`; they receive outcome rewards during
+/// training but no answer-bearing verifier cue at inference.
+fn process_diagnostic(example: &Example, candidate: &[f32]) -> Option<f32> {
+    let active = example.active_nodes;
+    if candidate.len() < active || active == 0 {
+        return None;
+    }
+    let violations = match example.task {
+        TaskFamily::RelationalLogic => {
+            let source = (0..active)
+                .find(|node| example.initial_observation[*node * OBSERVATION_WIDTH + 5] > 0.5)?;
+            let mut violations = usize::from(candidate[source] < 0.5);
+            let mut checked = 1_usize;
+            for from in 0..active {
+                for to in 0..active {
+                    if from != to
+                        && example.attention_mask[to * MAX_NODES + from] != 0
+                        && candidate[from] >= 0.5
+                    {
+                        checked += 1;
+                        violations += usize::from(candidate[to] < 0.5);
+                    }
+                }
+            }
+            (violations, checked)
+        }
+        TaskFamily::ConstraintColoring => {
+            let mut violations = usize::from(candidate[0] >= 0.5);
+            let mut checked = 1_usize;
+            for left in 0..active {
+                for right in (left + 1)..active {
+                    if example.attention_mask[left * MAX_NODES + right] != 0 {
+                        checked += 1;
+                        violations +=
+                            usize::from((candidate[left] >= 0.5) == (candidate[right] >= 0.5));
+                    }
+                }
+            }
+            (violations, checked)
+        }
+        TaskFamily::PrefixArithmetic => {
+            let mut violations = 0_usize;
+            for node in 0..active {
+                let bit = example.initial_observation[node * OBSERVATION_WIDTH + 7] >= 0.5;
+                let previous = node > 0 && candidate[node - 1] >= 0.5;
+                let expected = previous ^ bit;
+                violations += usize::from((candidate[node] >= 0.5) != expected);
+            }
+            (violations, active)
+        }
+        TaskFamily::DelayedMemory | TaskFamily::GridAbstraction => return None,
+    };
+    Some((violations.0 as f32 / violations.1.max(1) as f32).clamp(0.0, 1.0))
 }
 
 fn batch_step(
@@ -924,14 +1196,25 @@ fn mean_loss(
     examples: &[Example],
     batch_size: usize,
     device: &Device,
+    training_mode: TrainingMode,
+    seed: u64,
+    tbptt_window: usize,
 ) -> Result<f64> {
     let mut total = 0.0_f64;
     let mut batches = 0;
-    for chunk in examples.chunks(batch_size) {
+    for (batch_index, chunk) in examples.chunks(batch_size).enumerate() {
         let refs = chunk.iter().collect::<Vec<_>>();
-        total += episode_loss(model, &refs, device)?
-            .into_data()
-            .try_to_vec::<f32>()?[0] as f64;
+        total += episode_loss(
+            model,
+            &refs,
+            device,
+            training_mode,
+            1.0,
+            seed ^ batch_index as u64,
+            tbptt_window,
+        )?
+        .into_data()
+        .try_to_vec::<f32>()?[0] as f64;
         batches += 1;
     }
     anyhow::ensure!(batches > 0, "loss requested for an empty dataset");
@@ -945,17 +1228,19 @@ fn calibrate_critic_threshold(
 ) -> Result<f32> {
     let mut selected = 0.5_f32;
     let mut best_accuracy = -1.0_f64;
-    for tick in (10..=90).step_by(5) {
+    let calibration_examples = &examples[..examples.len().min(80)];
+    for tick in [20, 35, 50, 65, 80] {
         let threshold = tick as f32 / 100.0;
         let metrics = evaluate(
             model,
-            examples,
+            calibration_examples,
             device,
             FeedbackMode::LearnedCritic,
             threshold,
+            0,
         )?;
-        if metrics.final_accuracy > best_accuracy {
-            best_accuracy = metrics.final_accuracy;
+        if metrics.final_exact_episode_accuracy > best_accuracy {
+            best_accuracy = metrics.final_exact_episode_accuracy;
             selected = threshold;
         }
     }
@@ -968,6 +1253,7 @@ fn evaluate(
     device: &Device,
     feedback_mode: FeedbackMode,
     critic_threshold: f32,
+    seed: u64,
 ) -> Result<Metrics> {
     let mut initial_correct = 0_usize;
     let mut initial_total = 0_usize;
@@ -979,7 +1265,7 @@ fn evaluate(
     let mut critic_fp = 0_usize;
     let mut critic_fn = 0_usize;
     let mut per_task = BTreeMap::<String, (usize, usize)>::new();
-    for example in examples {
+    for (example_index, example) in examples.iter().enumerate() {
         let attention = Tensor::from_data(
             TensorData::new(
                 example
@@ -994,20 +1280,17 @@ fn evaluate(
         let mut state = model.core.initial_state(MAX_NODES, device)?;
         let mut previous = vec![0.0_f32; MAX_NODES];
         let mut feedback = vec![0.0_f32; MAX_NODES];
+        let mut rng = Rng(seed.wrapping_add(example_index as u64).max(1));
+        let mut best_candidate: Option<Vec<f32>> = None;
+        let mut best_state = None;
+        let mut best_critic_score = f32::INFINITY;
         let mut initial_episode_correct = true;
         let mut final_episode_correct = true;
         let mut initial_labels_seen = false;
         let mut final_labels_seen = false;
         for step in 0..MAX_STEPS {
-            let no_feedback = [0.0; MAX_NODES];
-            // Both arms receive the model's previous candidate; only the
-            // reflection arm receives verifier feedback about that candidate.
             let input_previous: &[f32] = previous.as_slice();
-            let input_feedback: &[f32] = if matches!(feedback_mode, FeedbackMode::None) {
-                &no_feedback
-            } else {
-                feedback.as_slice()
-            };
+            let input_feedback: &[f32] = feedback.as_slice();
             let obs = example.observations_at(step, input_previous, input_feedback);
             let output = model.forward_graph(
                 Tensor::from_data(TensorData::new(obs, [MAX_NODES, OBSERVATION_WIDTH]), device),
@@ -1015,7 +1298,6 @@ fn evaluate(
                 Tensor::zeros([MAX_NODES, MESSAGE_WIDTH], device),
                 attention.clone(),
             )?;
-            state = output.latent;
             let probabilities = activation::sigmoid(output.reachability_logits)
                 .into_data()
                 .try_to_vec::<f32>()?;
@@ -1023,12 +1305,42 @@ fn evaluate(
                 .into_data()
                 .try_to_vec::<f32>()?;
             let labels = example.labels_at(step);
+            let mut candidate = sample_binary(&probabilities, &mut rng);
+            let critic_score = critic
+                .iter()
+                .zip(&labels)
+                .map(|(score, active)| score * active)
+                .sum::<f32>()
+                / labels.iter().sum::<f32>().max(1.0);
+            let current_state = output.latent.clone();
+            let mut selected_critic_score = critic_score;
+            if matches!(feedback_mode, FeedbackMode::LearnedCritic) {
+                if critic_score <= best_critic_score {
+                    best_critic_score = critic_score;
+                    best_candidate = Some(candidate.clone());
+                    best_state = Some(current_state.clone());
+                    state = current_state;
+                } else {
+                    candidate = best_candidate
+                        .as_ref()
+                        .context("learned backtracking has no saved candidate")?
+                        .clone();
+                    state = best_state
+                        .as_ref()
+                        .context("learned backtracking has no saved latent state")?
+                        .clone();
+                    selected_critic_score = best_critic_score;
+                }
+            } else {
+                state = current_state;
+            }
+            let diagnostic = process_diagnostic(example, &candidate);
             let mut next_feedback = vec![0.0; MAX_NODES];
             for node in 0..MAX_NODES {
                 if labels[node] == 0.0 {
                     continue;
                 }
-                let guess = f32::from(probabilities[node] >= 0.5);
+                let guess = candidate[node];
                 let wrong = guess != example.targets[node];
                 if (example.task != TaskFamily::DelayedMemory && step == 0)
                     || (example.task == TaskFamily::DelayedMemory && step == 1)
@@ -1047,32 +1359,46 @@ fn evaluate(
                     entry.0 += usize::from(!wrong);
                     entry.1 += 1;
                 }
-                let critic_positive = critic[node] >= critic_threshold;
-                critic_tp += usize::from(critic_positive && wrong);
-                critic_fp += usize::from(critic_positive && !wrong);
-                critic_fn += usize::from(!critic_positive && wrong);
-                next_feedback[node] = match feedback_mode {
-                    FeedbackMode::None => 0.0,
-                    FeedbackMode::Verifier => {
-                        if wrong {
-                            1.0
-                        } else {
-                            -1.0
-                        }
-                    }
-                    FeedbackMode::LearnedCritic => {
-                        if critic_positive {
-                            1.0
-                        } else {
-                            -1.0
-                        }
-                    }
-                };
             }
-            previous = probabilities
-                .into_iter()
-                .map(|probability| f32::from(probability >= 0.5))
-                .collect();
+            if let Some(severity) = diagnostic {
+                let process_failed = severity > 0.0;
+                let critic_positive = selected_critic_score >= critic_threshold;
+                critic_tp += usize::from(critic_positive && process_failed);
+                critic_fp += usize::from(critic_positive && !process_failed);
+                critic_fn += usize::from(!critic_positive && process_failed);
+            }
+            match feedback_mode {
+                FeedbackMode::None => {}
+                FeedbackMode::ProcessVerifier => {
+                    if let Some(severity) = diagnostic {
+                        next_feedback[..example.active_nodes].fill(severity);
+                    }
+                }
+                FeedbackMode::LearnedCritic => {
+                    if selected_critic_score >= critic_threshold {
+                        next_feedback[..example.active_nodes].fill(selected_critic_score);
+                    }
+                }
+                FeedbackMode::AnswerOracleControl => {
+                    for node in 0..example.active_nodes {
+                        if labels[node] > 0.0 {
+                            next_feedback[node] =
+                                if (candidate[node] >= 0.5) != (example.targets[node] >= 0.5) {
+                                    1.0
+                                } else {
+                                    -1.0
+                                };
+                        }
+                    }
+                }
+            }
+            if matches!(feedback_mode, FeedbackMode::LearnedCritic) {
+                if let Some(saved_candidate) = best_candidate.as_ref() {
+                    previous.clone_from(saved_candidate);
+                }
+            } else {
+                previous = candidate;
+            }
             feedback = next_feedback;
         }
         initial_exact_episodes += usize::from(initial_labels_seen && initial_episode_correct);
@@ -1234,6 +1560,55 @@ mod tests {
                 assert_eq!(mask[row * rows + col], 0.0);
                 assert_eq!(mask[col * rows + row], 0.0);
             }
+        }
+    }
+
+    #[test]
+    fn process_diagnosis_is_an_aggregate_constraint_signal_not_a_target_vector() {
+        let coloring = Example::generate(19, TaskFamily::ConstraintColoring.index(), false);
+        let valid_coloring = coloring.targets.clone();
+        let valid_severity = process_diagnostic(&coloring, &valid_coloring).unwrap();
+        assert_eq!(valid_severity, 0.0);
+
+        let mut invalid_coloring = valid_coloring;
+        invalid_coloring[1] = invalid_coloring[0];
+        let invalid_severity = process_diagnostic(&coloring, &invalid_coloring).unwrap();
+        assert!(invalid_severity > 0.0 && invalid_severity <= 1.0);
+
+        let delayed_memory = Example::generate(19, TaskFamily::DelayedMemory.index(), false);
+        assert!(process_diagnostic(&delayed_memory, &delayed_memory.targets).is_none());
+    }
+
+    #[test]
+    fn on_policy_candidate_sampling_is_reproducible_and_not_answer_conditioned() {
+        let probabilities = [0.25, 0.5, 0.75];
+        let first = sample_binary(&probabilities, &mut Rng(123));
+        let repeat = sample_binary(&probabilities, &mut Rng(123));
+        assert_eq!(first, repeat);
+        assert!(first.iter().all(|value| *value == 0.0 || *value == 1.0));
+    }
+
+    #[test]
+    fn episode_training_supports_bounded_truncated_bptt_windows() {
+        let device = Device::flex().autodiff();
+        let model = NoesisModel::new(OBSERVATION_WIDTH, 64, MESSAGE_WIDTH, &device).unwrap();
+        let examples = (0..TASK_COUNT)
+            .map(|index| Example::generate(73131, index, false))
+            .collect::<Vec<_>>();
+        let refs = examples.iter().collect::<Vec<_>>();
+        for window in [1, 2, MAX_STEPS] {
+            let loss = episode_loss(
+                &model,
+                &refs,
+                &device,
+                TrainingMode::ScheduledDiagnosis,
+                0.5,
+                17,
+                window,
+            )
+            .unwrap();
+            let scalar = loss.into_data().try_to_vec::<f32>().unwrap()[0];
+            assert!(scalar.is_finite() && scalar > 0.0);
         }
     }
 }

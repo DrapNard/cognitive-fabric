@@ -2,6 +2,106 @@
 
 **Status: active research; no general cognitive capability is claimed.**
 
+## Reflection mismatch controls and recurrent-memory budget probe — 10 December 2026
+
+The earlier reflection pilot gave the model exact per-entity correctness bits
+during training, then compared deployment against an imperfect learned critic.
+That objective exposed the target answer and is now retained only as an explicit
+`answer-oracle-control` mismatch condition. The trainer supports three
+independent training modes: `no-feedback`, `scheduled-diagnosis`, and
+`answer-oracle-control`. Each samples Bernoulli candidates from the model's
+predictions during its recurrent episode, computes an outcome reward, and
+trains a planning-value baseline. The policy objective includes both the
+verifiable task outcome and, where a task has local constraints, an aggregate
+process score. In the scheduled condition, feedback starts from process
+diagnosis and linearly shifts toward the learned critic across the training
+updates. The critic predicts whether the sampled trajectory violates any
+applicable constraint; it is not given per-node target differences.
+
+The generated process checks cover graph reachability closure, coloring edge
+constraints, and prefix-XOR recurrence. Delayed-memory and grid tasks have no
+process feedback, preventing their output labels from being smuggled into the
+inference cue. The critic's aggregate risk score is broadcast to labeled
+entities. Inference draws candidates from the existing recurrent prediction
+head, scores candidates with the learned critic, and can restore the latent
+state paired with a previously better candidate. This is a useful recovery
+scaffold, not a learned symbolic diagnosis or typed strategy generator.
+
+The matched pilot used hidden width 128 (141,459 parameters), 512 training
+episodes, 4,096 optimizer updates, batch size 8, and two independent seeds.
+Each run consumed about 1.34 GB sampled process VRAM and took 123–142 seconds on
+an RTX 3060 under the 4 GiB soft cap. The same training examples/split were used
+between objective conditions per seed; no-feedback and scheduled-diagnosis
+models were independently initialized and trained. Results are exact task
+success on 320 generated test episodes per run:
+
+| Seed | Independently trained no-feedback model | Scheduled-diagnosis model, no inference feedback | Scheduled model, learned critic | Scheduled model, process verifier | Answer-oracle-trained model, answer bit | Same answer-oracle-trained model, no feedback |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 73131 | 44.69% | 24.69% | 21.25% | 24.69% | 23.75% | 11.88% |
+| 73132 | 14.06% | 11.88% | 11.56% | 11.88% | not run | not run |
+
+The first seed's answer-oracle-trained model achieves 97.81% exact success when
+fed the per-output answer bit, but only 11.88% without it. This is strong
+evidence that the former training signal creates an inference mismatch. The
+scheduled critic has high aggregate process-failure recall on these generated
+constraints (about 95–98% in these runs) but does not improve exact task
+success; diagnosis alone is not correction. Across the two seeds, the
+independently trained no-feedback model outperforms scheduled-diagnosis
+training, while critic-driven inference is below its matching no-feedback
+inference arm. These results reject the current reflection method as beneficial
+and do not establish that reflection as a capability is ineffective. The
+benchmark remains five procedurally generated families with a shared binary
+node-label output, not external data or held-out task-family generalization.
+
+To examine the width-512 memory failure, the episode runner gained a
+configurable truncated-backpropagation window. With window 1, the 2,138,643-
+parameter model completed 128 updates (one pass over 128 examples, batch 1) in
+6.1 seconds; sampled process VRAM peaked at 1,283,457,024 bytes (1.20 GiB), and
+peak RSS was 1,591,624 KiB. Gradients remained finite and nonzero (first/last
+L2 0.0972/0.2453), while the sampled loss moved 0.2710 to 0.2490. The earlier
+full-unroll attempt exceeded the configured 4 GiB soft monitor at batch 1.
+Window 1 prevents gradient propagation across recurrent calls, so it changes
+the learning signal and cannot be treated as an equivalent optimization or as
+a quality result. It establishes a feasible short-window memory point only;
+activation checkpointing, mixed precision, allocator-level measurements and
+quality-matched window comparisons remain open.
+
+### Architecture investigation
+
+The official [HRM paper](https://arxiv.org/abs/2506.21734) and its
+[ACT model implementation](https://github.com/sapientinc/HRM/blob/main/models/hrm/hrm_act_v1.py)
+were inspected. The implementation separates fast and slow recurrent carries,
+uses repeated no-gradient internal cycles followed by a differentiable update,
+detaches the carried state, and trains halt/continue decisions from a learned
+Q estimate. Its evaluation code uses a fixed maximum number of cycles for
+batching. HRM is therefore a source of fast/slow state and adaptive-compute
+training mechanisms to test, not a drop-in proof of Jev performance.
+
+The [TRM repository](https://github.com/SamsungSAILMontreal/TinyRecursiveModels)
+and [pretraining loop](https://github.com/SamsungSAILMontreal/TinyRecursiveModels/blob/main/pretrain.py)
+were also inspected. TRM recursively updates an answer-like state together
+with latent work state, uses deep supervision over recursive updates, and
+backpropagates through the recursive sequence. These mechanisms motivate the
+current comparison against a one-step truncation, but the Burn model has not
+yet implemented the TRM recursion or its training schedule. The discussion of
+process-supervision limitations is informed by the
+[PRM lessons study](https://arxiv.org/abs/2501.07301): intermediate labels can
+be poor proxies for useful recovery when trajectories and sampled candidates
+do not match deployment.
+
+### Scope and next experiment
+
+This slice implements on-policy diagnosis controls, outcome/process reward
+baselines, recurrent truncation and reproducible result reporting. It does not
+implement adaptive depth, hierarchical latent workspaces, long-range memory,
+typed output heads, an explicit search tree, structured backtracking, licensed
+external corpora, multitask Praxis pretraining, or cooperative Engine inference
+with these exact trained artifacts. Those remain the next architecture and
+integration work. The research matrix records the completion state and
+limitations. Checkpoints/reports are retained outside Git under
+`~/.cache/cgf-research-data/jev-reflection-*` and
+`~/.cache/cgf-research-data/jev-2m-tbptt1-smoke-v1`.
+
 ## Shared multitask Noesis and model-generated revision — 10 December 2026
 
 `research/jev-lab/src/bin/jev_multitask_noesis.rs` trains the production-shared

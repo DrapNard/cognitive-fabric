@@ -1,5 +1,57 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Reflection training correction and truncated recurrent training — 2026-12-10
+
+**Reflection methodology: Experimental; correction implemented, benefit not demonstrated.**
+`research/jev-lab/src/bin/jev_multitask_noesis.rs` now provides independently
+trained `no-feedback`, `scheduled-diagnosis`, and `answer-oracle-control`
+conditions. Each uses sampled on-policy candidates and outcome/process-value
+objectives. Scheduled diagnosis progressively replaces a task-level constraint
+severity signal with the model's learned critic. The process signal does not
+identify which node is wrong; delayed-memory and grid tasks intentionally have
+no process cue. An explicit answer-oracle control preserves the former
+per-output correctness signal solely to quantify its inference mismatch.
+
+Across two seeds (141,459 parameters; 512 generated training episodes; 4,096
+updates per role model), independently trained no-feedback models reached
+44.69% and 14.06% test exact-episode success. The scheduled-diagnosis models
+reached 21.25% and 11.56% with learned-critic revision, and 24.69% and 11.88%
+with no feedback. Thus this pilot provides no evidence that the learned critic
+or its training improves exact success; the high process-violation recall is
+not enough to show useful recovery. In the answer-oracle training control, the
+same model reached 97.81% with leaked per-output correctness feedback but only
+11.88% without it. This directly confirms that the former perfect binary
+feedback path is an invalid estimate of deployable reflection. The control was
+run for one seed only.
+
+Truncated backpropagation is now configurable with `--tbptt-window`. A width-512
+model (2,138,643 parameters) completed a 128-update CUDA feasibility probe on
+an RTX 3060 with window 1: sampled process VRAM peak 1,283,457,024 bytes (about
+1.20 GiB), peak RSS 1,591,624 KiB and 6.1 seconds training. The old full-unroll
+attempt exceeded the 4 GiB soft monitor at batch size one. This probe
+establishes that a short-window run fits; it is not a converged model or a
+quality comparison, and the monitor is not a hard allocator limit.
+
+**Architecture/capability: Partial / Experimental.** The current model still
+uses eight fixed recurrent steps and binary per-entity outputs. Sampled output
+trajectories supply candidates that a critic can rank, with latent rollback to
+the previously best candidate; there is no learned typed alternative proposal,
+structured backtracking operator, adaptive halting, hierarchical workspace or
+explicit persistent memory mechanism yet. Praxis multitask pretraining,
+external licensed datasets, held-out task-family transfer, multi-seed
+cooperation and complete Engine execution of these exact checkpoints remain
+unimplemented. The runnable comparative reports and checkpoints remain in the
+private local cache under `~/.cache/cgf-research-data/jev-reflection-*` and
+`jev-2m-tbptt1-smoke-v1`.
+
+Relevant architectural references inspected: [HRM paper](https://arxiv.org/abs/2506.21734),
+[HRM ACT implementation](https://github.com/sapientinc/HRM/blob/main/models/hrm/hrm_act_v1.py),
+[TRM paper](https://arxiv.org/abs/2510.04871), and
+[TRM training loop](https://github.com/SamsungSAILMontreal/TinyRecursiveModels/blob/main/pretrain.py).
+The current implementation does not claim faithful reproduction of those
+architectures. The reflection objective remains research; it has not passed an
+equal-compute success improvement gate.
+
 ## Multitask Noesis and learned revision pilot — 2026-12-10
 
 **Multitask Noesis training: Experimental.** `research/jev-lab/src/bin/jev_multitask_noesis.rs`
