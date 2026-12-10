@@ -10,6 +10,7 @@ build = "build.rs"
 
 [features]
 default = []
+jev-cuda = ["cogfabric-jev-model/cuda"]
 wasm-verifier = ["dep:wasmi"]
 wasm-experts = ["dep:wasmi"]
 nvml-gpu = ["dep:nvml-wrapper"]
@@ -28,6 +29,7 @@ path = "src/bin/cogfabric-jev.rs"
 
 [dependencies]
 anyhow = "1"
+cogfabric-jev-model = { path = "crates/cogfabric-jev-model" }
 clap = { version = "4", features = ["derive", "env"] }
 flatbuffers = "=25.12.19"
 hex = "0.4"
@@ -56,7 +58,7 @@ codegen-units = 1
 strip = "symbols"
 
 [workspace]
-members = ["crates/cogfabric-server"]
+members = ["crates/cogfabric-server", "crates/cogfabric-jev-model"]
 exclude = ["research/jev-lab"]
 default-members = [".", "crates/cogfabric-server"]
 resolver = "2"

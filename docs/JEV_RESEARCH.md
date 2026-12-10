@@ -2,6 +2,68 @@
 
 **Status: active research; no general cognitive capability is claimed.**
 
+## Shared training/runtime model and persistent pair pilot — 10 December 2026
+
+`crates/cogfabric-jev-model/` is now the common implementation for research
+training and opt-in Engine inference. The lab re-exports this crate; it no longer
+keeps a second copy of the `JevCore`, `NoesisModel` or `PraxisModel` definitions.
+Burn checkpoints are role-specific and are accompanied by a versioned manifest
+with architecture revision, dimensions, training step count, parameter count and
+checkpoint digest. The Engine validates and loads these artifacts directly.
+
+The task-DAG model now performs three recurrent rounds per decision. Each round
+updates persistent Noesis node states, pools its learned communication into
+Praxis, incorporates typed task-priority scores in the Praxis observation, and
+returns a learned Praxis message to Noesis. During rollout, both latent states
+and both directional messages carry across the episode's decisions. The policy
+still has a deterministic legality mask outside the model. The train objective
+uses paired role losses and does **not** yet backpropagate through a complete
+multi-action episode; independent role pretraining followed by joint fine-tuning
+is also not implemented.
+
+Pilot command:
+
+```bash
+cargo run --release --manifest-path research/jev-lab/Cargo.toml --bin praxis_task_dag -- \
+  --train-episodes 512 --epochs 24 --batch-size 32 --seed 73129 \
+  --output-dir /home/DrapNard/.cache/cgf-research-data/praxis-task-dag-shared-v2
+```
+
+CPU results: 13,319 parameters (Noesis 5,103; Praxis 8,216), 2,112 optimizer
+updates, training loss 1.5634 → 0.3154, peak RSS 104,740 KiB. Held-out validation
+critical-task success was 94.53% full pair, 96.09% structured-only, 84.38%
+zero-message, and 89.06% with shuffled peer graph input. On the shifted same-
+schema test it was 92.97%, 92.19%, 83.59% and 88.28% respectively; exact oracle
+success was 100%. Thus this run shows a modest advantage over the structured
+ablation and a larger advantage over zero communication, but does not support
+the previously reported 98.4% as a stable result. One seed and a same-schema
+shift are insufficient for a general cooperation claim.
+
+The identical seed/configuration was also trained with `--features cuda` on the
+available RTX 3060, using `--max-vram-mib 4096`. It completed 2,112 updates in
+17.6 s of training, with 318,488 KiB peak RSS and a sampled 213,909,504-byte
+process VRAM peak. Shifted success was 92.97% full pair, 89.06% structured-only,
+56.25% zero-message and 85.94% shuffled input. The sampler is a soft guard, not
+a hard device-memory limit; this is one seed and not a scaling comparison.
+
+The exact emitted Praxis/Noesis checkpoints were then loaded by
+`cogfabric-jev run` through the Engine's experimental pair API on CPU. It
+returned two role outputs, non-zero messages in both directions, cycle 1 state,
+and `verified: false`; the state snapshot was written with private file
+permissions. This demonstrates artifact reuse and the runtime path, not
+task-DAG end-to-end inference: the current Engine API accepts one fixed-width
+vector per role, while the Noesis trainer's graph input is batched over nodes.
+Graph-batch inference must be represented explicitly before this candidate can
+serve full task graphs.
+
+The Engine uses no LLM prediction slots and does not call a provider. Native
+resource-pool admission currently reserves CPU slots and estimated host RAM;
+GPU loading/scheduling is not wired into the production Engine path. Burn work
+already running in `spawn_blocking` is bounded by the current one-cycle contract
+but is not preemptible; cancellation waits for it to finish. Recurrent state is
+caller-persisted and validated against artifact dimensions, not stored as a
+durable Engine session. These are explicit remaining runtime limitations.
+
 Jev is the shared family of trainable cognitive architectures. Praxis specializes
 in orchestration and decisions; Noesis specializes in planning, exploration,
 solving, criticism and reflection. Both must consume structured/latent

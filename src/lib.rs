@@ -52,6 +52,7 @@ pub mod wire;
 
 pub mod gpu;
 pub mod jev;
+pub use cogfabric_jev_model as jev_model;
 
 pub mod chat_client;
 pub mod credentials;

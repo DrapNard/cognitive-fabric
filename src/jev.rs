@@ -10,6 +10,7 @@ use std::{fs, path::Path, time::Instant};
 
 pub const FEATURE_COUNT: usize = 8;
 const HIDDEN_COUNT: usize = 16;
+const MAX_COGNITIVE_MEMORY: usize = 2048;
 const ARTIFACT_LIMIT: u64 = 1_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -81,7 +82,7 @@ impl CognitiveState {
             .features
             .iter()
             .any(|value| !value.is_finite() || value.abs() > 16.0)
-            || self.memory.len() > HIDDEN_COUNT
+            || self.memory.len() > MAX_COGNITIVE_MEMORY
             || self
                 .memory
                 .iter()
@@ -352,6 +353,9 @@ impl JevModel {
     ) -> Result<Decision> {
         state.validate()?;
         self.validate_weights()?;
+        if state.memory.len() > HIDDEN_COUNT {
+            bail!("Legacy JSON Jev model memory exceeds its fixed hidden width")
+        }
         if peer_latent.is_some_and(|latent| {
             latent.len() != HIDDEN_COUNT
                 || latent

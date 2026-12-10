@@ -1,5 +1,51 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Shared Jev artifacts and recurrent Praxis–Noesis execution — 2026-12-10
+
+**Shared model library: Implemented experimentally.**
+`crates/cogfabric-jev-model/` now contains the Burn architecture used by both
+the research trainer and the opt-in Engine. `research/jev-lab` re-exports this
+crate instead of maintaining a duplicate model implementation. Versioned
+manifests bind role, dimensions, architecture revision, parameter count and
+checkpoint SHA-256; Engine inference loads the exact training checkpoints.
+`cogfabric-jev run` exercised newly trained Praxis and Noesis artifacts through
+the Engine on CPU and wrote a private, versioned recurrent-state snapshot.
+
+**Cooperative recurrent training: Experimental.** The task-DAG candidate now
+has separate Praxis and Noesis parameters, learned messages in both directions,
+three recurrent exchange rounds per decision and carried role state over each
+episode. A 13,319-parameter CPU run trained for 2,112 updates. On one shifted
+same-schema test seed, full latent-plus-structured communication reached 92.97%
+critical-task success; structured-only reached 92.19%, zero-message 83.59%, and
+shuffled graph input 88.28%. This does not reproduce the earlier 98.4% figure;
+the corrected recurrent experiment has lower performance, only one seed, and
+does not demonstrate cross-family generalization. Both roles are still jointly
+optimized, not independently pretrained before joint optimization.
+
+The identical CUDA seed/configuration completed on an RTX 3060: sampled process
+VRAM peaked at 213,909,504 bytes (the 4 GiB guard is a soft monitor), with
+92.97% shifted success for full pair, 89.06% structured-only, 56.25%
+zero-message, and 85.94% shuffled input. CPU/CUDA metrics are close enough for a
+pilot but do not replace multi-seed confidence intervals.
+
+**Runtime controls: Partial.** CPU execution is bounded by the Engine's local
+native-compute semaphore, optional resource-pool slots/host-memory reservation,
+task-scoped `cognitive.infer` authority, cycle/call limits and wall deadline.
+Cancellation is observed between admission and the bounded native cycle; an
+already running blocking Burn kernel cannot be preempted. State persistence is
+caller-managed using validated versioned snapshots, not yet stored as a durable
+Engine session. CUDA model loading and GPU resource admission are not yet wired
+into this Engine path; the research trainer's CUDA monitoring does not count as
+runtime GPU scheduling. The task-DAG Noesis model currently receives one node
+vector per Engine invocation, so full graph-batch serving is not implemented.
+
+**Validation:** shared library tests and Engine artifact execution pass; the
+research run's report and artifacts are in the local cache, not committed. The
+broader task families, independent role pretraining, joint fine-tuning, learned
+reflection/memory, durable Engine state and GPU inference remain Experimental or
+Not implemented. See the latest `docs/JEV_RESEARCH.md` entry. No release or
+general cognition claim is made.
+
 ## Native Jev research alternatives and language-only provider boundary — 2026-12-10
 
 **Jev model research: Experimental; not integrated.** `research/jev-lab/` now
@@ -74,17 +120,18 @@ budget; retrieval is skipped and native sorting still verifies.
 `cargo check --workspace --all-targets`, and `cargo clippy --workspace
 --all-targets -- -D warnings` pass. The new focused lab tests pass: BFS 6/6,
 adaptive recursive/FastSlow 4/4, relational memory 3/3, and Praxis task-DAG 2/2.
-The full research-lab `cargo test --all-targets` passes 62/62, and strict lab
+The full research-lab `cargo test --all-targets` passes 58/58, and strict lab
 Clippy passes after replacing one manual membership scan with `contains`.
-Experimental Engine and security tests pass 3/3 when `TMPDIR` points to the
-writable cache volume. The full `cargo test --workspace --all-targets` run
-completed with exit 101: 888 passed, 13 failed, 1 ignored. Failures include
-legacy LLM-backed cognitive workflow expectations, environment-sensitive worker
-fixtures (hardcoded `/tmp` quota, cross-device move, or Unix socket path length),
-and existing project-profile/convergence expectations. The socket-path failures
-pass when run individually with a short temp directory. The full suite is not
-green and the v1.0 gate is not met; no security policy or test threshold was
-weakened. Earlier focused finite-search/resource checks remain recorded below.
+Experimental Engine and security tests pass 4/4. The full
+`cargo test --workspace --all-targets` run with a short `TMPDIR` completed with
+exit 101: 891 passed, 11 failed, 1 ignored. Nine failures are legacy
+provider-backed cognitive workflow/profile expectations that conflict with the
+current language-only provider boundary; two worker-cleanup fixtures still
+hardcode `/tmp`, causing a cross-device move and quota failure in this
+environment. The Unix socket path failures from a longer `TMPDIR` disappear
+with the short path. The full suite is not green and the v1.0 gate is not met;
+no security policy or test threshold was weakened. Earlier focused finite-search
+and resource checks remain recorded below.
 Provider-backed checkpoint paths remain blocked pending native cognitive
 execution: `finite_search_result_recovery` 0/9, `finite_search_resume` 0/3,
 `path_progress` 0/7, `path_progress_comparison` 0/1, `path_progress_resume`

@@ -8,12 +8,13 @@ description = "Isolated training and evaluation experiments for the Jev model fa
 
 [features]
 default = ["flex"]
-flex = ["burn/flex"]
-cuda = ["burn/cuda"]
+flex = ["burn/flex", "cogfabric-jev-model/flex"]
+cuda = ["burn/cuda", "cogfabric-jev-model/cuda"]
 
 [dependencies]
 anyhow = "1"
 burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "optim", "store"] }
+cogfabric-jev-model = { path = "../../crates/cogfabric-jev-model", default-features = false }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

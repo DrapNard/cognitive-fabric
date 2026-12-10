@@ -1,14 +1,29 @@
-use anyhow::{bail, Result};
+//! Operator-invoked runner for shared Burn-based Jev artifacts.
+
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use cogfabric::jev::{self, CognitiveState, JevModel, Role};
+use cogfabric::{
+    config::Config,
+    engine::Engine,
+    jev::Role,
+    jev_model::{CognitiveRole, LoadedJevArtifact, PersistentCognitiveState},
+    security,
+    store::{self, Store},
+};
 use serde::Serialize;
-use std::{fs, path::PathBuf, time::Instant};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Parser)]
 #[command(
     name = "cogfabric-jev",
     version,
-    about = "Train and run provider-independent native Jev models"
+    about = "Run trained shared-architecture Jev models on structured inputs"
 )]
 struct Args {
     #[command(subcommand)]
@@ -17,44 +32,29 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Train independent smoke-test Praxis and Noesis models and save their artifacts.
-    TrainFixture {
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long, default_value_t = 300)]
-        epochs: usize,
-    },
-    /// Run a pair of saved Jev models on a bounded structured cognitive state.
+    /// Run Praxis and Noesis concurrently, carrying the supplied latent state.
     Run {
         #[arg(long)]
-        praxis: PathBuf,
+        praxis_manifest: PathBuf,
         #[arg(long)]
-        noesis: PathBuf,
+        noesis_manifest: PathBuf,
         #[arg(long)]
-        state: PathBuf,
-    },
-    /// Measure provider-free native inference latency after training both fixture models.
-    Benchmark {
-        #[arg(long, default_value_t = 1000)]
-        cases: usize,
-        #[arg(long, default_value_t = 300)]
-        epochs: usize,
+        praxis_observation: PathBuf,
+        #[arg(long)]
+        noesis_observation: PathBuf,
+        /// Previous state JSON returned by an earlier call; omitted to start a new session.
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// New state JSON path. Existing paths are refused; use versioned state snapshots.
+        #[arg(long)]
+        state_out: Option<PathBuf>,
     },
 }
 
 #[derive(Serialize)]
-struct BenchmarkReport {
-    benchmark: &'static str,
-    cases: usize,
-    training_epochs: usize,
-    training_micros: u128,
-    inference_total_micros: u128,
-    p50_case_micros: u128,
-    p95_case_micros: u128,
-    max_case_micros: u128,
-    cases_per_second: f64,
-    provider_calls: usize,
-    correctness: String,
+struct CliOutput {
+    result: cogfabric::engine::ExperimentalJevPairOutcome,
+    state_out: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -67,92 +67,91 @@ async fn main() {
 
 async fn run() -> Result<()> {
     match Args::parse().command {
-        Command::TrainFixture { output, epochs } => {
-            let (praxis, noesis, _) = train_pair(epochs)?;
-            fs::create_dir_all(&output)?;
-            praxis.save(&output.join("praxis.jev.json"))?;
-            noesis.save(&output.join("noesis.jev.json"))?;
-            println!(
-                "Saved independent native Praxis and Noesis model artifacts to {}",
-                output.display()
-            );
-        }
         Command::Run {
-            praxis,
-            noesis,
+            praxis_manifest,
+            noesis_manifest,
+            praxis_observation,
+            noesis_observation,
             state,
+            state_out,
         } => {
-            let praxis_model = JevModel::load(&praxis, Role::Praxis)?;
-            let noesis_model = JevModel::load(&noesis, Role::Noesis)?;
-            let state: CognitiveState = serde_json::from_slice(&fs::read(state)?)?;
+            let praxis = load_artifact(&praxis_manifest, CognitiveRole::Praxis)?;
+            let noesis = load_artifact(&noesis_manifest, CognitiveRole::Noesis)?;
+            let praxis_observation =
+                read_vector(&praxis_observation, praxis.manifest.observation_width)?;
+            let noesis_observation =
+                read_vector(&noesis_observation, noesis.manifest.observation_width)?;
+            let state = match state {
+                Some(path) => {
+                    let bytes = security::read_regular_bytes(&path, 64 * 1024)?;
+                    serde_json::from_slice::<PersistentCognitiveState>(&bytes)?
+                }
+                None => PersistentCognitiveState::initialize(&praxis, &noesis)?,
+            };
+            state.validate(&praxis, &noesis)?;
+
+            let store = Arc::new(Store::in_memory()?);
+            store::bootstrap(&store)?;
+            let mut artifacts = std::collections::BTreeMap::new();
+            artifacts.insert(Role::Praxis, praxis_manifest);
+            artifacts.insert(Role::Noesis, noesis_manifest);
+            let engine = Engine::new(Config::default(), store)
+                .with_experimental_jev_artifacts(artifacts, true)?;
+            let result = engine
+                .infer_experimental_jev_pair(
+                    praxis_observation,
+                    noesis_observation,
+                    state,
+                    std::future::pending::<()>(),
+                )
+                .await?;
+            if let Some(path) = state_out.as_ref() {
+                write_new_private_file(path, &serde_json::to_vec_pretty(&result.state)?)?;
+            }
             println!(
                 "{}",
-                serde_json::to_string_pretty(
-                    &jev::run_collective(praxis_model, noesis_model, state).await?
-                )?
+                serde_json::to_string_pretty(&CliOutput { result, state_out })?
             );
-        }
-        Command::Benchmark { cases, epochs } => {
-            if !(1..=100_000).contains(&cases) {
-                bail!("Benchmark case count must be between 1 and 100000")
-            }
-            let (praxis, noesis, training_micros) = train_pair(epochs)?;
-            let mut timings = Vec::with_capacity(cases);
-            let all = Instant::now();
-            for index in 0..cases {
-                let case = index % 6;
-                let mut features = [0.0; jev::FEATURE_COUNT];
-                features[case] = 1.0;
-                features[6] = case as f32 / 5.0;
-                features[7] = 1.0 - features[6];
-                let state = CognitiveState {
-                    features,
-                    memory: vec![],
-                    evidence_ids: vec![format!("benchmark-{index}")],
-                    remaining_steps: 8,
-                };
-                let started = Instant::now();
-                let result = jev::run_collective(praxis.clone(), noesis.clone(), state).await?;
-                timings.push(started.elapsed().as_micros());
-                if result.decisions[0].action_index != case
-                    || result.decisions[1].action_index != case
-                {
-                    bail!(
-                        "Native Jev fixture model failed held-in mechanism benchmark case {index}"
-                    )
-                }
-            }
-            let inference_total_micros = all.elapsed().as_micros();
-            timings.sort_unstable();
-            let percentile =
-                |p: usize| timings[((timings.len() - 1) * p / 100).min(timings.len() - 1)];
-            let report = BenchmarkReport {
-                benchmark: "native_jev_fixture_smoke_v1",
-                cases,
-                training_epochs: epochs,
-                training_micros,
-                inference_total_micros,
-                p50_case_micros: percentile(50),
-                p95_case_micros: percentile(95),
-                max_case_micros: *timings.last().unwrap_or(&0),
-                cases_per_second: cases as f64 * 1_000_000.0 / inference_total_micros.max(1) as f64,
-                provider_calls: 0,
-                correctness: "all fixture-label cases produced expected role actions; not a general reasoning benchmark".into(),
-            };
-            println!("{}", serde_json::to_string_pretty(&report)?);
         }
     }
     Ok(())
 }
 
-fn train_pair(epochs: usize) -> Result<(JevModel, JevModel, u128)> {
-    if !(1..=1_000).contains(&epochs) {
-        bail!("Training epochs must be between 1 and 1000")
+fn load_artifact(path: &Path, role: CognitiveRole) -> Result<LoadedJevArtifact> {
+    let manifest = security::read_regular_bytes(path, 16 * 1024)?;
+    let checkpoint = security::read_regular_bytes(
+        &path.with_extension("bpk"),
+        cogfabric::jev_model::MAX_ARTIFACT_BYTES,
+    )?;
+    LoadedJevArtifact::load_bytes(
+        &manifest,
+        &checkpoint,
+        role,
+        cogfabric::jev_model::cpu_device(),
+    )
+}
+
+fn read_vector(path: &Path, expected_width: usize) -> Result<Vec<f32>> {
+    let bytes = security::read_regular_bytes(path, 64 * 1024)?;
+    let vector: Vec<f32> = serde_json::from_slice(&bytes)?;
+    if vector.len() != expected_width
+        || vector
+            .iter()
+            .any(|value| !value.is_finite() || value.abs() > 32.0)
+    {
+        bail!("Observation vector has invalid width or values")
     }
-    let started = Instant::now();
-    let mut praxis = JevModel::initialize(Role::Praxis, "praxis.router.v1", 0x4a455650)?;
-    praxis.train(&jev::smoke_training_set(Role::Praxis), epochs, 0.08)?;
-    let mut noesis = JevModel::initialize(Role::Noesis, "noesis.planner.v1", 0x4a455652)?;
-    noesis.train(&jev::smoke_training_set(Role::Noesis), epochs, 0.08)?;
-    Ok((praxis, noesis, started.elapsed().as_micros()))
+    Ok(vector)
+}
+
+fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("create new cognitive state snapshot {}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }

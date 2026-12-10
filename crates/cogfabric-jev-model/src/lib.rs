@@ -8,10 +8,14 @@ use anyhow::{ensure, Result};
 use burn::{
     module::Module,
     nn::{Linear, LinearConfig},
-    tensor::{activation, Device, Tensor},
+    store::ModuleRecord,
+    tensor::{activation, Bytes, Device, Tensor, TensorData},
 };
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CognitiveRole {
     Praxis,
     Noesis,
@@ -119,6 +123,14 @@ impl JevCore {
 
     pub fn hidden_width(&self) -> usize {
         self.hidden_width
+    }
+
+    pub fn observation_width(&self) -> usize {
+        self.observation_width
+    }
+
+    pub fn message_width(&self) -> usize {
+        self.message_width
     }
 }
 
@@ -380,6 +392,7 @@ pub struct NoesisModel {
     pointer_key: Linear,
     reachability_head: Linear,
     criticism_head: Linear,
+    planning_head: Linear,
 }
 
 pub struct NoesisOutput {
@@ -390,6 +403,8 @@ pub struct NoesisOutput {
     pub reachability_logits: Tensor<2>,
     /// One error-detection logit per candidate/node.
     pub criticism_logits: Tensor<2>,
+    /// Task-priority proposal score, useful for routing and bounded planning.
+    pub planning_logits: Tensor<2>,
 }
 
 impl NoesisModel {
@@ -405,6 +420,7 @@ impl NoesisModel {
             pointer_key: LinearConfig::new(hidden_width, hidden_width).init(device),
             reachability_head: LinearConfig::new(hidden_width, 1).init(device),
             criticism_head: LinearConfig::new(hidden_width, 1).init(device),
+            planning_head: LinearConfig::new(hidden_width, 1).init(device),
         })
     }
 
@@ -427,6 +443,7 @@ impl NoesisModel {
             pointer_logits,
             reachability_logits: self.reachability_head.forward(latent.clone()),
             criticism_logits: self.criticism_head.forward(latent.clone()),
+            planning_logits: self.planning_head.forward(latent.clone()),
             latent,
         })
     }
@@ -437,6 +454,7 @@ impl NoesisModel {
             + self.pointer_key.num_params()
             + self.reachability_head.num_params()
             + self.criticism_head.num_params()
+            + self.planning_head.num_params()
     }
 }
 
@@ -445,6 +463,7 @@ pub struct PraxisModel {
     pub core: JevCore,
     action_head: Linear,
     value_head: Linear,
+    action_count: usize,
 }
 
 pub struct PraxisOutput {
@@ -468,6 +487,7 @@ impl PraxisModel {
             core: JevCore::new(observation_width, hidden_width, message_width, device)?,
             action_head: LinearConfig::new(hidden_width, action_count).init(device),
             value_head: LinearConfig::new(hidden_width, 1).init(device),
+            action_count,
         })
     }
 
@@ -491,6 +511,386 @@ impl PraxisModel {
 
     pub fn parameter_count(&self) -> usize {
         self.core.parameter_count() + self.action_head.num_params() + self.value_head.num_params()
+    }
+
+    pub fn action_count(&self) -> usize {
+        self.action_count
+    }
+}
+
+pub const ARTIFACT_FORMAT_VERSION: u16 = 1;
+pub const ARTIFACT_ARCHITECTURE_ID: &str = "jev_shared_recurrent_v1";
+pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+
+pub fn cpu_device() -> Device {
+    Device::flex()
+}
+
+pub fn checkpoint_bytes<M: Module>(model: &M) -> Result<Vec<u8>> {
+    let bytes = model.clone().into_record().into_bytes()?;
+    ensure!(
+        bytes.len() <= MAX_ARTIFACT_BYTES,
+        "Jev checkpoint exceeds the artifact limit"
+    );
+    Ok(bytes.to_vec())
+}
+
+/// Metadata stored beside the Burn checkpoint. Hashes bind the manifest to the
+/// exact learned tensors; the runtime validates dimensions before loading.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactManifest {
+    pub format_version: u16,
+    pub model_id: String,
+    pub architecture_id: String,
+    pub architecture_revision: String,
+    pub role: CognitiveRole,
+    pub observation_width: usize,
+    pub hidden_width: usize,
+    pub message_width: usize,
+    pub action_count: usize,
+    pub training_steps: u64,
+    pub parameter_count: usize,
+    pub checkpoint_sha256: String,
+}
+
+impl ArtifactManifest {
+    pub fn for_noesis(
+        model_id: impl Into<String>,
+        model: &NoesisModel,
+        training_steps: u64,
+        checkpoint: &[u8],
+    ) -> Self {
+        Self {
+            format_version: ARTIFACT_FORMAT_VERSION,
+            model_id: model_id.into(),
+            architecture_id: ARTIFACT_ARCHITECTURE_ID.into(),
+            architecture_revision: "1".into(),
+            role: CognitiveRole::Noesis,
+            observation_width: model.core.observation_width(),
+            hidden_width: model.core.hidden_width(),
+            message_width: model.core.message_width(),
+            action_count: 0,
+            training_steps,
+            parameter_count: model.parameter_count(),
+            checkpoint_sha256: format!("{:x}", Sha256::digest(checkpoint)),
+        }
+    }
+
+    pub fn for_praxis(
+        model_id: impl Into<String>,
+        model: &PraxisModel,
+        training_steps: u64,
+        checkpoint: &[u8],
+    ) -> Self {
+        Self {
+            format_version: ARTIFACT_FORMAT_VERSION,
+            model_id: model_id.into(),
+            architecture_id: ARTIFACT_ARCHITECTURE_ID.into(),
+            architecture_revision: "1".into(),
+            role: CognitiveRole::Praxis,
+            observation_width: model.core.observation_width(),
+            hidden_width: model.core.hidden_width(),
+            message_width: model.core.message_width(),
+            action_count: model.action_count(),
+            training_steps,
+            parameter_count: model.parameter_count(),
+            checkpoint_sha256: format!("{:x}", Sha256::digest(checkpoint)),
+        }
+    }
+
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        ensure!(
+            self.format_version == ARTIFACT_FORMAT_VERSION,
+            "Unsupported Jev artifact version"
+        );
+        Ok(serde_json::to_vec(self)?)
+    }
+
+    fn validate(&self, expected_role: CognitiveRole, checkpoint: &[u8]) -> Result<()> {
+        ensure!(
+            self.format_version == ARTIFACT_FORMAT_VERSION
+                && self.architecture_id == ARTIFACT_ARCHITECTURE_ID
+                && self.architecture_revision == "1"
+                && !self.model_id.is_empty()
+                && self.model_id.len() <= 128
+                && self
+                    .model_id
+                    .bytes()
+                    .all(|byte| { byte.is_ascii_alphanumeric() || b"._-".contains(&byte) })
+                && self.role == expected_role
+                && (1..=4096).contains(&self.observation_width)
+                && (1..=2048).contains(&self.hidden_width)
+                && (1..=512).contains(&self.message_width)
+                && self.action_count <= 4096
+                && self.training_steps > 0
+                && self.parameter_count > 0
+                && checkpoint.len() <= MAX_ARTIFACT_BYTES,
+            "Jev checkpoint metadata is incompatible or exceeds its limits"
+        );
+        let actual = format!("{:x}", Sha256::digest(checkpoint));
+        ensure!(
+            actual == self.checkpoint_sha256,
+            "Jev checkpoint digest mismatch"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CognitiveOutput {
+    pub role: CognitiveRole,
+    pub latent: Vec<f32>,
+    pub peer_message: Vec<f32>,
+    pub proposal_logits: Vec<f32>,
+    pub value: Option<f32>,
+    pub pointer_logits: Vec<f32>,
+    pub reachability_logits: Vec<f32>,
+    pub criticism_logits: Vec<f32>,
+    pub planning_logits: Vec<f32>,
+}
+
+/// Caller-persisted recurrent state for a two-role cognitive session. The
+/// messages are delayed by one cycle: both roles consume the peer's previous
+/// message, execute independently, then exchange their newly learned messages.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistentCognitiveState {
+    pub format_version: u16,
+    pub cycle: u64,
+    pub praxis_latent: Vec<f32>,
+    pub noesis_latent: Vec<f32>,
+    pub praxis_to_noesis: Vec<f32>,
+    pub noesis_to_praxis: Vec<f32>,
+}
+
+impl PersistentCognitiveState {
+    pub fn initialize(praxis: &LoadedJevArtifact, noesis: &LoadedJevArtifact) -> Result<Self> {
+        ensure!(
+            praxis.role() == CognitiveRole::Praxis,
+            "Praxis artifact required"
+        );
+        ensure!(
+            noesis.role() == CognitiveRole::Noesis,
+            "Noesis artifact required"
+        );
+        ensure!(
+            praxis.manifest.message_width == noesis.manifest.message_width,
+            "Praxis and Noesis message widths must match"
+        );
+        Ok(Self {
+            format_version: 1,
+            cycle: 0,
+            praxis_latent: vec![0.0; praxis.manifest.hidden_width],
+            noesis_latent: vec![0.0; noesis.manifest.hidden_width],
+            praxis_to_noesis: vec![0.0; noesis.manifest.message_width],
+            noesis_to_praxis: vec![0.0; praxis.manifest.message_width],
+        })
+    }
+
+    pub fn validate(&self, praxis: &LoadedJevArtifact, noesis: &LoadedJevArtifact) -> Result<()> {
+        ensure!(
+            self.format_version == 1
+                && praxis.role() == CognitiveRole::Praxis
+                && noesis.role() == CognitiveRole::Noesis
+                && self.praxis_latent.len() == praxis.manifest.hidden_width
+                && self.noesis_latent.len() == noesis.manifest.hidden_width
+                && self.praxis_to_noesis.len() == noesis.manifest.message_width
+                && self.noesis_to_praxis.len() == praxis.manifest.message_width
+                && praxis.manifest.message_width == noesis.manifest.message_width,
+            "Persistent Jev pair state is incompatible with the loaded roles"
+        );
+        ensure!(
+            self.praxis_latent
+                .iter()
+                .chain(&self.noesis_latent)
+                .chain(&self.praxis_to_noesis)
+                .chain(&self.noesis_to_praxis)
+                .all(|value| value.is_finite() && value.abs() <= 1.0),
+            "Persistent Jev pair state contains invalid values"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CognitiveCycleOutput {
+    pub format_version: u16,
+    pub state: PersistentCognitiveState,
+    pub praxis: CognitiveOutput,
+    pub noesis: CognitiveOutput,
+    pub execution: &'static str,
+}
+
+#[derive(Clone)]
+enum RoleWeights {
+    Praxis(Box<PraxisModel>),
+    Noesis(Box<NoesisModel>),
+}
+
+/// A checked, inference-ready snapshot of a training artifact. The exact
+/// Burn architecture used by training performs production inference as well.
+#[derive(Clone)]
+pub struct LoadedJevArtifact {
+    pub manifest: ArtifactManifest,
+    weights: RoleWeights,
+    device: Device,
+}
+
+impl LoadedJevArtifact {
+    pub fn load_bytes(
+        manifest_bytes: &[u8],
+        checkpoint_bytes: &[u8],
+        expected_role: CognitiveRole,
+        device: Device,
+    ) -> Result<Self> {
+        ensure!(
+            manifest_bytes.len() <= 16 * 1024 && checkpoint_bytes.len() <= MAX_ARTIFACT_BYTES,
+            "Jev artifact exceeds the configured byte limit"
+        );
+        let manifest: ArtifactManifest = serde_json::from_slice(manifest_bytes)?;
+        manifest.validate(expected_role, checkpoint_bytes)?;
+        let record = ModuleRecord::from_bytes(Bytes::from_bytes_vec(checkpoint_bytes.to_vec()))?;
+        let weights = match expected_role {
+            CognitiveRole::Praxis => {
+                ensure!(
+                    manifest.action_count >= 2,
+                    "Praxis checkpoint needs an action head"
+                );
+                let model = PraxisModel::new(
+                    manifest.observation_width,
+                    manifest.hidden_width,
+                    manifest.message_width,
+                    manifest.action_count,
+                    &device,
+                )?
+                .try_load_record(record)?;
+                ensure!(
+                    model.parameter_count() == manifest.parameter_count,
+                    "Praxis checkpoint parameter count mismatch"
+                );
+                RoleWeights::Praxis(Box::new(model))
+            }
+            CognitiveRole::Noesis => {
+                ensure!(
+                    manifest.action_count == 0,
+                    "Noesis artifact has an unexpected action head"
+                );
+                let model = NoesisModel::new(
+                    manifest.observation_width,
+                    manifest.hidden_width,
+                    manifest.message_width,
+                    &device,
+                )?
+                .try_load_record(record)?;
+                ensure!(
+                    model.parameter_count() == manifest.parameter_count,
+                    "Noesis checkpoint parameter count mismatch"
+                );
+                RoleWeights::Noesis(Box::new(model))
+            }
+        };
+        Ok(Self {
+            manifest,
+            weights,
+            device,
+        })
+    }
+
+    pub fn role(&self) -> CognitiveRole {
+        self.manifest.role
+    }
+
+    pub fn parameter_count(&self) -> usize {
+        self.manifest.parameter_count
+    }
+
+    /// Execute one recurrent cognition step, taking and returning persistent
+    /// latent state separately from the immutable model weights.
+    pub fn infer_step(
+        &self,
+        observation: &[f32],
+        state: &[f32],
+        peer_message: &[f32],
+    ) -> Result<CognitiveOutput> {
+        ensure!(
+            observation.len() == self.manifest.observation_width
+                && state.len() == self.manifest.hidden_width
+                && peer_message.len() == self.manifest.message_width,
+            "Jev inference vectors do not match the checkpoint contract"
+        );
+        ensure!(
+            observation
+                .iter()
+                .chain(state)
+                .chain(peer_message)
+                .all(|value| value.is_finite() && value.abs() <= 32.0),
+            "Jev inference input contains invalid values"
+        );
+        let observation = Tensor::from_data(
+            TensorData::new(observation.to_vec(), [1, self.manifest.observation_width]),
+            &self.device,
+        );
+        let state = Tensor::from_data(
+            TensorData::new(state.to_vec(), [1, self.manifest.hidden_width]),
+            &self.device,
+        );
+        let peer = Tensor::from_data(
+            TensorData::new(peer_message.to_vec(), [1, self.manifest.message_width]),
+            &self.device,
+        );
+        match &self.weights {
+            RoleWeights::Praxis(model) => {
+                let output = model.forward(observation, state, peer)?;
+                let latent = output.latent.to_data().try_to_vec::<f32>()?;
+                let message = model
+                    .core
+                    .communicate(Tensor::from_data(
+                        TensorData::new(latent.clone(), [1, self.manifest.hidden_width]),
+                        &self.device,
+                    ))?
+                    .to_data()
+                    .try_to_vec::<f32>()?;
+                Ok(CognitiveOutput {
+                    role: CognitiveRole::Praxis,
+                    latent,
+                    peer_message: message,
+                    proposal_logits: output.action_logits.to_data().try_to_vec::<f32>()?,
+                    value: Some(output.value.to_data().try_to_vec::<f32>()?[0]),
+                    pointer_logits: Vec::new(),
+                    reachability_logits: Vec::new(),
+                    criticism_logits: Vec::new(),
+                    planning_logits: Vec::new(),
+                })
+            }
+            RoleWeights::Noesis(model) => {
+                let output = model.forward(observation, state, peer)?;
+                let latent = output.latent.to_data().try_to_vec::<f32>()?;
+                let message = model
+                    .core
+                    .communicate(Tensor::from_data(
+                        TensorData::new(latent.clone(), [1, self.manifest.hidden_width]),
+                        &self.device,
+                    ))?
+                    .to_data()
+                    .try_to_vec::<f32>()?;
+                Ok(CognitiveOutput {
+                    role: CognitiveRole::Noesis,
+                    latent,
+                    peer_message: message,
+                    proposal_logits: Vec::new(),
+                    value: None,
+                    pointer_logits: output.pointer_logits.to_data().try_to_vec::<f32>()?,
+                    reachability_logits: output
+                        .reachability_logits
+                        .to_data()
+                        .try_to_vec::<f32>()?,
+                    criticism_logits: output.criticism_logits.to_data().try_to_vec::<f32>()?,
+                    planning_logits: output.planning_logits.to_data().try_to_vec::<f32>()?,
+                })
+            }
+        }
     }
 }
 
@@ -677,35 +1077,53 @@ mod tests {
                 .unwrap(),
             p_after.action_logits.to_data().try_to_vec::<f32>().unwrap()
         );
-        let manifest = crate::experiment::CheckpointManifest {
-            format_version: crate::experiment::CHECKPOINT_FORMAT_VERSION,
-            role: crate::experiment::Role::Noesis,
-            architecture_id: "jev_shared_recurrent_v1".into(),
-            architecture_revision: "0.1.0".into(),
-            parameter_count: noesis.parameter_count(),
-            objective: crate::experiment::Objective::PointerSelection,
-            dataset: crate::experiment::DatasetProvenance {
-                dataset_id: "role-artifact-fixture/v1".into(),
-                license: "CC0-1.0".into(),
-                train_sha256: "1".repeat(64),
-                validation_sha256: "2".repeat(64),
-                test_sha256: "3".repeat(64),
-                source_revision: None,
-            },
-            training_limits: crate::experiment::TrainingLimits {
-                epochs: 1,
-                batch_size: 1,
-                learning_rate: 0.001,
-                max_updates: 1,
-                max_recurrent_steps: 1,
-                max_trainable_parameters: 50_000,
-                max_cuda_vram_bytes: crate::experiment::CUDA_VRAM_CAP_BYTES,
-                seed: 1,
-            },
-            sha256: format!("{:x}", Sha256::digest(&noesis_bytes)),
-        };
-        assert!(crate::experiment::publish_manifest(&noesis_path, &manifest).is_ok());
-        assert!(noesis_path.with_extension("manifest.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_artifact_loader_executes_the_same_checkpoint_and_preserves_state_contract() {
+        use burn::module::Module;
+        use std::fs;
+
+        let device = Device::flex();
+        let root =
+            std::env::temp_dir().join(format!("jev-runtime-artifact-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let checkpoint_path = root.join("praxis.bpk");
+        let model = PraxisModel::new(4, 8, 3, 5, &device).unwrap();
+        let observation = [0.2, -0.3, 0.1, 0.7];
+        let state = [0.05; 8];
+        let peer = [0.1; 3];
+        let expected = model
+            .forward(
+                Tensor::from_data(TensorData::new(observation.to_vec(), [1, 4]), &device),
+                Tensor::from_data(TensorData::new(state.to_vec(), [1, 8]), &device),
+                Tensor::from_data(TensorData::new(peer.to_vec(), [1, 3]), &device),
+            )
+            .unwrap();
+        model.clone().save_file(&checkpoint_path).unwrap();
+        let checkpoint = fs::read(&checkpoint_path).unwrap();
+        let manifest = ArtifactManifest::for_praxis("praxis.test.v1", &model, 7, &checkpoint);
+        let loaded = LoadedJevArtifact::load_bytes(
+            &manifest.to_json_bytes().unwrap(),
+            &checkpoint,
+            CognitiveRole::Praxis,
+            device,
+        )
+        .unwrap();
+        let actual = loaded.infer_step(&observation, &state, &peer).unwrap();
+        assert_eq!(actual.role, CognitiveRole::Praxis);
+        assert_eq!(
+            actual.proposal_logits,
+            expected
+                .action_logits
+                .to_data()
+                .try_to_vec::<f32>()
+                .unwrap()
+        );
+        assert_eq!(actual.latent.len(), 8);
+        assert_eq!(actual.peer_message.len(), 3);
+        assert_eq!(loaded.manifest.model_id, "praxis.test.v1");
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -26,7 +26,7 @@ use std::{
 };
 
 pub mod experiment;
-pub mod jev_model;
+pub use cogfabric_jev_model as jev_model;
 
 const INPUT_WIDTH: usize = 8;
 const HIDDEN_WIDTH: usize = 32;

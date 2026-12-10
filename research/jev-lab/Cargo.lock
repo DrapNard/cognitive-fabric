@@ -1309,11 +1309,23 @@ dependencies = [
  "anyhow",
  "burn",
  "clap",
+ "cogfabric-jev-model",
  "libc",
  "serde",
  "serde_json",
  "sha2",
  "uuid",
+]
+
+[[package]]
+name = "cogfabric-jev-model"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "burn",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

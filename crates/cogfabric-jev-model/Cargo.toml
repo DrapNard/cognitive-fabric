@@ -1,0 +1,22 @@
+[package]
+name = "cogfabric-jev-model"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+description = "Shared trainable Jev model architectures and native inference"
+
+[features]
+default = ["flex"]
+flex = ["burn/flex"]
+cuda = ["burn/cuda"]
+
+[dependencies]
+anyhow = "1"
+burn = { version = "=0.22.1", default-features = false, features = ["std", "store"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+uuid = { version = "1", features = ["v4"] }

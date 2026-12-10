@@ -316,6 +316,20 @@ impl RoutingRejection {
     }
 }
 impl ResourcePool {
+    /// Reserve declared host/device capacity for one native cognitive cycle.
+    /// This shares the operator-configured pool without using provider slots.
+    pub(crate) async fn acquire_native_jev(
+        self: &Arc<Self>,
+        task: &str,
+        allocation: Allocation,
+    ) -> Result<NativeLease> {
+        let reservation = uuid::Uuid::new_v4().to_string();
+        let lease = self
+            .acquire_priority(task, allocation, reservation, 0)
+            .await?;
+        Ok(NativeLease(Some(lease)))
+    }
+
     /// Persist the immutable resource catalog scope before initial route metadata
     /// callbacks. The event is task-scoped but grants no provider or model rights.
     pub(crate) fn record_routing_intent(&self, task: &str) -> Result<Value> {
@@ -823,6 +837,23 @@ impl ResourcePool {
         }
         self.remove(&mut state, reservation);
         Ok(())
+    }
+}
+
+pub(crate) struct NativeLease(Option<Lease>);
+impl NativeLease {
+    pub(crate) fn dispatch(&self) -> Result<()> {
+        self.0
+            .as_ref()
+            .expect("native resource lease is live")
+            .dispatched()
+    }
+
+    pub(crate) fn release(mut self) -> Result<()> {
+        self.0
+            .take()
+            .expect("native resource lease is live")
+            .release()
     }
 }
 

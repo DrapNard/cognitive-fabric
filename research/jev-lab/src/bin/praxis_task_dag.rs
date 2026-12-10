@@ -8,14 +8,14 @@
 use anyhow::{bail, Context, Result};
 use burn::{
     module::{Module, ModuleVisitor, Param},
-    nn::{loss::CrossEntropyLossConfig, Linear, LinearConfig},
+    nn::loss::CrossEntropyLossConfig,
     optim::{AdamConfig, GradientsParams},
     tensor::{activation, Device, Tensor, TensorData},
 };
 use clap::{Parser, ValueEnum};
 use cogfabric_jev_lab::{
     experiment::{estimate_training_memory, CudaBudgetMonitor, CUDA_VRAM_CAP_BYTES},
-    jev_model::{JevCore, PraxisModel},
+    jev_model::{ArtifactManifest, NoesisModel, PraxisModel},
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -127,45 +127,14 @@ impl MessageMode {
 
 #[derive(Module, Debug)]
 struct NoesisPlanner {
-    core: JevCore,
-    recommendation: Linear,
+    model: NoesisModel,
 }
 
 impl NoesisPlanner {
     fn new(device: &Device) -> Result<Self> {
         Ok(Self {
-            core: JevCore::new(NODE_INPUTS, HIDDEN, MESSAGE, device)?,
-            recommendation: LinearConfig::new(HIDDEN, 1).init(device),
+            model: NoesisModel::new(NODE_INPUTS, HIDDEN, MESSAGE, device)?,
         })
-    }
-
-    fn message(
-        &self,
-        node_features: Tensor<2>,
-        batch: usize,
-        device: &Device,
-    ) -> Result<(Tensor<2>, Tensor<2>)> {
-        let rows = node_features.shape()[0];
-        anyhow::ensure!(
-            rows == batch * MAX_TASKS,
-            "Noesis graph node batch is malformed"
-        );
-        let mut state = self.core.initial_state(rows, device)?;
-        let peer = Tensor::zeros([rows, MESSAGE], device);
-        for _ in 0..INNER_STEPS {
-            state = self.core.step(node_features.clone(), state, peer.clone())?;
-        }
-        let logits = self
-            .recommendation
-            .forward(state.clone())
-            .reshape([batch, MAX_TASKS]);
-        let latent = self
-            .core
-            .communicate(state)?
-            .reshape([batch, MAX_TASKS, MESSAGE])
-            .mean_dim(1)
-            .reshape([batch, MESSAGE]);
-        Ok((latent, logits))
     }
 }
 
@@ -179,7 +148,9 @@ impl CognitivePair {
     fn new(device: &Device) -> Result<Self> {
         Ok(Self {
             noesis: NoesisPlanner::new(device)?,
-            praxis: PraxisModel::new(GRAPH_INPUTS, HIDDEN, MESSAGE + MAX_TASKS, ACTIONS, device)?,
+            // Both roles exchange the same learned latent width. Planner scores
+            // travel as typed structured input alongside the graph observation.
+            praxis: PraxisModel::new(GRAPH_INPUTS + MAX_TASKS, HIDDEN, MESSAGE, ACTIONS, device)?,
         })
     }
 
@@ -187,7 +158,7 @@ impl CognitivePair {
         &self,
         node_features: Tensor<2>,
         graph_features: Tensor<2>,
-        state: &State,
+        state: PairLatentState,
         device: &Device,
         mode: MessageMode,
     ) -> Result<PolicyOutput> {
@@ -196,74 +167,85 @@ impl CognitivePair {
             node_features.shape()[0] == batch * MAX_TASKS,
             "model batch dimensions disagree"
         );
-        let (latent_message, task_scores) = self.noesis.message(node_features, batch, device)?;
-        let structured_message = activation::sigmoid(task_scores.clone());
-        let latent_message = match mode {
-            MessageMode::Full | MessageMode::Shuffled => latent_message,
-            MessageMode::StructuredOnly | MessageMode::Zero => {
-                Tensor::zeros([graph_features.shape()[0], MESSAGE], device)
+        let rows = batch * MAX_TASKS;
+        let mut noesis_state = state.noesis;
+        let mut praxis_state = state.praxis;
+        let mut praxis_to_noesis = state.praxis_to_noesis;
+        let mut noesis_to_praxis = state.noesis_to_praxis;
+        let mut task_scores = Tensor::zeros([batch, MAX_TASKS], device);
+        let mut output = None;
+        for _ in 0..INNER_STEPS {
+            let noesis_peer = praxis_to_noesis
+                .clone()
+                .reshape([batch, 1, MESSAGE])
+                .repeat_dim(1, MAX_TASKS)
+                .reshape([rows, MESSAGE]);
+            let noesis_peer = if matches!(mode, MessageMode::Full | MessageMode::Shuffled) {
+                noesis_peer
+            } else {
+                Tensor::zeros([rows, MESSAGE], device)
+            };
+            let noesis_output =
+                self.noesis
+                    .model
+                    .forward(node_features.clone(), noesis_state, noesis_peer)?;
+            noesis_state = noesis_output.latent;
+            task_scores = noesis_output.planning_logits.reshape([batch, MAX_TASKS]);
+            noesis_to_praxis = self
+                .noesis
+                .model
+                .core
+                .communicate(noesis_state.clone())?
+                .reshape([batch, MAX_TASKS, MESSAGE])
+                .mean_dim(1)
+                .reshape([batch, MESSAGE]);
+            if matches!(mode, MessageMode::StructuredOnly | MessageMode::Zero) {
+                noesis_to_praxis = Tensor::zeros([batch, MESSAGE], device);
             }
-        };
-        let structured_message = match mode {
-            MessageMode::Full | MessageMode::StructuredOnly | MessageMode::Shuffled => {
-                structured_message
-            }
-            MessageMode::Zero => Tensor::zeros([graph_features.shape()[0], MAX_TASKS], device),
-        };
-        let message = Tensor::cat(vec![latent_message, structured_message], 1);
-        let output = self.praxis_policy(graph_features, message, device)?;
-        let _ = state;
+            let structured = if matches!(mode, MessageMode::Zero) {
+                Tensor::zeros([batch, MAX_TASKS], device)
+            } else {
+                activation::sigmoid(task_scores.clone())
+            };
+            let praxis_observation = Tensor::cat(vec![graph_features.clone(), structured], 1);
+            let praxis_output =
+                self.praxis
+                    .forward(praxis_observation, praxis_state, noesis_to_praxis.clone())?;
+            praxis_state = praxis_output.latent.clone();
+            praxis_to_noesis = self.praxis.core.communicate(praxis_state.clone())?;
+            output = Some(praxis_output);
+        }
+        let output = output.context("Praxis-Noesis recurrent cycle did not execute")?;
         Ok(PolicyOutput {
             logits: output.action_logits,
             values: output.value,
             planner_scores: task_scores,
+            state: PairLatentState {
+                noesis: noesis_state,
+                praxis: praxis_state,
+                praxis_to_noesis,
+                noesis_to_praxis,
+            },
         })
     }
 
-    fn praxis_policy(
-        &self,
-        graph_features: Tensor<2>,
-        message: Tensor<2>,
-        device: &Device,
-    ) -> Result<cogfabric_jev_lab::jev_model::PraxisOutput> {
-        let mut praxis_state = self
-            .praxis
+    fn initial_state(&self, batch: usize, device: &Device) -> Result<PairLatentState> {
+        let noesis = self
+            .noesis
+            .model
             .core
-            .initial_state(graph_features.shape()[0], device)?;
-        let mut action_logits = Tensor::zeros([graph_features.shape()[0], ACTIONS], device);
-        let mut value = Tensor::zeros([graph_features.shape()[0], 1], device);
-        for _ in 0..INNER_STEPS {
-            let output =
-                self.praxis
-                    .forward(graph_features.clone(), praxis_state, message.clone())?;
-            praxis_state = output.latent;
-            action_logits = output.action_logits;
-            value = output.value;
-        }
-        Ok(cogfabric_jev_lab::jev_model::PraxisOutput {
-            latent: praxis_state,
-            action_logits,
-            value,
+            .initial_state(batch * MAX_TASKS, device)?;
+        let praxis = self.praxis.core.initial_state(batch, device)?;
+        Ok(PairLatentState {
+            noesis,
+            praxis,
+            praxis_to_noesis: Tensor::zeros([batch, MESSAGE], device),
+            noesis_to_praxis: Tensor::zeros([batch, MESSAGE], device),
         })
-    }
-
-    fn message_for(
-        &self,
-        node_features: &[f32; MAX_TASKS * NODE_INPUTS],
-        device: &Device,
-    ) -> Result<(Tensor<2>, Tensor<2>)> {
-        self.noesis.message(
-            Tensor::from_data(
-                TensorData::new(node_features.to_vec(), [MAX_TASKS, NODE_INPUTS]),
-                device,
-            ),
-            1,
-            device,
-        )
     }
 
     fn parameter_count(&self) -> (usize, usize, usize) {
-        let noesis = self.noesis.core.parameter_count() + self.noesis.recommendation.num_params();
+        let noesis = self.noesis.model.parameter_count();
         let praxis = self.praxis.parameter_count();
         (noesis, praxis, noesis + praxis)
     }
@@ -273,6 +255,21 @@ struct PolicyOutput {
     logits: Tensor<2>,
     values: Tensor<2>,
     planner_scores: Tensor<2>,
+    state: PairLatentState,
+}
+
+struct PairLatentState {
+    noesis: Tensor<2>,
+    praxis: Tensor<2>,
+    praxis_to_noesis: Tensor<2>,
+    noesis_to_praxis: Tensor<2>,
+}
+
+struct InferenceInput<'a> {
+    nodes: &'a [f32; MAX_TASKS * NODE_INPUTS],
+    graph: &'a [f32; GRAPH_INPUTS],
+    mask: &'a [f32; ACTIONS],
+    decoy_nodes: &'a [f32; MAX_TASKS * NODE_INPUTS],
 }
 
 #[derive(Serialize)]
@@ -320,6 +317,8 @@ struct Report {
     cuda_free_bytes_before: Option<u64>,
     data_sha256: String,
     checkpoint_sha256: String,
+    praxis_artifact_sha256: String,
+    noesis_artifact_sha256: String,
     validation: Vec<ModeReport>,
     shifted_test: Vec<ModeReport>,
     oracle: &'static str,
@@ -433,6 +432,30 @@ fn main() -> Result<()> {
     let checkpoint = args.output_dir.join("praxis-noesis-pair.bpk");
     model.clone().save_file(&checkpoint)?;
     let checkpoint_sha256 = hash_file(&checkpoint)?;
+    let praxis_weights = cogfabric_jev_model::checkpoint_bytes(&model.praxis)?;
+    let noesis_weights = cogfabric_jev_model::checkpoint_bytes(&model.noesis.model)?;
+    let praxis_manifest = ArtifactManifest::for_praxis(
+        "praxis.task-dag.v1",
+        &model.praxis,
+        optimizer_updates as u64,
+        &praxis_weights,
+    );
+    let noesis_manifest = ArtifactManifest::for_noesis(
+        "noesis.task-dag.v1",
+        &model.noesis.model,
+        optimizer_updates as u64,
+        &noesis_weights,
+    );
+    let praxis_manifest_path = args.output_dir.join("praxis.manifest.json");
+    let noesis_manifest_path = args.output_dir.join("noesis.manifest.json");
+    let praxis_weights_path = praxis_manifest_path.with_extension("bpk");
+    let noesis_weights_path = noesis_manifest_path.with_extension("bpk");
+    fs::write(&praxis_weights_path, &praxis_weights)?;
+    fs::write(&noesis_weights_path, &noesis_weights)?;
+    fs::write(&praxis_manifest_path, praxis_manifest.to_json_bytes()?)?;
+    fs::write(&noesis_manifest_path, noesis_manifest.to_json_bytes()?)?;
+    let praxis_artifact_sha256 = hash_file(&praxis_weights_path)?;
+    let noesis_artifact_sha256 = hash_file(&noesis_weights_path)?;
     let validation_start = Instant::now();
     let validation_reports = evaluate_modes(&model, &validation, &device)?;
     let validation_millis = validation_start.elapsed().as_millis();
@@ -474,6 +497,8 @@ fn main() -> Result<()> {
         cuda_free_bytes_before,
         data_sha256,
         checkpoint_sha256,
+        praxis_artifact_sha256,
+        noesis_artifact_sha256,
         validation: validation_reports,
         shifted_test: test_reports,
         oracle: "Exact memoized dynamic program over all legal ready-task/tool sequences and the stop action; maximizes task value, quality and critical-goal completion under the finite resource budget.",
@@ -515,7 +540,7 @@ fn training_loss(
     let output = model.forward(
         batch.node_features,
         batch.graph_features,
-        &State::default(),
+        model.initial_state(rows, device)?,
         device,
         MessageMode::Full,
     )?;
@@ -900,6 +925,7 @@ fn evaluate_mode(
         let oracle = optimal_action(episode, initial);
         let mut state = initial;
         let mut history = Vec::new();
+        let mut recurrent = model.initial_state(1, device)?;
         let decoy = &episodes[(episode_index + 1) % episodes.len()];
         let mut decoy_state = State {
             done: 0,
@@ -908,14 +934,18 @@ fn evaluate_mode(
         for _ in 0..MAX_TASKS {
             let (nodes, graph) = encode_state(episode, state);
             let (decoy_nodes, _decoy_graph) = encode_state(decoy, decoy_state);
+            // The state persists across decisions for the entire episode.
             let action = inference(
                 model,
-                &nodes,
-                &graph,
-                &legal_mask(episode, state),
-                &decoy_nodes,
+                InferenceInput {
+                    nodes: &nodes,
+                    graph: &graph,
+                    mask: &legal_mask(episode, state),
+                    decoy_nodes: &decoy_nodes,
+                },
                 device,
                 mode,
+                &mut recurrent,
             )?;
             let oracle_action = optimal_action(episode, state).action;
             action_correct += usize::from(action == oracle_action);
@@ -969,37 +999,32 @@ fn apply_oracle(episode: &Episode, state: State) -> (State, Vec<usize>) {
 
 fn inference(
     model: &CognitivePair,
-    nodes: &[f32; MAX_TASKS * NODE_INPUTS],
-    graph: &[f32; GRAPH_INPUTS],
-    mask: &[f32; ACTIONS],
-    decoy_nodes: &[f32; MAX_TASKS * NODE_INPUTS],
+    input: InferenceInput<'_>,
     device: &Device,
     mode: MessageMode,
+    recurrent: &mut PairLatentState,
 ) -> Result<usize> {
-    let (own_latent, own_scores) = model.message_for(nodes, device)?;
-    let (peer_latent, peer_scores) = model.message_for(decoy_nodes, device)?;
-    let (latent, structured) = if matches!(mode, MessageMode::Shuffled) {
-        (peer_latent, activation::sigmoid(peer_scores))
+    let node_observation = if matches!(mode, MessageMode::Shuffled) {
+        input.decoy_nodes
     } else {
-        (own_latent, activation::sigmoid(own_scores))
+        input.nodes
     };
-    let latent = match mode {
-        MessageMode::Full | MessageMode::Shuffled => latent,
-        MessageMode::StructuredOnly | MessageMode::Zero => Tensor::zeros([1, MESSAGE], device),
-    };
-    let structured = if matches!(mode, MessageMode::Zero) {
-        Tensor::zeros([1, MAX_TASKS], device)
-    } else {
-        structured
-    };
-    let message = Tensor::cat(vec![latent, structured], 1);
-    let output = model.praxis_policy(
-        Tensor::from_data(TensorData::new(graph.to_vec(), [1, GRAPH_INPUTS]), device),
-        message,
+    let output = model.forward(
+        Tensor::from_data(
+            TensorData::new(node_observation.to_vec(), [MAX_TASKS, NODE_INPUTS]),
+            device,
+        ),
+        Tensor::from_data(
+            TensorData::new(input.graph.to_vec(), [1, GRAPH_INPUTS]),
+            device,
+        ),
+        std::mem::replace(recurrent, model.initial_state(1, device)?),
         device,
+        mode,
     )?;
-    let mask_tensor = Tensor::from_data(TensorData::new(mask.to_vec(), [1, ACTIONS]), device);
-    let logits = output.action_logits + (mask_tensor.ones_like() - mask_tensor) * -1.0e9;
+    *recurrent = output.state;
+    let mask_tensor = Tensor::from_data(TensorData::new(input.mask.to_vec(), [1, ACTIONS]), device);
+    let logits = output.logits + (mask_tensor.ones_like() - mask_tensor) * -1.0e9;
     let values = logits.into_data().try_to_vec::<f32>()?;
     let best = values
         .iter()
