@@ -1,5 +1,34 @@
 # Current Rust implementation
 
+## Candidate-conditioned Noesis evaluation — 2026-12-10
+
+The Noesis experiment now conditions criticism on the sampled candidate and
+stores/restores that candidate with the evaluated latent state. Unlabeled
+delayed-memory candidates are not ranked. Reachability verification compares a
+proposal with exact source-reachability closure and rejects trivial all-true
+assignments in the adversarial probe. Candidate evaluation, selection and
+rollback are now used during training as well as inference.
+
+On two generated-task seeds, learned critic selection improved held-out exact
+episode success over that model's raw candidate stream by 12.81/16.25 points
+and over random revision by 22.50/17.19 points. Both learned-critic results
+remained below independently trained no-feedback controls (48.13% and 49.38%).
+Adaptive stopping yielded only 8.75% on seed 73132 and did not save candidate
+evaluations. This is a narrow within-checkpoint ranking signal, not evidence
+that reflection training improves task success or generalizes. Proposals are
+still binary samples, there are no typed reasoning actions or explicit learned
+backtracking, and Praxis multitask pretraining remains open. See the latest
+experiment and historical answer-oracle reconciliation in
+`docs/JEV_RESEARCH.md`.
+
+The Engine's `run-graph` CLI now executed this 141K Noesis checkpoint with an
+existing trained 8K Praxis checkpoint for one bounded cycle. It produced two
+entity outputs and a persistent state snapshot, and correctly marked the
+result `unverified`. The pair needed a deterministic message-width adapter
+(12↔16); that bridge is untrained and does not establish latent coordination.
+This verifies checkpoint loading/execution only, not a completed reasoning
+task or a general-purpose Praxis model.
+
 ## Reflection mismatch controls and bounded recurrent training — 2026-12-10
 
 The shared multitask Noesis trainer now compares independently trained
@@ -41,14 +70,16 @@ verifier retain capacity. The durable-session fixture now reopens SQLite and
 checks its original charges, references and pinned profile before confirming a
 legacy resume is denied without a new provider call.
 
-2026-12-10 checks: workspace format, all-target check, and strict all-target
-Clippy passed; the lab passed 66 Rust tests across all targets. The full
-workspace test run remains red: 894 passed, 9 failed, and 1 was ignored in the
-library test target. Failures cover configured-project advice payloads, legacy
-engine convergence/reflection expectations, project/reference context,
+2026-12-10 checks: workspace format and all-target check passed; the lab passed
+all target tests (69 tests, including the 10 Noesis reflection
+regressions). The full workspace test run remains red: 895 passed, 8 failed,
+and 1 was ignored in the library test target. One stale advice-snapshot test
+was corrected by restoring the captured workflow text and keeping client
+execution permission false. Remaining failures cover legacy Engine
+convergence/reflection expectations, project/reference reasoning context,
 registered checker identity, and zero-tool-budget routing. Integration targets
-were not run because the library test target failed. No neural model is
-integrated or promoted; no full release-readiness claim is made.
+were not run because the library test target failed. No model is promoted and
+no full release-readiness claim is made.
 
 ## First separately trained Jev research alternatives — 2026-12-09
 

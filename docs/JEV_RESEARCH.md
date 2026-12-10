@@ -2,6 +2,134 @@
 
 **Status: active research; no general cognitive capability is claimed.**
 
+## Candidate-conditioned reflection audit and paired held-out experiment — 10 December 2026
+
+The earlier critic saw the recurrent state before candidate sampling. The
+current runner now samples a proposal, writes that exact proposal into reserved
+observation feature 17, and evaluates it in a second Noesis forward pass from
+the same pre-proposal latent state. The critic and value estimates are thus
+conditional on the candidate. A candidate and its evaluated latent state are
+saved together; a later candidate replaces them only when its learned failure
+score is lower. The trainer uses the same candidate-conditioned pass and
+selection/rollback operation. Episodes with no labels are neither scored nor
+saved as ranked candidates, which prevents an unevaluated delayed-memory state
+from displacing a labeled candidate. The shared model library tests that the
+same candidate-conditioned checkpoint output is obtained through the artifact
+loader used by the Engine.
+
+The reachability process verifier now computes exact directed reachability from
+the designated source and compares each labeled candidate bit with the closure.
+It therefore rejects the trivial all-reachable assignment when unreachable
+nodes exist. In the held-out adversarial probe it falsely accepted 0 of 53–55
+all-reachable candidates per seed. This is a finite generated probe, not a
+formal verifier audit over arbitrary inputs.
+
+Two scheduled-diagnosis seeds were run on the RTX 3060, each with 512 generated
+training episodes, 4,096 updates, batch 8, width 128 (141,459 parameters), and
+320 held-out episodes. The independent random seeds share the deterministic
+task split procedure but use distinct example seeds. Test exact-episode success:
+
+| Seed | Raw output from scheduled-trained model | Learned candidate critic | Random revision | Adaptive learned control | Independently trained no-feedback model |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 73131 | 34.38% | 47.19% | 24.69% | not run in this binary | 48.13% |
+| 73132 | 23.13% | 39.38% | 22.19% | 8.75% | 49.38% |
+
+The learned critic improved over the same scheduled-trained checkpoint's raw
+candidate stream by 12.81 and 16.25 percentage points, and exceeded random
+revision by 22.50 and 17.19 points. It corrected 43.36% and 34.04% of initially
+wrong episodes, while regressing 20.59% and 17.14% of initially correct ones.
+Candidate-pair ranking accuracy was 87.8% on the scheduled model's seed 73132
+test. However, neither learned-critic run beat its independently trained
+no-feedback control (48.13% and 49.38%). The no-feedback seed-73132 checkpoint
+itself reached 49.38% exact test success; its validation exact success was
+65.0%, not its test result. The adaptive value threshold regressed to 8.75%
+test exact success and still did not reduce evaluated candidates (7.8 per
+example), so learned stopping is not demonstrated. These are paired outcomes
+from narrow synthetic tasks, not evidence that the reflection mechanism
+generalizes.
+
+On seed 73132, the scheduled model's learned critic improved over its raw
+candidate stream and random revision within that checkpoint, while an
+independently trained no-feedback checkpoint performed better overall. The
+critic reduced regression relative to raw sampling, but still regressed 17.14%
+of initially correct episodes. This is evidence of a narrow candidate-ranking
+signal on five generated binary-output families, not a net improvement from
+reflection training. Alternatives remain stochastic samples from the same
+binary head; process diagnosis is aggregate; there is no typed diagnosis,
+explicit strategy alternative, learned backtrack operator, or useful learned
+stopping improvement. The model performs up to eight fixed recurrent steps.
+
+The Engine's first paired-checkpoint probe exposed different message widths in
+the available trained Praxis (12) and candidate Noesis (16) artifacts. The
+shared library and Engine now adapt cross-role vectors by zero-padding or
+truncation so either checkpoint can be loaded and invoked. This compatibility
+bridge is deterministic and untrained; it does not establish useful learned
+communication, and truncation can discard message dimensions. A regression
+test now runs the Engine graph-pair path with independently sized message
+widths. `cogfabric-jev run-graph` then loaded and executed the actual 141K
+candidate-conditioned Noesis checkpoint and the existing 8K trained Praxis
+checkpoint, returned two Noesis entity outputs, advanced persistent state to
+cycle 1, and wrote the state snapshot with mode 0600. The execution was marked
+unverified as designed. This validates artifact loading and a bounded runtime
+cycle, not a complete task solve, learned cooperation, or a multitask Praxis
+capability.
+
+Reproduce the seed-73132 scheduled and no-feedback conditions (use distinct
+output directories):
+
+```bash
+cargo run --release --manifest-path research/jev-lab/Cargo.toml --features cuda \
+  --bin jev_multitask_noesis -- --device cuda --gpu-index 0 --max-vram-mib 4096 \
+  --train-examples 512 --epochs 64 --batch-size 8 --hidden-width 128 \
+  --tbptt-window 8 --training-mode scheduled-diagnosis --seed 73132 \
+  --output-dir /home/$USER/.cache/cgf-research-data/jev-candidate-conditioned-v2-seed73132-scheduled
+
+cargo run --release --manifest-path research/jev-lab/Cargo.toml --features cuda \
+  --bin jev_multitask_noesis -- --device cuda --gpu-index 0 --max-vram-mib 4096 \
+  --train-examples 512 --epochs 64 --batch-size 8 --hidden-width 128 \
+  --tbptt-window 8 --training-mode no-feedback --seed 73132 \
+  --output-dir /home/$USER/.cache/cgf-research-data/jev-candidate-conditioned-v2-seed73132-nofeedback
+```
+
+The run sampled process VRAM peak at 2,594,177,024 bytes (about 2.42 GiB) and
+peak RSS at 1,591,624 KiB; training took about 166 seconds per seed. The 4 GiB
+limit is a sampled soft monitor and the process includes backend context and
+workspace allocations. A 3 GiB backend reserve is used for preflight, but this
+does not enforce an allocator-level cap. Artifacts/reports are local-only under
+`~/.cache/cgf-research-data/jev-candidate-conditioned-*` and are not committed.
+
+The audit also reconciles older answer-oracle measurements: 23.75% (seed 73131)
+and 13.44% (seed 73132) were scheduled-diagnosis-trained checkpoints evaluated
+with answer-bit inference feedback. The 97.81% result was a different,
+answer-oracle-trained seed-73131 checkpoint evaluated with answer-bit feedback;
+that checkpoint scored 11.88% without the leaked feedback. They describe
+different training/inference conditions, not conflicting reports. The latest
+candidate-conditioned seed-73132 report's answer-oracle inference control is
+10.0% exact success, again on the scheduled-trained checkpoint.
+
+### Research mechanisms inspected and adaptation boundary
+
+HRM's implementation has separately updated fast and slow recurrent states and
+adaptive computation; TRM recursively refines a latent/candidate pair with
+deep supervision. The current model shares one recurrent Noesis core and adds
+an explicit candidate-conditioned evaluator pass, but it does not reproduce
+either full architecture or their complete training recipe. MuZero combines a
+learned latent transition/reward/value/policy model with tree search; the
+current runner has no learned transition model or MCTS. Expert Iteration
+collects search-generated candidates and trains on high-reward examples; this
+experiment ranks samples but does not yet train from a replay buffer of
+search-improved trajectories. These distinctions guide the next design rather
+than being presented as reproduced results. See the [HRM implementation](https://github.com/sapientinc/HRM/blob/main/models/hrm/hrm_act_v1.py),
+[TRM training loop](https://github.com/SamsungSAILMontreal/TinyRecursiveModels/blob/main/pretrain.py),
+[MuZero paper](https://arxiv.org/abs/1911.08265), and
+[TorchRL Expert Iteration recipe](https://github.com/pytorch/rl/blob/main/sota-implementations/expert-iteration/README.md).
+
+The next capability milestone is still open: typed candidate structures,
+learned revision/backtracking actions, explicit matched-compute search and
+reflection baselines, additional paired seeds and scaling runs, trained Praxis
+on decomposition/tool/expert/resource tasks, and multi-family Engine
+evaluation. No general reasoning or model-family completion is claimed.
+
 ## Reflection mismatch controls and recurrent-memory budget probe — 10 December 2026
 
 The earlier reflection pilot gave the model exact per-entity correctness bits
@@ -35,13 +163,18 @@ between objective conditions per seed; no-feedback and scheduled-diagnosis
 models were independently initialized and trained. Results are exact task
 success on 320 generated test episodes per run:
 
-| Seed | Independently trained no-feedback model | Scheduled-diagnosis model, no inference feedback | Scheduled model, learned critic | Scheduled model, process verifier | Answer-oracle-trained model, answer bit | Same answer-oracle-trained model, no feedback |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 73131 | 44.69% | 24.69% | 21.25% | 24.69% | 23.75% | 11.88% |
-| 73132 | 14.06% | 11.88% | 11.56% | 11.88% | not run | not run |
+| Seed | Independently trained no-feedback model | Scheduled-diagnosis model, no inference feedback | Scheduled model, learned critic | Scheduled model, process verifier | Scheduled model, answer-bit feedback | Separately answer-oracle-trained model, answer-bit feedback | Same answer-oracle-trained model, no feedback |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 73131 | 44.69% | 24.69% | 21.25% | 24.69% | 23.75% | 97.81% | 11.88% |
+| 73132 | 14.06% | 11.88% | 11.56% | 11.88% | 13.44% | not run | not run |
 
 The first seed's answer-oracle-trained model achieves 97.81% exact success when
-fed the per-output answer bit, but only 11.88% without it. This is strong
+fed the per-output answer bit, but only 11.88% without it. The separate 23.75%
+figure is the scheduled-diagnosis-trained checkpoint evaluated with an
+answer-bit feedback cue; it was not trained on answer-oracle feedback. The
+13.44% figure in seed 73132 has the same interpretation. This distinction
+reconciles the old report values. The large gap between 97.81% and 23.75% comes
+from different training conditions, not conflicting measurements. This is strong
 evidence that the former training signal creates an inference mismatch. The
 scheduled critic has high aggregate process-failure recall on these generated
 constraints (about 95–98% in these runs) but does not improve exact task

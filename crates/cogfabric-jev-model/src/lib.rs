@@ -566,6 +566,10 @@ impl PraxisModel {
 pub const ARTIFACT_FORMAT_VERSION: u16 = 1;
 pub const ARTIFACT_ARCHITECTURE_ID: &str = "jev_shared_recurrent_graph_v2";
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+/// Feature slot reserved by candidate-conditioned Noesis evaluation. A task
+/// encoder may leave it zero for proposal generation, then set the proposed
+/// binary decision before the evaluator pass.
+pub const NOESIS_CANDIDATE_CONDITION_FEATURE: usize = 17;
 
 pub fn cpu_device() -> Device {
     Device::flex()
@@ -735,10 +739,6 @@ impl PersistentCognitiveState {
             noesis.role() == CognitiveRole::Noesis,
             "Noesis artifact required"
         );
-        ensure!(
-            praxis.manifest.message_width == noesis.manifest.message_width,
-            "Praxis and Noesis message widths must match"
-        );
         validate_entity_ids(&entity_ids)?;
         Ok(Self {
             format_version: 2,
@@ -772,8 +772,7 @@ impl PersistentCognitiveState {
                 && self.praxis_latent.len() == praxis.manifest.hidden_width
                 && self.noesis_latent.len() == noesis.manifest.hidden_width * self.entity_ids.len()
                 && self.praxis_to_noesis.len() == noesis.manifest.message_width
-                && self.noesis_to_praxis.len() == praxis.manifest.message_width
-                && praxis.manifest.message_width == noesis.manifest.message_width,
+                && self.noesis_to_praxis.len() == praxis.manifest.message_width,
             "Persistent Jev pair state is incompatible with the loaded roles"
         );
         ensure!(
@@ -787,6 +786,16 @@ impl PersistentCognitiveState {
         );
         Ok(())
     }
+}
+
+/// Deterministically adapts one role's latent message to the peer's declared
+/// width. This zero-pads or truncates; it is a compatibility bridge, not a
+/// learned communication projection.
+pub fn adapt_peer_message(message: &[f32], target_width: usize) -> Vec<f32> {
+    let mut adapted = vec![0.0; target_width];
+    let copied = message.len().min(target_width);
+    adapted[..copied].copy_from_slice(&message[..copied]);
+    adapted
 }
 
 fn validate_entity_ids(entity_ids: &[String]) -> Result<()> {
@@ -1270,6 +1279,53 @@ mod tests {
             p_after.action_logits.to_data().try_to_vec::<f32>().unwrap()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn candidate_conditioned_noesis_checkpoint_matches_loaded_graph_inference() {
+        let device = Device::flex();
+        let model = NoesisModel::new(24, 16, 8, &device).unwrap();
+        let checkpoint = checkpoint_bytes(&model).unwrap();
+        let manifest =
+            ArtifactManifest::for_noesis("noesis.candidate-test", &model, 1, &checkpoint);
+        let loaded = LoadedJevArtifact::load_bytes(
+            &manifest.to_json_bytes().unwrap(),
+            &checkpoint,
+            CognitiveRole::Noesis,
+            device.clone(),
+        )
+        .unwrap();
+        let mut observations = vec![0.0_f32; 2 * 24];
+        observations[NOESIS_CANDIDATE_CONDITION_FEATURE] = 1.0;
+        let state = vec![0.0_f32; 2 * 16];
+        let peer = vec![0.0_f32; 8];
+        let attention = vec![1_u8; 4];
+        let engine_outputs = loaded
+            .infer_graph_step(&observations, &state, &peer, 2, &attention)
+            .unwrap();
+
+        let direct = model
+            .forward_graph(
+                Tensor::from_data(TensorData::new(observations, [2, 24]), &device),
+                Tensor::zeros([2, 16], &device),
+                Tensor::zeros([2, 8], &device),
+                Tensor::from_data(TensorData::new(vec![1.0; 4], [2, 2]), &device),
+            )
+            .unwrap();
+        let direct_scores = direct
+            .criticism_logits
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        for (engine, direct) in engine_outputs.iter().zip(direct_scores) {
+            assert!((engine.criticism_logits[0] - direct).abs() < 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn peer_message_width_adapter_pads_and_truncates() {
+        assert_eq!(adapt_peer_message(&[1.0, 2.0], 4), vec![1.0, 2.0, 0.0, 0.0]);
+        assert_eq!(adapt_peer_message(&[1.0, 2.0, 3.0], 2), vec![1.0, 2.0]);
     }
 
     #[test]

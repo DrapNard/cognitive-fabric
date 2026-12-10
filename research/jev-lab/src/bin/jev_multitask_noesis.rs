@@ -16,6 +16,7 @@ use cogfabric_jev_lab::{
     experiment::{
         estimate_training_memory, CudaBudgetMonitor, MemoryEstimate, CUDA_VRAM_CAP_BYTES,
     },
+    jev_model::NOESIS_CANDIDATE_CONDITION_FEATURE,
     jev_model::{checkpoint_bytes, ArtifactManifest, NoesisModel},
 };
 use serde::{Deserialize, Serialize};
@@ -27,8 +28,14 @@ const MESSAGE_WIDTH: usize = 16;
 const MAX_NODES: usize = 25;
 const MAX_STEPS: usize = 8;
 const TASK_COUNT: usize = 5;
+// First RTX 3060 candidate-evaluation profiling run measured 2.59 GB process
+// VRAM despite a 14 MB tensor estimate. Keep a 3 GiB CUDA runtime/backend
+// reserve until allocator-level workspace telemetry is available.
+const CUDA_BACKEND_RESERVE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 const PREVIOUS_PREDICTION: usize = 14;
 const VERIFIER_FEEDBACK: usize = 15;
+// Slot 17 is intentionally reserved: the evaluator receives this model
+// proposal as part of its input, after the generator has sampled it.
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum DeviceChoice {
@@ -93,8 +100,10 @@ enum TaskFamily {
 enum FeedbackMode {
     None,
     LearnedCritic,
+    AdaptiveLearned,
     ProcessVerifier,
     AnswerOracleControl,
+    RandomRevision,
 }
 
 impl TaskFamily {
@@ -150,6 +159,12 @@ struct Metrics {
     final_accuracy_by_task: BTreeMap<String, f64>,
     critic_precision: f64,
     critic_recall: f64,
+    candidate_ranking_accuracy: f64,
+    corrected_episode_rate: f64,
+    regression_episode_rate: f64,
+    mean_candidates_evaluated: f64,
+    reachability_adversarial_cases: usize,
+    reachability_false_acceptances: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -179,9 +194,17 @@ struct Report {
     training_millis: u128,
     validation_millis: u128,
     test_millis: u128,
+    peak_rss_after_data_kib: Option<u64>,
+    peak_rss_after_training_kib: Option<u64>,
     peak_rss_kib: Option<u64>,
     estimated_training_bytes: u64,
+    estimated_model_and_activation_bytes: u64,
+    cuda_backend_reserve_bytes: u64,
     configured_cuda_cap_bytes: u64,
+    cuda_process_baseline_bytes: Option<u64>,
+    measured_process_vram_training_peak_bytes: Option<u64>,
+    measured_process_vram_evaluation_peak_bytes: Option<u64>,
+    measured_process_vram_evaluation_increment_bytes: Option<u64>,
     measured_process_vram_peak_bytes: Option<u64>,
     cuda_gpu_name: Option<String>,
     dataset_sha256: String,
@@ -191,11 +214,16 @@ struct Report {
     validation_with_learned_critic: Metrics,
     validation_with_process_diagnosis: Metrics,
     validation_with_answer_oracle_control: Metrics,
+    validation_with_random_revision: Metrics,
+    validation_with_adaptive_learned_control: Metrics,
     calibrated_critic_threshold: f32,
+    calibrated_stop_threshold: f32,
     test_equal_compute: Metrics,
     test_with_learned_critic: Metrics,
     test_with_process_diagnosis: Metrics,
     test_with_answer_oracle_control: Metrics,
+    test_with_random_revision: Metrics,
+    test_with_adaptive_learned_control: Metrics,
     limitations: Vec<&'static str>,
 }
 
@@ -632,6 +660,7 @@ fn main() -> Result<()> {
         .collect::<Vec<_>>();
     let dataset_sha256 = hash_json(&(&train, &validation, &test))?;
     let data_prep_millis = data_started.elapsed().as_millis();
+    let peak_rss_after_data_kib = peak_rss_kib();
 
     let device = match args.device {
         DeviceChoice::Flex => Device::flex(),
@@ -661,7 +690,20 @@ fn main() -> Result<()> {
     let rows = args.batch_size * MAX_NODES;
     let base_estimate = estimate_training_memory(parameters, rows, args.hidden_width, MAX_STEPS)?;
     let attention_workspace = (rows * rows * std::mem::size_of::<f32>() * 4 * MAX_STEPS) as u64;
-    let estimated_training_bytes = base_estimate.training_bytes + attention_workspace;
+    let parameter_storage = (parameters as u64).saturating_mul(16);
+    let activation_allowance = base_estimate
+        .training_bytes
+        .saturating_sub(parameter_storage);
+    let estimated_model_and_activation_bytes = parameter_storage
+        .saturating_add(activation_allowance.saturating_mul(2))
+        .saturating_add(attention_workspace.saturating_mul(2));
+    let cuda_backend_reserve_bytes = if matches!(args.device, DeviceChoice::Cuda) {
+        CUDA_BACKEND_RESERVE_BYTES
+    } else {
+        0
+    };
+    let estimated_training_bytes = estimated_model_and_activation_bytes
+        .saturating_add(cuda_backend_reserve_bytes);
     if estimated_training_bytes > args.max_vram_mib * 1024 * 1024 {
         bail!("training memory estimate exceeds the configured VRAM budget")
     }
@@ -728,6 +770,7 @@ fn main() -> Result<()> {
         }
     }
     let training_millis = training_start.elapsed().as_millis();
+    let peak_rss_after_training_kib = peak_rss_kib();
     let train_loss_final = mean_loss(
         &model,
         &train,
@@ -740,14 +783,24 @@ fn main() -> Result<()> {
     if let Some(monitor) = &monitor {
         monitor.check_batch_boundary()?;
     }
-    let measured_process_vram_peak_bytes = monitor.as_ref().map(CudaBudgetMonitor::peak_bytes);
+    let measured_process_vram_training_peak_bytes =
+        monitor.as_ref().map(CudaBudgetMonitor::peak_bytes);
+    let cuda_process_baseline_bytes = monitor
+        .as_ref()
+        .map(CudaBudgetMonitor::baseline_bytes);
     let cuda_gpu_name = monitor
         .as_ref()
         .map(|monitor| monitor.gpu_name().to_owned());
-    drop(monitor);
 
     let model = model.valid();
     let calibrated_critic_threshold = calibrate_critic_threshold(&model, &validation, &device)?;
+    let calibrated_stop_threshold = calibrate_stop_threshold(
+        &model,
+        &validation,
+        &device,
+        calibrated_critic_threshold,
+        args.seed,
+    )?;
     let validation_start = Instant::now();
     let no_feedback_validation = evaluate(
         &model,
@@ -755,6 +808,7 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::None,
         calibrated_critic_threshold,
+        calibrated_stop_threshold,
         args.seed,
     )?;
     let learned_critic_validation = evaluate(
@@ -763,6 +817,7 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::LearnedCritic,
         calibrated_critic_threshold,
+        calibrated_stop_threshold,
         args.seed,
     )?;
     let feedback_validation = evaluate(
@@ -771,6 +826,7 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::ProcessVerifier,
         calibrated_critic_threshold,
+        calibrated_stop_threshold,
         args.seed,
     )?;
     let answer_oracle_validation = evaluate(
@@ -779,6 +835,25 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::AnswerOracleControl,
         calibrated_critic_threshold,
+        calibrated_stop_threshold,
+        args.seed,
+    )?;
+    let random_revision_validation = evaluate(
+        &model,
+        &validation,
+        &device,
+        FeedbackMode::RandomRevision,
+        calibrated_critic_threshold,
+        calibrated_stop_threshold,
+        args.seed,
+    )?;
+    let adaptive_validation = evaluate(
+        &model,
+        &validation,
+        &device,
+        FeedbackMode::AdaptiveLearned,
+        calibrated_critic_threshold,
+        calibrated_stop_threshold,
         args.seed,
     )?;
     let validation_millis = validation_start.elapsed().as_millis();
@@ -789,6 +864,7 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::None,
         calibrated_critic_threshold,
+        calibrated_stop_threshold,
         args.seed,
     )?;
     let learned_critic_test = evaluate(
@@ -797,6 +873,7 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::LearnedCritic,
         calibrated_critic_threshold,
+        calibrated_stop_threshold,
         args.seed,
     )?;
     let feedback_test = evaluate(
@@ -805,6 +882,7 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::ProcessVerifier,
         calibrated_critic_threshold,
+        calibrated_stop_threshold,
         args.seed,
     )?;
     let answer_oracle_test = evaluate(
@@ -813,9 +891,37 @@ fn main() -> Result<()> {
         &device,
         FeedbackMode::AnswerOracleControl,
         calibrated_critic_threshold,
+        calibrated_stop_threshold,
+        args.seed,
+    )?;
+    let random_revision_test = evaluate(
+        &model,
+        &test,
+        &device,
+        FeedbackMode::RandomRevision,
+        calibrated_critic_threshold,
+        calibrated_stop_threshold,
+        args.seed,
+    )?;
+    let adaptive_test = evaluate(
+        &model,
+        &test,
+        &device,
+        FeedbackMode::AdaptiveLearned,
+        calibrated_critic_threshold,
+        calibrated_stop_threshold,
         args.seed,
     )?;
     let test_millis = test_start.elapsed().as_millis();
+    if let Some(monitor) = &monitor {
+        monitor.check_batch_boundary()?;
+    }
+    let measured_process_vram_peak_bytes = monitor.as_ref().map(CudaBudgetMonitor::peak_bytes);
+    let measured_process_vram_evaluation_peak_bytes = measured_process_vram_peak_bytes;
+    let measured_process_vram_evaluation_increment_bytes = measured_process_vram_peak_bytes
+        .zip(measured_process_vram_training_peak_bytes)
+        .map(|(evaluation_peak, training_peak)| evaluation_peak.saturating_sub(training_peak));
+    drop(monitor);
 
     let checkpoint = checkpoint_bytes(&model)?;
     let checkpoint_sha256 = format!("{:x}", Sha256::digest(&checkpoint));
@@ -863,9 +969,17 @@ fn main() -> Result<()> {
         training_millis,
         validation_millis,
         test_millis,
+        peak_rss_after_data_kib,
+        peak_rss_after_training_kib,
         peak_rss_kib: peak_rss_kib(),
         estimated_training_bytes,
+        estimated_model_and_activation_bytes,
+        cuda_backend_reserve_bytes,
         configured_cuda_cap_bytes: args.max_vram_mib * 1024 * 1024,
+        cuda_process_baseline_bytes,
+        measured_process_vram_training_peak_bytes,
+        measured_process_vram_evaluation_peak_bytes,
+        measured_process_vram_evaluation_increment_bytes,
         measured_process_vram_peak_bytes,
         cuda_gpu_name,
         dataset_sha256: data_hash,
@@ -875,11 +989,16 @@ fn main() -> Result<()> {
         validation_with_learned_critic: learned_critic_validation,
         validation_with_process_diagnosis: feedback_validation,
         validation_with_answer_oracle_control: answer_oracle_validation,
+        validation_with_random_revision: random_revision_validation,
+        validation_with_adaptive_learned_control: adaptive_validation,
         calibrated_critic_threshold,
+        calibrated_stop_threshold,
         test_equal_compute: no_feedback_test,
         test_with_learned_critic: learned_critic_test,
         test_with_process_diagnosis: feedback_test,
         test_with_answer_oracle_control: answer_oracle_test,
+        test_with_random_revision: random_revision_test,
+        test_with_adaptive_learned_control: adaptive_test,
         limitations: vec![
             "All task families are procedurally generated and share a binary node-output contract; this does not establish transfer to arbitrary reasoning tasks.",
             "The composed grid rule and larger-size split are held out; each primitive transform and the task family are present in training.",
@@ -915,50 +1034,130 @@ fn episode_loss(
     let mut feedback = vec![0.0_f32; rows];
     let mut random = Rng(seed.max(1));
     let mut total_loss = Tensor::zeros([1], device);
+    let mut best_scores = vec![f32::INFINITY; batch];
+    let mut best_candidates = vec![None::<Vec<f32>>; batch];
+    let mut best_state = Tensor::zeros([rows, model.core.hidden_width()], device);
     for step in 0..MAX_STEPS {
-        let (observation, targets, label_mask) = batch_step(samples, step, &previous, &feedback);
+        let (observation_values, targets, label_mask) =
+            batch_step(samples, step, &previous, &feedback);
         let observation = Tensor::from_data(
-            TensorData::new(observation, [rows, OBSERVATION_WIDTH]),
+            TensorData::new(observation_values.clone(), [rows, OBSERVATION_WIDTH]),
             device,
         );
         let peer = Tensor::zeros([rows, MESSAGE_WIDTH], device);
-        let output = model.forward_graph(observation, state, peer, attention.clone())?;
-        state = output.latent.clone();
+        let output = model.forward_graph(
+            observation.clone(),
+            state.clone(),
+            peer.clone(),
+            attention.clone(),
+        )?;
+        let logits = output.reachability_logits.clone().reshape([rows]);
+        let predicted = activation::sigmoid(logits.clone());
+        let probabilities = predicted.clone().into_data().try_to_vec::<f32>()?;
+        let candidate = sample_binary(&probabilities, &mut random);
+        let conditioned = Tensor::from_data(
+            TensorData::new(
+                candidate_conditioned_observations(&observation_values, &candidate, rows),
+                [rows, OBSERVATION_WIDTH],
+            ),
+            device,
+        );
+        // The evaluator reprocesses the proposal-conditioned observation from
+        // the same pre-proposal state; it cannot score an unseen future answer.
+        let evaluated = model.forward_graph(conditioned, state.clone(), peer, attention.clone())?;
         let target = Tensor::from_data(TensorData::new(targets.clone(), [rows]), device);
         let mask = Tensor::from_data(TensorData::new(label_mask.clone(), [rows]), device);
         let count = mask.clone().sum().clamp_min(1.0);
-        let logits = output.reachability_logits.reshape([rows]);
-        let predicted = activation::sigmoid(logits.clone());
         let task_loss = ((predicted.clone() - target.clone()).powf_scalar(2.0) * mask.clone())
             .sum()
             / count.clone();
-
-        let probabilities = predicted.clone().into_data().try_to_vec::<f32>()?;
-        let candidate = sample_binary(&probabilities, &mut random);
         let mut diagnostic_severity = vec![None; batch];
         let mut episode_rewards = vec![0.0_f32; batch];
         let mut process_failures = vec![None; batch];
+        let mut selected_scores = vec![0.0_f32; batch];
+        let mut choose_current = vec![1.0_f32; rows];
+        let mut save_current = vec![0.0_f32; rows];
+        let critic_probabilities = activation::sigmoid(evaluated.criticism_logits.clone())
+            .reshape([rows])
+            .into_data()
+            .try_to_vec::<f32>()?;
         for (sample_index, sample) in samples.iter().enumerate() {
             let base = sample_index * MAX_NODES;
             let sample_candidate = &candidate[base..base + MAX_NODES];
-            let severity = process_diagnostic(sample, sample_candidate);
+            let process_severity = process_diagnostic(sample, sample_candidate);
+            let labelled = label_mask[base..base + MAX_NODES]
+                .iter()
+                .filter(|value| **value > 0.0)
+                .count();
+            let outcome_severity = if labelled == 0 {
+                None
+            } else {
+                Some(
+                    sample_candidate
+                        .iter()
+                        .zip(&targets[base..base + MAX_NODES])
+                        .zip(&label_mask[base..base + MAX_NODES])
+                        .filter(|((guess, truth), active)| {
+                            **active > 0.0 && ((**guess >= 0.5) != (**truth >= 0.5))
+                        })
+                        .count() as f32
+                        / labelled as f32,
+                )
+            };
+            let severity = process_severity.or(outcome_severity);
             diagnostic_severity[sample_index] = severity;
             process_failures[sample_index] = severity.map(|value| f32::from(value > 0.0));
-            let mut labelled = 0_usize;
             let mut correct = true;
             for node in 0..MAX_NODES {
                 if label_mask[base + node] > 0.0 {
-                    labelled += 1;
                     correct &= candidate[base + node] == targets[base + node];
                 }
             }
             let outcome_reward = if labelled > 0 && correct { 1.0 } else { 0.0 };
             let process_reward = severity.map_or(0.5, |value| 1.0 - value);
             episode_rewards[sample_index] = 0.5 * outcome_reward + 0.5 * process_reward;
+            let critic_score = critic_probabilities[base..base + MAX_NODES]
+                .iter()
+                .zip(&label_mask[base..base + MAX_NODES])
+                .map(|(score, active)| score * active)
+                .sum::<f32>()
+                / label_mask[base..base + MAX_NODES]
+                    .iter()
+                    .sum::<f32>()
+                    .max(1.0);
+            selected_scores[sample_index] = critic_score;
+            if labelled > 0
+                && matches!(training_mode, TrainingMode::ScheduledDiagnosis)
+                && critic_score > best_scores[sample_index]
+            {
+                choose_current[base..base + MAX_NODES].fill(0.0);
+                save_current[base..base + MAX_NODES].fill(0.0);
+                let selected = best_candidates[sample_index]
+                    .as_ref()
+                    .expect("a ranked candidate exists with a finite saved score");
+                previous[base..base + MAX_NODES].copy_from_slice(selected);
+                selected_scores[sample_index] = best_scores[sample_index];
+            } else if labelled > 0 && matches!(training_mode, TrainingMode::ScheduledDiagnosis) {
+                best_scores[sample_index] = critic_score;
+                best_candidates[sample_index] = Some(sample_candidate.to_vec());
+                save_current[base..base + MAX_NODES].fill(1.0);
+                previous[base..base + MAX_NODES].copy_from_slice(sample_candidate);
+            } else {
+                previous[base..base + MAX_NODES].copy_from_slice(sample_candidate);
+            }
         }
 
-        let criticism_logits = output.criticism_logits.clone().reshape([rows]);
-        let value_logits = output.planning_logits.reshape([rows]);
+        let current_mask =
+            Tensor::from_data(TensorData::new(choose_current.clone(), [rows, 1]), device);
+        let restore_mask = current_mask.clone().ones_like() - current_mask.clone();
+        let save_mask = Tensor::from_data(TensorData::new(save_current, [rows, 1]), device);
+        let best_keep = save_mask.clone().ones_like() - save_mask.clone();
+        let evaluated_state = evaluated.latent.clone();
+        state = current_mask * evaluated_state.clone() + restore_mask * best_state.clone();
+        best_state = save_mask * evaluated_state + best_keep * best_state;
+
+        let criticism_logits = evaluated.criticism_logits.clone().reshape([rows]);
+        let value_logits = evaluated.planning_logits.reshape([rows]);
         let critic_target = match training_mode {
             TrainingMode::NoFeedback => vec![0.0; rows],
             TrainingMode::AnswerOracleControl => candidate
@@ -989,8 +1188,8 @@ fn episode_loss(
         } else if matches!(training_mode, TrainingMode::ScheduledDiagnosis) {
             let mut applicable = vec![0.0; rows];
             for (sample_index, severity) in diagnostic_severity.iter().enumerate() {
+                let base = sample_index * MAX_NODES;
                 if severity.is_some() {
-                    let base = sample_index * MAX_NODES;
                     applicable[base..base + MAX_NODES]
                         .copy_from_slice(&label_mask[base..base + MAX_NODES]);
                 }
@@ -1038,22 +1237,10 @@ fn episode_loss(
             + value_loss * 0.1
             + policy_loss * 0.05;
 
-        let critic_probabilities = activation::sigmoid(output.criticism_logits)
-            .reshape([rows])
-            .into_data()
-            .try_to_vec::<f32>()?;
         feedback = vec![0.0; rows];
         for (sample_index, sample) in samples.iter().enumerate() {
             let base = sample_index * MAX_NODES;
-            let learned_feedback = critic_probabilities[base..base + MAX_NODES]
-                .iter()
-                .zip(&label_mask[base..base + MAX_NODES])
-                .map(|(value, active)| value * active)
-                .sum::<f32>()
-                / label_mask[base..base + MAX_NODES]
-                    .iter()
-                    .sum::<f32>()
-                    .max(1.0);
+            let learned_feedback = selected_scores[sample_index];
             match training_mode {
                 TrainingMode::NoFeedback => {}
                 TrainingMode::AnswerOracleControl => {
@@ -1107,20 +1294,25 @@ fn process_diagnostic(example: &Example, candidate: &[f32]) -> Option<f32> {
         TaskFamily::RelationalLogic => {
             let source = (0..active)
                 .find(|node| example.initial_observation[*node * OBSERVATION_WIDTH + 5] > 0.5)?;
-            let mut violations = usize::from(candidate[source] < 0.5);
-            let mut checked = 1_usize;
-            for from in 0..active {
-                for to in 0..active {
+            let mut reachable = vec![false; active];
+            reachable[source] = true;
+            let mut frontier = vec![source];
+            while let Some(from) = frontier.pop() {
+                for (to, is_reachable) in reachable.iter_mut().enumerate() {
                     if from != to
                         && example.attention_mask[to * MAX_NODES + from] != 0
-                        && candidate[from] >= 0.5
+                        && !*is_reachable
                     {
-                        checked += 1;
-                        violations += usize::from(candidate[to] < 0.5);
+                        *is_reachable = true;
+                        frontier.push(to);
                     }
                 }
             }
-            (violations, checked)
+            let mut violations = 0_usize;
+            for node in 0..active {
+                violations += usize::from((candidate[node] >= 0.5) != reachable[node]);
+            }
+            (violations, active)
         }
         TaskFamily::ConstraintColoring => {
             let mut violations = usize::from(candidate[0] >= 0.5);
@@ -1174,6 +1366,24 @@ fn batch_step(
         masks[base..base + MAX_NODES].copy_from_slice(&sample.labels_at(step));
     }
     (observations, targets, masks)
+}
+
+fn candidate_conditioned_observations(
+    observations: &[f32],
+    candidates: &[f32],
+    rows: usize,
+) -> Vec<f32> {
+    let mut conditioned = observations.to_vec();
+    for (row, candidate) in candidates.iter().copied().enumerate().take(rows) {
+        set_feature(
+            &mut conditioned,
+            row,
+            NOESIS_CANDIDATE_CONDITION_FEATURE,
+            NOESIS_CANDIDATE_CONDITION_FEATURE,
+            candidate,
+        );
+    }
+    conditioned
 }
 
 fn batch_attention(samples: &[&Example]) -> Vec<f32> {
@@ -1237,10 +1447,43 @@ fn calibrate_critic_threshold(
             device,
             FeedbackMode::LearnedCritic,
             threshold,
+            1.1,
             0,
         )?;
         if metrics.final_exact_episode_accuracy > best_accuracy {
             best_accuracy = metrics.final_exact_episode_accuracy;
+            selected = threshold;
+        }
+    }
+    Ok(selected)
+}
+
+fn calibrate_stop_threshold(
+    model: &NoesisModel,
+    examples: &[Example],
+    device: &Device,
+    critic_threshold: f32,
+    seed: u64,
+) -> Result<f32> {
+    let calibration_examples = &examples[..examples.len().min(80)];
+    let mut selected = 1.1_f32;
+    let mut best_score = f64::NEG_INFINITY;
+    for threshold in [0.55_f32, 0.65, 0.75, 0.85, 0.95] {
+        let metrics = evaluate(
+            model,
+            calibration_examples,
+            device,
+            FeedbackMode::AdaptiveLearned,
+            critic_threshold,
+            threshold,
+            seed,
+        )?;
+        // Select the validation threshold by exact task success while charging
+        // a small, predeclared cost for additional candidate evaluations.
+        let score = metrics.final_exact_episode_accuracy
+            - 0.01 * metrics.mean_candidates_evaluated / MAX_STEPS as f64;
+        if score > best_score {
+            best_score = score;
             selected = threshold;
         }
     }
@@ -1253,6 +1496,7 @@ fn evaluate(
     device: &Device,
     feedback_mode: FeedbackMode,
     critic_threshold: f32,
+    stop_threshold: f32,
     seed: u64,
 ) -> Result<Metrics> {
     let mut initial_correct = 0_usize;
@@ -1261,9 +1505,18 @@ fn evaluate(
     let mut final_correct = 0_usize;
     let mut final_total = 0_usize;
     let mut final_exact_episodes = 0_usize;
+    let mut initially_wrong_episodes = 0_usize;
+    let mut corrected_episodes = 0_usize;
+    let mut initially_correct_episodes = 0_usize;
+    let mut regressed_episodes = 0_usize;
+    let mut candidates_evaluated = 0_usize;
     let mut critic_tp = 0_usize;
     let mut critic_fp = 0_usize;
     let mut critic_fn = 0_usize;
+    let mut correctly_ranked_pairs = 0_usize;
+    let mut rankable_candidate_pairs = 0_usize;
+    let mut reachability_adversarial_cases = 0_usize;
+    let mut reachability_false_acceptances = 0_usize;
     let mut per_task = BTreeMap::<String, (usize, usize)>::new();
     for (example_index, example) in examples.iter().enumerate() {
         let attention = Tensor::from_data(
@@ -1284,57 +1537,161 @@ fn evaluate(
         let mut best_candidate: Option<Vec<f32>> = None;
         let mut best_state = None;
         let mut best_critic_score = f32::INFINITY;
+        let mut best_value_score = 0.0_f32;
+        let mut best_verifier_score = f32::INFINITY;
         let mut initial_episode_correct = true;
         let mut final_episode_correct = true;
         let mut initial_labels_seen = false;
         let mut final_labels_seen = false;
+        let mut candidate_evaluations = Vec::<(f32, bool)>::new();
+        if example.task == TaskFamily::RelationalLogic
+            && example
+                .targets
+                .iter()
+                .take(example.active_nodes)
+                .any(|target| *target < 0.5)
+        {
+            reachability_adversarial_cases += 1;
+            let all_reachable = vec![1.0_f32; MAX_NODES];
+            if process_diagnostic(example, &all_reachable) == Some(0.0) {
+                reachability_false_acceptances += 1;
+            }
+        }
         for step in 0..MAX_STEPS {
-            let input_previous: &[f32] = previous.as_slice();
-            let input_feedback: &[f32] = feedback.as_slice();
-            let obs = example.observations_at(step, input_previous, input_feedback);
+            let obs = example.observations_at(step, &previous, &feedback);
             let output = model.forward_graph(
-                Tensor::from_data(TensorData::new(obs, [MAX_NODES, OBSERVATION_WIDTH]), device),
-                state,
+                Tensor::from_data(
+                    TensorData::new(obs.clone(), [MAX_NODES, OBSERVATION_WIDTH]),
+                    device,
+                ),
+                state.clone(),
                 Tensor::zeros([MAX_NODES, MESSAGE_WIDTH], device),
                 attention.clone(),
             )?;
             let probabilities = activation::sigmoid(output.reachability_logits)
                 .into_data()
                 .try_to_vec::<f32>()?;
-            let critic = activation::sigmoid(output.criticism_logits)
-                .into_data()
-                .try_to_vec::<f32>()?;
             let labels = example.labels_at(step);
             let mut candidate = sample_binary(&probabilities, &mut rng);
+            let conditioned = Tensor::from_data(
+                TensorData::new(
+                    candidate_conditioned_observations(&obs, &candidate, MAX_NODES),
+                    [MAX_NODES, OBSERVATION_WIDTH],
+                ),
+                device,
+            );
+            let evaluated = model.forward_graph(
+                conditioned,
+                state.clone(),
+                Tensor::zeros([MAX_NODES, MESSAGE_WIDTH], device),
+                attention.clone(),
+            )?;
+            let critic = activation::sigmoid(evaluated.criticism_logits.clone())
+                .into_data()
+                .try_to_vec::<f32>()?;
+            let value = activation::sigmoid(evaluated.planning_logits.clone())
+                .into_data()
+                .try_to_vec::<f32>()?;
+            let labels_count = labels.iter().filter(|value| **value > 0.0).count();
             let critic_score = critic
                 .iter()
                 .zip(&labels)
                 .map(|(score, active)| score * active)
                 .sum::<f32>()
                 / labels.iter().sum::<f32>().max(1.0);
-            let current_state = output.latent.clone();
+            let candidate_value = value
+                .iter()
+                .zip(&labels)
+                .map(|(score, active)| score * active)
+                .sum::<f32>()
+                / labels.iter().sum::<f32>().max(1.0);
+            let candidate_failed = labels_count > 0
+                && candidate.iter().zip(&example.targets).zip(&labels).any(
+                    |((guess, truth), active)| {
+                        *active > 0.0 && ((*guess >= 0.5) != (*truth >= 0.5))
+                    },
+                );
+            if labels_count > 0 {
+                candidates_evaluated += 1;
+                let critic_positive = critic_score >= critic_threshold;
+                critic_tp += usize::from(critic_positive && candidate_failed);
+                critic_fp += usize::from(critic_positive && !candidate_failed);
+                critic_fn += usize::from(!critic_positive && candidate_failed);
+                candidate_evaluations.push((critic_score, candidate_failed));
+            }
+            let diagnostic = process_diagnostic(example, &candidate);
+            let evaluated_state = evaluated.latent.clone();
             let mut selected_critic_score = critic_score;
-            if matches!(feedback_mode, FeedbackMode::LearnedCritic) {
-                if critic_score <= best_critic_score {
+            let mut selected_value_score = candidate_value;
+            let mut selected_diagnostic = diagnostic;
+            let has_candidate = labels_count > 0;
+            let use_learned_rank = matches!(
+                feedback_mode,
+                FeedbackMode::LearnedCritic | FeedbackMode::AdaptiveLearned
+            );
+            let use_verifier_rank =
+                matches!(feedback_mode, FeedbackMode::ProcessVerifier) && diagnostic.is_some();
+            let use_random_rank = matches!(feedback_mode, FeedbackMode::RandomRevision);
+            if has_candidate && use_learned_rank {
+                if best_candidate.is_none() || critic_score <= best_critic_score {
                     best_critic_score = critic_score;
+                    best_value_score = candidate_value;
                     best_candidate = Some(candidate.clone());
-                    best_state = Some(current_state.clone());
-                    state = current_state;
+                    best_state = Some(evaluated_state.clone());
+                    state = evaluated_state;
                 } else {
                     candidate = best_candidate
                         .as_ref()
-                        .context("learned backtracking has no saved candidate")?
+                        .context("candidate-conditioned ranking lost its saved solution")?
+                        .clone();
+                    state = best_state.as_ref().unwrap().clone();
+                    selected_critic_score = best_critic_score;
+                    selected_value_score = best_value_score;
+                }
+            } else if has_candidate && use_verifier_rank {
+                let score = diagnostic.unwrap_or(1.0);
+                if best_candidate.is_none() || score <= best_verifier_score {
+                    best_verifier_score = score;
+                    best_candidate = Some(candidate.clone());
+                    best_value_score = candidate_value;
+                    best_state = Some(evaluated_state.clone());
+                    state = evaluated_state;
+                } else {
+                    candidate = best_candidate
+                        .as_ref()
+                        .context("process verifier lost its saved solution")?
                         .clone();
                     state = best_state
                         .as_ref()
-                        .context("learned backtracking has no saved latent state")?
+                        .context("process verifier lost its saved state")?
                         .clone();
-                    selected_critic_score = best_critic_score;
+                    selected_diagnostic = Some(best_verifier_score);
+                    selected_value_score = best_value_score;
+                }
+            } else if has_candidate && use_random_rank {
+                let accept = best_candidate.is_none() || rng.bit() == 1;
+                if accept {
+                    best_candidate = Some(candidate.clone());
+                    best_value_score = candidate_value;
+                    best_state = Some(evaluated_state.clone());
+                    state = evaluated_state;
+                } else {
+                    candidate = best_candidate.as_ref().unwrap().clone();
+                    state = best_state.as_ref().unwrap().clone();
+                    selected_value_score = best_value_score;
                 }
             } else {
-                state = current_state;
+                state = evaluated_state;
+                if matches!(
+                    feedback_mode,
+                    FeedbackMode::None | FeedbackMode::AnswerOracleControl
+                ) {
+                    best_candidate = Some(candidate.clone());
+                    best_value_score = candidate_value;
+                    best_state = Some(state.clone());
+                }
             }
-            let diagnostic = process_diagnostic(example, &candidate);
+
             let mut next_feedback = vec![0.0; MAX_NODES];
             for node in 0..MAX_NODES {
                 if labels[node] == 0.0 {
@@ -1342,40 +1699,24 @@ fn evaluate(
                 }
                 let guess = candidate[node];
                 let wrong = guess != example.targets[node];
-                if (example.task != TaskFamily::DelayedMemory && step == 0)
-                    || (example.task == TaskFamily::DelayedMemory && step == 1)
-                {
-                    initial_labels_seen = true;
+                if !initial_labels_seen && labels_count > 0 {
                     initial_episode_correct &= !wrong;
                     initial_total += 1;
                     initial_correct += usize::from(!wrong);
                 }
-                if step + 1 == MAX_STEPS {
-                    final_labels_seen = true;
-                    final_episode_correct &= !wrong;
-                    final_total += 1;
-                    final_correct += usize::from(!wrong);
-                    let entry = per_task.entry(example.task.label().to_owned()).or_default();
-                    entry.0 += usize::from(!wrong);
-                    entry.1 += 1;
-                }
             }
-            if let Some(severity) = diagnostic {
-                let process_failed = severity > 0.0;
-                let critic_positive = selected_critic_score >= critic_threshold;
-                critic_tp += usize::from(critic_positive && process_failed);
-                critic_fp += usize::from(critic_positive && !process_failed);
-                critic_fn += usize::from(!critic_positive && process_failed);
+            if !initial_labels_seen && labels_count > 0 {
+                initial_labels_seen = true;
             }
             match feedback_mode {
                 FeedbackMode::None => {}
                 FeedbackMode::ProcessVerifier => {
-                    if let Some(severity) = diagnostic {
+                    if let Some(severity) = selected_diagnostic {
                         next_feedback[..example.active_nodes].fill(severity);
                     }
                 }
-                FeedbackMode::LearnedCritic => {
-                    if selected_critic_score >= critic_threshold {
+                FeedbackMode::LearnedCritic | FeedbackMode::AdaptiveLearned => {
+                    if has_candidate && selected_critic_score >= critic_threshold {
                         next_feedback[..example.active_nodes].fill(selected_critic_score);
                     }
                 }
@@ -1391,18 +1732,53 @@ fn evaluate(
                         }
                     }
                 }
+                FeedbackMode::RandomRevision => {}
             }
-            if matches!(feedback_mode, FeedbackMode::LearnedCritic) {
-                if let Some(saved_candidate) = best_candidate.as_ref() {
-                    previous.clone_from(saved_candidate);
-                }
-            } else {
-                previous = candidate;
-            }
+            previous = candidate;
             feedback = next_feedback;
+            let should_stop = matches!(feedback_mode, FeedbackMode::AdaptiveLearned)
+                && has_candidate
+                && selected_value_score >= stop_threshold;
+            if should_stop {
+                break;
+            }
         }
-        initial_exact_episodes += usize::from(initial_labels_seen && initial_episode_correct);
-        final_exact_episodes += usize::from(final_labels_seen && final_episode_correct);
+        let final_labels = example.labels_at(MAX_STEPS - 1);
+        for node in 0..MAX_NODES {
+            if final_labels[node] == 0.0 {
+                continue;
+            }
+            final_labels_seen = true;
+            let correct = (previous[node] >= 0.5) == (example.targets[node] >= 0.5);
+            final_episode_correct &= correct;
+            final_total += 1;
+            final_correct += usize::from(correct);
+            let entry = per_task.entry(example.task.label().to_owned()).or_default();
+            entry.0 += usize::from(correct);
+            entry.1 += 1;
+        }
+        for (index, (left_score, left_failed)) in candidate_evaluations.iter().enumerate() {
+            for (right_score, right_failed) in candidate_evaluations.iter().skip(index + 1) {
+                if left_failed == right_failed {
+                    continue;
+                }
+                rankable_candidate_pairs += 1;
+                let pair_correct = if *left_failed {
+                    left_score > right_score
+                } else {
+                    right_score > left_score
+                };
+                correctly_ranked_pairs += usize::from(pair_correct);
+            }
+        }
+        let initial_success = initial_labels_seen && initial_episode_correct;
+        let final_success = final_labels_seen && final_episode_correct;
+        initial_exact_episodes += usize::from(initial_success);
+        final_exact_episodes += usize::from(final_success);
+        initially_wrong_episodes += usize::from(initial_labels_seen && !initial_success);
+        corrected_episodes += usize::from(initial_labels_seen && !initial_success && final_success);
+        initially_correct_episodes += usize::from(initial_success);
+        regressed_episodes += usize::from(initial_success && final_labels_seen && !final_success);
     }
     let ratio = |numerator: usize, denominator: usize| {
         if denominator == 0 {
@@ -1423,6 +1799,12 @@ fn evaluate(
             .collect(),
         critic_precision: ratio(critic_tp, critic_tp + critic_fp),
         critic_recall: ratio(critic_tp, critic_tp + critic_fn),
+        candidate_ranking_accuracy: ratio(correctly_ranked_pairs, rankable_candidate_pairs),
+        corrected_episode_rate: ratio(corrected_episodes, initially_wrong_episodes),
+        regression_episode_rate: ratio(regressed_episodes, initially_correct_episodes),
+        mean_candidates_evaluated: ratio(candidates_evaluated, examples.len()),
+        reachability_adversarial_cases,
+        reachability_false_acceptances,
     })
 }
 
@@ -1577,6 +1959,67 @@ mod tests {
 
         let delayed_memory = Example::generate(19, TaskFamily::DelayedMemory.index(), false);
         assert!(process_diagnostic(&delayed_memory, &delayed_memory.targets).is_none());
+    }
+
+    #[test]
+    fn reachability_verifier_rejects_trivial_all_reachable_predictions() {
+        let mut unreachable = Example::generate(19, TaskFamily::RelationalLogic.index(), false);
+        for from in 0..unreachable.active_nodes {
+            for to in 0..unreachable.active_nodes {
+                unreachable.attention_mask[to * MAX_NODES + from] = u8::from(from == to);
+            }
+        }
+        let all_reachable = vec![1.0; MAX_NODES];
+        assert!(process_diagnostic(&unreachable, &all_reachable).unwrap() > 0.0);
+
+        let mut all_reachable_graph = unreachable.clone();
+        let source = (0..all_reachable_graph.active_nodes)
+            .find(|node| {
+                all_reachable_graph.initial_observation[*node * OBSERVATION_WIDTH + 5] > 0.5
+            })
+            .unwrap();
+        for node in 0..all_reachable_graph.active_nodes {
+            all_reachable_graph.attention_mask[node * MAX_NODES + source] = 1;
+        }
+        assert_eq!(
+            process_diagnostic(&all_reachable_graph, &all_reachable),
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn candidate_evaluator_observation_contains_the_actual_proposal() {
+        let observation = vec![0.0; MAX_NODES * OBSERVATION_WIDTH];
+        let mut candidate = vec![0.0; MAX_NODES];
+        candidate[3] = 1.0;
+        let conditioned = candidate_conditioned_observations(&observation, &candidate, MAX_NODES);
+        assert_eq!(
+            conditioned[3 * OBSERVATION_WIDTH + NOESIS_CANDIDATE_CONDITION_FEATURE],
+            1.0
+        );
+        assert_eq!(
+            conditioned[2 * OBSERVATION_WIDTH + NOESIS_CANDIDATE_CONDITION_FEATURE],
+            0.0
+        );
+        assert_eq!(conditioned[3 * OBSERVATION_WIDTH + 18], 0.0);
+    }
+
+    #[test]
+    fn adaptive_controller_stops_and_does_not_rank_unlabeled_memory_state() {
+        let device = Device::flex();
+        let model = NoesisModel::new(OBSERVATION_WIDTH, 64, MESSAGE_WIDTH, &device).unwrap();
+        let memory = Example::generate(19, TaskFamily::DelayedMemory.index(), false);
+        let metrics = evaluate(
+            &model,
+            &[memory],
+            &device,
+            FeedbackMode::AdaptiveLearned,
+            0.5,
+            0.0,
+            3,
+        )
+        .unwrap();
+        assert_eq!(metrics.mean_candidates_evaluated, 1.0);
     }
 
     #[test]

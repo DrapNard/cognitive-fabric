@@ -348,6 +348,7 @@ fn process_vram_bytes(pid: u32) -> Result<Option<u64>> {
 pub struct CudaBudgetMonitor {
     cap_bytes: u64,
     snapshot: GpuSnapshot,
+    baseline_bytes: u64,
     peak_bytes: Arc<AtomicU64>,
     exceeded: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -373,7 +374,8 @@ impl CudaBudgetMonitor {
             bail!("insufficient free VRAM for estimate plus 256 MiB safety reserve");
         }
         let pid = std::process::id();
-        let peak_bytes = Arc::new(AtomicU64::new(process_vram_bytes(pid)?.unwrap_or(0)));
+        let baseline_bytes = process_vram_bytes(pid)?.unwrap_or(0);
+        let peak_bytes = Arc::new(AtomicU64::new(baseline_bytes));
         let exceeded = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_peak = Arc::clone(&peak_bytes);
@@ -393,6 +395,7 @@ impl CudaBudgetMonitor {
         Ok(Self {
             cap_bytes,
             snapshot,
+            baseline_bytes,
             peak_bytes,
             exceeded,
             stop,
@@ -417,6 +420,12 @@ impl CudaBudgetMonitor {
 
     pub fn peak_bytes(&self) -> u64 {
         self.peak_bytes.load(Ordering::Acquire)
+    }
+
+    /// Process VRAM sampled after device/model allocation and before training.
+    /// This includes the CUDA context and resident parameters.
+    pub fn baseline_bytes(&self) -> u64 {
+        self.baseline_bytes
     }
 
     pub fn cap_bytes(&self) -> u64 {

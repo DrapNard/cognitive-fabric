@@ -645,8 +645,14 @@ impl Engine {
             cycle: state.cycle.saturating_add(1),
             praxis_latent: praxis_output.latent.clone(),
             noesis_latent: noesis_output.latent.clone(),
-            praxis_to_noesis: praxis_output.peer_message.clone(),
-            noesis_to_praxis: noesis_output.peer_message.clone(),
+            praxis_to_noesis: cogfabric_jev_model::adapt_peer_message(
+                &praxis_output.peer_message,
+                noesis.model.manifest.message_width,
+            ),
+            noesis_to_praxis: cogfabric_jev_model::adapt_peer_message(
+                &noesis_output.peer_message,
+                praxis.model.manifest.message_width,
+            ),
             ..state
         };
         next_state.validate(&praxis.model, &noesis.model)?;
@@ -944,8 +950,14 @@ impl Engine {
             cycle: state.cycle.saturating_add(1),
             praxis_latent: praxis_output.latent.clone(),
             noesis_latent,
-            praxis_to_noesis: praxis_output.peer_message.clone(),
-            noesis_to_praxis: noesis_messages,
+            praxis_to_noesis: cogfabric_jev_model::adapt_peer_message(
+                &praxis_output.peer_message,
+                noesis.model.manifest.message_width,
+            ),
+            noesis_to_praxis: cogfabric_jev_model::adapt_peer_message(
+                &noesis_messages,
+                praxis.model.manifest.message_width,
+            ),
             ..state
         };
         next_state.validate(&praxis.model, &noesis.model)?;
@@ -3921,8 +3933,10 @@ mod execution_settings_tests {
         let root = std::env::temp_dir().join(format!("engine-jev-graph-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let device = cogfabric_jev_model::cpu_device();
-        let praxis = cogfabric_jev_model::PraxisModel::new(8, 16, 4, 5, &device).unwrap();
-        let noesis = cogfabric_jev_model::NoesisModel::new(5, 16, 4, &device).unwrap();
+        // Independently trained roles can expose different message widths;
+        // the Engine applies its explicit zero-pad/truncate compatibility bridge.
+        let praxis = cogfabric_jev_model::PraxisModel::new(8, 16, 3, 5, &device).unwrap();
+        let noesis = cogfabric_jev_model::NoesisModel::new(5, 16, 5, &device).unwrap();
         let praxis_bytes = cogfabric_jev_model::checkpoint_bytes(&praxis).unwrap();
         let noesis_bytes = cogfabric_jev_model::checkpoint_bytes(&noesis).unwrap();
         let praxis_manifest = cogfabric_jev_model::ArtifactManifest::for_praxis(
@@ -4013,6 +4027,29 @@ mod execution_settings_tests {
         assert_eq!(
             result.praxis.proposal_logits,
             expected_praxis.proposal_logits
+        );
+        assert_eq!(
+            result.state.praxis_to_noesis,
+            cogfabric_jev_model::adapt_peer_message(
+                &expected_praxis.peer_message,
+                noesis.core.message_width(),
+            )
+        );
+        let expected_noesis_message = expected_noesis.iter().fold(
+            vec![0.0; noesis.core.message_width()],
+            |mut aggregate, output| {
+                for (sum, value) in aggregate.iter_mut().zip(&output.peer_message) {
+                    *sum += *value / entity_ids.len() as f32;
+                }
+                aggregate
+            },
+        );
+        assert_eq!(
+            result.state.noesis_to_praxis,
+            cogfabric_jev_model::adapt_peer_message(
+                &expected_noesis_message,
+                praxis.core.message_width(),
+            )
         );
         for (actual, expected) in result.noesis_entities.iter().zip(expected_noesis) {
             assert_eq!(actual.latent, expected.latent);

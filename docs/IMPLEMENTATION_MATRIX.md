@@ -1,5 +1,56 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Candidate-conditioned Noesis evaluation and revision — 2026-12-10
+
+**Candidate-conditioned critic and rollback: Implemented experimentally; broad
+capability remains Experimental.** `research/jev-lab/src/bin/jev_multitask_noesis.rs`
+now samples the candidate before its critic pass, embeds that exact candidate
+in the model observation, and ranks only candidates with meaningful labels.
+Candidate and recurrent latent state are saved/restored together. Training uses
+the inference candidate-conditioning, ranking and rollback path. The shared
+artifact test verifies candidate-conditioned outputs through Engine loading.
+Reachability closure uses exact source-reachability checks; the finite test
+probe found 0/53–55 false accepts for all-reachable assignments on graphs with
+unreachable nodes. This is not a general formal verifier guarantee.
+
+Across two scheduled-diagnosis seeds (141,459 parameters; 512 generated
+episodes; 4,096 updates), learned critic revision improved exact episode
+success over the same checkpoint's raw output by 12.81 and 16.25 points, and
+over random revision by 22.50 and 17.19 points. It corrected 43.36%/34.04% of
+initially wrong episodes and regressed 20.59%/17.14% of initially correct ones.
+However, both learned-critic results remained below the independently trained
+no-feedback controls (48.13% and 49.38%). For seed 73132 the separately trained
+no-feedback test was 49.38% (its validation result was 65.0%). Adaptive control
+reached only 8.75% exact test success and did not reduce candidate evaluations
+(7.8 per example), so that mechanism is not demonstrated.
+The reports/checkpoints are retained locally under
+`~/.cache/cgf-research-data/jev-candidate-conditioned-*`; they are not checked
+into Git. Peak sampled process VRAM was 2,594,177,024 bytes (about 2.42 GiB),
+peak RSS 1,591,624 KiB; the 4 GiB cap is a soft monitor.
+
+The prior 23.75%/13.44% answer-oracle figures use scheduled-diagnosis-trained
+models with answer-bit feedback at inference. The 97.81%/11.88% pair uses a
+separately answer-oracle-trained seed-73131 model with and without that
+feedback. These are distinct training conditions. Latest seed-73132 scheduled
+model scored 10.0% under answer-oracle inference feedback.
+
+**Still Partial / not implemented:** typed candidate/action output; learned
+diagnosis, strategy alternatives or backtracking operators; adaptive stopping
+that saves computation; equal-compute search and random/no-reflection controls
+across both independent seeds; Praxis multitask pretraining; an explicit
+learned latent transition/search tree; and full task execution through Engine
+with these models remains Experimental. A `cogfabric-jev run-graph` CLI probe
+loaded the actual candidate-conditioned Noesis checkpoint and an existing
+trained task-DAG Praxis checkpoint, produced two entity outputs, advanced one
+persistent cycle, and wrote a mode-0600 state file; the result remains marked
+unverified. Runtime permits differing message widths via a deterministic
+zero-pad/truncate adapter, but that adapter is not trained and can discard
+message dimensions. This is artifact/runtime validation, not task-success or
+learned-cooperation evidence.
+Current proposals are binary samples from the shared model head over five
+procedurally generated families. This result is a narrow correction signal,
+not general reflection or reasoning evidence.
+
 ## Reflection training correction and truncated recurrent training — 2026-12-10
 
 **Reflection methodology: Experimental; correction implemented, benefit not demonstrated.**

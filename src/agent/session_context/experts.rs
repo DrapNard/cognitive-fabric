@@ -282,13 +282,21 @@ impl ExpertRecord {
             "tags": manifest.tags,
             "declared_capabilities": manifest.capabilities,
             "declared_dependencies": manifest.dependencies,
+            "workflow_advice": manifest.workflow.as_ref().map(|text| json!({
+                "format_version": 1,
+                "text": text,
+                "permissions_granted": false
+            })),
             "routing_declarations_sha256": routing_declarations_sha256,
             "workflow_plan": plan,
             "model_selection": manifest.model,
             "registered_model": registered_model_value,
             "trust": "untrusted_operator_published_advice",
             "permissions_granted": false,
-            "executable_by_client_collective": executable,
+            // A frozen workflow description never grants the external client
+            // collective permission to execute it. Engine admission remains a
+            // separate, task-scoped policy decision.
+            "executable_by_client_collective": false,
             "execution_status": if manifest.kind != "workflow" {
                 "metadata_only"
             } else if manifest.provider.is_some() {
