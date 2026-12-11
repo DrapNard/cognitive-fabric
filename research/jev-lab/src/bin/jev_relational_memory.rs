@@ -12,7 +12,7 @@ use burn::{
     tensor::{activation, Device, Tensor, TensorData},
 };
 use clap::Parser;
-use cogfabric_jev_lab::jev_model::JevCore;
+use cogfabric_jev_lab::jev_model::Arche;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, time::Instant};
@@ -87,7 +87,7 @@ struct RelationalMemory {
     query: Linear,
     key: Linear,
     value: Linear,
-    core: JevCore,
+    core: Arche,
     output: Linear,
 }
 impl RelationalMemory {
@@ -97,7 +97,7 @@ impl RelationalMemory {
             query: LinearConfig::new(QUERY_WIDTH, width).init(device),
             key: LinearConfig::new(FACT_WIDTH, width).init(device),
             value: LinearConfig::new(FACT_WIDTH, width).init(device),
-            core: JevCore::new(QUERY_WIDTH, width, width, device)
+            core: Arche::new(QUERY_WIDTH, width, width, device)
                 .expect("fixed relational Jev core dimensions are valid"),
             output: LinearConfig::new(width * 2 + DOMAIN, 1).init(device),
         }
@@ -128,7 +128,7 @@ impl RelationalMemory {
         let latent = self
             .core
             .step(query, state, read.clone())
-            .expect("relational query and memory tensors follow the JevCore contract");
+            .expect("relational query and memory tensors follow the Arche contract");
         self.output
             .forward(Tensor::cat(vec![latent, read, domain], 1))
     }

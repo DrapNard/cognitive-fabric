@@ -130,130 +130,31 @@ fn rebuilt_builtin_registry_preserves_completed_process_history_without_replay()
 }
 
 #[test]
-fn cli_resumes_a_source_bound_builtin_worker_after_original_host_exits() {
+fn cli_blocks_legacy_solver_before_spawning_a_builtin_worker() {
     let home = std::env::temp_dir().join(format!("fabric-builtin-resume-{}", uuid::Uuid::new_v4()));
     Config {
         home: home.clone(),
         interpret_goals: false,
-        timeout_seconds: 120,
         ..Config::default()
     }
     .save()
     .unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-    let mut cfg = Config::load(Some(home.clone()), None).unwrap();
-    cfg.backend = "openai-local".into();
-    cfg.api_base = endpoint;
-    cfg.save().unwrap();
-    let server = std::thread::spawn(move || {
-        use std::{
-            io::{Read, Write},
-            time::{Duration, Instant},
-        };
-        let deadline = Instant::now() + Duration::from_secs(20);
-        for _ in 0..3 {
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "Missing expected inference");
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            };
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut bytes = Vec::new();
-            loop {
-                let mut chunk = [0; 4096];
-                let n = stream.read(&mut chunk).unwrap();
-                assert!(n > 0);
-                bytes.extend_from_slice(&chunk[..n]);
-                assert!(bytes.len() <= 65536);
-                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
-                    let len: usize = headers
-                        .lines()
-                        .find_map(|line| line.strip_prefix("content-length:"))
-                        .unwrap()
-                        .trim()
-                        .parse()
-                        .unwrap();
-                    if bytes.len() >= end + 4 + len {
-                        break;
-                    }
-                }
-            }
-            let body = r#"{"choices":[{"message":{"content":"[1,2,3]"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
-        }
-    });
-    let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_cogfabric"))
-            .arg("--home")
-            .arg(&home)
-            .arg("--json")
-            .arg("--typed-module-worker")
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let first = invoke(&["ask", r#"sort:{"values":[3,1,2]}"#, "--mode", "standard"]);
-    assert!(
-        first.status.success(),
-        "{}",
-        String::from_utf8_lossy(&first.stderr)
+    let outcome = command(
+        &home,
+        &["ask", r#"sort:{"values":[3,1,2]}"#, "--mode", "standard"],
     );
-    let outcome: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
-    let task = outcome["task_id"].as_str().unwrap();
+    assert!(!outcome.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&outcome.stdout).unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["calls"], 0);
     let store = Store::open(&home.join("fabric.sqlite3")).unwrap();
-    let db = rusqlite::Connection::open(home.join("fabric.sqlite3")).unwrap();
-    let cutoff: i64 = db
-        .query_row(
-            "SELECT min(id) FROM events WHERE task_id=?1 AND kind='reasoning_boundary'",
-            [task],
-            |r| r.get(0),
-        )
-        .unwrap();
-    db.execute(
-        "DELETE FROM events WHERE task_id=?1 AND id>?2",
-        rusqlite::params![task, cutoff],
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE tasks SET status='interrupted',answer='' WHERE id=?1",
-        [task],
-    )
-    .unwrap();
-    drop(db);
-    drop(store);
-    let resumed = invoke(&[
-        "resume-task",
-        task,
-        "--human-approve",
-        "--restore-builtin-worker",
-    ]);
-    assert!(
-        resumed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&resumed.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
-    assert_eq!(report["status"], "completed");
-    server.join().unwrap();
-    let store = Store::open(&home.join("fabric.sqlite3")).unwrap();
-    let trace = store.task(task).unwrap();
-    let events = trace["events"].as_array().unwrap();
-    assert!(events
-        .iter()
-        .any(|e| e["kind"] == "builtin_registry_reconstruction"));
-    assert!(events
-        .iter()
-        .any(|e| e["kind"] == "module_process_stopped" && e["payload"]["reaped"] == true));
+    let events = store.task(result["task_id"].as_str().unwrap()).unwrap();
+    assert!(events["events"].as_array().unwrap().iter().any(|event| {
+        event["kind"] == "policy"
+            && event["payload"]["actor"] == "noesis"
+            && event["payload"]["capability"] == "llm.generate"
+            && event["payload"]["allowed"] == false
+    }));
     drop(store);
     std::fs::remove_dir_all(home).unwrap();
 }

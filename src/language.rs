@@ -169,7 +169,10 @@ impl PresentationCheckpoint {
         if self.format_version != 1
             || self.permissions_restorable
             || cfg.language_model().is_none()
-            || self.call < 2
+            // A direct structured task may skip natural-language translation,
+            // making the bounded presentation call its first provider call.
+            // A zero call index can never represent a dispatched checkpoint.
+            || self.call == 0
             || self.call > cfg.max_calls
             || self.allocation != cfg.interface_tokens
             || self.prompt.len() > 8192
@@ -291,6 +294,43 @@ mod version_tests {
             r#""capability_versions":{"rust.s1":"^1","rust.s1":"^2"},"clarification":null"#,
         );
         assert!(Interpretation::parse(&duplicate).is_err());
+    }
+
+    #[test]
+    fn terminal_presentation_checkpoint_allows_first_call_after_structured_input() {
+        let mut cfg = crate::config::Config::default();
+        cfg.role_profiles.insert(
+            "language".into(),
+            crate::config::RoleProfile {
+                model: "language-fixture/v1".into(),
+                temperature: 0.0,
+            },
+        );
+        let query = r#"sort:{"values":[3,2,1]}"#;
+        let answer = "[1,2,3]";
+        let prompt = serde_json::json!({
+            "objective": query,
+            "answer": answer,
+            "status": "completed",
+            "evidence": [],
+            "stop_reason": "verified",
+            "contract": "Present the supplied result without changing it."
+        })
+        .to_string();
+        let checkpoint = PresentationCheckpoint::new(
+            &cfg,
+            query,
+            answer,
+            "completed",
+            &prompt,
+            1,
+            cfg.interface_tokens,
+        )
+        .unwrap();
+        checkpoint.validate(&cfg, query).unwrap();
+        let mut zero_call = checkpoint;
+        zero_call.call = 0;
+        assert!(zero_call.validate(&cfg, query).is_err());
     }
 }
 
@@ -593,9 +633,9 @@ mod integration_tests {
             .iter()
             .all(|event| event["kind"] != "conversation_reference"));
         let prompts = script.prompts.lock().unwrap();
-        assert!(prompts
-            .iter()
-            .all(|prompt| !prompt.contains("private-reference-canary")));
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].contains("private-reference-canary"));
+        assert!(!prompts[1].contains("private-reference-canary"));
         drop(prompts);
         drop(engine);
         std::fs::remove_file(path).unwrap();

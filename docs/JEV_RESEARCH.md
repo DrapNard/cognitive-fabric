@@ -398,7 +398,7 @@ current training/runtime-equivalent result.
 
 `crates/cogfabric-jev-model/` is now the common implementation for research
 training and opt-in Engine inference. The lab re-exports this crate; it no longer
-keeps a second copy of the `JevCore`, `NoesisModel` or `PraxisModel` definitions.
+keeps a second copy of the `Arche`, `NoesisModel` or `PraxisModel` definitions.
 Burn checkpoints are role-specific and are accompanied by a versioned manifest
 with architecture revision, dimensions, training step count, parameter count and
 checkpoint digest. The Engine validates and loads these artifacts directly.
@@ -728,7 +728,7 @@ checkpoint SHA-256 is
 
 ### Shared-core parameter sweep on CUDA
 
-`shared_core_scale` uses the common JevCore over weighted DAG inputs, with final
+`shared_core_scale` uses the common Arche over weighted DAG inputs, with final
 distance regression and reachability classification. The first capacity run
 ignored edge weights and read the official test; it was invalidated and is not
 used as model evidence. The corrected run used the first 128 official training
@@ -1372,3 +1372,137 @@ using them.
 5. Replace deterministic width padding/truncation with a learned, versioned
    communication protocol; pretrain Praxis and Noesis independently before
    joint communication optimization.
+
+## RNG, duplicate and target audit with corrected streams — 11 December 2026
+
+The earlier `praxis_multitask.rs` and `jev_multitask_noesis.rs` procedural
+generators initialized Xorshift streams from `seed + example_index`. Adjacent
+Xorshift states are structurally related, and the old Praxis train/validation
+sets also showed a degenerate complexity distribution. Both generators now
+use ChaCha8 with SplitMix64-derived, domain-separated seeds for examples,
+splits, evaluation sampling and training shuffles. Noesis generation performs
+deterministic rejection sampling to prevent exact serialized-example overlap
+within and across train, validation and test; Praxis tests assert both
+within-split uniqueness and cross-split disjointness. These are procedural
+datasets, not independently sourced data.
+
+Two corrected Noesis seed-matched runs used 512 training examples, 8 epochs,
+512 optimizer updates, batch 8, width 128 (141,587 parameters), and 320
+validation and test examples per condition on the Flex CPU backend. The
+held-out set uses larger graphs/memories and a composed grid transform:
+
+| Seed | Condition | Validation exact | Test exact | Test candidate pass@8 | Critic selected | Random selector | Oracle ceiling |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 73,133 | No-feedback | 10.00% | 11.25% | 20.31% | 10.00% | 10.31% | 20.31% |
+| 73,133 | Scheduled diagnosis / reflection | 12.19% | 10.94% | 20.63% | 8.75% | 10.94% | 20.63% |
+| 73,134 | No-feedback | 31.56% | 26.56% | 39.38% | 16.25% | 17.19% | 39.38% |
+| 73,134 | Scheduled diagnosis / reflection | 13.13% | 12.19% | 22.50% | 11.88% | 10.00% | 22.50% |
+
+Reflection training reduced test exact success by 0.31 and 14.37 percentage
+points against its matched no-feedback controls. The critic selected less
+successfully than random in both seed-73,133 and seed-73,134 reflection pools;
+it also fell below the oracle ceiling. Each checkpoint generated its own
+candidate pool, so pool success is not a paired candidate-ranking comparison.
+These results reject this reflection objective on this benchmark, not all
+reflection approaches. Earlier fixed-pool values in this document that used
+the adjacent-seed Xorshift generator are superseded by these corrected runs.
+This remains a two-seed experiment on five generated binary-output tasks,
+not evidence of independent task-family transfer or a general reflection
+capability.
+
+The generators' targets contain no explicit answer field in the Noesis input.
+Relational labels are directed reachability from the visible source over the
+visible adjacency mask; coloring labels are chain parity; prefix labels are
+cumulative XOR of visible bits; delayed-memory labels are key/value retrieval
+with the query withheld until its query step; grid labels apply a transform
+specified by the visible input, coordinates and transform flags. These tasks
+therefore expose their rule and inputs, and some have direct algorithmic
+shortcuts, but the observations do not directly carry target values.
+
+Praxis target actions are fully determined by observed simulator state and a
+hand-authored teacher: thresholds include complexity >0.55, budget <0.58,
+uncertainty >0.62 or >0.66, and progress >=0.4, alongside state flags and
+family. This is intentionally behavior cloning, not target leakage from a
+hidden outcome, but it makes action labels recoverable by implementing the
+teacher's rules. The high scores below establish simulator imitation only,
+not learned orchestration or general decision-making. All episodes were
+solvable by the teacher (100%); three corrected seeds show held-out success
+from 89.84% to 98.18%, while exact serialized examples are unique and disjoint
+across the splits.
+
+| Praxis seed | Validation action accuracy | Validation success | Held-out action accuracy | Held-out success | Teacher success |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 20,261,211 | 97.50% | 97.40% | 97.29% | 98.18% | 100% |
+| 73,134 | 96.72% | 98.44% | 96.70% | 98.18% | 100% |
+| 73,135 | 96.74% | 93.23% | 97.05% | 89.84% | 100% |
+
+Each run trained on 512 episodes for 20 epochs (320 updates) at 75,801
+parameters. The held-out split changes the family schedule and allows a lower
+initial budget than training; the runs do not establish unseen-family
+generalization. The earlier Praxis runs based on adjacent-seed Xorshift should
+not be used as evidence for these corrected results.
+
+The broader audit found additional procedural/research generators that still
+use single sequential Xorshift streams (`jev_adaptive_core_sweep`,
+`jev_coordination`, `praxis_policy`, `jev_latent_world_model`, and
+`jev_reflection_critic`). These do not all use per-example adjacent-seed
+initialization, but remain candidates for RNG and duplicate/distribution
+audits. `jev_relational_memory` uses SplitMix-style generation and checks
+domain balance and labels; its data also remains synthetic. CLRS BFS uses an
+imported dataset with deterministic Xorshift sampling, rather than inventing
+its labels.
+
+## Frozen Solver/Critic pilot and architecture references — 11 December 2026
+
+`research/jev-lab/src/bin/jev_modular_noesis.rs` is an isolated typed-candidate
+experiment. A 4,443-parameter recurrent Solver is trained first, saved, loaded
+back, and frozen. A separate 4,489-parameter Critic is then trained on
+Solver-generated typed color assignments and graph observations. Confidence,
+random, Critic, and exact-oracle selectors evaluate the same candidate pools.
+The longer run used 64 generated training graphs, 32 held-out graphs, 30 Solver
+epochs, 3 Critic epochs, six candidates per graph, seed
+5351778622242041905, and learning rate 0.002. The JSON report is
+`/tmp/jev-modular-noesis-final.json`; its SHA-256 is
+`2ec300fb5fb0f2acf68bb25105358e5108a31d37e2702355febaa80cb46f64e6`.
+Temporary weights and reports are intentionally not committed.
+
+On this small fixed-size graph-coloring test, Solver pass@6 and the oracle
+ceiling were 56.25%; confidence selection solved 21.88%, random selection
+9.38%, and the learned Critic 25.00%. Pairwise ranking accuracy was 60.54%.
+The Critic therefore improved selection by only 3.12 percentage points over
+confidence and left a 31.25-point gap to the oracle. The earlier 4-epoch pilot
+reported 90.72% pairwise ranking but had weaker Solver fit; that value is
+exploratory and should not be treated as the main result. A larger 256-graph,
+18/8-epoch run was stopped after more than four CPU minutes because the
+per-candidate autodiff loop was too slow; it produced no evaluation result.
+This establishes a first separately trainable candidate-conditioned Critic
+slice, not effective reflection, broad generalization, or production-ready
+Noesis. The experiment has no learned Explorer, Planner, or Reflector and is
+not loadable through the Engine's standard role artifact path.
+
+The implementation review inspected the [HRM recurrent high/low modules and
+adaptive computation code](https://github.com/sapientinc/HRM/blob/main/models/hrm/hrm_act_v1.py),
+the [official TRM recursive update implementation](https://github.com/SamsungSAILMontreal/TinyRecursiveModels/blob/main/models/recursive_reasoning/trm.py),
+and [DeepMind's mctx search implementation](https://github.com/google-deepmind/mctx).
+HRM's multi-timescale latent carries and TRM's repeated latent/answer updates
+informed the bounded recurrent work and graph-message exchange. This slice does
+not reproduce HRM's learned halting, TRM's full recursive training recipe, or
+mctx's Gumbel sequential-halving search; those mechanisms remain experimental
+work. The TRM repository identifies its implementation as MIT-licensed. No
+third-party source code or model weights were copied into this experiment.
+
+### Trained-checkpoint Engine execution — 11 December 2026
+
+The ignored manual test `tests/jev_trained_checkpoint_smoke.rs` now executes a
+six-node path-coloring task for eight Engine cycles while carrying persistent
+Praxis/Noesis state. With Praxis seed 20261211 and Noesis no-feedback seed
+73134, an external deterministic edge checker accepted the assignment
+`[0,1,0,1,0,1]`. The Engine still returned `unverified`; it does not claim that
+its own verifier proved the result. Repeating the same task with Noesis seed
+73133 produced `[0,1,1,1,1,1]` and failed the edge constraints. This is one
+successful and one failed six-node task from two checkpoints in one procedural
+family. It demonstrates checkpoint loading, persistent multi-cycle execution,
+and a narrow learned capability, not broad task generalization or Praxis
+effectiveness. Run with
+`CGF_PRAXIS_MANIFEST` and `CGF_NOESIS_MANIFEST` pointing to the trained
+manifests, then `cargo test --test jev_trained_checkpoint_smoke -- --ignored`.

@@ -37,7 +37,7 @@ residency-managed-load)
  [[ "$SCENARIO" != unknown ]] || exit 1
  touch "$FIXTURE_ROOT/did-load"
  gpu=false; [[ "$SCENARIO" != gpu ]] || gpu=true
- printf '{"server_confirmed":true,"receipt":{"model_key":"selected","context_length":32768,"offload_kv_cache_to_gpu":%s}}\n' "$gpu"; exit 0;;
+ printf '{"server_confirmed":true,"receipt":{"model_key":"selected","context_length":16384,"offload_kv_cache_to_gpu":%s}}\n' "$gpu"; exit 0;;
 diagnostics) touch "$FIXTURE_ROOT/reached-diagnostics"; exit 1;;
 esac
 done
@@ -96,7 +96,7 @@ exit 99
         if loaded {
             let calls = fs::read_to_string(root.join("load-calls")).unwrap();
             assert_eq!(calls.lines().count(), 1);
-            assert!(calls.contains("--model selected --context-length 32768"));
+            assert!(calls.contains("--model selected --context-length 16384"));
             assert!(calls.contains("--human-approve"));
             assert!(calls.contains(if scenario == "gpu" {
                 "--offload-kv-cache-to-gpu true"

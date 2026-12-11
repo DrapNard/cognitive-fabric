@@ -83,7 +83,6 @@ fn running_service_keeps_its_worker_image_after_path_replacement() {
             "completed",
             "tool_worker_process",
         ),
-        ("Explain Rust ownership", "demo", "worker_process"),
     ] {
         let output = command(&home, &["ask", query, "--mode", "fast", "--socket"]);
         assert!(
@@ -122,6 +121,32 @@ fn running_service_keeps_its_worker_image_after_path_replacement() {
         assert_eq!(stops[0]["payload"]["forced"], false);
         assert_eq!(stops[0]["payload"]["exit_code"], 0);
     }
+    let blocked = command(
+        &home,
+        &[
+            "ask",
+            "Explain Rust ownership",
+            "--mode",
+            "fast",
+            "--socket",
+        ],
+    );
+    assert!(!blocked.status.success());
+    let result: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["calls"], 0);
+    let events = store.task(result["task_id"].as_str().unwrap()).unwrap();
+    assert!(events["events"].as_array().unwrap().iter().any(|event| {
+        event["kind"] == "policy"
+            && event["payload"]["actor"] == "noesis"
+            && event["payload"]["capability"] == "llm.generate"
+            && event["payload"]["allowed"] == false
+    }));
+    assert!(!events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["kind"] == "worker_process"));
     assert!(command(&home, &["stop"]).status.success());
     let deadline = Instant::now() + Duration::from_secs(5);
     while service.0.try_wait().unwrap().is_none() {

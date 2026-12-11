@@ -13,7 +13,7 @@ use burn::{
     tensor::{activation, Device, Tensor, TensorData},
 };
 use clap::{Parser, ValueEnum};
-use cogfabric_jev_lab::jev_model::{FastSlowJevCore, RecursiveJevCore};
+use cogfabric_jev_lab::jev_model::{HierarchicalArche, RecursiveArche};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, time::Instant};
@@ -154,7 +154,7 @@ fn generate_graphs(count: usize, seed: u64, min_density: f32, max_density: f32) 
 
 #[derive(Module, Debug)]
 struct RecursiveHead {
-    core: RecursiveJevCore,
+    core: RecursiveArche,
     reachability: Linear,
 }
 
@@ -162,7 +162,7 @@ impl RecursiveHead {
     fn new(device: &Device) -> Result<Self> {
         let hidden = 25;
         Ok(Self {
-            core: RecursiveJevCore::new(OBS_WIDTH, hidden, MESSAGE_WIDTH, device)?,
+            core: RecursiveArche::new(OBS_WIDTH, hidden, MESSAGE_WIDTH, device)?,
             reachability: LinearConfig::new(hidden, NODES).init(device),
         })
     }
@@ -174,7 +174,7 @@ impl RecursiveHead {
 
 #[derive(Module, Debug)]
 struct FastSlowHead {
-    core: FastSlowJevCore,
+    core: HierarchicalArche,
     reachability: Linear,
 }
 
@@ -182,7 +182,7 @@ impl FastSlowHead {
     fn new(device: &Device) -> Result<Self> {
         let hidden = 22;
         Ok(Self {
-            core: FastSlowJevCore::new(OBS_WIDTH, hidden, MESSAGE_WIDTH, device)?,
+            core: HierarchicalArche::new(OBS_WIDTH, hidden, MESSAGE_WIDTH, device)?,
             reachability: LinearConfig::new(hidden, NODES).init(device),
         })
     }
@@ -1011,7 +1011,7 @@ fn main() -> Result<()> {
     );
     let recursive_report = SweepReport {
         candidate: "recursive_jev_core_reachability_v1",
-        implementation_note: "Jev RecursiveJevCore with separate z and y carries; learned halt trained against exact closure depth; independent output head",
+        implementation_note: "Jev RecursiveArche with separate z and y carries; learned halt trained against exact closure depth; independent output head",
         seed: args.seed,
         train_graphs: train.len(),
         validation_graphs: val.len(),
@@ -1081,7 +1081,7 @@ fn main() -> Result<()> {
     );
     let fastslow_report = SweepReport {
         candidate: "fast_slow_jev_core_reachability_v1",
-        implementation_note: "Jev FastSlowJevCore with fast recurrent carry and slow workspace; learned halt trained against exact closure depth; two fast updates per slow cycle",
+        implementation_note: "Jev HierarchicalArche with fast recurrent carry and slow workspace; learned halt trained against exact closure depth; two fast updates per slow cycle",
         seed: args.seed,
         train_graphs: train.len(),
         validation_graphs: val.len(),

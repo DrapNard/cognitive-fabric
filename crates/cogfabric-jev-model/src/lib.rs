@@ -32,7 +32,7 @@ impl CognitiveRole {
 
 /// Shared state-transition mechanism. Each model instance owns its own weights.
 #[derive(Module, Debug)]
-pub struct JevCore {
+pub struct Arche {
     observation: Linear,
     transition: Linear,
     communication: Linear,
@@ -41,7 +41,7 @@ pub struct JevCore {
     message_width: usize,
 }
 
-impl JevCore {
+impl Arche {
     pub fn new(
         observation_width: usize,
         hidden_width: usize,
@@ -50,7 +50,7 @@ impl JevCore {
     ) -> Result<Self> {
         ensure!(
             observation_width > 0 && hidden_width > 0 && message_width > 0,
-            "Jev core widths must be positive"
+            "Arche widths must be positive"
         );
         Ok(Self {
             observation: LinearConfig::new(observation_width, hidden_width).init(device),
@@ -138,25 +138,25 @@ impl JevCore {
 /// separately evolving structured candidate `y`. `y` is a task representation,
 /// not natural-language tokens. Recursion is always bounded by the caller.
 #[derive(Clone, Debug)]
-pub struct RecursiveState {
+pub struct RecursiveArcheState {
     pub latent_z: Tensor<2>,
     pub candidate_y: Tensor<2>,
 }
 
-pub struct RecursiveOutput {
-    pub state: RecursiveState,
+pub struct RecursiveArcheOutput {
+    pub state: RecursiveArcheState,
     pub halt_probability: Tensor<2>,
     pub iterations: usize,
 }
 
 #[derive(Module, Debug)]
-pub struct RecursiveJevCore {
-    pub core: JevCore,
+pub struct RecursiveArche {
+    pub core: Arche,
     candidate_update: Linear,
     halt_head: Linear,
 }
 
-impl RecursiveJevCore {
+impl RecursiveArche {
     pub fn new(
         observation_width: usize,
         hidden_width: usize,
@@ -168,16 +168,16 @@ impl RecursiveJevCore {
             "recursive Jev hidden width must be positive"
         );
         Ok(Self {
-            core: JevCore::new(observation_width, hidden_width, message_width, device)?,
+            core: Arche::new(observation_width, hidden_width, message_width, device)?,
             candidate_update: LinearConfig::new(observation_width + hidden_width * 2, hidden_width)
                 .init(device),
             halt_head: LinearConfig::new(hidden_width * 2, 1).init(device),
         })
     }
 
-    pub fn initial_state(&self, batch: usize, device: &Device) -> Result<RecursiveState> {
+    pub fn initial_state(&self, batch: usize, device: &Device) -> Result<RecursiveArcheState> {
         ensure!(batch > 0, "recursive Jev state batch must be nonempty");
-        Ok(RecursiveState {
+        Ok(RecursiveArcheState {
             latent_z: self.core.initial_state(batch, device)?,
             candidate_y: Tensor::zeros([batch, self.core.hidden_width], device),
         })
@@ -186,9 +186,9 @@ impl RecursiveJevCore {
     pub fn recursive_step(
         &self,
         observation: Tensor<2>,
-        state: RecursiveState,
+        state: RecursiveArcheState,
         peer_message: Tensor<2>,
-    ) -> Result<(RecursiveState, Tensor<2>)> {
+    ) -> Result<(RecursiveArcheState, Tensor<2>)> {
         let latent_z = self
             .core
             .step(observation.clone(), state.latent_z, peer_message)?;
@@ -198,7 +198,7 @@ impl RecursiveJevCore {
         let halt_input = Tensor::cat(vec![latent_z.clone(), candidate_y.clone()], 1);
         let halt_probability = activation::sigmoid(self.halt_head.forward(halt_input));
         Ok((
-            RecursiveState {
+            RecursiveArcheState {
                 latent_z,
                 candidate_y,
             },
@@ -211,11 +211,11 @@ impl RecursiveJevCore {
     pub fn infer_bounded(
         &self,
         observation: Tensor<2>,
-        mut state: RecursiveState,
+        mut state: RecursiveArcheState,
         peer_message: Tensor<2>,
         max_iterations: usize,
         halt_threshold: f32,
-    ) -> Result<RecursiveOutput> {
+    ) -> Result<RecursiveArcheOutput> {
         ensure!(
             (1..=256).contains(&max_iterations),
             "recursive inference cap must be in 1..=256"
@@ -235,14 +235,14 @@ impl RecursiveJevCore {
                 .iter()
                 .all(|probability| *probability >= halt_threshold)
             {
-                return Ok(RecursiveOutput {
+                return Ok(RecursiveArcheOutput {
                     state,
                     halt_probability: last_halt,
                     iterations: iteration,
                 });
             }
         }
-        Ok(RecursiveOutput {
+        Ok(RecursiveArcheOutput {
             state,
             halt_probability: last_halt,
             iterations: max_iterations,
@@ -261,26 +261,26 @@ impl RecursiveJevCore {
 /// workspace once and evaluates a learned stop head. Hard cycle bounds stay
 /// outside the model.
 #[derive(Clone, Debug)]
-pub struct FastSlowState {
+pub struct HierarchicalArcheState {
     pub fast: Tensor<2>,
     pub slow: Tensor<2>,
 }
 
-pub struct FastSlowOutput {
-    pub state: FastSlowState,
+pub struct HierarchicalArcheOutput {
+    pub state: HierarchicalArcheState,
     pub halt_probability: Tensor<2>,
     pub cycles: usize,
 }
 
 #[derive(Module, Debug)]
-pub struct FastSlowJevCore {
-    fast: JevCore,
-    slow: JevCore,
+pub struct HierarchicalArche {
+    fast: Arche,
+    slow: Arche,
     halt_head: Linear,
     hidden_width: usize,
 }
 
-impl FastSlowJevCore {
+impl HierarchicalArche {
     pub fn new(
         observation_width: usize,
         hidden_width: usize,
@@ -292,16 +292,16 @@ impl FastSlowJevCore {
             "fast/slow Jev hidden width must be positive"
         );
         Ok(Self {
-            fast: JevCore::new(observation_width, hidden_width, message_width, device)?,
-            slow: JevCore::new(hidden_width, hidden_width, hidden_width, device)?,
+            fast: Arche::new(observation_width, hidden_width, message_width, device)?,
+            slow: Arche::new(hidden_width, hidden_width, hidden_width, device)?,
             halt_head: LinearConfig::new(hidden_width, 1).init(device),
             hidden_width,
         })
     }
 
-    pub fn initial_state(&self, batch: usize, device: &Device) -> Result<FastSlowState> {
+    pub fn initial_state(&self, batch: usize, device: &Device) -> Result<HierarchicalArcheState> {
         ensure!(batch > 0, "fast/slow Jev state batch must be nonempty");
-        Ok(FastSlowState {
+        Ok(HierarchicalArcheState {
             fast: self.fast.initial_state(batch, device)?,
             slow: self.slow.initial_state(batch, device)?,
         })
@@ -310,10 +310,10 @@ impl FastSlowJevCore {
     pub fn cycle(
         &self,
         observation: Tensor<2>,
-        mut state: FastSlowState,
+        mut state: HierarchicalArcheState,
         peer_message: Tensor<2>,
         fast_updates_per_cycle: usize,
-    ) -> Result<(FastSlowState, Tensor<2>)> {
+    ) -> Result<(HierarchicalArcheState, Tensor<2>)> {
         ensure!(
             (1..=256).contains(&fast_updates_per_cycle),
             "fast updates per slow cycle must be in 1..=256"
@@ -333,12 +333,12 @@ impl FastSlowJevCore {
     pub fn infer_bounded(
         &self,
         observation: Tensor<2>,
-        mut state: FastSlowState,
+        mut state: HierarchicalArcheState,
         peer_message: Tensor<2>,
         fast_updates_per_cycle: usize,
         max_cycles: usize,
         halt_threshold: f32,
-    ) -> Result<FastSlowOutput> {
+    ) -> Result<HierarchicalArcheOutput> {
         ensure!(
             (1..=256).contains(&max_cycles),
             "fast/slow cycle cap must be in 1..=256"
@@ -362,14 +362,14 @@ impl FastSlowJevCore {
                 .iter()
                 .all(|probability| *probability >= halt_threshold)
             {
-                return Ok(FastSlowOutput {
+                return Ok(HierarchicalArcheOutput {
                     state,
                     halt_probability: last_halt,
                     cycles: cycle,
                 });
             }
         }
-        Ok(FastSlowOutput {
+        Ok(HierarchicalArcheOutput {
             state,
             halt_probability: last_halt,
             cycles: max_cycles,
@@ -385,9 +385,32 @@ impl FastSlowJevCore {
     }
 }
 
+/// Compatibility alias for checkpoints and callers created before the
+/// architecture was canonically named Arche. The alias is the same Rust type;
+/// it does not alter parameter names, tensor shapes, or serialized records.
+pub type JevCore = Arche;
+
+/// Compatibility alias for the previous recursive model name.
+pub type RecursiveJevCore = RecursiveArche;
+
+/// Compatibility alias for the previous recursive state name.
+pub type RecursiveState = RecursiveArcheState;
+
+/// Compatibility alias for the previous recursive output name.
+pub type RecursiveOutput = RecursiveArcheOutput;
+
+/// Compatibility alias for the previous fast/slow model name.
+pub type FastSlowJevCore = HierarchicalArche;
+
+/// Compatibility alias for the previous fast/slow state name.
+pub type FastSlowState = HierarchicalArcheState;
+
+/// Compatibility alias for the previous fast/slow output name.
+pub type FastSlowOutput = HierarchicalArcheOutput;
+
 #[derive(Module, Debug)]
 pub struct NoesisModel {
-    pub core: JevCore,
+    pub core: Arche,
     pointer_query: Linear,
     pointer_key: Linear,
     relational_update: Linear,
@@ -416,7 +439,7 @@ impl NoesisModel {
         device: &Device,
     ) -> Result<Self> {
         Ok(Self {
-            core: JevCore::new(observation_width, hidden_width, message_width, device)?,
+            core: Arche::new(observation_width, hidden_width, message_width, device)?,
             pointer_query: LinearConfig::new(hidden_width, hidden_width).init(device),
             pointer_key: LinearConfig::new(hidden_width, hidden_width).init(device),
             relational_update: LinearConfig::new(hidden_width * 2, hidden_width).init(device),
@@ -505,7 +528,7 @@ impl NoesisModel {
 
 #[derive(Module, Debug)]
 pub struct PraxisModel {
-    pub core: JevCore,
+    pub core: Arche,
     action_head: Linear,
     value_head: Linear,
     action_count: usize,
@@ -529,7 +552,7 @@ impl PraxisModel {
     ) -> Result<Self> {
         ensure!(action_count > 1, "Praxis requires at least two actions");
         Ok(Self {
-            core: JevCore::new(observation_width, hidden_width, message_width, device)?,
+            core: Arche::new(observation_width, hidden_width, message_width, device)?,
             action_head: LinearConfig::new(hidden_width, action_count).init(device),
             value_head: LinearConfig::new(hidden_width, 1).init(device),
             action_count,
@@ -564,6 +587,8 @@ impl PraxisModel {
 }
 
 pub const ARTIFACT_FORMAT_VERSION: u16 = 2;
+// Keep this stable across the Rust API rename: existing v2 checkpoint manifests
+// identify the same parameter layout and remain loadable without migration.
 pub const ARTIFACT_ARCHITECTURE_ID: &str = "jev_shared_recurrent_graph_v2";
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 pub const LEGACY_OBSERVATION_SCHEMA_ID: &str = "jev.observation.flat/v1";
@@ -1200,6 +1225,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_api_aliases_and_artifact_identity_remain_compatible() {
+        let device = Device::flex();
+        let canonical = Arche::new(4, 8, 3, &device).unwrap();
+        let legacy: JevCore = canonical;
+        assert_eq!(legacy.hidden_width(), 8);
+
+        let recursive: RecursiveJevCore = RecursiveArche::new(4, 8, 3, &device).unwrap();
+        let legacy_state: RecursiveState = recursive.initial_state(1, &device).unwrap();
+        let legacy_output: RecursiveOutput = recursive
+            .infer_bounded(
+                Tensor::zeros([1, 4], &device),
+                legacy_state,
+                Tensor::zeros([1, 3], &device),
+                1,
+                0.0,
+            )
+            .unwrap();
+        assert_eq!(legacy_output.state.candidate_y.shape().dims(), [1, 8]);
+
+        let hierarchical: FastSlowJevCore = HierarchicalArche::new(4, 8, 3, &device).unwrap();
+        let legacy_state: FastSlowState = hierarchical.initial_state(1, &device).unwrap();
+        let legacy_output: FastSlowOutput = hierarchical
+            .infer_bounded(
+                Tensor::zeros([1, 4], &device),
+                legacy_state,
+                Tensor::zeros([1, 3], &device),
+                1,
+                1,
+                0.0,
+            )
+            .unwrap();
+        assert_eq!(legacy_output.state.slow.shape().dims(), [1, 8]);
+
+        assert_eq!(ARTIFACT_FORMAT_VERSION, 2);
+        assert_eq!(ARTIFACT_ARCHITECTURE_ID, "jev_shared_recurrent_graph_v2");
+    }
+
+    #[test]
     fn role_models_share_the_state_contract_but_have_independent_parameters_and_heads() {
         let device = Device::flex();
         let noesis = NoesisModel::new(12, 64, 16, &device).unwrap();
@@ -1235,7 +1298,7 @@ mod tests {
     #[test]
     fn recursive_latent_and_structured_candidate_have_a_hard_depth_bound() {
         let device = Device::flex();
-        let model = RecursiveJevCore::new(12, 32, 16, &device).unwrap();
+        let model = RecursiveArche::new(12, 32, 16, &device).unwrap();
         let observation = Tensor::zeros([2, 12], &device);
         let message = Tensor::zeros([2, 16], &device);
         let state = model.initial_state(2, &device).unwrap();
@@ -1264,7 +1327,7 @@ mod tests {
     #[test]
     fn fast_slow_model_runs_nested_cadence_and_learned_bounded_halt() {
         let device = Device::flex();
-        let model = FastSlowJevCore::new(12, 32, 16, &device).unwrap();
+        let model = HierarchicalArche::new(12, 32, 16, &device).unwrap();
         let observation = Tensor::zeros([2, 12], &device);
         let message = Tensor::zeros([2, 16], &device);
         let output = model

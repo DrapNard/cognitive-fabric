@@ -13,7 +13,7 @@ use burn::{
     tensor::{activation, Device, Tensor, TensorData},
 };
 use clap::{Parser, ValueEnum};
-use cogfabric_jev_lab::jev_model::JevCore;
+use cogfabric_jev_lab::jev_model::Arche;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -140,7 +140,7 @@ impl PointerScorer {
 #[derive(Module, Debug)]
 struct NoesisBfs {
     message: Linear,
-    core: JevCore,
+    core: Arche,
     pointer: PointerScorer,
     reachability: Linear,
 }
@@ -149,7 +149,7 @@ impl NoesisBfs {
     fn new(device: &Device, pointer: PointerKind) -> Self {
         Self {
             message: LinearConfig::new(HIDDEN, HIDDEN).init(device),
-            core: JevCore::new(HIDDEN + 1, HIDDEN, HIDDEN, device).expect("valid Jev core widths"),
+            core: Arche::new(HIDDEN + 1, HIDDEN, HIDDEN, device).expect("valid Arche widths"),
             pointer: PointerScorer::new(pointer, device),
             reachability: LinearConfig::new(HIDDEN, 1).init(device),
         }
@@ -524,7 +524,7 @@ fn main() -> Result<()> {
         supervision: args.supervision,
         pointer: args.pointer,
         parameter_count,
-        parameter_comparison: "9,506 parameters; the shared JevCore has a task-specific pairwise pointer and reachability head; no same-task architecture control is claimed",
+        parameter_comparison: "9,506 parameters; the shared Arche has a task-specific pairwise pointer and reachability head; no same-task architecture control is claimed",
         training_millis,
         final_training_loss,
         initial_training_loss,
@@ -1520,9 +1520,7 @@ mod tests {
         assert!(graphs[48..]
             .iter()
             .all(|graph| graph.reachable.iter().all(|value| *value == 1)));
-        assert!(graphs
-            .iter()
-            .any(|graph| graph.reachable.contains(&0)));
+        assert!(graphs.iter().any(|graph| graph.reachable.contains(&0)));
     }
 
     #[test]

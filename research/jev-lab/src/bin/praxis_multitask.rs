@@ -14,6 +14,8 @@ use burn::{
 };
 use clap::Parser;
 use cogfabric_jev_lab::jev_model::{ArtifactManifest, PraxisModel};
+use rand_chacha::ChaCha8Rng;
+use rand_core::{RngCore, SeedableRng};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, time::Instant};
@@ -192,6 +194,9 @@ struct Report {
     heldout_episodes: usize,
     device: &'static str,
     peak_rss_kib: Option<u64>,
+    train_data: DatasetDiagnostics,
+    validation_data: DatasetDiagnostics,
+    heldout_data: DatasetDiagnostics,
     dataset_sha256: String,
     checkpoint_sha256: String,
     parameter_count: usize,
@@ -211,8 +216,26 @@ struct Report {
     caveat: &'static str,
 }
 
+#[derive(Serialize)]
+struct DatasetDiagnostics {
+    examples: usize,
+    unique_full_episodes: usize,
+    unique_initial_states: usize,
+    unique_complexities: usize,
+    complexity_mean: f64,
+    complexity_standard_deviation: f64,
+    complexity_index_correlation: f64,
+    action_counts: [usize; ACTIONS],
+}
+
 fn make_episode(seed: u64, index: usize, heldout: bool) -> Episode {
-    let mut rng = Rng(seed.wrapping_add(index as u64).max(1));
+    let split_tag = if heldout {
+        0x4845_4c44_4f55_5401
+    } else {
+        0x5452_4149_4e5f_0001
+    };
+    let episode_seed = derive_episode_seed(seed, index, split_tag);
+    let mut rng = Rng::seeded(episode_seed);
     let family = (index + usize::from(heldout)) % FAMILIES;
     let mut state = State {
         family,
@@ -374,6 +397,9 @@ fn main() -> Result<()> {
         heldout_episodes: heldout.len(),
         device: "flex",
         peak_rss_kib: peak_rss_kib(),
+        train_data: dataset_diagnostics(&train)?,
+        validation_data: dataset_diagnostics(&validation)?,
+        heldout_data: dataset_diagnostics(&heldout)?,
         dataset_sha256,
         checkpoint_sha256,
         parameter_count: model.parameter_count(),
@@ -448,6 +474,82 @@ fn peak_rss_kib() -> Option<u64> {
     {
         None
     }
+}
+
+fn dataset_diagnostics(episodes: &[Episode]) -> Result<DatasetDiagnostics> {
+    use std::collections::BTreeSet;
+
+    let unique_full_episodes = episodes
+        .iter()
+        .map(serde_json::to_vec)
+        .collect::<std::result::Result<BTreeSet<_>, _>>()?
+        .len();
+    let unique_initial_states = episodes
+        .iter()
+        .map(|episode| {
+            let state = episode.initial;
+            vec![
+                state.family as u32,
+                state.complexity.to_bits(),
+                state.uncertainty.to_bits(),
+                state.budget.to_bits(),
+                state.tool_available as u32,
+                state.evidence.to_bits(),
+            ]
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
+    let complexity_values = episodes
+        .iter()
+        .map(|episode| episode.initial.complexity.to_bits())
+        .collect::<BTreeSet<_>>();
+    let count = episodes.len().max(1) as f64;
+    let mean = episodes
+        .iter()
+        .map(|episode| episode.initial.complexity as f64)
+        .sum::<f64>()
+        / count;
+    let variance = episodes
+        .iter()
+        .map(|episode| (episode.initial.complexity as f64 - mean).powi(2))
+        .sum::<f64>()
+        / count;
+    let index_mean = (episodes.len().saturating_sub(1)) as f64 / 2.0;
+    let covariance = episodes
+        .iter()
+        .enumerate()
+        .map(|(index, episode)| {
+            (index as f64 - index_mean) * (episode.initial.complexity as f64 - mean)
+        })
+        .sum::<f64>()
+        / count;
+    let index_variance = episodes
+        .iter()
+        .enumerate()
+        .map(|(index, _)| (index as f64 - index_mean).powi(2))
+        .sum::<f64>()
+        / count;
+    let correlation = if variance > 0.0 && index_variance > 0.0 {
+        covariance / (variance * index_variance).sqrt()
+    } else {
+        0.0
+    };
+    let mut action_counts = [0; ACTIONS];
+    for action in episodes.iter().flat_map(|episode| episode.actions) {
+        if let Some(count) = action_counts.get_mut(action as usize) {
+            *count += 1;
+        }
+    }
+    Ok(DatasetDiagnostics {
+        examples: episodes.len(),
+        unique_full_episodes,
+        unique_initial_states,
+        unique_complexities: complexity_values.len(),
+        complexity_mean: mean,
+        complexity_standard_deviation: variance.sqrt(),
+        complexity_index_correlation: correlation,
+        action_counts,
+    })
 }
 
 fn evaluate_policy(
@@ -526,20 +628,27 @@ fn decode_action(action: i32) -> Action {
 }
 
 fn shuffle(values: &mut [usize], seed: u64) {
-    let mut rng = Rng(seed.max(1));
+    let mut rng = Rng::seeded(derive_episode_seed(seed, 0, 0x5348_5546_464c_4501));
     for index in (1..values.len()).rev() {
         let other = rng.range(index + 1);
         values.swap(index, other);
     }
 }
 
-struct Rng(u64);
+fn derive_episode_seed(seed: u64, index: usize, split_tag: u64) -> u64 {
+    let mut value = seed ^ split_tag ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+struct Rng(ChaCha8Rng);
 impl Rng {
+    fn seeded(seed: u64) -> Self {
+        Self(ChaCha8Rng::seed_from_u64(seed))
+    }
     fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
+        self.0.next_u64()
     }
     fn range(&mut self, upper: usize) -> usize {
         (self.next() as usize) % upper
@@ -600,5 +709,70 @@ mod tests {
                 episode.initial, final_state
             );
         }
+    }
+
+    #[test]
+    fn default_seed_splits_have_independent_high_entropy_episode_streams() {
+        let seed = 20261211;
+        let train = (0..512)
+            .map(|index| make_episode(seed, index, false))
+            .collect::<Vec<_>>();
+        let validation = (0..512)
+            .map(|index| make_episode(seed ^ 0x5641_4c49_4441_5445, index, false))
+            .collect::<Vec<_>>();
+        let heldout = (0..512)
+            .map(|index| make_episode(seed ^ 0x4845_4c44_4f55_5401, index, true))
+            .collect::<Vec<_>>();
+        for split in [&train, &validation, &heldout] {
+            let diagnostics = dataset_diagnostics(split).unwrap();
+            assert_eq!(diagnostics.unique_full_episodes, split.len());
+            assert_eq!(diagnostics.unique_initial_states, split.len());
+            assert_eq!(diagnostics.unique_complexities, split.len());
+            assert!(diagnostics.complexity_standard_deviation > 0.15);
+            assert!(diagnostics.complexity_index_correlation.abs() < 0.2);
+            assert!(
+                diagnostics
+                    .action_counts
+                    .iter()
+                    .filter(|count| **count > 0)
+                    .count()
+                    >= 6
+            );
+        }
+        let repeated = (0..512)
+            .map(|index| make_episode(seed, index, false))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            serde_json::to_vec(&train).unwrap(),
+            serde_json::to_vec(&repeated).unwrap()
+        );
+        let serialized = |episodes: &[Episode]| {
+            episodes
+                .iter()
+                .map(serde_json::to_vec)
+                .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>()
+                .unwrap()
+        };
+        let train_examples = serialized(&train);
+        let validation_examples = serialized(&validation);
+        let heldout_examples = serialized(&heldout);
+        assert!(train_examples.is_disjoint(&validation_examples));
+        assert!(train_examples.is_disjoint(&heldout_examples));
+        assert!(validation_examples.is_disjoint(&heldout_examples));
+        let train_initials = train
+            .iter()
+            .map(|episode| episode.initial.complexity.to_bits())
+            .collect::<std::collections::BTreeSet<_>>();
+        let validation_initials = validation
+            .iter()
+            .map(|episode| episode.initial.complexity.to_bits())
+            .collect::<std::collections::BTreeSet<_>>();
+        let heldout_initials = heldout
+            .iter()
+            .map(|episode| episode.initial.complexity.to_bits())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(train_initials.is_disjoint(&validation_initials));
+        assert!(train_initials.is_disjoint(&heldout_initials));
+        assert!(validation_initials.is_disjoint(&heldout_initials));
     }
 }

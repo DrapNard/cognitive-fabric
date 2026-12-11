@@ -2,9 +2,6 @@ use super::*;
 use crate::backend::Generation;
 use std::{collections::VecDeque, future::Future, pin::Pin, sync::Mutex};
 const QUERY: &str = r#"sort:{"values":[3,2,1]}"#;
-const A: &str = "[3,2,1]";
-const B: &str = "[2,3,1]";
-const GOOD: &str = "[1,2,3]";
 struct Script(Mutex<VecDeque<(&'static str, &'static str)>>);
 impl InferenceBackend for Script {
     fn generate<'a>(
@@ -23,7 +20,7 @@ impl InferenceBackend for Script {
         Box::pin(async move {
             Ok(Generation {
                 text: text.into(),
-                model: "fixture".into(),
+                model: "language-fixture/v1".into(),
                 input_tokens: Some(1),
                 output_tokens: Some(1),
                 elapsed_ms: 0.0,
@@ -37,6 +34,14 @@ fn cfg() -> Config {
     Config {
         backend: "openai-local".into(),
         interpret_goals: false,
+        role_profiles: [(
+            "language".into(),
+            crate::config::RoleProfile {
+                model: "language-fixture/v1".into(),
+                temperature: 0.0,
+            },
+        )]
+        .into(),
         max_calls: 12,
         max_cycles: 4,
         max_tokens: 3000,
@@ -45,74 +50,51 @@ fn cfg() -> Config {
     }
 }
 #[tokio::test]
-async fn nonadjacent_rejection_stops_before_more_work_but_successful_check_still_wins() {
-    for success in [false, true] {
-        let store = Arc::new(Store::in_memory().unwrap());
-        let mut answers = vec![
-            ("planner", "invalid graph"),
-            ("explorer", "Alternative strategy"),
-            ("solver", A),
-            ("solver", B),
-            ("solver", if success { GOOD } else { A }),
-        ];
-        if !success {
-            answers.push(("solver", GOOD));
-        }
-        let backend = Arc::new(Script(Mutex::new(answers.into())));
-        let outcome = Engine::with_backend(cfg(), store.clone(), backend.clone())
-            .run(QUERY, "research")
-            .await
-            .unwrap();
-        assert_eq!(
-            outcome.status,
-            if success { "completed" } else { "rejected" }
-        );
-        assert_eq!(
-            outcome.stop_reason,
-            if success { "verified" } else { "no_progress" }
-        );
-        assert_eq!(outcome.calls, 5);
-        assert_eq!(outcome.cycles, 3);
-        assert_eq!(outcome.resources.tool_calls, 4);
-        assert_eq!(backend.0.lock().unwrap().len(), usize::from(!success));
-        let trace = store.task(&outcome.task_id).unwrap();
-        let events = trace["events"].as_array().unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e["kind"] == "verification")
-                .count(),
-            3
-        );
-        let progress = events
-            .iter()
-            .filter(|e| e["kind"] == "candidate_progress")
-            .collect::<Vec<_>>();
-        assert_eq!(progress.len(), if success { 2 } else { 3 });
-        if !success {
-            assert_eq!(progress[2]["payload"]["previous_cycles"], json!([1]));
-            assert_eq!(progress[2]["payload"]["repeated"], true);
-            assert!(outcome.evidence.is_empty());
-        }
-    }
-}
-#[tokio::test]
-async fn recursive_ablation_ignores_solver_labelled_critique_and_reflection_content() {
+async fn legacy_solver_is_denied_after_language_translation_without_accepting_candidates() {
     let store = Arc::new(Store::in_memory().unwrap());
     let backend = Arc::new(Script(Mutex::new(
-        vec![
-            ("solver", "A"),
-            ("solver", r#"{"revise":true,"reason":"Try another answer"}"#),
-            ("solver", "B"),
-            ("solver", "B"),
-            ("solver", r#"{"revise":true,"reason":"Revise again"}"#),
-            ("solver", "A"),
-            ("solver", "A"),
-            ("solver", "Must remain unused"),
-        ]
+        vec![(
+            "interface",
+            r#"{"objective":"Sort the supplied values","constraints":[],"required_capabilities":[],"clarification":null}"#,
+        )]
         .into(),
     )));
-    let outcome = Engine::with_backend(cfg(), store, backend.clone())
+    let outcome = Engine::with_backend(cfg(), store.clone(), backend.clone())
+        .run_profile(QUERY, "research", ExecutionProfile::Collective)
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(outcome.calls, 1, "the language translation remains charged");
+    assert_eq!(outcome.cycles, 0);
+    assert!(outcome.evidence.is_empty());
+    assert_eq!(backend.0.lock().unwrap().len(), 0);
+    let events = store.task(&outcome.task_id).unwrap()["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(events.iter().any(|event| event["kind"] == "policy"
+        && event["payload"]["role"] == "planner"
+        && event["payload"]["allowed"] == false));
+    assert!(!events.iter().any(|event| matches!(
+        event["kind"].as_str(),
+        Some("candidate_progress" | "verification" | "escalation_intent")
+    )));
+    assert_eq!(
+        store.task(&outcome.task_id).unwrap()["task"]["status"],
+        "failed"
+    );
+}
+#[tokio::test]
+async fn recursive_profile_denies_legacy_solver_critique_and_reflection_routes() {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let backend = Arc::new(Script(Mutex::new(
+        vec![(
+            "interface",
+            r#"{"objective":"Explain the original objective","constraints":[],"required_capabilities":[],"clarification":null}"#,
+        )]
+        .into(),
+    )));
+    let outcome = Engine::with_backend(cfg(), store.clone(), backend.clone())
         .run_profile(
             "Explain the original objective",
             "research",
@@ -120,37 +102,65 @@ async fn recursive_ablation_ignores_solver_labelled_critique_and_reflection_cont
         )
         .await
         .unwrap();
-    assert_eq!(outcome.status, "unverified");
-    assert_eq!(outcome.stop_reason, "no_progress");
-    assert_eq!(outcome.calls, 7);
-    assert_eq!(outcome.cycles, 3);
-    assert_eq!(outcome.answer, "A");
-    assert_eq!(backend.0.lock().unwrap().len(), 1);
+    assert_eq!(outcome.status, "failed");
+    assert_eq!(outcome.calls, 1);
+    assert_eq!(outcome.cycles, 1);
+    assert!(outcome.evidence.is_empty());
+    assert!(backend.0.lock().unwrap().is_empty());
+    let events = store.task(&outcome.task_id).unwrap()["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let dispatches = events
+        .iter()
+        .filter(|event| event["kind"] == "model_dispatch")
+        .collect::<Vec<_>>();
+    assert_eq!(dispatches.len(), 1);
+    assert_eq!(dispatches[0]["payload"]["role"], "interface");
+    let snapshot = events
+        .iter()
+        .find(|event| event["kind"] == "policy_snapshot")
+        .unwrap();
+    assert!(!snapshot["payload"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|grant| grant["capability"] == "llm.generate" && grant["actor"] != "interface"));
+    assert!(!events.iter().any(|event| matches!(
+        event["kind"].as_str(),
+        Some("candidate_progress" | "verification" | "escalation_intent")
+    )));
 }
 #[tokio::test]
-async fn failed_progress_audit_never_admits_further_revision_calls() {
+async fn failed_language_dispatch_audit_never_contacts_provider_or_starts_cognition() {
     let store = Arc::new(Store::in_memory().unwrap());
-    store.lock().unwrap().execute_batch("CREATE TRIGGER deny_progress BEFORE INSERT ON events WHEN NEW.kind='candidate_progress' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;").unwrap();
+    store.lock().unwrap().execute_batch("CREATE TRIGGER deny_model_dispatch BEFORE INSERT ON events WHEN NEW.kind='model_dispatch' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END;").unwrap();
     let backend = Arc::new(Script(Mutex::new(
-        vec![
-            ("planner", "invalid graph"),
-            ("solver", A),
-            ("solver", GOOD),
-        ]
+        vec![(
+            "interface",
+            r#"{"objective":"Sort the supplied values","constraints":[],"required_capabilities":[],"clarification":null}"#,
+        )]
         .into(),
     )));
     let outcome = Engine::with_backend(cfg(), store.clone(), backend.clone())
-        .run(QUERY, "deep")
+        .run_profile(QUERY, "deep", ExecutionProfile::Collective)
         .await
         .unwrap();
     assert_eq!(outcome.status, "failed");
-    assert_eq!(outcome.calls, 2);
-    assert_eq!(outcome.cycles, 1);
-    assert_eq!(backend.0.lock().unwrap().len(), 1);
+    assert_eq!(
+        outcome.calls, 0,
+        "an uncommitted dispatch reservation is not charged"
+    );
+    assert_eq!(outcome.cycles, 0);
+    assert_eq!(
+        backend.0.lock().unwrap().len(),
+        1,
+        "provider fixture remains untouched"
+    );
     assert!(outcome.evidence.is_empty());
     assert!(!store.task(&outcome.task_id).unwrap()["events"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["kind"] == "escalation_intent"));
+        .any(|e| e["kind"] == "model_dispatch"));
 }

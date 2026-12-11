@@ -229,6 +229,13 @@ checkpoint SHA-256; Engine inference loads the exact training checkpoints.
 `cogfabric-jev run` exercised newly trained Praxis and Noesis artifacts through
 the Engine on CPU and wrote a private, versioned recurrent-state snapshot.
 
+The shared transition model is canonically named `Arche`; its recursive and
+fast/slow variants are `RecursiveArche` and `HierarchicalArche`. The former
+`JevCore`, `RecursiveJevCore`, and `FastSlowJevCore` Rust names remain explicit
+type aliases for source compatibility. Artifact format 2, architecture ID
+`jev_shared_recurrent_graph_v2`, revision 2, parameter layout, and checkpoint
+loading remain unchanged because this is an API naming change only.
+
 **Episode-level cooperative training: Experimental.** Trainer and Engine now
 use the same one-cycle semantics: Praxis and Noesis run concurrently from their
 prior role states and prior-cycle peer messages, then carry their new latent
@@ -8916,19 +8923,22 @@ activation, overlap, GPU execution, and speed remain unverified.
 ## Verification update — 11 December 2026
 
 `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, and
-strict Clippy for both the root workspace and separate research lab pass. The
-research lab's `cargo test --all-targets` passes all 73 tests. The trained
-artifact Engine smoke test passes when supplied the actual Praxis and Noesis
-manifest paths; it executes one graph cycle and deliberately returns
-`unverified`.
+strict Clippy for the root workspace pass. The separate research lab also
+passes format, check, all-target tests, and strict Clippy (73 tests across lab
+targets). The ignored Engine artifact smoke test ran eight persistent graph
+cycles on one six-node coloring instance. One Noesis seed passed the external
+edge check; another failed. The Engine reported `unverified` in both cases.
+This is a narrow mechanism check, not broad capability evidence.
 
-The root library test target invoked by `cargo test --workspace --all-targets`
-reports 895 passed, 8 failed and 1 ignored. Failures are existing convergence checks
-(`failed_progress_audit_never_admits_further_revision_calls`,
-`nonadjacent_rejection_stops_before_more_work_but_successful_check_still_wins`,
-`recursive_ablation_ignores_solver_labelled_critique_and_reflection_content`)
-and legacy workflow/context/budget expectations in `src/engine.rs`. The stale
-artifact-version expectation introduced by format v2 was corrected and its
-focused regression test passes. No remaining failure was suppressed or
-weakened. Cargo stopped after the root library target failed, so later
-workspace integration and server targets were not reached in this run.
+The root library suite passes 904 tests with one ignored. The complete root
+workspace command `cargo test --workspace --all-targets --quiet` still fails in
+`crates/cogfabric-server/tests/http.rs`: six compatibility/admission/disconnect
+cases expect legacy LLM-driven tool, planner or solver behavior, and fail under
+the language-only cognitive boundary. The preceding root integration targets
+passed in this run. Those server cases have not yet been redesigned around a
+native Jev candidate path; do not treat the server integration surface as
+verified. Several legacy integration suites were retargeted to explicit
+no-provider-call policy tests because their prior LLM-backed cognitive path is
+forbidden. Deep resource-profile scheduling and LLM-assisted resume behavior
+still need native Jev-backed end-to-end coverage. No test failure is being
+claimed as a successful cognitive capability.

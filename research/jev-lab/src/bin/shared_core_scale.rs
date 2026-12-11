@@ -14,7 +14,7 @@ use cogfabric_jev_lab::{
         publish_manifest, CheckpointManifest, CudaBudgetMonitor, DatasetProvenance, Objective,
         Role, TrainingLimits, CHECKPOINT_FORMAT_VERSION,
     },
-    jev_model::JevCore,
+    jev_model::Arche,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -90,7 +90,7 @@ struct Graph {
 
 #[derive(Module, Debug)]
 struct ScaleNoesis {
-    core: JevCore,
+    core: Arche,
     distance: Linear,
     reachable: Linear,
 }
@@ -98,7 +98,7 @@ struct ScaleNoesis {
 impl ScaleNoesis {
     fn new(hidden: usize, device: &Device) -> Result<Self> {
         Ok(Self {
-            core: JevCore::new(OBS, hidden, hidden, device)?,
+            core: Arche::new(OBS, hidden, hidden, device)?,
             distance: LinearConfig::new(hidden, 1).init(device),
             reachable: LinearConfig::new(hidden, 1).init(device),
         })

@@ -17,6 +17,8 @@ use cogfabric_jev_lab::{
     experiment::{estimate_training_memory, CudaBudgetMonitor, CUDA_VRAM_CAP_BYTES},
     jev_model::{ArtifactManifest, NoesisModel, PraxisModel},
 };
+use rand_chacha::ChaCha8Rng;
+use rand_core::{RngCore, SeedableRng};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -363,13 +365,28 @@ fn main() -> Result<()> {
     fs::create_dir_all(&args.output_dir)?;
     let data_started = Instant::now();
     let train = (0..args.train_episodes)
-        .map(|index| make_episode(args.seed.wrapping_add(index as u64), false))
+        .map(|index| {
+            make_episode(
+                derive_seed(args.seed, index as u64, 0x5452_4149_4e5f_4550),
+                false,
+            )
+        })
         .collect::<Vec<_>>();
     let validation = (0..256)
-        .map(|index| make_episode(args.seed ^ 0x5641_4c49_4441_5445 ^ index as u64, false))
+        .map(|index| {
+            make_episode(
+                derive_seed(args.seed, index as u64, 0x5641_4c49_4441_5445),
+                false,
+            )
+        })
         .collect::<Vec<_>>();
     let shifted_test = (0..256)
-        .map(|index| make_episode(args.seed ^ 0x5445_5354_5f53_4545 ^ index as u64, true))
+        .map(|index| {
+            make_episode(
+                derive_seed(args.seed, index as u64, 0x5445_5354_5f53_4545),
+                true,
+            )
+        })
         .collect::<Vec<_>>();
     let train_sequences = build_sequences(&train)?;
     let train_decisions = train_sequences.iter().map(Vec::len).sum::<usize>();
@@ -422,7 +439,10 @@ fn main() -> Result<()> {
     )?;
     let train_start = Instant::now();
     for epoch in 0..args.epochs {
-        shuffle(&mut order, args.seed.wrapping_add(epoch as u64));
+        shuffle(
+            &mut order,
+            derive_seed(args.seed, epoch as u64, 0x5348_5546_464c_455f),
+        );
         for indices in order.chunks(args.batch_size) {
             if let Some(monitor) = &monitor {
                 monitor.check_batch_boundary()?;
@@ -719,7 +739,7 @@ fn sequence_step_tensors(
 }
 
 fn make_episode(seed: u64, shifted: bool) -> Episode {
-    let mut rng = Rng(seed | 1);
+    let mut rng = Rng::seeded(seed);
     let count = if shifted {
         5 + rng.range(0, 1) as usize
     } else {
@@ -1200,21 +1220,21 @@ fn gradient_summary(model: &CognitivePair, gradients: &GradientsParams) -> (f64,
 }
 
 fn shuffle(values: &mut [usize], seed: u64) {
-    let mut rng = Rng(seed | 1);
+    let mut rng = Rng::seeded(seed);
     for index in (1..values.len()).rev() {
         let other = rng.range(0, index as u32) as usize;
         values.swap(index, other);
     }
 }
 
-#[derive(Clone, Copy)]
-struct Rng(u64);
+#[derive(Clone)]
+struct Rng(ChaCha8Rng);
 impl Rng {
+    fn seeded(seed: u64) -> Self {
+        Self(ChaCha8Rng::seed_from_u64(seed))
+    }
     fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
+        self.0.next_u64()
     }
     fn unit(&mut self) -> f32 {
         (self.next() as f64 / u64::MAX as f64) as f32
@@ -1225,6 +1245,14 @@ impl Rng {
     fn range_float(&mut self, min: f32, max: f32) -> f32 {
         min + self.unit() * (max - min)
     }
+}
+
+fn derive_seed(seed: u64, index: u64, domain: u64) -> u64 {
+    let mut value = seed ^ domain.rotate_left(17) ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
 }
 
 fn hash_json(value: &impl Serialize) -> Result<String> {

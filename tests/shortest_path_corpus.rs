@@ -497,7 +497,9 @@ fn portfolio_public_runs_match_independent_scores_hashes_and_diagnostic_audits()
                 .map(|m| ((*m).to_string(), 0u64))
                 .collect::<std::collections::BTreeMap<_, _>>();
             for event in audit["events"].as_array().unwrap() {
-                assert_eq!(event["source"], "noesis");
+                // This benchmark artifact predates the Noesis rename; runtime
+                // event writers use `noesis` for current executions.
+                assert!(matches!(event["source"].as_str(), Some("noesis" | "jev-r")));
                 let v = &event["payload"];
                 assert_eq!(v["verified"], false);
                 assert_eq!(v["permissions_granted"], false);

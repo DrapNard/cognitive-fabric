@@ -23,7 +23,7 @@ fn cli_reports_reproducible_offline_boundary_results() {
     assert_eq!(first["total"], 31);
     assert_eq!(first["passed"], 31);
     assert_eq!(first["success"], true);
-    assert_eq!(first["expected_denials"], 25);
+    assert_eq!(first["expected_denials"], 26);
     let results = first["results"].as_array().unwrap();
     for id in [
         "policy.module_solver",

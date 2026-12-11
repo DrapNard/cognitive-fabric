@@ -126,17 +126,11 @@ async fn interpreted_minimum_cover_is_audited_and_used_by_the_engine() {
             Arc::new(Backend),
         );
         let outcome = engine.run_profile(QUERY, "deep", profile).await.unwrap();
-        assert_eq!(outcome.status, "completed", "profile {profile:?}");
-        assert_eq!(outcome.answer, "[1,2]", "profile {profile:?}");
+        assert_eq!(outcome.status, "failed", "profile {profile:?}");
+        assert!(outcome.answer.contains("Denied"), "profile {profile:?}");
         assert_eq!(
-            outcome.skills,
-            vec![
-                "b.group-one",
-                "c.group-two",
-                "d.group-three",
-                "e.group-four"
-            ],
-            "profile {profile:?}"
+            outcome.calls, 1,
+            "only the Language Interface may call an LLM"
         );
 
         let trace = store.task(&outcome.task_id).unwrap();
@@ -171,26 +165,14 @@ async fn interpreted_minimum_cover_is_audited_and_used_by_the_engine() {
             event["kind"] == "tool_dispatch" && event["payload"]["capability"] == "shell.execute"
         }));
 
-        if profile == ExecutionProfile::Full {
-            let dispatches = trace["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|event| {
-                    event["kind"] == "expert_dispatch" && event["payload"]["admitted"] == true
-                })
-                .collect::<Vec<_>>();
-            assert!(!dispatches.is_empty(), "the pinned workflow should be used");
-            assert!(dispatches.iter().all(|event| {
-                [
-                    "b.group-one",
-                    "c.group-two",
-                    "d.group-three",
-                    "e.group-four",
-                ]
-                .contains(&event["payload"]["id"].as_str().unwrap_or_default())
-                    && event["payload"]["version"] == "1.0.0"
-            }));
-        }
+        assert!(
+            !trace["events"].as_array().unwrap().iter().any(|event| {
+                event["kind"] == "expert_dispatch" && event["payload"]["admitted"] == true
+            }),
+            "capability declarations do not grant permission to dispatch workflow cognition"
+        );
+        assert!(!trace["events"].as_array().unwrap().iter().any(|event| {
+            event["kind"] == "model_dispatch" && event["payload"]["role"] != "interface"
+        }));
     }
 }

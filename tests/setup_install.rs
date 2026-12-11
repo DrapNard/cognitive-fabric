@@ -9,7 +9,7 @@ fn installer_preserves_nvml_feature_for_both_installed_packages() {
     for (name, body) in [
         ("cargo", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$INSTALL_LOG\"\n"),
         ("rustc", "#!/bin/sh\nexit 0\n"),
-        ("git", "#!/bin/sh\nif [ \"$1\" = '-C' ]; then\n dir=$2\n shift 2\nfi\ncase $1 in\n checkout) mkdir -p \"$dir/scripts\"; printf '#!/bin/sh\\nexit 0\\n' > \"$dir/scripts/opencode-local.sh\" ;;\n rev-parse) echo 0123456789ab ;;\nesac\n"),
+        ("git", "#!/bin/sh\nif [ \"$1\" = '-C' ]; then\n dir=$2\n shift 2\nfi\ncase $1 in\n checkout) mkdir -p \"$dir/scripts\"; printf '#!/bin/sh\\nexit 0\\n' > \"$dir/scripts/opencode-local.sh\"; printf '#!/bin/sh\\nexit 0\\n' > \"$dir/scripts/opencode-on-demand.sh\" ;;\n rev-parse) echo 0123456789ab ;;\nesac\n"),
     ] {
         let path = bin.join(name);
         std::fs::write(&path, body).unwrap();

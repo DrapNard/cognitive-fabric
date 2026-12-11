@@ -8,7 +8,7 @@ use std::{
 const KEY: &str = "fixture-auth-key-123456789";
 
 #[test]
-fn scoped_authentication_works_in_direct_and_managed_inference_and_rejects_echoes() {
+fn scoped_language_authentication_works_and_never_grants_cognitive_provider_calls() {
     for managed in [false, true] {
         for echo in [false, true] {
             let home = std::env::temp_dir().join(format!("fabric-auth-{}", uuid::Uuid::new_v4()));
@@ -55,7 +55,11 @@ fn scoped_authentication_works_in_direct_and_managed_inference_and_rejects_echoe
                         }
                     }
                 }
-                let content = if echo { KEY } else { "An advisory answer" };
+                let content = if echo {
+                    KEY
+                } else {
+                    r#"{"objective":"Explain ownership","constraints":[],"required_capabilities":[],"clarification":null}"#
+                };
                 let body =
                     serde_json::json!({"choices":[{"message":{"content":content}}]}).to_string();
                 // Escaped provider echoes must also be rejected after JSON decoding.
@@ -78,7 +82,7 @@ fn scoped_authentication_works_in_direct_and_managed_inference_and_rejects_echoe
                 inference_auth_scope: Some(endpoint),
                 inference_process: managed,
                 reasoning_effort: Some("none".into()),
-                interpret_goals: false,
+                interpret_goals: true,
                 ..Config::default()
             };
             cfg.save().unwrap();
@@ -86,7 +90,7 @@ fn scoped_authentication_works_in_direct_and_managed_inference_and_rejects_echoe
                 .arg("--home")
                 .arg(&home)
                 .arg("--json")
-                .args(["ask", "Explain ownership", "--mode", "fast"])
+                .args(["ask", "Explain ownership", "--mode", "deep"])
                 .env(cogfabric::credentials::ENVIRONMENT_VARIABLE, KEY)
                 .output()
                 .unwrap();
@@ -96,11 +100,12 @@ fn scoped_authentication_works_in_direct_and_managed_inference_and_rejects_echoe
             assert!(!stdout.contains(KEY));
             assert!(!stderr.contains(KEY));
             let result: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-            if !echo {
-                assert_eq!(result["status"], "unverified");
-            } else {
-                assert_ne!(result["status"], "unverified");
-            }
+            assert_eq!(result["status"], "failed");
+            assert_eq!(
+                result["calls"], 1,
+                "only the Language Interface call is allowed"
+            );
+            assert!(result["answer"].as_str().unwrap().contains("Denied") || echo);
             let store = Store::open(&cfg.db()).unwrap();
             let trace = store.task(result["task_id"].as_str().unwrap()).unwrap();
             assert!(!trace.to_string().contains(KEY));

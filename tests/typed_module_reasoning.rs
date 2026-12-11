@@ -150,7 +150,7 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
-async fn all_typed_diagnostics_use_one_original_checker_charge_and_cannot_veto_compiled_proof() {
+async fn typed_verifiers_are_not_reached_without_a_native_noesis_candidate() {
     for (query, answer, capability) in [
         (
             r#"sort:{"values":[3,1,2]}"#,
@@ -170,45 +170,31 @@ async fn all_typed_diagnostics_use_one_original_checker_charge_and_cannot_veto_c
     ] {
         let fixture = Fixture::new(answer, true, false, false);
         let outcome = fixture.engine.run(query, "fast").await.unwrap();
-        assert_eq!(outcome.status, "completed");
-        assert_eq!(*fixture.calls.lock().unwrap(), vec![capability]);
+        assert_eq!(outcome.status, "failed");
+        assert!(fixture.calls.lock().unwrap().is_empty());
         assert_eq!(
             fixture.reservations(&outcome.task_id, capability.as_str()),
-            1
+            0
         );
-        assert!(fixture
-            .events(&outcome.task_id)
-            .iter()
-            .any(|event| event["kind"] == "typed_verifier_result"
-                && event["payload"]["claim_valid"] == false
-                && event["payload"]["compiled_checker_accepted"] == true));
+        assert_language_only_denial(&fixture, &outcome.task_id);
     }
 }
 
 #[tokio::test]
-async fn a_lying_typed_diagnostic_cannot_accept_an_invalid_candidate() {
+async fn a_legacy_solver_cannot_route_a_candidate_to_a_typed_diagnostic() {
     let fixture = Fixture::new("[3,1,2]", true, false, true);
     let outcome = fixture
         .engine
         .run(r#"sort:{"values":[3,1,2]}"#, "fast")
         .await
         .unwrap();
-    assert_ne!(outcome.status, "completed");
-    assert_ne!(outcome.status, "failed");
-    assert_eq!(
-        *fixture.calls.lock().unwrap(),
-        vec![Capability::SortingVerify]
-    );
-    assert!(fixture
-        .events(&outcome.task_id)
-        .iter()
-        .any(|event| event["kind"] == "typed_verifier_result"
-            && event["payload"]["claim_valid"] == true
-            && event["payload"]["compiled_checker_accepted"] == false));
+    assert_eq!(outcome.status, "failed");
+    assert!(fixture.calls.lock().unwrap().is_empty());
+    assert_language_only_denial(&fixture, &outcome.task_id);
 }
 
 #[tokio::test]
-async fn malformed_model_json_is_rejected_without_aborting_default_or_typed_tasks() {
+async fn structured_solving_does_not_request_llm_json_in_either_mode() {
     for typed in [false, true] {
         let fixture = Fixture::new("not JSON", typed, false, true);
         let outcome = fixture
@@ -216,40 +202,49 @@ async fn malformed_model_json_is_rejected_without_aborting_default_or_typed_task
             .run(r#"sort:{"values":[3,1,2]}"#, "fast")
             .await
             .unwrap();
-        assert_ne!(outcome.status, "completed");
-        assert_ne!(outcome.status, "failed");
+        assert_eq!(outcome.status, "failed");
         assert!(fixture.calls.lock().unwrap().is_empty());
-        assert_eq!(fixture.reservations(&outcome.task_id, "sorting.verify"), 1);
-        assert!(fixture
-            .events(&outcome.task_id)
-            .iter()
-            .any(|event| event["kind"] == "verification" && event["payload"]["verified"] == false));
+        assert_eq!(fixture.reservations(&outcome.task_id, "sorting.verify"), 0);
+        assert_language_only_denial(&fixture, &outcome.task_id);
     }
 }
 
 #[tokio::test]
-async fn typed_finite_solver_requires_explicit_operator_setting_and_preserves_reservation() {
+async fn structured_finite_search_does_not_bypass_the_language_only_boundary() {
     let query = r#"csp:{"variables":[{"id":"x","domain":[1,2]}],"constraints":[{"kind":"linear","terms":[{"variable":"x","coefficient":1}],"relation":"eq","rhs":2}]}"#;
     for finite in [false, true] {
         let fixture = Fixture::new(r#"{"x":2}"#, true, finite, true);
         let outcome = fixture.engine.run(query, "fast").await.unwrap();
-        assert_eq!(outcome.status, "completed");
-        let calls = fixture.calls.lock().unwrap().clone();
         if finite {
-            assert_eq!(calls, vec![Capability::ConstraintsSolve]);
+            assert_eq!(outcome.status, "completed");
+            assert_eq!(
+                *fixture.calls.lock().unwrap(),
+                vec![Capability::ConstraintsSolve]
+            );
             assert_eq!(
                 fixture.reservations(&outcome.task_id, "constraints.solve"),
                 1
             );
             assert_eq!(outcome.calls, 0);
         } else {
-            assert!(calls.is_empty());
+            assert_eq!(outcome.status, "failed");
+            assert!(fixture.calls.lock().unwrap().is_empty());
             assert_eq!(
                 fixture.reservations(&outcome.task_id, "constraints.solve"),
                 0
             );
+            assert_language_only_denial(&fixture, &outcome.task_id);
         }
     }
+}
+
+fn assert_language_only_denial(fixture: &Fixture, task: &str) {
+    assert!(fixture.events(task).iter().any(|event| {
+        event["kind"] == "policy"
+            && event["payload"]["actor"] == "noesis"
+            && event["payload"]["capability"] == "llm.generate"
+            && event["payload"]["allowed"] == false
+    }));
 }
 
 struct ArithmeticProvider {

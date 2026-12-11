@@ -21,9 +21,16 @@ use cogfabric_jev_lab::{
         NoesisObservationV2, NOESIS_OBSERVATION_SCHEMA_V2_WIDTH,
     },
 };
+use rand_chacha::ChaCha8Rng;
+use rand_core::{RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::PathBuf,
+    time::Instant,
+};
 
 const OBSERVATION_WIDTH: usize = NOESIS_OBSERVATION_SCHEMA_V2_WIDTH;
 const MESSAGE_WIDTH: usize = 16;
@@ -279,15 +286,16 @@ struct Report {
     limitations: Vec<&'static str>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Rng(u64);
+#[derive(Clone, Debug)]
+struct Rng(ChaCha8Rng);
 
 impl Rng {
+    fn seeded(seed: u64) -> Self {
+        Self(ChaCha8Rng::seed_from_u64(seed))
+    }
+
     fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
+        self.0.next_u64()
     }
 
     fn range(&mut self, minimum: usize, maximum: usize) -> usize {
@@ -306,7 +314,7 @@ impl Rng {
 impl Example {
     fn generate(seed: u64, index: usize, shifted: bool) -> Self {
         let task = TaskFamily::ALL[index % TASK_COUNT];
-        let mut rng = Rng(seed.wrapping_add(index as u64).max(1));
+        let mut rng = Rng::seeded(derive_seed(seed, index as u64, 0x4558_414d_504c_4501));
         let mut observation = vec![0.0; MAX_NODES * OBSERVATION_WIDTH];
         let mut query_observation = vec![0.0; MAX_NODES * OBSERVATION_WIDTH];
         let mut targets = vec![0.0; MAX_NODES];
@@ -820,15 +828,20 @@ fn main() -> Result<()> {
     fs::create_dir_all(&args.output_dir)?;
 
     let data_started = Instant::now();
-    let train = (0..args.train_examples)
-        .map(|index| Example::generate(args.seed, index, false))
-        .collect::<Vec<_>>();
-    let validation = (0..TASK_COUNT * 64)
-        .map(|index| Example::generate(args.seed ^ 0x5641_4c49_4441_5445, index, false))
-        .collect::<Vec<_>>();
-    let test = (0..TASK_COUNT * 64)
-        .map(|index| Example::generate(args.seed ^ 0x5445_5354_5f53_4545, index, true))
-        .collect::<Vec<_>>();
+    let mut seen_examples = HashSet::new();
+    let train = generate_split(args.seed, args.train_examples, false, &mut seen_examples)?;
+    let validation = generate_split(
+        args.seed ^ 0x5641_4c49_4441_5445,
+        TASK_COUNT * 64,
+        false,
+        &mut seen_examples,
+    )?;
+    let test = generate_split(
+        args.seed ^ 0x5445_5354_5f53_4545,
+        TASK_COUNT * 64,
+        true,
+        &mut seen_examples,
+    )?;
     let dataset_sha256 = hash_json(&(&train, &validation, &test))?;
     let data_prep_millis = data_started.elapsed().as_millis();
     let peak_rss_after_data_kib = peak_rss_kib();
@@ -939,7 +952,10 @@ fn main() -> Result<()> {
     let updates_per_epoch = train.len().div_ceil(args.batch_size);
     let total_updates = updates_per_epoch * args.epochs;
     for epoch in 0..args.epochs {
-        shuffle(&mut order, args.seed.wrapping_add(epoch as u64));
+        shuffle(
+            &mut order,
+            derive_seed(args.seed, epoch as u64, 0x5348_5546_464c_4501),
+        );
         for batch in order.chunks(args.batch_size) {
             if let Some(monitor) = &monitor {
                 monitor.check_batch_boundary()?;
@@ -976,7 +992,7 @@ fn main() -> Result<()> {
         args.batch_size,
         &train_device,
         args.training_mode,
-        args.seed.wrapping_add(total_updates as u64),
+        derive_seed(args.seed, total_updates as u64, 0x5452_4149_4e5f_5550),
         args.tbptt_window,
     )?;
     if let Some(monitor) = &monitor {
@@ -1232,7 +1248,7 @@ fn episode_loss(
     let mut state = model.core.initial_state(rows, device)?;
     let mut previous = vec![0.0_f32; rows];
     let mut feedback = vec![0.0_f32; rows];
-    let mut random = Rng(seed.max(1));
+    let mut random = Rng::seeded(derive_seed(seed, 0, 0x4550_4953_4f44_455f));
     let mut total_loss = Tensor::zeros([1], device);
     let mut best_candidates = vec![None::<CandidateSnapshot>; batch];
     let mut best_state = Tensor::zeros([rows, model.core.hidden_width()], device);
@@ -1742,7 +1758,11 @@ fn evaluate(
         let mut state = model.core.initial_state(MAX_NODES, device)?;
         let mut previous = vec![0.0_f32; MAX_NODES];
         let mut feedback = vec![0.0_f32; MAX_NODES];
-        let mut rng = Rng(seed.wrapping_add(example_index as u64).max(1));
+        let mut rng = Rng::seeded(derive_seed(
+            seed,
+            example_index as u64,
+            0x4556_414c_5f52_4556,
+        ));
         let mut best_candidate: Option<Vec<f32>> = None;
         let mut best_state = None;
         let mut best_critic_score = f32::INFINITY;
@@ -2041,7 +2061,7 @@ fn evaluate_fixed_candidate_pools(
     let mut oracle_success = 0;
     let mut critic_oracle_match = 0;
     let mut pass_at_k = 0;
-    let mut random = Rng(seed.max(1));
+    let mut random = Rng::seeded(derive_seed(seed, 0, 0x5241_4e44_4f4d_5f43));
     for (example_index, example) in examples.iter().enumerate() {
         let attention = Tensor::from_data(
             TensorData::new(
@@ -2058,7 +2078,11 @@ fn evaluate_fixed_candidate_pools(
         let mut state = model.core.initial_state(MAX_NODES, device)?;
         let mut previous = vec![0.0; MAX_NODES];
         let mut feedback = vec![0.0; MAX_NODES];
-        let mut episode_rng = Rng(seed.wrapping_add(example_index as u64).max(1));
+        let mut episode_rng = Rng::seeded(derive_seed(
+            seed,
+            example_index as u64,
+            0x4f52_4143_4c45_5f43,
+        ));
         let mut pool = Vec::with_capacity(MAX_STEPS);
         for step in 0..MAX_STEPS {
             let observation = example.observations_at(step, &previous, &feedback);
@@ -2191,11 +2215,48 @@ fn gradient_norm(model: &NoesisModel, gradients: &GradientsParams) -> f64 {
 }
 
 fn shuffle(values: &mut [usize], seed: u64) {
-    let mut rng = Rng(seed.max(1));
+    let mut rng = Rng::seeded(seed);
     for index in (1..values.len()).rev() {
         let other = rng.range(0, index);
         values.swap(index, other);
     }
+}
+
+fn derive_seed(seed: u64, index: u64, domain: u64) -> u64 {
+    // Domain-separated SplitMix64 derivation prevents adjacent episode indices
+    // from becoming adjacent RNG states while preserving exact reproducibility.
+    let mut value = seed ^ domain.rotate_left(17) ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
+}
+
+fn generate_split(
+    seed: u64,
+    count: usize,
+    shifted: bool,
+    seen: &mut HashSet<Vec<u8>>,
+) -> Result<Vec<Example>> {
+    let mut examples = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut inserted = false;
+        for retry in 0..1024_u64 {
+            let retry_seed = derive_seed(seed, retry, 0x4445_4455_504c_4943);
+            let candidate = Example::generate(retry_seed, index, shifted);
+            let encoded = serde_json::to_vec(&candidate)?;
+            if seen.insert(encoded) {
+                examples.push(candidate);
+                inserted = true;
+                break;
+            }
+        }
+        anyhow::ensure!(
+            inserted,
+            "unable to generate a unique example for index {index}; task may have too few distinct states"
+        );
+    }
+    Ok(examples)
 }
 
 fn hash_json(value: &impl Serialize) -> Result<String> {
@@ -2247,6 +2308,106 @@ mod tests {
                 .iter()
                 .all(|target| *target == 0.0 || *target == 1.0));
         }
+    }
+
+    #[test]
+    fn default_seed_splits_have_reproducible_diverse_examples_without_index_trend() {
+        fn split(
+            seed: u64,
+            count: usize,
+            shifted: bool,
+            seen: &mut HashSet<Vec<u8>>,
+        ) -> Vec<Example> {
+            generate_split(seed, count, shifted, seen).unwrap()
+        }
+        fn unique_count(examples: &[Example]) -> usize {
+            examples
+                .iter()
+                .map(|example| serde_json::to_vec(example).unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        }
+        fn index_correlation(values: &[f64]) -> f64 {
+            let mean_x = (values.len() - 1) as f64 / 2.0;
+            let mean_y = values.iter().sum::<f64>() / values.len() as f64;
+            let covariance = values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| (index as f64 - mean_x) * (value - mean_y))
+                .sum::<f64>();
+            let variance_x = (0..values.len())
+                .map(|index| (index as f64 - mean_x).powi(2))
+                .sum::<f64>();
+            let variance_y = values
+                .iter()
+                .map(|value| (value - mean_y).powi(2))
+                .sum::<f64>();
+            covariance / (variance_x * variance_y).sqrt()
+        }
+
+        let mut seen = HashSet::new();
+        let train = split(20261211, 512, false, &mut seen);
+        let validation = split(
+            20261211 ^ 0x5641_4c49_4441_5445,
+            TASK_COUNT * 64,
+            false,
+            &mut seen,
+        );
+        let test = split(
+            20261211 ^ 0x5445_5354_5f53_4545,
+            TASK_COUNT * 64,
+            true,
+            &mut seen,
+        );
+        for data in [&train, &validation, &test] {
+            let uniqueness = unique_count(data) as f64 / data.len() as f64;
+            assert_eq!(uniqueness, 1.0, "split must be deduplicated");
+            assert_eq!(
+                data.iter()
+                    .map(|example| example.task.index())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                TASK_COUNT
+            );
+        }
+        assert_ne!(
+            train[0].initial_observation,
+            validation[0].initial_observation
+        );
+        assert_ne!(
+            validation[0].initial_observation,
+            test[0].initial_observation
+        );
+        let train_examples = train
+            .iter()
+            .map(|example| serde_json::to_vec(example).unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        let validation_examples = validation
+            .iter()
+            .map(|example| serde_json::to_vec(example).unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(train_examples.is_disjoint(&validation_examples));
+        let complexity = |data: &[Example]| {
+            data.iter()
+                .map(|example| example.active_nodes as f64)
+                .collect::<Vec<_>>()
+        };
+        for data in [&train, &validation, &test] {
+            let values = complexity(data);
+            let mean = values.iter().sum::<f64>() / values.len() as f64;
+            let stddev = (values
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / values.len() as f64)
+                .sqrt();
+            assert!(stddev > 2.0, "degenerate task-size distribution: {stddev}");
+            assert!(index_correlation(&values).abs() < 0.2);
+        }
+        assert_eq!(
+            serde_json::to_vec(&train).unwrap(),
+            serde_json::to_vec(&split(20261211, 512, false, &mut HashSet::new())).unwrap()
+        );
     }
 
     #[test]
@@ -2444,8 +2605,8 @@ mod tests {
     #[test]
     fn on_policy_candidate_sampling_is_reproducible_and_not_answer_conditioned() {
         let probabilities = [0.25, 0.5, 0.75];
-        let first = sample_binary(&probabilities, &mut Rng(123));
-        let repeat = sample_binary(&probabilities, &mut Rng(123));
+        let first = sample_binary(&probabilities, &mut Rng::seeded(123));
+        let repeat = sample_binary(&probabilities, &mut Rng::seeded(123));
         assert_eq!(first, repeat);
         assert!(first.iter().all(|value| *value == 0.0 || *value == 1.0));
     }

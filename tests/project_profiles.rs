@@ -229,7 +229,8 @@ async fn project_context_cannot_expand_the_original_prompt_budget() {
         backend.clone(),
     );
     let baseline = engine.run("Explain borrowing", "fast").await.unwrap();
-    assert_eq!(baseline.resources.calls, 1);
+    assert_eq!(baseline.resources.calls, 0);
+    assert_eq!(baseline.status, "failed");
     let selected = engine
         .run_with_options(
             "Explain borrowing",
@@ -245,5 +246,5 @@ async fn project_context_cannot_expand_the_original_prompt_budget() {
     assert_eq!(selected.resources.calls, 0);
     assert!(selected.resources.prompt_bytes <= 2048);
     assert!(matches!(selected.status.as_str(), "exhausted" | "failed"));
-    assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

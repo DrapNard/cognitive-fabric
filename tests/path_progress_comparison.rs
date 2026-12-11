@@ -171,29 +171,25 @@ async fn path_corpus_comparison_reports_structured_criterion_and_independent_wit
             "comparison changed shared budget {key}"
         );
     }
-    assert_eq!(
-        requests.len() as u64,
-        report["arms"][0]["resources"]["model_calls"]
-            .as_u64()
-            .unwrap()
-            + report["arms"][1]["resources"]["model_calls"]
-                .as_u64()
-                .unwrap()
+    assert!(
+        requests.is_empty(),
+        "cognitive provider routes must be denied"
     );
-    for (index, expected) in [r#"["s","g"]"#, r#"["x","z"]"#].iter().enumerate() {
+    for (index, _) in [FIRST_QUERY, SECOND_QUERY].iter().enumerate() {
         let case = &report["cases"][index];
         assert_eq!(case["verification"], "shortest_path_v1");
         for arm in ["baseline", "progress_stopping"] {
             let result = &case[arm];
-            assert_eq!(result["status"], "completed");
-            assert_eq!(result["answer"], *expected);
-            assert_eq!(result["passed_independent_criterion_check"], true);
+            assert_eq!(result["status"], "failed");
+            assert!(result["answer"].as_str().unwrap().contains("Denied"));
+            assert_eq!(result["calls"], 0);
+            assert_eq!(result["passed_independent_criterion_check"], false);
             assert_eq!(
                 result["passed_independent_finite_domain_check"],
                 Value::Null
             );
         }
-        assert_eq!(case["baseline_passed"], true);
-        assert_eq!(case["progress_stopping_passed"], true);
+        assert_eq!(case["baseline_passed"], false);
+        assert_eq!(case["progress_stopping_passed"], false);
     }
 }

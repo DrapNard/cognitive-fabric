@@ -18,7 +18,7 @@ fn configuration() -> Value {
     json!({"settings":{"label":"gpu.main","capacity":{"compute_slots":1,"host_memory_bytes":100,"device_memory_bytes":100},"max_pending":4,"max_wait_ms":1000,"max_execution_ms":1000},"allocation":{"compute_slots":1,"host_memory_bytes":40,"device_memory_bytes":60}})
 }
 #[test]
-fn cli_configures_runs_checks_and_reconciles_resources_without_silent_restart_reset() {
+fn cli_configures_and_reconciles_resources_without_silent_restart_reset() {
     let root = std::env::temp_dir().join(format!("fabric-cli-resources-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
     let home = root.join("state");
@@ -39,11 +39,8 @@ fn cli_configures_runs_checks_and_reconciles_resources_without_silent_restart_re
             &home,
             &["ask", "Describe a generic objective", "--mode", "fast"],
         );
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Task ended with status: failed"));
     }
     let store = Store::open(&cfg.db()).unwrap();
     let task = store.create_task("Interrupted fixture", "fast").unwrap();
@@ -64,12 +61,11 @@ fn cli_configures_runs_checks_and_reconciles_resources_without_silent_restart_re
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(cli(
+    let denied = cli(
         &home,
-        &["ask", "Describe the next objective", "--mode", "fast"]
-    )
-    .status
-    .success());
+        &["ask", "Describe the next objective", "--mode", "fast"],
+    );
+    assert!(!denied.status.success());
     assert!(cli(&home, &["configure-resources", "--disable"])
         .status
         .success());
@@ -120,7 +116,7 @@ fn invalid_resource_configuration_and_missing_approval_do_not_initialize_state()
 }
 
 #[test]
-fn configured_cli_managed_inference_preserves_resource_and_worker_audits() {
+fn configured_cli_denies_cognitive_provider_work_before_worker_launch() {
     let root = std::env::temp_dir().join(format!(
         "fabric-configured-managed-{}",
         uuid::Uuid::new_v4()
@@ -142,43 +138,26 @@ fn configured_cli_managed_inference_preserves_resource_and_worker_audits() {
             "fast",
         ],
     );
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    assert!(!result.status.success());
     let output: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(output["status"], "failed");
+    assert_eq!(output["calls"], 0);
     let id = output["task_id"].as_str().unwrap();
     let store = Store::open(&cfg.db()).unwrap();
     let trace = store.task(id).unwrap();
     let events = trace["events"].as_array().unwrap();
-    for kind in [
-        "resource_dispatch",
-        "resource_completed",
-        "worker_process_launch",
-        "worker_process_stopped",
-    ] {
-        assert_eq!(
-            events.iter().filter(|e| e["kind"] == kind).count(),
-            1,
-            "{kind}"
-        );
-    }
-    let resource = events
-        .iter()
-        .position(|e| e["kind"] == "resource_dispatch")
-        .unwrap();
-    let worker = events
-        .iter()
-        .position(|e| e["kind"] == "worker_process_launch")
-        .unwrap();
-    assert!(resource < worker);
+    assert!(!events.iter().any(|e| {
+        matches!(
+            e["kind"].as_str(),
+            Some("resource_dispatch" | "worker_process_launch" | "worker_process_stopped")
+        )
+    }));
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn cli_resident_catalog_reserves_capacity_and_rejects_impossible_working_budget() {
+fn cli_resident_catalog_validates_capacity_without_authorizing_llm_cognition() {
     let root = std::env::temp_dir().join(format!("fabric-cli-resident-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
     let home = root.join("state");
@@ -207,33 +186,18 @@ fn cli_resident_catalog_reserves_capacity_and_rejects_impossible_working_budget(
         &home,
         &["ask", "Describe a generic objective", "--mode", "fast"],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(!output.status.success());
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["calls"], 0);
     let store = Store::open(&cfg.db()).unwrap();
     let trace = store.task(result["task_id"].as_str().unwrap()).unwrap();
-    let intent = trace["events"]
+    assert!(!trace["events"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["kind"] == "resource_intent")
-        .unwrap();
-    assert_eq!(
-        intent["payload"]["resident_allocated"],
-        json!({"compute_slots":0,"host_memory_bytes":40,"device_memory_bytes":40})
-    );
-    assert_eq!(intent["payload"]["residency_attested"], false);
-    assert_eq!(
-        intent["payload"]["resident_catalog_sha256"]
-            .as_str()
-            .unwrap()
-            .len(),
-        64
-    );
-    assert!(cli(
+        .any(|e| { e["kind"] == "resource_intent" || e["kind"] == "resource_dispatch" }));
+    assert!(!cli(
         &home,
         &["ask", "Describe the next objective", "--mode", "fast"]
     )
@@ -244,7 +208,7 @@ fn cli_resident_catalog_reserves_capacity_and_rejects_impossible_working_budget(
 }
 
 #[test]
-fn unlisted_role_targets_fail_before_http_or_managed_worker_launch_and_keep_charges() {
+fn cognitive_provider_routes_fail_before_http_or_managed_worker_launch() {
     for managed in [false, true] {
         let root =
             std::env::temp_dir().join(format!("fabric-unlisted-target-{}", uuid::Uuid::new_v4()));
@@ -279,19 +243,11 @@ fn unlisted_role_targets_fail_before_http_or_managed_worker_launch_and_keep_char
         assert!(String::from_utf8_lossy(&output.stderr).contains("Task ended with status: failed"));
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["status"], "failed");
-        assert_eq!(result["calls"], 1);
-        assert!(
-            result["resources"]["reserved_output_tokens"]
-                .as_u64()
-                .unwrap()
-                > 0
-        );
+        assert_eq!(result["calls"], 0);
+        assert_eq!(result["resources"]["reserved_output_tokens"], 0);
         let store = Store::open(&cfg.db()).unwrap();
         let trace = store.task(result["task_id"].as_str().unwrap()).unwrap();
         let events = trace["events"].as_array().unwrap();
-        assert!(events
-            .iter()
-            .any(|e| e["kind"] == "resource_target" && e["payload"]["allowed"] == false));
         assert!(!events
             .iter()
             .any(|e| e["kind"] == "resource_dispatch" || e["kind"] == "worker_process_launch"));
