@@ -9042,3 +9042,22 @@ Verification for the correction currently recorded:
 | Candidate set-attention comparison | Experimental | `research/jev-lab/src/bin/noesis_candidate_set_attention.rs`; independent 1,185-parameter scorer vs 1,239-parameter permutation-equivariant set ranker, three matched seeds and fixed shared pools | Mean held-out selection 47.2% independent vs 38.9% set attention, 36.1% random, 100% shortest-valid verifier; set attention is slower on this CPU pilot and adds no demonstrated gain; guaranteed solution makes pass@8 uninformative |
 | Language-only `/v1/chat/completions` path | Implemented; server workflow partial | `crates/cogfabric-server/src/lib.rs`, `src/agent/mod.rs`, `src/agent/process.rs`, `src/agent/unix.rs`, `src/fabric/unix/bootstrap.rs`, `protocol/bootstrap.fbs`, `src/security.rs`; plain-text validation, no tool selection or cognitive continuation, narrow `interface:llm.generate` grant propagated by authenticated, versioned host bootstrap | HTTP 16/16 and native-worker 8/8; does not replace client-tool orchestration with native multi-role Jev execution; durable sessions are absent |
 | Final workspace verification for this batch | Verified within stated scope | `cargo fmt --all -- --check`; research-lab format check; `FLATC=/tmp/cogfabric-flatc-http-runtime/build/flatc cargo check --all-targets`; `cargo test --all-targets --quiet` (910 passed, 1 ignored in root library; integration targets passed); root strict Clippy; research-lab all-target tests (123 passed) and strict Clippy | Artifact-dependent real Engine workflows remain ignored; no provider/GPU inference or complete durable native multi-role server workflow was validated |
+
+## Root workspace verification refresh — 2026-12-12
+
+The earlier six HTTP failures are stale. Focused `cargo test -p cogfabric-server
+--test http -- --nocapture` passes **16/16**. The complete current
+`cargo test --workspace --all-targets --quiet` run passes **910 root-library
+tests**, with one intentionally ignored test, and every workspace integration
+target passes; the two ignored categories remain artifact-dependent Engine
+smokes and installed OpenCode checks. `cargo fmt --all -- --check`,
+`git diff --check`, `cargo check --workspace --all-targets`, and
+`cargo clippy --workspace --all-targets -- -D warnings` pass.
+
+This verifies current infrastructure and server contracts only. It does not
+close the durable native Jev training/evolution lifecycle, task-level native
+Praxis–Noesis integration, general cognitive capability, real-provider/GPU
+execution, or independent quality and physical-resource evidence. Continue
+with the persistent training-job/checkpoint path as the next implementation
+milestone; keep candidate registration inactive until independent evaluation
+and operator approval.

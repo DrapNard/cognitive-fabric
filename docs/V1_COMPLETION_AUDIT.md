@@ -327,3 +327,15 @@ optional neural research into a claim of trained models. Live experiments requir
 an available operator-configured model server; the scoped OpenCode follow-up demonstrated local Qwen inference and tool
 conversation after an operator-approved context reload. No model download, training run, release tag or repository visibility
 change is implied by this audit.
+
+## Verification refresh — 2026-12-12
+
+The focused current server HTTP suite passes 16/16 tests. The full root workspace
+`cargo test --workspace --all-targets --quiet` run passes 910 library tests,
+with one ignored test, and all workspace integration targets pass. Formatting,
+diff whitespace validation, all-target workspace checking and strict Clippy
+also pass. This supersedes older notes about six HTTP integration failures.
+It does not establish durable native Jev training/evolution, end-to-end
+Praxis–Noesis capability, provider/GPU inference, or independent quality and
+physical-resource guarantees. See the latest verification entry in
+`IMPLEMENTATION_MATRIX.md`; these remaining gaps keep v1.0 completion unproven.
