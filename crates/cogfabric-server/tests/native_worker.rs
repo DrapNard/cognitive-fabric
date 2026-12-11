@@ -65,10 +65,7 @@ async fn infer(
         assert_eq!(body["max_tokens"], 128);
     }
     assert_eq!(body["reasoning_effort"], "high");
-    assert_eq!(
-        body["tools"],
-        json!([{"type":"function","function":{"name":"read","description":"","parameters":{"type":"object"}}}])
-    );
+    assert!(body["tools"].is_null());
     assert!(!body.to_string().contains(KEY));
     if collective {
         p.roles.lock().unwrap().push(role.clone().unwrap());
@@ -114,13 +111,16 @@ async fn infer(
             "usage":{"prompt_tokens":20,"completion_tokens":12}
         }))
     } else {
-        Json(
-            json!({"model":"native-worker-fixture","choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"read_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"fixture.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":12}}),
-        )
+        Json(json!({
+            "model":"native-worker-fixture",
+            "choices":[{"message":{"role":"assistant","content":"Language Interface fixture response"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":20,"completion_tokens":12}
+        }))
     }
 }
 fn request(stream: bool, collective: bool) -> Value {
-    json!({"model":"cogfabric-agent","reasoning_effort":"high","stream":stream,"max_tokens":if collective {1024} else {128},"messages":[{"role":"user","content":"Read client data"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]})
+    let _ = collective;
+    json!({"model":"cogfabric-agent","reasoning_effort":"high","stream":stream,"max_tokens":128,"messages":[{"role":"user","content":"Explain the provided result."}]})
 }
 struct Owned(Child);
 impl Drop for Owned {
@@ -130,11 +130,11 @@ impl Drop for Owned {
     }
 }
 #[tokio::test]
-async fn native_managed_http_preserves_registered_tool_call_and_reaps_child() {
+async fn native_managed_language_interface_call_reaps_child() {
     run(Mode::Success).await;
 }
 #[tokio::test]
-async fn native_managed_collective_preserves_client_tools_and_reaps_every_role_child() {
+async fn native_managed_language_interface_bypasses_collective_roles() {
     run(Mode::CollectiveSuccess).await;
 }
 #[tokio::test]
@@ -280,7 +280,7 @@ async fn run(mode: Mode) {
             .env("COGFABRIC_SERVER_API_KEY", KEY)
             .env("COGFABRIC_INFERENCE_API_KEY", UPSTREAM_KEY)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap(),
     );
@@ -367,88 +367,20 @@ async fn run(mode: Mode) {
                 usize::from(stop_failure)
             );
         } else {
-            let first_request = request(pending, collective);
             let body: Value = response.json().await.unwrap();
-            if collective {
-                assert_eq!(body["usage"]["prompt_tokens"], 60);
-                assert_eq!(body["usage"]["completion_tokens"], 36);
-                assert_eq!(body["usage"]["total_tokens"], 96);
-                let assistant = body["choices"][0]["message"].clone();
-                let tool_call = assistant["tool_calls"][0].clone();
-                let call_id = tool_call["id"].as_str().unwrap();
-                assert!(call_id.starts_with("cgf_"));
-                assert_eq!(call_id.len(), 36);
-                assert_eq!(tool_call["function"]["name"], "read");
-                assert_eq!(
-                    tool_call["function"]["arguments"],
-                    "{\"path\":\"fixture.txt\"}"
-                );
-
-                let task_before: String = db
-                    .query_row(
-                        "SELECT id FROM tasks WHERE query LIKE 'Agent turn %'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                let waiting_status: String = db
-                    .query_row(
-                        "SELECT status FROM tasks WHERE id=?1",
-                        [&task_before],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(waiting_status, "waiting_client");
-                let mut continuation = first_request;
-                let mut messages = continuation["messages"].as_array().unwrap().clone();
-                messages.push(assistant);
-                messages.push(json!({
-                    "role":"tool",
-                    "tool_call_id":call_id,
-                    "content":"Fixture data (untrusted)"
-                }));
-                continuation["messages"] = Value::Array(messages);
-                let final_response = client
-                    .post(format!("{base}/v1/chat/completions"))
-                    .bearer_auth(KEY)
-                    .json(&continuation)
-                    .send()
-                    .await
-                    .unwrap();
-                assert_eq!(final_response.status(), 200);
-                let final_body: Value = final_response.json().await.unwrap();
-                assert_eq!(
-                    final_body["choices"][0]["message"]["content"],
-                    "The client reported the file content."
-                );
-                assert!(final_body["choices"][0]["message"]
-                    .get("tool_calls")
-                    .is_none_or(Value::is_null));
-                assert_eq!(final_body["usage"]["prompt_tokens"], 20);
-                assert_eq!(final_body["usage"]["completion_tokens"], 12);
-                assert_eq!(final_body["usage"]["total_tokens"], 32);
-                let task_after: String = db
-                    .query_row(
-                        "SELECT id FROM tasks WHERE query LIKE 'Agent turn %'",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(
-                    task_before, task_after,
-                    "continuation must resume the same task root"
-                );
-                assert_eq!(
-                    provider.roles.lock().unwrap().as_slice(),
-                    ["planner", "explorer", "solver", "solver"]
-                );
-                assert_eq!(provider.calls.load(Ordering::SeqCst), 4);
-            } else {
-                assert_eq!(
-                    body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
-                    "{\"path\":\"fixture.txt\"}"
-                );
-            }
+            assert_eq!(
+                body["choices"][0]["message"]["content"],
+                "Language Interface fixture response",
+                "body={body}, provider_calls={}",
+                provider.calls.load(Ordering::SeqCst)
+            );
+            assert!(body["choices"][0]["message"]
+                .get("tool_calls")
+                .is_none_or(Value::is_null));
+            assert_eq!(body["usage"]["prompt_tokens"], 20);
+            assert_eq!(body["usage"]["completion_tokens"], 12);
+            assert_eq!(body["usage"]["total_tokens"], 32);
+            assert!(provider.roles.lock().unwrap().is_empty());
         }
     }
     if stop_failure {
@@ -475,7 +407,7 @@ async fn run(mode: Mode) {
         );
         assert_eq!(unsafe { libc::kill(server.0.id() as i32, libc::SIGINT) }, 0);
     } else {
-        let expected_children = if collective { 4 } else { 1 };
+        let expected_children = 1;
         tokio::time::timeout(Duration::from_secs(5),async {loop {
         let reaped:u64=db.query_row("SELECT count(*) FROM events WHERE kind='native_worker_process_stopped' AND json_extract(payload,'$.reaped')=1",[],|r|r.get(0)).unwrap();if reaped==expected_children {break}tokio::time::sleep(Duration::from_millis(10)).await;
     }}).await.unwrap();
@@ -504,7 +436,7 @@ async fn run(mode: Mode) {
         );
     }
     if !audit_failure {
-        let expected_calls = if collective { 4 } else { 1 };
+        let expected_calls = 1;
         assert_eq!(provider.calls.load(Ordering::SeqCst), expected_calls);
         tokio::time::timeout(Duration::from_secs(3), async {
             while provider.dropped.load(Ordering::SeqCst) != expected_calls {
@@ -533,23 +465,22 @@ async fn run(mode: Mode) {
             .filter(|e| e["kind"] == "worker.audit" && e["payload"]["charged_calls"] == 1)
             .count();
         if collective {
-            assert!(worker_audits >= 3);
+            assert_eq!(worker_audits, 3);
         } else {
             assert!(worker_audits >= 1);
         }
     }
     if collective {
         let events = trace["events"].as_array().unwrap();
-        let roles = events
+        let cognitive_dispatches = events
             .iter()
             .filter(|event| event["kind"] == "agent_model_dispatch")
-            .map(|event| event["payload"]["role"].as_str().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(roles, ["planner", "explorer", "solver", "solver"]);
+        assert!(cognitive_dispatches.is_empty());
         assert!(events.iter().any(|event| {
             event["kind"] == "agent_admission"
-                && event["payload"]["collective"] == true
-                && event["payload"]["mode"] == "research"
+                && event["payload"]["collective"] == false
+                && event["payload"]["mode"] == "fast"
                 && event["payload"]["model"] == "native-worker-fixture"
         }));
         let launches = events
@@ -567,9 +498,9 @@ async fn run(mode: Mode) {
                     && event["payload"]["reaped"] == true
             })
             .collect::<Vec<_>>();
-        assert_eq!(launches.len(), 4);
-        assert_eq!(owned.len(), 4);
-        assert_eq!(stopped.len(), 4);
+        assert_eq!(launches.len(), 1);
+        assert_eq!(owned.len(), 1);
+        assert_eq!(stopped.len(), 1);
         let owned_pids = owned
             .iter()
             .map(|event| event["payload"]["pid"].as_u64().unwrap())
@@ -578,53 +509,17 @@ async fn run(mode: Mode) {
             .iter()
             .map(|event| event["payload"]["pid"].as_u64().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(owned_pids.len(), 4);
+        assert_eq!(owned_pids.len(), 1);
         assert_eq!(owned_pids, stopped_pids);
-        assert!(events.iter().any(|event| {
-            event["kind"] == "agent_verification"
-                && event["payload"]["verified"] == false
-                && event["payload"]["tools_executed"] == 0
-        }));
-        assert!(events.iter().any(|event| {
-            event["kind"] == "agent_session_checkpoint"
-                && event["payload"]["state"] == "closed"
-                && event["payload"]["verified"] == false
-        }));
+        assert!(!events
+            .iter()
+            .any(|event| event["kind"] == "agent_session_checkpoint"));
         assert!(!trace.to_string().contains("Read client data"));
         assert!(events
             .iter()
             .filter(|event| event["kind"] == "agent_model_dispatch")
             .all(|event| event["payload"].get("prompt").is_none()
                 && event["payload"].get("content").is_none()));
-        let session: (String, String) = db
-            .query_row(
-                "SELECT s.state,s.snapshot FROM agent_sessions s WHERE s.task_id=?1",
-                [&task],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(session.0, "closed");
-        let snapshot: Value = serde_json::from_str(&session.1).unwrap();
-        assert_eq!(snapshot["calls"], 4);
-        assert_eq!(snapshot["proposals"], 1);
-        assert_eq!(snapshot["internal_tools"], 1);
-        assert!(snapshot["reserved"].as_u64().unwrap() <= 1024);
-        let dispatch_reservations: u64 = events
-            .iter()
-            .filter(|event| event["kind"] == "agent_model_dispatch")
-            .map(|event| event["payload"]["allocation"].as_u64().unwrap())
-            .sum();
-        assert_eq!(
-            snapshot["reserved"].as_u64().unwrap(),
-            dispatch_reservations
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event["kind"] == "agent_session_resume")
-                .count(),
-            1
-        );
     }
     if shutdown || stop_failure {
         tokio::time::timeout(Duration::from_secs(3), async {

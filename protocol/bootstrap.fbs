@@ -29,6 +29,8 @@ table Bootstrap {
   reasoning_effort:string;
   max_tool_calls:uint = 4;
   input_token_admission:InputTokenAdmission;
+  // Host-authenticated, narrowly scoped grant for plain-text interface generation only.
+  language_interface_only:bool = false;
 }
 root_type Bootstrap;
 file_identifier "COGB";

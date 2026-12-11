@@ -626,6 +626,7 @@ mod tests {
         let setup = super::super::bootstrap::Bootstrap {
             task: task.clone(),
             config: crate::config::Config::default(),
+            language_interface_only: false,
         };
         let setup = super::super::bootstrap::Bootstrap::decode(&setup.encode().unwrap()).unwrap();
         let authority = setup.authority(uid, std::process::id()).unwrap();

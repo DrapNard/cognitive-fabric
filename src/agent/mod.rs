@@ -651,12 +651,19 @@ impl AgentRuntime {
         }
         self.validate_selected_target(role, backend.as_ref())?;
         let process = if self.managed && self.collective_enabled() {
-            Some(Arc::new(process::ProcessTask::new(
-                self.worker_role_config(role)?,
-                self.store.clone(),
-                task,
-                deadline,
-            )?))
+            let config = self.worker_role_config(role)?;
+            let process = if role == "interface" {
+                request.validate_language_interface_only()?;
+                process::ProcessTask::new_language_interface(
+                    config,
+                    self.store.clone(),
+                    task,
+                    deadline,
+                )?
+            } else {
+                process::ProcessTask::new(config, self.store.clone(), task, deadline)?
+            };
+            Some(Arc::new(process))
         } else {
             None
         };
@@ -725,6 +732,26 @@ impl AgentRuntime {
         request: Turn,
         cancel: impl Future<Output = ()>,
     ) -> Result<TurnResult> {
+        self.run_until_mode(request, cancel, false).await
+    }
+
+    /// Run one plain-text Language Interface turn without entering any
+    /// cognitive collective or client-tool workflow.
+    pub async fn run_language_interface_until(
+        &self,
+        request: Turn,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<TurnResult> {
+        request.validate_language_interface_only()?;
+        self.run_until_mode(request, cancel, true).await
+    }
+
+    async fn run_until_mode(
+        &self,
+        request: Turn,
+        cancel: impl Future<Output = ()>,
+        language_interface_only: bool,
+    ) -> Result<TurnResult> {
         let mut scoped;
         let runtime = if self.task_scoped_resources {
             scoped = self.clone();
@@ -760,16 +787,22 @@ impl AgentRuntime {
         } else {
             self
         };
-        runtime.run_with_resources(request, cancel).await
+        runtime
+            .run_with_resources(request, cancel, language_interface_only)
+            .await
     }
     async fn run_with_resources(
         &self,
         request: Turn,
         cancel: impl Future<Output = ()>,
+        language_interface_only: bool,
     ) -> Result<TurnResult> {
         let tokens = self.validate(&request)?;
-        if self.collective_enabled() {
+        if !language_interface_only && self.collective_enabled() {
             return sessions::run(self, request, tokens, cancel).await;
+        }
+        if language_interface_only {
+            request.validate_language_interface_only()?;
         }
         if request.messages.last().is_some_and(|m| {
             m.role == "tool"
@@ -789,7 +822,7 @@ impl AgentRuntime {
             .transpose()?;
         // Store only a digest here: client conversations may contain source code.
         let bytes = serde_json::to_vec(&request)?;
-        let mode = if self.cfg.agent_collective {
+        let mode = if self.cfg.agent_collective && !language_interface_only {
             collective::mode(&self.cfg, &request)
         } else {
             "fast"
@@ -802,13 +835,28 @@ impl AgentRuntime {
             task: task.clone(),
             finished: false,
         };
-        let process = if self.managed && !self.cfg.agent_collective {
-            Some(Arc::new(process::ProcessTask::new(
-                self.cfg.clone(),
-                self.store.clone(),
-                &task,
-                start + Duration::from_secs(self.cfg.max_wall_seconds),
-            )?))
+        let process = if self.managed
+            && if language_interface_only {
+                !self.collective_enabled()
+            } else {
+                !self.cfg.agent_collective
+            } {
+            let process_cfg = if language_interface_only {
+                self.worker_role_config("interface")?
+            } else {
+                self.cfg.clone()
+            };
+            let deadline = start + Duration::from_secs(self.cfg.max_wall_seconds);
+            Some(Arc::new(if language_interface_only {
+                process::ProcessTask::new_language_interface(
+                    process_cfg,
+                    self.store.clone(),
+                    &task,
+                    deadline,
+                )?
+            } else {
+                process::ProcessTask::new(process_cfg, self.store.clone(), &task, deadline)?
+            }))
         } else {
             None
         };
@@ -817,17 +865,31 @@ impl AgentRuntime {
             .map(|p| p.clone() as Arc<dyn ChatBackend>)
             .unwrap_or_else(|| self.backend.clone());
         let result = async {
+            let admission_actor = if language_interface_only {
+                "interface"
+            } else {
+                "praxis"
+            };
             self.store.event(&task,"model_registration","runtime",json!({"registration":model_registration,"weight_identity_verified":false}))?;
-            let policy = TaskPolicy::agent(&task)?;
-            policy.authorize(&task,"noesis","llm.generate")?;
-            self.store.event(&task,"agent_admission","praxis",json!({"format_version":1,"request_hash":sha256(&bytes),"prompt_bytes":bytes.len(),"reserved_output_tokens":tokens,"calls":if self.cfg.agent_collective { crate::reasoning::mode_limits(mode)?.0.min(self.cfg.max_calls) } else { 1 },"cycles":if self.cfg.agent_collective { crate::reasoning::mode_limits(mode)?.1.min(self.cfg.max_cycles) } else { 1 },"collective":self.cfg.agent_collective,"mode":mode,"session_budget_scope":"request","max_wall_seconds":self.cfg.max_wall_seconds,"model":self.cfg.model,"client_tools_executed":false,"verification":"unverified"}))?;
+            let actor = if language_interface_only {
+                "interface"
+            } else {
+                "noesis"
+            };
+            let policy = if language_interface_only {
+                TaskPolicy::language_interface(&task)?
+            } else {
+                TaskPolicy::agent(&task)?
+            };
+            policy.authorize(&task, actor, "llm.generate")?;
+            self.store.event(&task,"agent_admission",admission_actor,json!({"format_version":1,"request_hash":sha256(&bytes),"prompt_bytes":bytes.len(),"reserved_output_tokens":tokens,"calls":if self.cfg.agent_collective && !language_interface_only { crate::reasoning::mode_limits(mode)?.0.min(self.cfg.max_calls) } else { 1 },"cycles":if self.cfg.agent_collective && !language_interface_only { crate::reasoning::mode_limits(mode)?.1.min(self.cfg.max_cycles) } else { 1 },"collective":self.cfg.agent_collective && !language_interface_only,"mode":mode,"session_budget_scope":"request","max_wall_seconds":self.cfg.max_wall_seconds,"model":self.cfg.model,"client_tools_executed":false,"verification":"unverified"}))?;
             self.store.event(
                 &task,
                 "agent_client_capabilities",
                 "praxis",
                 client_capability_audit(&request)?,
             )?;
-            self.store.event(&task,"policy","security-kernel",json!({"actor":"noesis","capability":"llm.generate","allowed":true}))?;
+            self.store.event(&task,"policy","security-kernel",json!({"actor":actor,"capability":"llm.generate","allowed":true}))?;
             if start.elapsed() >= Duration::from_secs(self.cfg.max_wall_seconds) {
                 self.store.finish_task(&task,"exhausted","")?; guard.finished=true;
                 bail!("Agent turn deadline exhausted before dispatch")
@@ -837,7 +899,20 @@ impl AgentRuntime {
                 _ = cancel => { self.store.finish_task(&task,"cancelled","")?; guard.finished=true; bail!("Agent turn cancelled") },
                 result = tokio::time::timeout_at(tokio::time::Instant::from_std(start + Duration::from_secs(self.cfg.max_wall_seconds)),async {
                     let deadline = start + Duration::from_secs(self.cfg.max_wall_seconds);
-                    self.dispatch(backend.clone(), &task, &request, tokens, deadline).await
+                    if language_interface_only {
+                        self.dispatch_role(
+                            backend.clone(),
+                            &task,
+                            "interface",
+                            &request,
+                            tokens,
+                            deadline,
+                        )
+                        .await
+                    } else {
+                        self.dispatch(backend.clone(), &task, &request, tokens, deadline)
+                            .await
+                    }
                 }) => match result {
                     Ok(result) => result?,
                     Err(_) => {self.store.finish_task(&task,"exhausted","")?; guard.finished=true; bail!("Agent turn deadline exhausted")},
@@ -845,7 +920,7 @@ impl AgentRuntime {
             };
             completion.validate(&request, self.cfg.max_tool_calls)?;
             if completion.output_tokens.is_some_and(|n|n > tokens as u64) { bail!("Provider exceeded reserved output tokens") }
-            self.store.event(&task,"agent_result","solver-r",json!({"model":completion.model,"input_tokens":completion.input_tokens,"output_tokens":completion.output_tokens,"elapsed_ms":start.elapsed().as_secs_f64()*1000.0,"proposed_tools":completion.tool_calls.len(),"content_hash":sha256(completion.content.as_deref().unwrap_or("").as_bytes()),"verified":false,"tools_executed":0}))?;
+            self.store.event(&task,"agent_result",actor,json!({"model":completion.model,"input_tokens":completion.input_tokens,"output_tokens":completion.output_tokens,"elapsed_ms":start.elapsed().as_secs_f64()*1000.0,"proposed_tools":completion.tool_calls.len(),"content_hash":sha256(completion.content.as_deref().unwrap_or("").as_bytes()),"verified":false,"tools_executed":0}))?;
             // Tool requests and client-reported results never establish verified success.
             self.store.finish_task(&task,"unverified","")?;
             guard.finished=true;

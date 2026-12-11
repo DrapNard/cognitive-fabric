@@ -331,6 +331,7 @@ impl ProcessTask {
         Bootstrap {
             task: self.task.clone(),
             config: self.cfg.clone(),
+            language_interface_only: false,
         }
         .send(&mut stream)
         .await?;

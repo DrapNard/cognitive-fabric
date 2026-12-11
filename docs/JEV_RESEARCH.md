@@ -1737,8 +1737,121 @@ Both enforce auth/bounds and report unverified output; SSE disconnect is tested.
 State is returned to and resubmitted by the client; a durable server-managed
 session store is not implemented.
 
-Three native HTTP tests pass, and the full HTTP suite remains 10/16. Six untouched
-legacy tests still require `cogfabric-agent` provider-generated tool selection
-or provider calls. No native task-level tool selection has replaced that path,
-so those failures remain open rather than being converted to provider-denial
-tests.
+That earlier test snapshot was 10/16 because six cases expected the forbidden
+LLM-driven tool-selection or continuation path. The current `/v1/chat/completions`
+contract explicitly routes plain conversations through the Language Interface
+and rejects client-declared tools before dispatch. The HTTP suite is now 16/16;
+the native-worker suite is 8/8. This boundary correction does not implement
+native task-level tool selection or complete multi-role workflow execution.
+
+## Corrected candidate semantics, PPO, and distinct role objectives — 11 December 2026
+
+`research/jev-lab/src/bin/noesis_roles.rs` now computes each candidate's loss
+from an independently initialized latent state and workspace. Recurrent state
+continues within one candidate trajectory and is reset before evaluating the
+next candidate, matching the Engine's pristine-state inference semantics.
+Regression coverage checks candidate-order invariance and training/inference
+logit equivalence for all five modular roles. The Solver also receives no
+candidate-conditioning features in train, validation, or inference.
+
+`research/jev-lab/src/bin/praxis_orchestration.rs` now collects eight
+on-policy episodes before a PPO update, preserves old observations/actions/
+masks/log probabilities/values/returns, and runs shuffled minibatches for
+multiple epochs. Policy and value objectives use clipping; KL, clip fraction,
+entropy, explained variance, update count, and early-stop information are
+reported, with a target-KL stop and bounded epoch/minibatch settings. Tests
+exercise both active policy clipping branches. Explained variance is reported
+as undefined for near-constant or non-finite target variance rather than
+emitting misleading extreme values.
+
+On the three matched 2,048-update runs (seeds 73191–73193), PPO, REINFORCE, and
+actor-critic each achieved 0% sampled and greedy task success; the task-aware
+heuristic achieved 63.28–66.41%. PPO's KL remained around 0.00004–0.00005 and
+clip fraction was at most 0.0002, indicating that clipping was rarely active
+in that budget. A separate small matched BC/DAgger run used 32 optimizer
+updates and 16 evaluation episodes: BC scored 6.25% sampled / 0% greedy,
+DAgger 12.5% sampled / 0% greedy, the heuristic 75%, and masked random 0%.
+DAgger visited 103 states, disagreed with the teacher on 33.98% of visited
+states, and collected 6.25% success. This is one small procedural seed and
+does not establish an improvement. DAgger uses learner actions for transition
+and separate teacher labels for supervision; no ungrounded counterfactual
+action preferences are fabricated.
+
+A larger matched-budget comparison used three seeds (73191–73193), 256 training
+episodes, four BC warm-start epochs, four additional epochs, a 4-to-8 episode
+task curriculum, 2,048 optimizer updates per method, and 256 fresh procedural
+evaluation episodes. BC greedy success was 62.50%, 63.28%, and 64.06%; DAgger
+was 62.89%, 62.11%, and 64.45%; the task-aware heuristic was 63.67%, 63.28%,
+and 66.41%. Masked-random success was 0.78%, 0%, and 0%. BC therefore closely
+imitates this heuristic on the same generated task family; DAgger did not
+consistently improve on BC. In DAgger, the four collection iterations visited
+11.5K–11.7K states and disagreement with the teacher was about 5.7–6.5%.
+Each DAgger run took about 4.1 seconds and peaked at 80–84 MiB RSS, versus
+about 2.2 seconds and 9 MiB for BC.
+
+Outcome fine-tuning from a four-epoch BC warm start was also tested with
+2,048 total optimizer updates, PPO minibatches of four, four policy epochs,
+learning rate 0.0001, and seed 73191. Greedy success fell to 23.44% from the
+matched BC result of 62.50%; approximate KL was 0.0000127 and clip fraction
+was zero. This single-seed negative result shows no outcome-learning gain and
+signals that the update did not usefully preserve or improve the learned
+policy. Do not select or promote this checkpoint.
+
+The new `noesis_role_objectives.rs` trains independent equal-capacity Planner
+and Reflector models with distinct losses. Across three seeds and held-out
+6x6 procedural mazes, Planner action accuracy was 52.9–63.6%, but complete
+ordered-waypoint route success was 0/24 for every seed. Reflector raw step
+accuracy was 84.7–90.2% against an 83.1–83.7% Continue-majority baseline;
+macro recall was 0.470–0.583. Each fixed pool contains a verifier-built
+successful route, so Reflector selection tied shortest-verified and oracle at
+100%; random selection was 20.8–37.5%. The run demonstrates different
+trainable objectives, not useful Planner completion or added reflection value.
+The first run leaked a label feature and was discarded; only the corrected
+run is recorded here. These are CPU procedural pilots, not external benchmarks
+or model-generated self-improvement trajectories.
+
+The separate `noesis_candidate_set_attention.rs` experiment compares
+independent per-candidate scoring with an explicitly permutation-equivariant
+candidate-set attention ranker on shared pools and controlled parameter/update
+budgets. The corrected report is `/tmp/jev-noesis-candidate-set-attention-v1-final.json`.
+Each of three seeds used 32 training, 8 validation, and 12 test pools; each
+model had 96 updates per seed and eight unique candidates per pool. The
+independent scorer had 1,185 parameters and set attention 1,239 (4.36% more).
+Mean held-out pool selection was 47.2% for independent scoring, 38.9% for set
+attention, and 36.1% for random; the shortest-valid exact verifier scored
+100%. Mean candidate classification accuracy was about 60% for either learned
+model. CPU Flex latency was about 2.38 ms/pool for independent scoring and
+3.26 ms/pool for set attention. The set model was permutation-equivariant to
+less than 1.2e-7 maximum score error and its score changed when a peer
+candidate changed, but showed no selection benefit over the independent
+baseline. Since all pools contain a valid shortest route, pass@8=100% is an
+oracle ceiling and says nothing about candidate generation. This separate
+versioned model is not a production ModularNoesis artifact.
+
+For native service coverage, ordinary `MODEL` chat now enters a dedicated
+validated Language Interface path. It rejects tool declarations, tool choice,
+tool-history continuation, and cognitive collective execution before provider
+dispatch; the narrower `interface:llm.generate` grant is tested. This preserves
+the language-only LLM boundary but does not implement native multi-role task
+orchestration. The one-cycle `/v1/jev/graph-step` and `/v1/jev/noesis-step`
+endpoints remain opt-in, return unverified results, and require the client to
+carry state; server-managed durable sessions and complete Planner/Explorer/
+Solver/Critic/Reflector/Praxis workflows remain unimplemented. Tests that
+formerly asserted LLM-generated tool planning must not be described as proof of
+native tool orchestration.
+
+Final verification on this tree — 11 December 2026: `cargo fmt --all --
+--check`, research-lab format check, `FLATC=/tmp/cogfabric-flatc-http-runtime/
+build/flatc cargo check --all-targets`, and strict root Clippy passed. Root
+`cargo test --all-targets --quiet` passed: 910 library tests, 1 ignored library
+test, and all integration targets; the HTTP suite passed 16/16 and native-worker
+suite 8/8. The research lab passed 123 tests across all targets and strict
+Clippy. Two issues found by the first full run were fixed before this final
+verification: v5 language-only bootstrap markers may omit a language role
+profile, and a scheduler metric test now uses a non-dominating backend wait
+fixture so it actually checks pool wait accumulation. Ignored real-artifact
+Engine workflow tests still require trained manifests and were not part of this
+run. The green server suite validates authenticated language-only requests,
+structured single-step endpoints, and denial of cognitive provider calls; it
+does not validate complete native multi-role task orchestration, durable
+server-managed cognitive sessions, or real backend execution.

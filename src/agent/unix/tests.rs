@@ -165,6 +165,51 @@ async fn forged_tasks_peers_and_ceilings_fail_before_generation() {
     }
 }
 
+#[test]
+fn language_interface_grant_rejects_tool_catalogs_and_continuations() {
+    let task = uuid::Uuid::new_v4().to_string();
+    let expires_at_ms = now_ms() + 1_000;
+    let mut grant = Grant::new_language_interface(
+        &task,
+        unsafe { libc::geteuid() },
+        std::process::id(),
+        limits(),
+    )
+    .unwrap();
+    let packet = |turn: Turn| Packet {
+        identity: Identity {
+            correlation: uuid::Uuid::new_v4().to_string(),
+            task: task.clone(),
+            expires_at_ms,
+        },
+        payload: Payload::Request {
+            turn,
+            allocation: 64,
+        },
+    };
+    let plain = serde_json::from_value(json!({
+        "messages":[{"role":"user","content":"Explain this result."}],
+        "max_tokens":64
+    }))
+    .unwrap();
+    assert!(grant.charge(&packet(plain)).is_ok());
+
+    let mut grant = Grant::new_language_interface(
+        &task,
+        unsafe { libc::geteuid() },
+        std::process::id(),
+        limits(),
+    )
+    .unwrap();
+    let with_tools = serde_json::from_value(json!({
+        "messages":[{"role":"user","content":"Read data."}],
+        "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],
+        "max_tokens":64
+    }))
+    .unwrap();
+    assert!(grant.charge(&packet(with_tools)).is_err());
+}
+
 #[tokio::test]
 async fn audit_failure_and_pipelined_bytes_prevent_backend_construction() {
     for fail_audit in [true, false] {

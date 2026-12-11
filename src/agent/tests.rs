@@ -96,6 +96,73 @@ async fn public_legacy_agent_execution_is_denied_before_model_or_tool_dispatch()
 }
 
 #[tokio::test]
+async fn plain_text_request_uses_only_the_language_interface_role() {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let backend = Arc::new(ContentOnly(AtomicUsize::new(0)));
+    let runtime =
+        AgentRuntime::with_backend(Config::default(), store.clone(), backend.clone()).unwrap();
+    let request = serde_json::from_value(json!({
+        "messages":[{"role":"user","content":"Explain the verified result."}],
+        "reasoning_effort":"high",
+        "max_tokens":128
+    }))
+    .unwrap();
+    let result = runtime
+        .run_language_interface_until(request, std::future::pending())
+        .await
+        .unwrap();
+    assert_eq!(
+        result.completion.content.as_deref(),
+        Some("Client-side workflow response")
+    );
+    assert_eq!(backend.0.load(Ordering::SeqCst), 1);
+    let trace = store.task(&result.task_id).unwrap();
+    let events = trace["events"].as_array().unwrap();
+    assert!(events.iter().any(|event| {
+        event["kind"] == "policy"
+            && event["payload"]["actor"] == "interface"
+            && event["payload"]["capability"] == "llm.generate"
+            && event["payload"]["allowed"] == true
+    }));
+    assert!(events
+        .iter()
+        .any(|event| { event["kind"] == "agent_result" && event["source"] == "interface" }));
+}
+
+#[tokio::test]
+async fn language_interface_rejects_tools_and_tool_history_before_admission() {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let backend = Arc::new(ContentOnly(AtomicUsize::new(0)));
+    let runtime =
+        AgentRuntime::with_backend(Config::default(), store.clone(), backend.clone()).unwrap();
+    let mut tool_history: Turn = serde_json::from_value(json!({
+        "messages":[
+            {"role":"user","content":"Read the file."},
+            {"role":"assistant","tool_calls":[{"id":"call_read_1","type":"function","function":{"name":"read","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_read_1","content":"contents"}
+        ],
+        "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]
+    }))
+    .unwrap();
+    tool_history.tool_choice = None;
+    for request in [turn(), tool_history] {
+        assert!(runtime
+            .run_language_interface_until(request, std::future::pending())
+            .await
+            .is_err());
+    }
+    assert_eq!(backend.0.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM tasks", [], |row| row.get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn denied_legacy_client_tool_catalog_is_not_logged_or_dispatched() {
     let store = Arc::new(Store::in_memory().unwrap());
     let backend = Arc::new(ContentOnly(AtomicUsize::new(0)));

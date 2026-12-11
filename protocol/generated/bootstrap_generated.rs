@@ -419,6 +419,7 @@ impl<'a> Bootstrap<'a> {
   pub const VT_REASONING_EFFORT: ::flatbuffers::VOffsetT = 32;
   pub const VT_MAX_TOOL_CALLS: ::flatbuffers::VOffsetT = 34;
   pub const VT_INPUT_TOKEN_ADMISSION: ::flatbuffers::VOffsetT = 36;
+  pub const VT_LANGUAGE_INTERFACE_ONLY: ::flatbuffers::VOffsetT = 38;
 
   #[inline]
   pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -447,6 +448,7 @@ impl<'a> Bootstrap<'a> {
     if let Some(x) = args.backend { builder.add_backend(x); }
     if let Some(x) = args.task_id { builder.add_task_id(x); }
     builder.add_version(args.version);
+    builder.add_language_interface_only(args.language_interface_only);
     builder.finish()
   }
 
@@ -488,6 +490,7 @@ impl<'a> Bootstrap<'a> {
     let input_token_admission = self.input_token_admission().map(|x| {
       alloc::boxed::Box::new(x.unpack())
     });
+    let language_interface_only = self.language_interface_only();
     BootstrapT {
       version,
       task_id,
@@ -506,6 +509,7 @@ impl<'a> Bootstrap<'a> {
       reasoning_effort,
       max_tool_calls,
       input_token_admission,
+      language_interface_only,
     }
   }
 
@@ -628,6 +632,13 @@ impl<'a> Bootstrap<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<InputTokenAdmission>>(Bootstrap::VT_INPUT_TOKEN_ADMISSION, None)}
   }
+  #[inline]
+  pub fn language_interface_only(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(Bootstrap::VT_LANGUAGE_INTERFACE_ONLY, Some(false)).unwrap()}
+  }
 }
 
 impl ::flatbuffers::Verifiable for Bootstrap<'_> {
@@ -653,6 +664,7 @@ impl ::flatbuffers::Verifiable for Bootstrap<'_> {
      .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("reasoning_effort", Self::VT_REASONING_EFFORT, false)?
      .visit_field::<u32>("max_tool_calls", Self::VT_MAX_TOOL_CALLS, false)?
      .visit_field::<::flatbuffers::ForwardsUOffset<InputTokenAdmission>>("input_token_admission", Self::VT_INPUT_TOKEN_ADMISSION, false)?
+     .visit_field::<bool>("language_interface_only", Self::VT_LANGUAGE_INTERFACE_ONLY, false)?
      .finish();
     Ok(())
   }
@@ -675,6 +687,7 @@ pub struct BootstrapArgs<'a> {
     pub reasoning_effort: Option<::flatbuffers::WIPOffset<&'a str>>,
     pub max_tool_calls: u32,
     pub input_token_admission: Option<::flatbuffers::WIPOffset<InputTokenAdmission<'a>>>,
+    pub language_interface_only: bool,
 }
 impl<'a> Default for BootstrapArgs<'a> {
   #[inline]
@@ -697,6 +710,7 @@ impl<'a> Default for BootstrapArgs<'a> {
       reasoning_effort: None,
       max_tool_calls: 4,
       input_token_admission: None,
+      language_interface_only: false,
     }
   }
 }
@@ -775,6 +789,10 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> BootstrapBuilder<'a, 'b, A> {
     self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<InputTokenAdmission>>(Bootstrap::VT_INPUT_TOKEN_ADMISSION, input_token_admission);
   }
   #[inline]
+  pub fn add_language_interface_only(&mut self, language_interface_only: bool) {
+    self.fbb_.push_slot::<bool>(Bootstrap::VT_LANGUAGE_INTERFACE_ONLY, language_interface_only, false);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> BootstrapBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     BootstrapBuilder {
@@ -813,6 +831,7 @@ impl ::core::fmt::Debug for Bootstrap<'_> {
       ds.field("reasoning_effort", &self.reasoning_effort());
       ds.field("max_tool_calls", &self.max_tool_calls());
       ds.field("input_token_admission", &self.input_token_admission());
+      ds.field("language_interface_only", &self.language_interface_only());
       ds.finish()
   }
 }
@@ -836,6 +855,7 @@ pub struct BootstrapT {
   pub reasoning_effort: Option<alloc::string::String>,
   pub max_tool_calls: u32,
   pub input_token_admission: Option<alloc::boxed::Box<InputTokenAdmissionT>>,
+  pub language_interface_only: bool,
 }
 impl Default for BootstrapT {
   fn default() -> Self {
@@ -857,6 +877,7 @@ impl Default for BootstrapT {
       reasoning_effort: None,
       max_tool_calls: 4,
       input_token_admission: None,
+      language_interface_only: false,
     }
   }
 }
@@ -902,6 +923,7 @@ impl BootstrapT {
     let input_token_admission = self.input_token_admission.as_ref().map(|x|{
       x.pack(_fbb)
     });
+    let language_interface_only = self.language_interface_only;
     Bootstrap::create(_fbb, &BootstrapArgs{
       version,
       task_id,
@@ -920,6 +942,7 @@ impl BootstrapT {
       reasoning_effort,
       max_tool_calls,
       input_token_admission,
+      language_interface_only,
     })
   }
 }

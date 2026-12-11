@@ -103,6 +103,27 @@ pub(super) fn valid_call(c: &ToolCall) -> Result<()> {
     Ok(())
 }
 impl Turn {
+    /// Validate the strict no-tools contract for the Language Interface HTTP
+    /// route. A conversational role may translate or present text, but it may
+    /// not select client tools or resume a cognitive/tool workflow.
+    pub fn validate_language_interface_only(&self) -> Result<()> {
+        self.validate()?;
+        if !self.tools.is_empty()
+            || self
+                .tool_choice
+                .as_ref()
+                .is_some_and(|choice| choice != "none")
+            || self.messages.iter().any(|message| {
+                message.role == "tool"
+                    || message.tool_call_id.is_some()
+                    || !message.tool_calls.is_empty()
+            })
+        {
+            bail!("Language Interface accepts plain text conversations without tools or continuations")
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.messages.is_empty()
             || self.messages.len() > 256

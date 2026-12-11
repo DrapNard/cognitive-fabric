@@ -27,6 +27,11 @@ const OBS: usize = HEADER + TASKS * TASK_FEATURES;
 const ACTIONS: usize = 12;
 const HORIZON: usize = 28;
 const INITIAL_BUDGET: u8 = 12;
+const PPO_COLLECTION_BATCH_SIZE: usize = 8;
+const PPO_POLICY_CLIP: f32 = 0.2;
+const PPO_VALUE_CLIP: f32 = 0.2;
+const PPO_VALUE_COEFFICIENT: f32 = 0.3;
+const MIN_EXPLAINED_VARIANCE_TARGET_VARIANCE: f32 = 1.0e-4;
 
 #[derive(Parser)]
 #[command(
@@ -43,10 +48,20 @@ struct Args {
     entropy_coefficient: f64,
     #[arg(long, default_value_t = 0)]
     pretrain_epochs: usize,
+    #[arg(long, value_enum, default_value_t = TrainingMode::Outcome)]
+    training_mode: TrainingMode,
+    #[arg(long, default_value_t = false)]
+    curriculum: bool,
     #[arg(long, value_enum, default_value_t = AdvantageMode::Episode)]
     advantage_mode: AdvantageMode,
     #[arg(long, value_enum, default_value_t = PolicyObjective::ActorCritic)]
     objective: PolicyObjective,
+    #[arg(long, default_value_t = 4)]
+    ppo_epochs: usize,
+    #[arg(long, default_value_t = 4)]
+    ppo_minibatch_size: usize,
+    #[arg(long, default_value_t = 0.02)]
+    ppo_target_kl: f32,
     #[arg(long, default_value_t = 73191)]
     seed: u64,
     #[arg(long)]
@@ -67,6 +82,14 @@ enum PolicyObjective {
     #[default]
     ActorCritic,
     Ppo,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum TrainingMode {
+    #[default]
+    Outcome,
+    BehaviorCloning,
+    Dagger,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -419,6 +442,80 @@ struct TrainingEpisode {
     returns: Vec<f32>,
     advantages: Vec<f32>,
 }
+
+#[derive(Clone)]
+struct ImitationStep {
+    observation: Vec<f32>,
+    valid: Vec<usize>,
+    executed_action: usize,
+    teacher_action: usize,
+}
+
+struct DaggerEpisode {
+    steps: Vec<ImitationStep>,
+    result: EpisodeResult,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PpoUpdateStats {
+    samples: usize,
+    approx_kl: f64,
+    clip_fraction: f64,
+    entropy: f64,
+    explained_variance: Option<f64>,
+}
+
+#[derive(Default)]
+struct PpoMetrics {
+    collections: usize,
+    epochs_completed: usize,
+    early_stops: usize,
+    updates: usize,
+    samples: usize,
+    approx_kl_sum: f64,
+    clip_fraction_sum: f64,
+    entropy_sum: f64,
+    explained_variance_sum: f64,
+    explained_variance_updates: usize,
+}
+
+#[derive(Default)]
+struct DaggerMetrics {
+    iterations: usize,
+    visited_states: usize,
+    teacher_disagreements: usize,
+    updates: usize,
+    episodes: usize,
+    successful_episodes: usize,
+    reward_sum: f64,
+}
+
+impl PpoMetrics {
+    fn record(&mut self, stats: PpoUpdateStats) {
+        if stats.samples == 0 {
+            return;
+        }
+        self.updates += 1;
+        self.samples += stats.samples;
+        self.approx_kl_sum += stats.approx_kl;
+        self.clip_fraction_sum += stats.clip_fraction;
+        self.entropy_sum += stats.entropy;
+        if let Some(explained_variance) = stats.explained_variance {
+            self.explained_variance_sum += explained_variance;
+            self.explained_variance_updates += 1;
+        }
+    }
+
+    fn average(&self, sum: f64) -> Option<f64> {
+        (self.updates > 0).then(|| sum / self.updates as f64)
+    }
+
+    fn average_explained_variance(&self) -> Option<f64> {
+        (self.explained_variance_updates > 0)
+            .then(|| self.explained_variance_sum / self.explained_variance_updates as f64)
+    }
+}
+
 struct EpisodeResult {
     reward: f32,
     success: bool,
@@ -432,6 +529,17 @@ struct Report {
     experiment: &'static str,
     status: &'static str,
     objective: &'static str,
+    training_mode: &'static str,
+    curriculum: bool,
+    behavior_cloning_updates: usize,
+    dagger_updates: usize,
+    dagger_iterations: usize,
+    dagger_visited_states: usize,
+    dagger_policy_teacher_disagreement: Option<f64>,
+    dagger_collection_success: Option<f64>,
+    dagger_collection_mean_reward: Option<f64>,
+    imitation_data_sha256: Option<String>,
+    supervised_update_budget: Option<usize>,
     optimizer: &'static str,
     evaluation_protocol: &'static str,
     seed: u64,
@@ -440,6 +548,15 @@ struct Report {
     parameter_count: usize,
     optimizer_updates: usize,
     pretrain_epochs: usize,
+    ppo_epochs_requested: usize,
+    ppo_minibatch_size: usize,
+    ppo_collection_batches: usize,
+    ppo_epochs_completed: usize,
+    ppo_early_stops: usize,
+    ppo_approx_kl: Option<f64>,
+    ppo_clip_fraction: Option<f64>,
+    ppo_entropy: Option<f64>,
+    ppo_explained_variance: Option<f64>,
     learned_sampled_success: f64,
     learned_sampled_mean_reward: f64,
     learned_greedy_success: f64,
@@ -467,8 +584,19 @@ fn main() -> Result<()> {
         || !(0.0..=0.1).contains(&args.entropy_coefficient)
         || args.pretrain_epochs > 100
         || args.learning_rate == 0.0
+        || args.ppo_epochs == 0
+        || args.ppo_epochs > 10
+        || args.ppo_minibatch_size == 0
+        || args.ppo_minibatch_size > PPO_COLLECTION_BATCH_SIZE
+        || !(0.001..=0.1).contains(&args.ppo_target_kl)
     {
         bail!("Praxis orchestration run exceeds supported bounds");
+    }
+    if args.training_mode == TrainingMode::Dagger && (args.pretrain_epochs == 0 || args.epochs == 0)
+    {
+        bail!(
+            "DAgger requires a behavior-cloning warm start and at least one collection iteration"
+        );
     }
     if args.output_dir.as_ref().is_some_and(|path| path.exists()) {
         bail!("refusing to overwrite experiment output");
@@ -481,12 +609,32 @@ fn main() -> Result<()> {
     let ce = CrossEntropyLossConfig::new().init(&train_device);
     let training_start = Instant::now();
     let mut updates = 0;
+    let mut behavior_cloning_updates = 0;
+    let mut dagger_metrics = DaggerMetrics::default();
+    let mut imitation_digest = Sha256::new();
+    let mut ppo_metrics = PpoMetrics::default();
     for epoch in 0..args.pretrain_epochs {
         for episode_index in 0..args.episodes {
             let seed = derive_seed(args.seed ^ 0x4845_5552_5052_4554, epoch, episode_index);
-            let (records, _) = rollout_heuristic(Environment::new(seed));
+            let (records, _) = rollout_heuristic(training_environment(
+                seed,
+                epoch,
+                args.pretrain_epochs + args.epochs,
+                args.curriculum,
+            ));
             if records.is_empty() {
                 continue;
+            }
+            for record in &records {
+                update_imitation_digest(
+                    &mut imitation_digest,
+                    &ImitationStep {
+                        observation: record.observation.clone(),
+                        valid: record.valid.clone(),
+                        executed_action: record.action,
+                        teacher_action: record.action,
+                    },
+                );
             }
             let mut state = model.core.initial_state(1, &train_device)?;
             let mut total_loss = None;
@@ -516,9 +664,169 @@ fn main() -> Result<()> {
             let gradients = GradientsParams::from_grads(loss.backward(), &model);
             model = optimizer.step(args.learning_rate, model, gradients);
             updates += 1;
+            behavior_cloning_updates += 1;
         }
     }
-    for epoch in 0..args.epochs {
+    if args.training_mode == TrainingMode::BehaviorCloning {
+        for epoch in 0..args.epochs {
+            for episode_index in 0..args.episodes {
+                let seed = derive_seed(args.seed ^ 0x4243_4c20_5452_4149, epoch, episode_index);
+                let (records, _) = rollout_heuristic(training_environment(
+                    seed,
+                    args.pretrain_epochs + epoch,
+                    args.pretrain_epochs + args.epochs,
+                    args.curriculum,
+                ));
+                let steps = teacher_imitation_steps(records);
+                if steps.is_empty() {
+                    continue;
+                }
+                for step in &steps {
+                    update_imitation_digest(&mut imitation_digest, step);
+                }
+                let loss = imitation_episode_loss(&model, &steps, &ce, &train_device)?;
+                let gradients = GradientsParams::from_grads(loss.backward(), &model);
+                model = optimizer.step(args.learning_rate, model, gradients);
+                updates += 1;
+                behavior_cloning_updates += 1;
+            }
+        }
+    }
+    if args.training_mode == TrainingMode::Dagger {
+        for iteration in 0..args.epochs {
+            // Freeze the policy for the full iteration's collection phase.
+            // Every environment transition uses the learner action; the
+            // heuristic is queried separately and supplies only its label.
+            let mut collection = Vec::with_capacity(args.episodes);
+            for episode_index in 0..args.episodes {
+                let seed = derive_seed(args.seed ^ 0x4441_4747_4552_5354, iteration, episode_index);
+                let episode = collect_dagger_episode(
+                    &model,
+                    &device,
+                    training_environment(
+                        seed,
+                        args.pretrain_epochs + iteration,
+                        args.pretrain_epochs + args.epochs,
+                        args.curriculum,
+                    ),
+                    seed,
+                )?;
+                collection.push(episode);
+            }
+            dagger_metrics.iterations += 1;
+            for episode in collection {
+                dagger_metrics.visited_states += episode.steps.len();
+                dagger_metrics.episodes += 1;
+                dagger_metrics.successful_episodes += usize::from(episode.result.success);
+                dagger_metrics.reward_sum += f64::from(episode.result.reward);
+                dagger_metrics.teacher_disagreements += episode
+                    .steps
+                    .iter()
+                    .filter(|step| step.executed_action != step.teacher_action)
+                    .count();
+                for step in &episode.steps {
+                    update_imitation_digest(&mut imitation_digest, step);
+                }
+                let loss = imitation_episode_loss(&model, &episode.steps, &ce, &train_device)?;
+                let gradients = GradientsParams::from_grads(loss.backward(), &model);
+                model = optimizer.step(args.learning_rate, model, gradients);
+                updates += 1;
+                dagger_metrics.updates += 1;
+            }
+        }
+    }
+    if args.training_mode == TrainingMode::Outcome && args.objective == PolicyObjective::Ppo {
+        for epoch in 0..args.epochs {
+            for batch_start in (0..args.episodes).step_by(PPO_COLLECTION_BATCH_SIZE) {
+                let mut batch = Vec::with_capacity(PPO_COLLECTION_BATCH_SIZE);
+                for episode_index in
+                    batch_start..(batch_start + PPO_COLLECTION_BATCH_SIZE).min(args.episodes)
+                {
+                    let seed = derive_seed(args.seed, epoch, episode_index);
+                    let (records, _) = rollout_model(
+                        &model,
+                        &device,
+                        training_environment(
+                            seed,
+                            args.pretrain_epochs + epoch,
+                            args.pretrain_epochs + args.epochs,
+                            args.curriculum,
+                        ),
+                        seed,
+                        false,
+                    )?;
+                    if records.is_empty() {
+                        continue;
+                    }
+                    let episode_returns = returns(&records, 0.97);
+                    let advantages = records
+                        .iter()
+                        .zip(episode_returns.iter().copied())
+                        .map(|(record, target)| target - record.value_estimate)
+                        .collect();
+                    batch.push(TrainingEpisode {
+                        records,
+                        returns: episode_returns,
+                        advantages,
+                    });
+                }
+                normalize_batch_advantages(&mut batch, args.advantage_mode);
+                if batch.is_empty() {
+                    continue;
+                }
+                ppo_metrics.collections += 1;
+                let mut order = (0..batch.len()).collect::<Vec<_>>();
+                let mut shuffle_rng = ChaCha8Rng::seed_from_u64(derive_seed(
+                    args.seed ^ 0x5050_4f53_4855_4646,
+                    epoch,
+                    batch_start,
+                ));
+                for index in (1..order.len()).rev() {
+                    let swap = shuffle_rng.next_u32() as usize % (index + 1);
+                    order.swap(index, swap);
+                }
+                let mut stop_collection_early = false;
+                for _ in 0..args.ppo_epochs {
+                    let mut epoch_stopped = false;
+                    for minibatch_indices in order.chunks(args.ppo_minibatch_size) {
+                        let (loss, stats) = ppo_minibatch_loss(
+                            &model,
+                            &batch,
+                            minibatch_indices,
+                            &train_device,
+                            args.entropy_coefficient as f32,
+                        )?;
+                        ppo_metrics.record(stats);
+                        if stats.approx_kl > f64::from(args.ppo_target_kl * 1.5) {
+                            ppo_metrics.early_stops += 1;
+                            epoch_stopped = true;
+                            break;
+                        }
+                        let gradients = GradientsParams::from_grads(loss.backward(), &model);
+                        model = optimizer.step(args.learning_rate, model, gradients);
+                        updates += 1;
+                    }
+                    ppo_metrics.epochs_completed += 1;
+                    if epoch_stopped {
+                        stop_collection_early = true;
+                        break;
+                    }
+                }
+                if stop_collection_early {
+                    // This batch is discarded after the target-KL guard; the
+                    // next collection uses the newly bounded policy.
+                    continue;
+                }
+            }
+        }
+    }
+    let non_ppo_epochs =
+        if args.training_mode != TrainingMode::Outcome || args.objective == PolicyObjective::Ppo {
+            0
+        } else {
+            args.epochs
+        };
+    for epoch in 0..non_ppo_epochs {
         let batch_size = if args.advantage_mode == AdvantageMode::Batch {
             8
         } else {
@@ -531,8 +839,18 @@ fn main() -> Result<()> {
             let mut batch = Vec::with_capacity(batch_size);
             for episode_index in batch_start..(batch_start + batch_size).min(args.episodes) {
                 let seed = derive_seed(args.seed, epoch, episode_index);
-                let (records, _) =
-                    rollout_model(&model, &device, Environment::new(seed), seed, false)?;
+                let (records, _) = rollout_model(
+                    &model,
+                    &device,
+                    training_environment(
+                        seed,
+                        args.pretrain_epochs + epoch,
+                        args.pretrain_epochs + args.epochs,
+                        args.curriculum,
+                    ),
+                    seed,
+                    false,
+                )?;
                 if records.is_empty() {
                     continue;
                 }
@@ -639,24 +957,50 @@ fn main() -> Result<()> {
         items.iter().map(select).sum::<f64>() / items.len().max(1) as f64
     };
     let report = Report {
-        experiment: "jev_praxis_outcome_orchestration_v6",
+        experiment: "jev_praxis_outcome_orchestration_v8",
         status: "experimental_not_engine_integrated",
-        objective: if args.pretrain_epochs == 0 {
-            "On-policy outcome optimization over executable task, expert, resource, tool, uncertainty, verification, and recovery transitions; no teacher action labels"
-        } else if args.epochs == 0 {
-            "Heuristic trajectory behavior-cloning warm start without outcome-based fine-tuning"
-        } else {
-            "Heuristic trajectory behavior-cloning warm start followed by on-policy outcome optimization over executable orchestration transitions"
+        objective: match args.training_mode {
+            TrainingMode::BehaviorCloning => {
+                "Cross-entropy behavior cloning from task-aware heuristic trajectories"
+            }
+            TrainingMode::Dagger => {
+                "DAgger: heuristic labels queried at learner-visited states; learner actions control environment transitions"
+            }
+            TrainingMode::Outcome if args.pretrain_epochs == 0 => {
+                "On-policy outcome optimization over executable task, expert, resource, tool, uncertainty, verification, and recovery transitions; no teacher action labels"
+            }
+            TrainingMode::Outcome => {
+                "Heuristic behavior-cloning warm start followed by on-policy outcome optimization"
+            }
         },
-        optimizer: match args.objective {
-            PolicyObjective::Reinforce => "REINFORCE outcome return with masked categorical entropy regularization",
-            PolicyObjective::ActorCritic => "Correct-sign actor-critic policy gradient with recurrent value loss",
-            PolicyObjective::Ppo => "Clipped PPO ratio objective with recurrent value loss",
+        training_mode: match args.training_mode {
+            TrainingMode::Outcome => "outcome",
+            TrainingMode::BehaviorCloning => "behavior_cloning",
+            TrainingMode::Dagger => "dagger",
         },
-        evaluation_protocol: match args.advantage_mode {
-            AdvantageMode::None => "Fresh procedural evaluation; unnormalized advantages; no task-family shift",
-            AdvantageMode::Episode => "Fresh procedural evaluation; per-episode advantage normalization (single-step episodes retain raw advantage); no task-family shift",
-            AdvantageMode::Batch => "Fresh procedural evaluation; advantages normalized over each 8-episode collection batch; no task-family shift",
+        curriculum: args.curriculum,
+        optimizer: match args.training_mode {
+            TrainingMode::BehaviorCloning | TrainingMode::Dagger => {
+                "Masked recurrent categorical cross-entropy imitation"
+            }
+            TrainingMode::Outcome => match args.objective {
+                PolicyObjective::Reinforce => "REINFORCE outcome return with masked categorical entropy regularization",
+                PolicyObjective::ActorCritic => "Correct-sign actor-critic policy gradient with recurrent value loss",
+                PolicyObjective::Ppo => "Batched on-policy PPO with clipped policy and value losses, shuffled minibatches, target-KL early stopping, and rollout diagnostics",
+            },
+        },
+        evaluation_protocol: match args.training_mode {
+            TrainingMode::BehaviorCloning => {
+                "Fresh procedural evaluation; heuristic demonstration training and learned sampled/greedy policy controls"
+            }
+            TrainingMode::Dagger => {
+                "Fresh procedural evaluation; DAgger labels use learner-visited training states; evaluation split uses distinct derived seeds"
+            }
+            TrainingMode::Outcome => match args.advantage_mode {
+                AdvantageMode::None => "Fresh procedural evaluation; unnormalized advantages; no task-family shift",
+                AdvantageMode::Episode => "Fresh procedural evaluation; per-episode advantage normalization (single-step episodes retain raw advantage); no task-family shift",
+                AdvantageMode::Batch => "Fresh procedural evaluation; advantages normalized over each 8-episode collection batch; no task-family shift",
+            },
         },
         seed: args.seed,
         train_episodes: args.episodes,
@@ -664,6 +1008,47 @@ fn main() -> Result<()> {
         parameter_count: model.parameter_count(),
         optimizer_updates: updates,
         pretrain_epochs: args.pretrain_epochs,
+        behavior_cloning_updates,
+        dagger_updates: dagger_metrics.updates,
+        dagger_iterations: dagger_metrics.iterations,
+        dagger_visited_states: dagger_metrics.visited_states,
+        dagger_policy_teacher_disagreement: (dagger_metrics.visited_states > 0).then_some(
+            dagger_metrics.teacher_disagreements as f64 / dagger_metrics.visited_states as f64,
+        ),
+        dagger_collection_success: (dagger_metrics.episodes > 0).then_some(
+            dagger_metrics.successful_episodes as f64 / dagger_metrics.episodes as f64,
+        ),
+        dagger_collection_mean_reward: (dagger_metrics.episodes > 0).then_some(
+            dagger_metrics.reward_sum / dagger_metrics.episodes as f64,
+        ),
+        imitation_data_sha256: (behavior_cloning_updates > 0 || dagger_metrics.visited_states > 0)
+            .then(|| format!("{:x}", imitation_digest.finalize())),
+        supervised_update_budget: matches!(
+            args.training_mode,
+            TrainingMode::BehaviorCloning | TrainingMode::Dagger
+        )
+        .then(|| supervised_update_budget(args.episodes, args.pretrain_epochs, args.epochs)),
+        ppo_epochs_requested: args.ppo_epochs,
+        ppo_minibatch_size: args.ppo_minibatch_size,
+        ppo_collection_batches: ppo_metrics.collections,
+        ppo_epochs_completed: ppo_metrics.epochs_completed,
+        ppo_early_stops: ppo_metrics.early_stops,
+        ppo_approx_kl: (args.training_mode == TrainingMode::Outcome
+            && args.objective == PolicyObjective::Ppo)
+            .then(|| ppo_metrics.average(ppo_metrics.approx_kl_sum))
+            .flatten(),
+        ppo_clip_fraction: (args.training_mode == TrainingMode::Outcome
+            && args.objective == PolicyObjective::Ppo)
+            .then(|| ppo_metrics.average(ppo_metrics.clip_fraction_sum))
+            .flatten(),
+        ppo_entropy: (args.training_mode == TrainingMode::Outcome
+            && args.objective == PolicyObjective::Ppo)
+            .then(|| ppo_metrics.average(ppo_metrics.entropy_sum))
+            .flatten(),
+        ppo_explained_variance: (args.training_mode == TrainingMode::Outcome
+            && args.objective == PolicyObjective::Ppo)
+            .then(|| ppo_metrics.average_explained_variance())
+            .flatten(),
         learned_sampled_success: mean(&learned, |x| x.success as u8 as f64),
         learned_sampled_mean_reward: mean(&learned, |x| x.reward as f64),
         learned_greedy_success: mean(&learned_greedy, |x| x.success as u8 as f64),
@@ -679,7 +1064,7 @@ fn main() -> Result<()> {
         dataset_sha256: dataset_hash(args.seed, args.episodes, args.epochs),
         training_millis,
         peak_rss_kib: peak_rss_kib(),
-        caveat: "Procedural two-task benchmark, small sample and one seed. The finite-plan oracle exhaustively selects static per-task expert/tool/retry choices under conservative worst-case budget feasibility and computes expected return under the environment's stochastic model; it is an optimal restricted static plan, not an optimal dynamic policy. The heuristic uses task labels directly. Results do not establish external transfer or deployment capability.",
+        caveat: "Procedural two-task benchmark, small sample and one seed. The finite-plan oracle exhaustively selects static per-task expert/tool/retry choices under conservative worst-case budget feasibility and computes expected return under the environment's stochastic model; it is an optimal restricted static plan, not an optimal dynamic policy. No counterfactual action alternatives are added because this complete-plan oracle does not provide verified action labels for arbitrary visited partial states. DAgger's heuristic teacher uses observed task state, but it is not an optimal policy. Results do not establish external transfer or deployment capability.",
     };
     if let Some(directory) = args.output_dir {
         fs::create_dir_all(&directory)?;
@@ -687,7 +1072,7 @@ fn main() -> Result<()> {
         model.clone().save_file(&checkpoint_path)?;
         let checkpoint = fs::read(&checkpoint_path)?;
         let manifest = ArtifactManifest::for_praxis(
-            "praxis.outcome-orchestration.v6.64",
+            "praxis.outcome-orchestration.v8.64",
             &model,
             updates as u64,
             &checkpoint,
@@ -798,6 +1183,146 @@ fn rollout_heuristic(mut env: Environment) -> (Vec<StepRecord>, EpisodeResult) {
     (records, result)
 }
 
+fn teacher_imitation_steps(records: Vec<StepRecord>) -> Vec<ImitationStep> {
+    records
+        .into_iter()
+        .map(|record| ImitationStep {
+            observation: record.observation,
+            valid: record.valid,
+            executed_action: record.action,
+            teacher_action: record.action,
+        })
+        .collect()
+}
+
+fn apply_dagger_policy_action(
+    env: &mut Environment,
+    observation: Vec<f32>,
+    valid: Vec<usize>,
+    executed_action: usize,
+) -> (ImitationStep, f32) {
+    let teacher_action = heuristic_action(env, &valid);
+    let reward = env.step(Action::from(executed_action));
+    (
+        ImitationStep {
+            observation,
+            valid,
+            executed_action,
+            teacher_action,
+        },
+        reward,
+    )
+}
+
+fn collect_dagger_episode(
+    model: &PraxisModel,
+    device: &Device,
+    mut env: Environment,
+    seed: u64,
+) -> Result<DaggerEpisode> {
+    let mut state = model.core.initial_state(1, device)?;
+    let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x4441_4747_4552_504f);
+    let mut steps = Vec::new();
+    let mut rewards = Vec::new();
+    for _ in 0..HORIZON {
+        let observation = env.observation();
+        let valid = env.valid_actions();
+        let output = model.forward(
+            Tensor::from_data(TensorData::new(observation.clone(), [1, OBS]), device),
+            state,
+            Tensor::zeros([1, 12], device),
+        )?;
+        state = output.latent;
+        let logits = output.action_logits.into_data().as_slice::<f32>()?.to_vec();
+        let action = sample_masked(&logits, &valid, &mut rng);
+        let (step, reward) = apply_dagger_policy_action(&mut env, observation, valid, action);
+        steps.push(step);
+        rewards.push(reward);
+        if env.done() {
+            break;
+        }
+    }
+    if !env.terminal {
+        env.terminal = true;
+        env.success = env.tasks.iter().all(|task| task.verified);
+        if let Some(reward) = rewards.last_mut() {
+            *reward += env.finish_reward();
+        }
+    }
+    Ok(DaggerEpisode {
+        steps,
+        result: EpisodeResult {
+            reward: rewards.iter().sum(),
+            success: env.success,
+            steps: rewards.len(),
+            cost: env.total_cost,
+            invalid_actions: env.invalid_actions,
+        },
+    })
+}
+
+fn imitation_episode_loss(
+    model: &PraxisModel,
+    steps: &[ImitationStep],
+    cross_entropy: &burn::nn::loss::CrossEntropyLoss,
+    device: &Device,
+) -> Result<Tensor<1>> {
+    let mut state = model.core.initial_state(1, device)?;
+    let mut total_loss = None;
+    for step in steps {
+        anyhow::ensure!(
+            step.valid.contains(&step.teacher_action),
+            "imitation teacher label is not legal in its recorded observation"
+        );
+        let output = model.forward(
+            Tensor::from_data(TensorData::new(step.observation.clone(), [1, OBS]), device),
+            state,
+            Tensor::zeros([1, 12], device),
+        )?;
+        state = output.latent.clone();
+        let logits = apply_action_mask(output.action_logits, &step.valid, device);
+        let label = Tensor::<1, Int>::from_data(
+            TensorData::new(vec![step.teacher_action as i32], [1]),
+            device,
+        );
+        let loss = cross_entropy.forward(logits, label).mean();
+        total_loss = Some(match total_loss {
+            Some(acc) => acc + loss,
+            None => loss,
+        });
+    }
+    Ok(total_loss.context("empty imitation episode")? / steps.len().max(1) as f32)
+}
+
+fn update_imitation_digest(digest: &mut Sha256, step: &ImitationStep) {
+    digest.update(b"praxis-imitation-step-v1\0");
+    digest.update((step.observation.len() as u64).to_le_bytes());
+    for feature in &step.observation {
+        digest.update(feature.to_bits().to_le_bytes());
+    }
+    digest.update((step.valid.len() as u64).to_le_bytes());
+    for action in &step.valid {
+        digest.update((*action as u64).to_le_bytes());
+    }
+    digest.update((step.executed_action as u64).to_le_bytes());
+    digest.update((step.teacher_action as u64).to_le_bytes());
+}
+
+fn training_environment(
+    seed: u64,
+    stage: usize,
+    total_stages: usize,
+    curriculum: bool,
+) -> Environment {
+    let mut environment = Environment::new(seed);
+    if curriculum && total_stages > 1 && stage.saturating_mul(2) >= total_stages {
+        environment.tasks[1].dependency = Some(0);
+    } else if curriculum {
+        environment.tasks[1].dependency = None;
+    }
+    environment
+}
+
 fn greedy_masked(logits: &[f32], valid: &[usize]) -> usize {
     valid
         .iter()
@@ -892,6 +1417,153 @@ fn normalize_batch_advantages(episodes: &mut [TrainingEpisode], mode: AdvantageM
     }
 }
 
+fn ppo_minibatch_loss(
+    model: &PraxisModel,
+    episodes: &[TrainingEpisode],
+    episode_indices: &[usize],
+    device: &Device,
+    entropy_coefficient: f32,
+) -> Result<(Tensor<1>, PpoUpdateStats)> {
+    let mut total_loss = None;
+    let mut stats = PpoUpdateStats::default();
+    let mut predicted_values = Vec::new();
+    let mut target_values = Vec::new();
+
+    for episode_index in episode_indices {
+        let episode = &episodes[*episode_index];
+        let mut state = model.core.initial_state(1, device)?;
+        for ((record, target_return), advantage) in episode
+            .records
+            .iter()
+            .zip(episode.returns.iter().copied())
+            .zip(episode.advantages.iter().copied())
+        {
+            let observation = Tensor::from_data(
+                TensorData::new(record.observation.clone(), [1, OBS]),
+                device,
+            );
+            let output = model.forward(observation, state, Tensor::zeros([1, 12], device))?;
+            state = output.latent.clone();
+            let logits = apply_action_mask(output.action_logits, &record.valid, device);
+            let policy_loss = clipped_ppo_policy_loss(
+                logits.clone(),
+                record.action,
+                advantage,
+                record.old_log_probability,
+            );
+            let entropy = -(activation::softmax(logits.clone(), 1)
+                * activation::log_softmax(logits.clone(), 1))
+            .sum_dim(1)
+            .mean();
+
+            let old_value = Tensor::<2>::from_data(
+                TensorData::new(vec![record.value_estimate], [1, 1]),
+                device,
+            );
+            let value_target =
+                Tensor::<2>::from_data(TensorData::new(vec![target_return], [1, 1]), device);
+            let unclipped_value_loss = (output.value.clone() - value_target.clone())
+                .powf_scalar(2.0)
+                .mean();
+            let clipped_value = old_value.clone()
+                + (output.value.clone() - old_value).clamp(-PPO_VALUE_CLIP, PPO_VALUE_CLIP);
+            let clipped_value_loss = (clipped_value - value_target).powf_scalar(2.0).mean();
+            let value_loss =
+                unclipped_value_loss.max_pair(clipped_value_loss) * PPO_VALUE_COEFFICIENT;
+            let sample_loss = policy_loss - entropy.clone() * entropy_coefficient + value_loss;
+            total_loss = Some(match total_loss {
+                Some(acc) => acc + sample_loss,
+                None => sample_loss,
+            });
+
+            let logit_values = logits.clone().into_data().as_slice::<f32>()?.to_vec();
+            let new_log_probability =
+                selected_log_probability(&logit_values, record.action, &record.valid);
+            let log_ratio = new_log_probability - record.old_log_probability;
+            let ratio = log_ratio.exp();
+            stats.approx_kl += ((ratio - 1.0) - log_ratio) as f64;
+            stats.clip_fraction += if (ratio - 1.0).abs() > PPO_POLICY_CLIP {
+                1.0
+            } else {
+                0.0
+            };
+            stats.entropy += categorical_entropy(&logit_values, &record.valid) as f64;
+            let predicted_value = output.value.into_data().as_slice::<f32>()?[0];
+            predicted_values.push(predicted_value);
+            target_values.push(target_return);
+            stats.samples += 1;
+        }
+    }
+
+    ensure_ppo_samples(stats.samples)?;
+    let count = stats.samples as f64;
+    stats.approx_kl /= count;
+    stats.clip_fraction /= count;
+    stats.entropy /= count;
+    stats.explained_variance = explained_variance(&predicted_values, &target_values);
+    Ok((
+        total_loss.context("empty PPO minibatch loss")? / stats.samples as f32,
+        stats,
+    ))
+}
+
+fn ensure_ppo_samples(samples: usize) -> Result<()> {
+    anyhow::ensure!(samples > 0, "PPO minibatch contains no trajectory steps");
+    Ok(())
+}
+
+fn categorical_entropy(logits: &[f32], valid: &[usize]) -> f32 {
+    if valid.is_empty() {
+        return 0.0;
+    }
+    let max = valid
+        .iter()
+        .map(|index| logits[*index])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let partition = valid
+        .iter()
+        .map(|index| (logits[*index] - max).exp())
+        .sum::<f32>();
+    let log_partition = partition.ln() + max;
+    valid
+        .iter()
+        .map(|index| {
+            let probability = (logits[*index] - max).exp() / partition;
+            -probability * (logits[*index] - log_partition)
+        })
+        .sum()
+}
+
+fn explained_variance(predicted: &[f32], target: &[f32]) -> Option<f64> {
+    if predicted.len() != target.len() || predicted.len() < 2 {
+        return None;
+    }
+    if predicted
+        .iter()
+        .chain(target)
+        .any(|value| !value.is_finite())
+    {
+        return None;
+    }
+    let target_mean = target.iter().sum::<f32>() / target.len() as f32;
+    let target_variance = target
+        .iter()
+        .map(|value| (value - target_mean).powi(2))
+        .sum::<f32>()
+        / target.len() as f32;
+    if target_variance < MIN_EXPLAINED_VARIANCE_TARGET_VARIANCE {
+        return None;
+    }
+    let residual_variance = predicted
+        .iter()
+        .zip(target)
+        .map(|(value, target)| (target - value).powi(2))
+        .sum::<f32>()
+        / target.len() as f32;
+    let result = 1.0 - residual_variance / target_variance;
+    result.is_finite().then_some(result as f64)
+}
+
 fn apply_action_mask(logits: Tensor<2>, valid: &[usize], device: &Device) -> Tensor<2> {
     let mask = (0..ACTIONS)
         .map(|action| {
@@ -941,7 +1613,7 @@ fn clipped_ppo_policy_loss(
     );
     let ratio = (new_log_probability - old_log_probability).exp();
     let unclipped = ratio.clone() * advantage;
-    let clipped = ratio.clamp(0.8, 1.2) * advantage;
+    let clipped = ratio.clamp(1.0 - PPO_POLICY_CLIP, 1.0 + PPO_POLICY_CLIP) * advantage;
     unclipped.min_pair(clipped).mean() * -1.0
 }
 
@@ -1151,7 +1823,7 @@ fn derive_seed(seed: u64, epoch: usize, episode: usize) -> u64 {
 
 fn dataset_hash(seed: u64, episodes: usize, epochs: usize) -> String {
     let mut digest = Sha256::new();
-    digest.update(b"jev-praxis-orchestration-v2\0");
+    digest.update(b"jev-praxis-orchestration-v3\0");
     digest.update(seed.to_le_bytes());
     digest.update((episodes as u64).to_le_bytes());
     digest.update((epochs as u64).to_le_bytes());
@@ -1168,6 +1840,14 @@ fn dataset_hash(seed: u64, episodes: usize, epochs: usize) -> String {
         }
     }
     format!("{:x}", digest.finalize())
+}
+
+fn supervised_update_budget(
+    episodes: usize,
+    warmstart_epochs: usize,
+    training_epochs: usize,
+) -> usize {
+    episodes.saturating_mul(warmstart_epochs.saturating_add(training_epochs))
 }
 
 fn peak_rss_kib() -> Option<u64> {
@@ -1235,6 +1915,10 @@ mod tests {
     }
 
     fn ppo_probability_after_sgd_step(advantage: f32) -> f32 {
+        ppo_probability_after_sgd_with_ratio(advantage, 1.0)
+    }
+
+    fn ppo_probability_after_sgd_with_ratio(advantage: f32, old_to_new_ratio: f32) -> f32 {
         let device = Device::flex();
         let train_device = device.clone().autodiff();
         let logits = Tensor::<2>::from_data(
@@ -1246,7 +1930,9 @@ mod tests {
             .into_data()
             .as_slice::<f32>()
             .unwrap()[1];
-        let loss = clipped_ppo_policy_loss(logits.clone(), 1, advantage, (1.0_f32 / 3.0).ln());
+        let current_log_probability = (1.0_f32 / 3.0).ln();
+        let old_log_probability = current_log_probability - old_to_new_ratio.ln();
+        let loss = clipped_ppo_policy_loss(logits.clone(), 1, advantage, old_log_probability);
         let gradients = loss.backward();
         let gradient = logits
             .grad(&gradients)
@@ -1295,6 +1981,35 @@ mod tests {
     }
 
     #[test]
+    fn ppo_upper_clip_branch_blocks_excess_positive_update() {
+        let after = ppo_probability_after_sgd_with_ratio(1.0, 1.5);
+        assert!((after - 1.0 / 3.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn ppo_lower_clip_branch_blocks_excess_negative_update() {
+        let after = ppo_probability_after_sgd_with_ratio(-1.0, 0.5);
+        assert!((after - 1.0 / 3.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn explained_variance_is_undefined_for_near_constant_returns() {
+        assert_eq!(
+            explained_variance(&[0.1, 0.2, 0.3], &[1.0, 1.00001, 0.99999]),
+            None
+        );
+    }
+
+    #[test]
+    fn explained_variance_reports_finite_value_for_variable_returns() {
+        assert_eq!(
+            explained_variance(&[0.0, 1.0, 2.0], &[0.0, 1.0, 2.0]),
+            Some(1.0)
+        );
+        assert_eq!(explained_variance(&[f32::NAN, 1.0], &[0.0, 1.0]), None);
+    }
+
+    #[test]
     fn singleton_episode_advantage_is_not_centered_to_zero() {
         assert_eq!(normalize_episode_advantages(&[-0.75]), vec![-0.75]);
     }
@@ -1338,6 +2053,82 @@ mod tests {
                 .sum::<f32>()
                 .abs()
                 < 1.0e-6
+        );
+    }
+
+    #[test]
+    fn behavior_cloning_control_uses_heuristic_action_labels() {
+        let (records, _) = rollout_heuristic(Environment::new(0xBC));
+        let steps = teacher_imitation_steps(records);
+        assert!(!steps.is_empty());
+        assert!(steps
+            .iter()
+            .all(|step| step.executed_action == step.teacher_action));
+        assert!(steps
+            .iter()
+            .all(|step| step.valid.contains(&step.teacher_action)));
+    }
+
+    #[test]
+    fn dagger_teacher_label_does_not_drive_environment_transition() {
+        let mut policy_env = Environment::new(0x00DA_66E2);
+        let mut teacher_env = policy_env.clone();
+        let observation = policy_env.observation();
+        let valid = policy_env.valid_actions();
+        let teacher_action = heuristic_action(&teacher_env, &valid);
+        let policy_action = *valid
+            .iter()
+            .find(|action| **action != teacher_action)
+            .expect("initial state exposes a learner alternative");
+        teacher_env.step(Action::from(teacher_action));
+
+        let (step, _) = apply_dagger_policy_action(
+            &mut policy_env,
+            observation.clone(),
+            valid.clone(),
+            policy_action,
+        );
+
+        assert_eq!(step.observation, observation);
+        assert_eq!(step.valid, valid);
+        assert_eq!(step.teacher_action, teacher_action);
+        assert_eq!(step.executed_action, policy_action);
+        assert_ne!(step.teacher_action, step.executed_action);
+        assert_ne!(policy_env.observation(), teacher_env.observation());
+        let mut learner_labeled_step = step.clone();
+        learner_labeled_step.teacher_action = learner_labeled_step.executed_action;
+        assert_eq!(step.observation, learner_labeled_step.observation);
+        let mut teacher_digest = Sha256::new();
+        let mut learner_digest = Sha256::new();
+        update_imitation_digest(&mut teacher_digest, &step);
+        update_imitation_digest(&mut learner_digest, &learner_labeled_step);
+        assert_ne!(teacher_digest.finalize(), learner_digest.finalize());
+        match Action::from(policy_action) {
+            Action::Stop => assert!(policy_env.terminal),
+            Action::Decompose => assert!(policy_env.decomposed),
+            Action::SelectOtherTask => assert_eq!(policy_env.active, 1),
+            _ => panic!("initial state selected an unexpected alternative action"),
+        }
+    }
+
+    #[test]
+    fn behavior_cloning_and_dagger_match_supervised_update_budgets() {
+        let budget = supervised_update_budget(32, 1, 3);
+        let behavior_cloning_updates = 32 * (1 + 3);
+        let dagger_updates = 32 + 32 * 3;
+        assert_eq!(budget, behavior_cloning_updates);
+        assert_eq!(budget, dagger_updates);
+    }
+
+    #[test]
+    fn curriculum_starts_independent_then_introduces_task_dependency() {
+        let early = training_environment(7, 0, 4, true);
+        let late = training_environment(8, 3, 4, true);
+        assert_eq!(early.tasks[1].dependency, None);
+        assert_eq!(late.tasks[1].dependency, Some(0));
+        assert_eq!(
+            training_environment(7, 0, 4, false).tasks[1].dependency,
+            Environment::new(7).tasks[1].dependency
         );
     }
 

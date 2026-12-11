@@ -18,6 +18,13 @@ impl TaskPolicy {
         Self::scoped(task, &[])
     }
 
+    /// Narrow grant for plain-text interface translation and presentation.
+    /// Callers must validate the no-tools/no-continuation request contract
+    /// before creating or using this policy.
+    pub(crate) fn language_interface(task: &str) -> Result<Self> {
+        Self::scoped(task, &[("interface", "llm.generate")])
+    }
+
     /// Narrow authority for a host-created client collective. Client-declared
     /// MCP/web/file tools are never grants; this policy allows bounded shared
     /// retrieval, host-routed pure typed work and the core compiled checkers.
@@ -448,5 +455,20 @@ mod path_policy_tests {
             .is_err());
         assert!(authorize("interface", "constraints.verify").is_err());
         assert!(authorize("interface", "constraints.solve").is_err());
+    }
+
+    #[test]
+    fn language_interface_policy_cannot_grant_cognitive_or_tool_authority() {
+        let task = "00000000-0000-4000-8000-000000000003";
+        let policy = TaskPolicy::language_interface(task).unwrap();
+        policy.authorize(task, "interface", "llm.generate").unwrap();
+        for (actor, capability) in [
+            ("noesis", "llm.generate"),
+            ("praxis", "llm.generate"),
+            ("interface", "shell.execute"),
+            ("interface", "tool.execute"),
+        ] {
+            assert!(policy.authorize(task, actor, capability).is_err());
+        }
     }
 }

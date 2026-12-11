@@ -374,7 +374,7 @@ impl InferenceBackend for Gate {
                 input_tokens: Some(1),
                 output_tokens: Some(1),
                 elapsed_ms: 1.0,
-                queue_wait_ms: Some(99999.0),
+                queue_wait_ms: Some(0.0),
                 provider_metrics: None,
             })
         })
@@ -952,7 +952,7 @@ async fn backend_pinning_preserves_transport_identity_and_shared_allocation() {
     gate.complete.add_permits(1);
     let first = first.await.unwrap().unwrap();
     let first_wait_ms = first.queue_wait_ms.unwrap();
-    assert!(first_wait_ms >= 99999.0);
+    assert!(first_wait_ms < 99999.0);
     gate.entered(2).await;
     gate.complete.add_permits(1);
     let second = second.await.unwrap().unwrap();

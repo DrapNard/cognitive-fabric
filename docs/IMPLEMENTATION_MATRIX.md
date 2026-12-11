@@ -28,11 +28,10 @@ the operator-loaded concurrent Praxis/Noesis graph path, and returns a
 hash-bound updated state marked unverified. `POST /v1/jev/noesis-step` loads and
 executes one separately pinned modular Noesis mechanism and supports caller-
 initialized or resumed hash-bound state. SSE disconnect/shutdown cancellation
-is covered. Three native HTTP tests pass. The full HTTP suite is 10/16: six
-legacy `cogfabric-agent` tests still expect provider-generated tool selection
-and pending LLM calls. Those failures are not hidden by denial assertions; the
-native endpoint currently has no learned task-level tool selection or
-server-managed task resume API.
+is covered. The language-only route rejects client tool selection and cognitive
+continuations before provider dispatch. HTTP is 16/16 and the native-worker
+suite is 8/8. This does not supply learned task-level tool selection or
+server-managed task resume; those remain partial.
 
 **Candidate confidence and permutation-invariant Solver targets: Experimental.**
 `research/jev-lab/src/bin/jev_modular_noesis.rs` now scores the sampled active
@@ -9030,4 +9029,16 @@ Verification for the correction currently recorded:
 - Controlled Noesis training/evaluation: `cargo run --release --manifest-path research/jev-lab/Cargo.toml --bin noesis_roles -- --output-dir /tmp/jev-noesis-role-final-corrected --report /tmp/jev-noesis-role-final-corrected.json --seeds 101,211,307` — completed; role artifacts loaded through the shared loader; approximately eight minutes on CPU.
 - Trained artifact Engine smoke: `CGF_NOESIS_ROLE_DIR=/tmp/jev-noesis-role-final-corrected/seed-101 cargo test --test jev_modular_trained_engine_smoke -- --ignored --exact loads_and_executes_all_trained_noesis_roles_through_engine` — passed; each of five role checkpoints completed one bounded inference cycle and remained unverified.
 - `cargo clippy --manifest-path research/jev-lab/Cargo.toml --all-targets -- -D warnings`: passed after fixing one new test lint and an existing `repeat().take()` lint.
-- `cargo test --all-targets`: failed only in server HTTP target after prior targets passed; 10/16 HTTP tests passed and six remain failing: legacy tool-call completion, reasoning-effort alias, ninth-request admission, unknown-tool follow-up, non-stream disconnect cancellation and stream disconnect/shutdown cancellation. These failures have not been disabled or made to pass through conventional-LLM cognitive routing. Native task-level Jev integration coverage remains incomplete.
+- Earlier `cargo test --all-targets` snapshot: server HTTP 10/16, with six legacy client-tool/provider-cognition expectations failing. This was superseded by the language-only routing correction below; it must not be read as the current result.
+
+## PPO, candidate isolation, and role-objective correction — 11 December 2026
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Candidate-isolated Noesis role training | Implemented experimentally | `research/jev-lab/src/bin/noesis_roles.rs`; all candidates start from pristine state; recurrent state persists only within a candidate; permutation-order and train/inference equivalence tests cover five roles | Candidate-set attention remains a separate research model; neither establishes general reasoning |
+| Praxis PPO update protocol | Implemented experimentally | `research/jev-lab/src/bin/praxis_orchestration.rs`; batched on-policy rollouts, multiple minibatch epochs, clipped policy/value losses, KL/clip/entropy/explained-variance metrics, target-KL stop and both clipping-branch regressions | Controlled 2,048-update runs remain 0% success for PPO/REINFORCE/actor-critic vs 63.28–66.41% task-aware heuristic; PPO clipping rarely activated |
+| Praxis BC/DAgger, curriculum, and outcome fine-tuning | Implemented experimentally | Same file; three-seed 2,048-update BC/DAgger comparison, 256-episode held-out evaluations, learner-state DAgger labels and data hashes; PPO warm-start run | BC greedy 62.5–64.1% vs heuristic 63.3–66.4%; DAgger 62.1–64.5% with no consistent gain; matched PPO fine-tune fell to 23.4% on one seed; one synthetic family only, no counterfactual action labels or Engine integration |
+| Distinct Planner and Reflector objectives | Implemented experimentally | `research/jev-lab/src/bin/noesis_role_objectives.rs`; independent models; ordered-waypoint route planning vs candidate-prefix recovery controls and localized diagnosis | Planner solved 0/24 per seed; Reflector only slightly exceeded Continue-majority, and its 100% pool selection ties shortest-verified/oracle because every pool contains an oracle route |
+| Candidate set-attention comparison | Experimental | `research/jev-lab/src/bin/noesis_candidate_set_attention.rs`; independent 1,185-parameter scorer vs 1,239-parameter permutation-equivariant set ranker, three matched seeds and fixed shared pools | Mean held-out selection 47.2% independent vs 38.9% set attention, 36.1% random, 100% shortest-valid verifier; set attention is slower on this CPU pilot and adds no demonstrated gain; guaranteed solution makes pass@8 uninformative |
+| Language-only `/v1/chat/completions` path | Implemented; server workflow partial | `crates/cogfabric-server/src/lib.rs`, `src/agent/mod.rs`, `src/agent/process.rs`, `src/agent/unix.rs`, `src/fabric/unix/bootstrap.rs`, `protocol/bootstrap.fbs`, `src/security.rs`; plain-text validation, no tool selection or cognitive continuation, narrow `interface:llm.generate` grant propagated by authenticated, versioned host bootstrap | HTTP 16/16 and native-worker 8/8; does not replace client-tool orchestration with native multi-role Jev execution; durable sessions are absent |
+| Final workspace verification for this batch | Verified within stated scope | `cargo fmt --all -- --check`; research-lab format check; `FLATC=/tmp/cogfabric-flatc-http-runtime/build/flatc cargo check --all-targets`; `cargo test --all-targets --quiet` (910 passed, 1 ignored in root library; integration targets passed); root strict Clippy; research-lab all-target tests (123 passed) and strict Clippy | Artifact-dependent real Engine workflows remain ignored; no provider/GPU inference or complete durable native multi-role server workflow was validated |

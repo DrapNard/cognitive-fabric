@@ -72,6 +72,7 @@ pub(crate) struct ProcessTask {
     store: Arc<Store>,
     task: String,
     deadline: Instant,
+    language_interface_only: bool,
     used: AtomicBool,
     owned: Mutex<Option<Owned>>,
 }
@@ -82,6 +83,25 @@ impl ProcessTask {
         task: &str,
         deadline: Instant,
     ) -> Result<Self> {
+        Self::with_language_interface(cfg, store, task, deadline, false)
+    }
+
+    pub(crate) fn new_language_interface(
+        cfg: Config,
+        store: Arc<Store>,
+        task: &str,
+        deadline: Instant,
+    ) -> Result<Self> {
+        Self::with_language_interface(cfg, store, task, deadline, true)
+    }
+
+    fn with_language_interface(
+        cfg: Config,
+        store: Arc<Store>,
+        task: &str,
+        deadline: Instant,
+        language_interface_only: bool,
+    ) -> Result<Self> {
         cfg.validate()?;
         uuid::Uuid::parse_str(task)?;
         Ok(Self {
@@ -89,11 +109,15 @@ impl ProcessTask {
             store,
             task: task.into(),
             deadline,
+            language_interface_only,
             used: AtomicBool::new(false),
             owned: Mutex::new(None),
         })
     }
     async fn exchange(&self, turn: &Turn, tokens: usize) -> Result<Completion> {
+        if self.language_interface_only {
+            turn.validate_language_interface_only()?;
+        }
         if self.used.swap(true, Ordering::AcqRel) {
             bail!("Native managed turn cannot be replayed")
         }
@@ -195,20 +219,21 @@ impl ProcessTask {
         Bootstrap {
             task: self.task.clone(),
             config: cfg.clone(),
+            language_interface_only: self.language_interface_only,
         }
         .send(&mut stream)
         .await?;
-        let mut grant = Grant::new(
-            &self.task,
-            metadata.uid(),
-            pid,
-            Limits {
-                output_tokens: tokens,
-                prompt_bytes: cfg.max_input_bytes,
-                tool_proposals: cfg.max_tool_calls,
-                seconds: cfg.max_wall_seconds,
-            },
-        )?;
+        let limits = Limits {
+            output_tokens: tokens,
+            prompt_bytes: cfg.max_input_bytes,
+            tool_proposals: cfg.max_tool_calls,
+            seconds: cfg.max_wall_seconds,
+        };
+        let mut grant = if self.language_interface_only {
+            Grant::new_language_interface(&self.task, metadata.uid(), pid, limits)?
+        } else {
+            Grant::new(&self.task, metadata.uid(), pid, limits)?
+        };
         grant.restrict_deadline(self.deadline);
         let adapter = UnixChat::connected(stream, grant)?;
         // Ownership stays in the process wrapper when cancellation drops this call.
@@ -316,25 +341,25 @@ pub async fn run_worker(home: &Path, socket: &Path, host_pid: u32) -> Result<()>
         &setup.config.db(),
         setup.config.max_database_bytes,
     )?);
-    let grant = Grant::new(
-        &setup.task,
-        metadata.uid(),
-        host_pid,
-        Limits {
-            output_tokens: setup.config.max_tokens,
-            prompt_bytes: setup.config.max_input_bytes,
-            tool_proposals: setup.config.max_tool_calls,
-            seconds: setup.config.max_wall_seconds,
-        },
-    )?;
-    unix::serve_connected(
-        stream,
-        grant,
-        Arc::new(LocalChat(setup.config)),
-        store,
-        std::future::pending(),
-    )
-    .await
+    let limits = Limits {
+        output_tokens: setup.config.max_tokens,
+        prompt_bytes: setup.config.max_input_bytes,
+        tool_proposals: setup.config.max_tool_calls,
+        seconds: setup.config.max_wall_seconds,
+    };
+    let grant = if setup.language_interface_only {
+        Grant::new_language_interface(&setup.task, metadata.uid(), host_pid, limits)?
+    } else {
+        Grant::new(&setup.task, metadata.uid(), host_pid, limits)?
+    };
+    let backend: Arc<dyn ChatBackend> = if setup.language_interface_only {
+        LocalChat(setup.config.clone())
+            .for_role("interface")?
+            .context("Language-interface worker could not bind its selected role")?
+    } else {
+        Arc::new(LocalChat(setup.config.clone()))
+    };
+    unix::serve_connected(stream, grant, backend, store, std::future::pending()).await
 }
 
 #[cfg(test)]

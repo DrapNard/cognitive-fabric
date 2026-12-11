@@ -453,41 +453,20 @@ fn language_body() -> Value {
     json!({"model":MODEL,"messages":[{"role":"user","content":"Explain the fixture result briefly."}],"max_completion_tokens":128,"store":false})
 }
 #[tokio::test]
-async fn native_two_turn_tools_and_streams_preserve_client_results() {
+async fn tool_selection_is_rejected_before_language_provider_dispatch() {
     let (base, _store, fixture, stop, handle) = setup(false).await;
     let client = reqwest::Client::new();
     let url = format!("{base}/v1/chat/completions");
-    let first: Value = client
+    let response = client
         .post(&url)
         .bearer_auth(KEY)
         .json(&body())
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(
-        first["choices"][0]["finish_reason"], "tool_calls",
-        "response={first}"
-    );
-    let mut next = body();
-    next["messages"] = json!([{"role":"user","content":"Read fixture.txt"},first["choices"][0]["message"],{"role":"tool","tool_call_id":"read_1","content":"fixture contents"}]);
-    next["stream"] = json!(true);
-    next["stream_options"] = json!({"include_usage":true});
-    let response = client
-        .post(&url)
-        .bearer_auth(KEY)
-        .json(&next)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.headers()["content-type"], "text/event-stream");
-    let data = response.text().await.unwrap();
-    assert!(data.contains("File content received"));
-    assert!(data.contains("[DONE]"));
-    assert!(data.contains("\"prompt_tokens\":30"));
-    assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(response.text().await.unwrap().contains("tool selection"));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     stop.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
@@ -1002,7 +981,7 @@ async fn duplicate_json_members_are_rejected_before_native_inference() {
 }
 
 #[tokio::test]
-async fn unknown_named_tool_and_text_part_fields_fail_before_inference() {
+async fn tool_metadata_and_tool_choice_are_rejected_before_inference() {
     let (base, _store, fixture, stop, handle) = setup(false).await;
     let client = reqwest::Client::new();
     for variant in 0..3 {
@@ -1040,8 +1019,9 @@ async fn unknown_named_tool_and_text_part_fields_fail_before_inference() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(response.status(), 400);
+    assert!(response.text().await.unwrap().contains("tool selection"));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     stop.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }

@@ -604,7 +604,10 @@ async fn execute(
         if project_ref.is_some() {
             anyhow::bail!("Project selection is supported only by collective Engine aliases")
         }
-        return server.agent.run_until(request, cancel).await;
+        return server
+            .agent
+            .run_language_interface_until(request, cancel)
+            .await;
     }
     let mode = model
         .strip_prefix("cogfabric-")
@@ -707,6 +710,12 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
         return error(
             StatusCode::BAD_REQUEST,
             "Request exceeds core admission limits",
+        );
+    }
+    if model == MODEL && request.validate_language_interface_only().is_err() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "cogfabric-agent accepts plain-text conversations only; tool selection and cognitive continuations are disabled",
         );
     }
     if model == MODEL && project_ref.is_some() {

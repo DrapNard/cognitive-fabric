@@ -31,6 +31,7 @@ pub struct Grant {
     uid: u32,
     pid: u32,
     limits: Limits,
+    language_interface_only: bool,
     deadline: Instant,
     expires: u64,
     used: bool,
@@ -46,8 +47,28 @@ fn now_ms() -> u64 {
 }
 impl Grant {
     pub fn new(task: &str, uid: u32, pid: u32, limits: Limits) -> Result<Self> {
+        Self::with_language_interface(task, uid, pid, limits, false)
+    }
+
+    /// Host-created one-call grant restricted to plain-text Language Interface
+    /// work. The child cannot opt into this role or expand it with its request.
+    pub fn new_language_interface(task: &str, uid: u32, pid: u32, limits: Limits) -> Result<Self> {
+        Self::with_language_interface(task, uid, pid, limits, true)
+    }
+
+    fn with_language_interface(
+        task: &str,
+        uid: u32,
+        pid: u32,
+        limits: Limits,
+        language_interface_only: bool,
+    ) -> Result<Self> {
         uuid::Uuid::parse_str(task)?;
-        TaskPolicy::agent(task)?;
+        if language_interface_only {
+            TaskPolicy::language_interface(task)?;
+        } else {
+            TaskPolicy::agent(task)?;
+        }
         if pid == 0
             || !(1..=16384).contains(&limits.output_tokens)
             || !(1..=1_000_000).contains(&limits.prompt_bytes)
@@ -61,6 +82,7 @@ impl Grant {
             uid,
             pid,
             limits,
+            language_interface_only,
             deadline: Instant::now() + Duration::from_secs(limits.seconds),
             expires: now_ms().saturating_add(limits.seconds * 1000),
             used: false,
@@ -104,19 +126,37 @@ impl Grant {
         {
             bail!("Native task, lifetime or one-call grant denied")
         }
-        #[cfg(not(test))]
-        TaskPolicy::agent(&self.task)?.authorize(
-            &packet.identity.task,
-            "noesis",
-            "llm.generate",
-        )?;
-        #[cfg(test)]
-        if !self.test_scoped_inference {
+        if self.language_interface_only {
+            turn.validate_language_interface_only()?;
+            #[cfg(not(test))]
+            TaskPolicy::language_interface(&self.task)?.authorize(
+                &packet.identity.task,
+                "interface",
+                "llm.generate",
+            )?;
+            #[cfg(test)]
+            if !self.test_scoped_inference {
+                TaskPolicy::language_interface(&self.task)?.authorize(
+                    &packet.identity.task,
+                    "interface",
+                    "llm.generate",
+                )?;
+            }
+        } else {
+            #[cfg(not(test))]
             TaskPolicy::agent(&self.task)?.authorize(
                 &packet.identity.task,
                 "noesis",
                 "llm.generate",
             )?;
+            #[cfg(test)]
+            if !self.test_scoped_inference {
+                TaskPolicy::agent(&self.task)?.authorize(
+                    &packet.identity.task,
+                    "noesis",
+                    "llm.generate",
+                )?;
+            }
         }
         turn.validate()?;
         let bytes = serde_json::to_vec(turn)?.len();

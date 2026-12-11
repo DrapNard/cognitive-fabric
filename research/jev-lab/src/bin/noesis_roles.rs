@@ -371,97 +371,93 @@ fn episode_loss(
     bce: Option<&burn::nn::loss::BinaryCrossEntropyLoss>,
     device: &Device,
 ) -> Result<Tensor<1>> {
-    let mut latent = Tensor::zeros([CELLS, HIDDEN], device);
-    let mut memory = Tensor::zeros([1, HIDDEN], device);
-    let obs = tensor2(episode.maze.observation.clone(), [CELLS, OBS_WIDTH], device);
-    let mask = tensor2(episode.maze.mask.clone(), [CELLS, CELLS], device);
-    let peer = Tensor::zeros([CELLS, MESSAGE_WIDTH], device);
     let mut total: Option<Tensor<1>> = None;
     for candidate in &episode.candidates {
-        let candidate_features = if mechanism == NoesisMechanism::Solver {
-            vec![0.0; CELLS * CANDIDATE_WIDTH]
-        } else {
-            candidate.features.clone()
-        };
-        let out = model.forward_training(ModularNoesisTrainInput {
-            observation: obs.clone(),
-            candidate_features: tensor2(candidate_features, [CELLS, CANDIDATE_WIDTH], device),
-            attention_mask: mask.clone(),
-            peer_message: peer.clone(),
-            latent,
-            memory,
-            steps: REASON_STEPS,
-        })?;
-        latent = out.latent;
-        memory = out.memory;
-        let action_targets = if mechanism == NoesisMechanism::Explorer {
-            candidate.explore_targets.clone()
-        } else {
-            candidate.action_targets.clone()
-        };
-        let mut action_loss = if mechanism == NoesisMechanism::Solver {
-            let valid_action_logits = tensor2(
-                episode.maze.solver_valid_action_mask.clone(),
-                [CELLS, OUTPUTS],
-                device,
-            );
-            let masked_probabilities = burn::tensor::activation::softmax(
-                // Masking is applied before softmax so illegal moves cannot
-                // absorb probability mass during Solver training.
-                out.candidate_logits + (valid_action_logits.clone().neg() + 1.0) * -10_000.0,
-                1,
-            );
-            let valid_actions = tensor2(
-                episode.maze.solver_action_targets.clone(),
-                [CELLS, OUTPUTS],
-                device,
-            );
-            let reachable = tensor2(
-                episode.maze.solver_reachable_mask.to_vec(),
-                [CELLS, 1],
-                device,
-            );
-            let reachable_count = episode
-                .maze
-                .solver_reachable_mask
-                .iter()
-                .sum::<f32>()
-                .max(1.0);
-            let valid_probability = (masked_probabilities * valid_actions)
-                .sum_dim(1)
-                .clamp_min(1.0e-8)
-                .log();
-            ((valid_probability * reachable).sum().mean() * -1.0) / reachable_count
-        } else {
-            let targets =
-                Tensor::<1, Int>::from_data(TensorData::new(action_targets, [CELLS]), device);
-            ce.forward(out.candidate_logits, targets)
-        };
-        if mechanism == NoesisMechanism::Critic {
-            action_loss = action_loss * 0.1;
-        }
-        let loss = match bce {
-            Some(bce) => {
-                let control = Tensor::<1, Int>::from_data(
-                    TensorData::new(vec![candidate.control_target], [1]),
-                    device,
-                );
-                let diagnosis = Tensor::<2, Int>::from_data(
-                    TensorData::new(candidate.diagnosis_targets.clone(), [CELLS, 1]),
-                    device,
-                );
-                let control_loss = ce.forward(out.control_logits, control);
-                let diagnosis_loss = bce.forward(out.diagnosis_logits, diagnosis);
-                action_loss + control_loss + diagnosis_loss
-            }
-            None => action_loss,
-        };
+        // A candidate is one independent reasoning episode. Reset its external
+        // latent state and workspace to the same pristine values used by the
+        // Engine's `initialize_state`; recurrence continues for REASON_STEPS
+        // inside `forward_training` only. In particular, candidate order must
+        // not leak state or memory into another candidate's score.
+        let loss = candidate_loss(model, &episode.maze, candidate, mechanism, ce, bce, device)?;
         total = Some(match total {
             Some(accumulated) => accumulated + loss,
             None => loss,
         });
     }
     total.ok_or_else(|| anyhow::anyhow!("empty Noesis episode"))
+}
+
+fn candidate_loss(
+    model: &ModularNoesisModel,
+    maze: &Maze,
+    candidate: &Candidate,
+    mechanism: NoesisMechanism,
+    ce: &burn::nn::loss::CrossEntropyLoss,
+    bce: Option<&burn::nn::loss::BinaryCrossEntropyLoss>,
+    device: &Device,
+) -> Result<Tensor<1>> {
+    let candidate_features = if mechanism == NoesisMechanism::Solver {
+        vec![0.0; CELLS * CANDIDATE_WIDTH]
+    } else {
+        candidate.features.clone()
+    };
+    let out = model.forward_training(ModularNoesisTrainInput {
+        observation: tensor2(maze.observation.clone(), [CELLS, OBS_WIDTH], device),
+        candidate_features: tensor2(candidate_features, [CELLS, CANDIDATE_WIDTH], device),
+        attention_mask: tensor2(maze.mask.clone(), [CELLS, CELLS], device),
+        peer_message: Tensor::zeros([CELLS, MESSAGE_WIDTH], device),
+        latent: Tensor::zeros([CELLS, HIDDEN], device),
+        memory: Tensor::zeros([1, HIDDEN], device),
+        steps: REASON_STEPS,
+    })?;
+    let action_targets = if mechanism == NoesisMechanism::Explorer {
+        candidate.explore_targets.clone()
+    } else {
+        candidate.action_targets.clone()
+    };
+    let mut action_loss = if mechanism == NoesisMechanism::Solver {
+        let valid_action_logits = tensor2(
+            maze.solver_valid_action_mask.clone(),
+            [CELLS, OUTPUTS],
+            device,
+        );
+        let masked_probabilities = burn::tensor::activation::softmax(
+            // Masking is applied before softmax so illegal moves cannot
+            // absorb probability mass during Solver training.
+            out.candidate_logits + (valid_action_logits.clone().neg() + 1.0) * -10_000.0,
+            1,
+        );
+        let valid_actions = tensor2(maze.solver_action_targets.clone(), [CELLS, OUTPUTS], device);
+        let reachable = tensor2(maze.solver_reachable_mask.to_vec(), [CELLS, 1], device);
+        let reachable_count = maze.solver_reachable_mask.iter().sum::<f32>().max(1.0);
+        let valid_probability = (masked_probabilities * valid_actions)
+            .sum_dim(1)
+            .clamp_min(1.0e-8)
+            .log();
+        ((valid_probability * reachable).sum().mean() * -1.0) / reachable_count
+    } else {
+        let targets = Tensor::<1, Int>::from_data(TensorData::new(action_targets, [CELLS]), device);
+        ce.forward(out.candidate_logits, targets)
+    };
+    if mechanism == NoesisMechanism::Critic {
+        action_loss = action_loss * 0.1;
+    }
+    Ok(match bce {
+        Some(bce) => {
+            let control = Tensor::<1, Int>::from_data(
+                TensorData::new(vec![candidate.control_target], [1]),
+                device,
+            );
+            let diagnosis = Tensor::<2, Int>::from_data(
+                TensorData::new(candidate.diagnosis_targets.clone(), [CELLS, 1]),
+                device,
+            );
+            let control_loss = ce.forward(out.control_logits, control);
+            let diagnosis_loss = bce.forward(out.diagnosis_logits, diagnosis);
+            action_loss + control_loss + diagnosis_loss
+        }
+        None => action_loss,
+    })
 }
 
 fn mean_loss(
@@ -1599,6 +1595,153 @@ mod tests {
         .unwrap()
         .into_scalar::<f32>();
         assert_eq!(loss_zero, loss_conditioned);
+    }
+
+    #[test]
+    fn candidate_loss_is_invariant_to_candidate_order_for_every_role() {
+        let device = Device::flex();
+        let maze = open_maze();
+        let route_a = maze.shortest.clone();
+        let route_b = vec![START, 4, 8, 12, 13, 14, GOAL];
+        let candidate_a = candidate_from_path(&maze, route_a.clone(), "test_a", &route_b, 0.8);
+        let candidate_b = candidate_from_path(&maze, route_b.clone(), "test_b", &route_a, 0.6);
+        let forward = Episode {
+            maze: maze.clone(),
+            candidates: vec![candidate_a.clone(), candidate_b.clone()],
+        };
+        let reversed = Episode {
+            maze: maze.clone(),
+            candidates: vec![candidate_b, candidate_a],
+        };
+        let ce = CrossEntropyLossConfig::new().init(&device);
+        let bce = BinaryCrossEntropyLossConfig::new()
+            .with_logits(true)
+            .init(&device);
+
+        for mechanism in [
+            NoesisMechanism::Solver,
+            NoesisMechanism::Critic,
+            NoesisMechanism::Explorer,
+            NoesisMechanism::Planner,
+            NoesisMechanism::Reflector,
+        ] {
+            let model = new_model(mechanism, &device).unwrap();
+            let loss_forward = episode_loss(
+                &model,
+                &forward,
+                mechanism,
+                &ce,
+                (mechanism != NoesisMechanism::Solver).then_some(&bce),
+                &device,
+            )
+            .unwrap()
+            .into_scalar::<f32>();
+            let loss_reversed = episode_loss(
+                &model,
+                &reversed,
+                mechanism,
+                &ce,
+                (mechanism != NoesisMechanism::Solver).then_some(&bce),
+                &device,
+            )
+            .unwrap()
+            .into_scalar::<f32>();
+            assert!(
+                (loss_forward - loss_reversed).abs() < 1.0e-6,
+                "{} candidate order changed loss: {loss_forward} vs {loss_reversed}",
+                mechanism.canonical_name()
+            );
+        }
+    }
+
+    #[test]
+    fn candidate_training_matches_pristine_engine_inference_for_every_role() {
+        let device = Device::flex();
+        let maze = open_maze();
+        let route = maze.shortest.clone();
+        let candidate = candidate_from_path(&maze, route.clone(), "test", &route, 0.7);
+        for mechanism in [
+            NoesisMechanism::Solver,
+            NoesisMechanism::Critic,
+            NoesisMechanism::Explorer,
+            NoesisMechanism::Planner,
+            NoesisMechanism::Reflector,
+        ] {
+            let model = new_model(mechanism, &device).unwrap();
+            let checkpoint = checkpoint_bytes(&model).unwrap();
+            let manifest = ModularNoesisManifest::for_model(
+                format!("candidate-semantics.{}.test", mechanism.canonical_name()),
+                mechanism,
+                &model,
+                1,
+                &checkpoint,
+            );
+            let manifest_bytes = manifest.to_json_bytes().unwrap();
+            let loaded =
+                LoadedModularNoesis::load_bytes(&manifest_bytes, &checkpoint, device.clone())
+                    .unwrap();
+            let candidate_features = if mechanism == NoesisMechanism::Solver {
+                vec![0.0; CELLS * CANDIDATE_WIDTH]
+            } else {
+                candidate.features.clone()
+            };
+            let mut input =
+                ModularNoesisInput::new(maze.observation.clone(), candidate_features.clone());
+            if mechanism == NoesisMechanism::Critic {
+                input =
+                    input.with_candidate(cogfabric_jev_model::modular_noesis::TypedHypothesis {
+                        id: "candidate-semantics.test".into(),
+                        values: vec![
+                            cogfabric_jev_model::modular_noesis::StructuredValue::IntegerVector(
+                                candidate.path.iter().map(|value| *value as i64).collect(),
+                            ),
+                        ],
+                        confidence: candidate.solver_confidence,
+                        origin: NoesisMechanism::Solver,
+                    });
+            }
+            let initial_state = loaded
+                .initialize_state((0..CELLS).map(|id| format!("cell-{id}")).collect())
+                .unwrap();
+            assert!(initial_state.latent.iter().all(|value| *value == 0.0));
+            assert!(initial_state.memory.iter().all(|value| *value == 0.0));
+            let inferred = loaded
+                .infer_bounded(
+                    &maze
+                        .mask
+                        .iter()
+                        .map(|value| *value as u8)
+                        .collect::<Vec<_>>(),
+                    &[0.0; MESSAGE_WIDTH],
+                    &input,
+                    initial_state,
+                    REASON_STEPS,
+                    1.0,
+                )
+                .unwrap();
+
+            let trained = model
+                .forward_training(ModularNoesisTrainInput {
+                    observation: tensor2(maze.observation.clone(), [CELLS, OBS_WIDTH], &device),
+                    candidate_features: tensor2(
+                        candidate_features,
+                        [CELLS, CANDIDATE_WIDTH],
+                        &device,
+                    ),
+                    attention_mask: tensor2(maze.mask.clone(), [CELLS, CELLS], &device),
+                    peer_message: Tensor::zeros([CELLS, MESSAGE_WIDTH], &device),
+                    latent: Tensor::zeros([CELLS, HIDDEN], &device),
+                    memory: Tensor::zeros([1, HIDDEN], &device),
+                    steps: REASON_STEPS,
+                })
+                .unwrap();
+            let trained_logits = trained
+                .candidate_logits
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            assert_eq!(trained_logits, inferred.candidate_logits);
+        }
     }
 
     #[test]

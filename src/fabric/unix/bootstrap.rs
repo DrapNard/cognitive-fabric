@@ -16,6 +16,8 @@ pub const MAX_BYTES: usize = 16_384;
 pub struct Bootstrap {
     pub task: String,
     pub config: Config,
+    /// Host-owned role marker, trusted only after peer PID/UID authentication.
+    pub language_interface_only: bool,
 }
 impl Bootstrap {
     pub async fn send(&self, stream: &mut UnixStream) -> Result<()> {
@@ -74,6 +76,11 @@ impl Bootstrap {
         {
             bail!("Invalid worker bootstrap settings")
         }
+        if self.language_interface_only
+            && (self.config.max_calls != 1 || !self.config.role_profiles.is_empty())
+        {
+            bail!("Language-interface bootstrap must contain one role-pinned generation")
+        }
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -104,7 +111,9 @@ impl Bootstrap {
             )
         });
         let args = fb::BootstrapArgs {
-            version: if self.config.language_model().is_some() {
+            version: if self.language_interface_only {
+                5
+            } else if self.config.language_model().is_some() {
                 4
             } else if self.config.input_token_admission.is_some() {
                 3
@@ -137,6 +146,7 @@ impl Bootstrap {
                 .as_ref()
                 .map(|value| builder.create_string(value)),
             input_token_admission,
+            language_interface_only: self.language_interface_only,
         };
         let root = fb::Bootstrap::create(&mut builder, &args);
         builder.finish(root, Some("COGB"));
@@ -162,11 +172,13 @@ impl Bootstrap {
                     max_context_tokens: settings.max_context_tokens(),
                     authenticate: settings.authenticate(),
                 });
-        if !matches!(packet.version(), 1..=4)
+        if !matches!(packet.version(), 1..=5)
             || (packet.version() == 1 && packet.reasoning_effort().is_some())
             || (packet.version() == 2 && packet.reasoning_effort().is_none())
             || (packet.version() < 3 && input_token_admission.is_some())
             || (packet.version() == 3 && input_token_admission.is_none())
+            || (packet.version() == 5 && !packet.language_interface_only())
+            || (packet.version() != 5 && packet.language_interface_only())
             || packet
                 .reasoning_effort()
                 .is_some_and(|value| value.len() > 6)
@@ -220,12 +232,15 @@ impl Bootstrap {
                 }
             }
         }
-        if (packet.version() == 4) != config.language_model().is_some() {
-            bail!("Language boundary profile requires worker bootstrap version 4")
+        if (config.language_model().is_some() && !matches!(packet.version(), 4 | 5))
+            || (packet.version() == 4 && config.language_model().is_none())
+        {
+            bail!("Language boundary profile requires worker bootstrap version 4 or 5")
         }
         let bootstrap = Self {
             task: packet.task_id().into(),
             config,
+            language_interface_only: packet.language_interface_only(),
         };
         bootstrap.validate()?;
         Ok(bootstrap)
@@ -243,6 +258,7 @@ mod tests {
         let setup = Bootstrap {
             task: uuid::Uuid::new_v4().to_string(),
             config: Config::default(),
+            language_interface_only: false,
         };
         let (sent, received) = tokio::join!(
             setup.send(&mut host),
@@ -301,6 +317,7 @@ mod tests {
                     6 => Some(builder.create_string("oversized")),
                     _ => None,
                 },
+                language_interface_only: false,
             };
             let root = fb::Bootstrap::create(&mut builder, &args);
             builder.finish(root, Some("COGB"));
@@ -332,6 +349,7 @@ mod tests {
         let original = Bootstrap {
             task: uuid::Uuid::new_v4().to_string(),
             config,
+            language_interface_only: false,
         };
         let bytes = original.encode().unwrap();
         let decoded = Bootstrap::decode(&bytes).unwrap();
@@ -363,6 +381,7 @@ mod tests {
         assert_eq!(decoded.config.max_wall_seconds, 3600);
         let legacy = Bootstrap {
             task: original.task.clone(),
+            language_interface_only: false,
             config: Config {
                 max_wall_seconds: 300,
                 ..Config::default()
@@ -393,10 +412,34 @@ mod tests {
         );
         assert!(!bytes.windows(18).any(|w| w == b"/private/workspace"));
     }
+
+    #[test]
+    fn authenticated_interface_role_marker_roundtrips_and_is_versioned() {
+        let setup = Bootstrap {
+            task: uuid::Uuid::new_v4().to_string(),
+            config: Config {
+                max_calls: 1,
+                ..Config::default()
+            },
+            language_interface_only: true,
+        };
+        let bytes = setup.encode().unwrap();
+        let packet = flatbuffers::root::<fb::Bootstrap>(&bytes).unwrap();
+        assert_eq!(packet.version(), 5);
+        assert!(packet.language_interface_only());
+        let decoded = Bootstrap::decode(&bytes).unwrap();
+        assert!(decoded.language_interface_only);
+        assert_eq!(decoded.config.max_calls, 1);
+
+        let mut invalid = setup;
+        invalid.config.max_calls = 2;
+        assert!(invalid.encode().is_err());
+    }
     #[test]
     fn input_token_admission_roundtrips_only_in_v3_and_rejects_version_mismatches() {
         let setup = Bootstrap {
             task: uuid::Uuid::new_v4().to_string(),
+            language_interface_only: false,
             config: Config {
                 backend: "openai-local".into(),
                 reasoning_effort: Some("none".into()),
@@ -480,6 +523,7 @@ mod tests {
                     None
                 },
                 input_token_admission: admission,
+                language_interface_only: false,
             };
             let root = fb::Bootstrap::create(&mut builder, &args);
             builder.finish(root, Some("COGB"));
@@ -491,6 +535,7 @@ mod tests {
         let original = Bootstrap {
             task: uuid::Uuid::new_v4().to_string(),
             config: Config::default(),
+            language_interface_only: false,
         };
         let bytes = original.encode().unwrap();
         for length in 0..bytes.len() {
@@ -519,6 +564,7 @@ mod native_limits_tests {
         for tools in [0, 1, 4, 64] {
             let setup = Bootstrap {
                 task: uuid::Uuid::new_v4().to_string(),
+                language_interface_only: false,
                 config: Config {
                     max_tool_calls: tools,
                     ..Config::default()
