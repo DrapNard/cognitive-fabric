@@ -18,7 +18,10 @@ fn create_schema_nine(path: &Path) -> String {
     {
         let db = store.lock().unwrap();
         db.execute_batch(
-            "DROP INDEX agent_session_calls_generation;
+            "DROP TABLE training_job_events;
+             DROP TABLE training_job_blobs;
+             DROP TABLE training_jobs;
+             DROP INDEX agent_session_calls_generation;
              DROP TABLE agent_session_calls;
              DROP TABLE agent_sessions;
              DROP TRIGGER project_memory_records_no_update;

@@ -8,6 +8,7 @@ use cogfabric::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
@@ -778,6 +779,59 @@ enum Command {
         #[command(subcommand)]
         action: CandidateAction,
     },
+    /// Manage bounded, operator-controlled native training job records.
+    TrainingJob {
+        #[command(subcommand)]
+        action: TrainingJobAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrainingJobAction {
+    Create {
+        spec: PathBuf,
+    },
+    List {
+        #[arg(long, default_value_t = 64)]
+        limit: u32,
+    },
+    Show {
+        id: String,
+    },
+    Events {
+        id: String,
+    },
+    /// Record the operator's declaration that the pinned training run has started.
+    Start {
+        id: String,
+        revision: u32,
+    },
+    Checkpoint {
+        id: String,
+        revision: u32,
+        step: u32,
+        file: PathBuf,
+    },
+    /// Record operator-supplied artifact and evaluation evidence; does not run an evaluator.
+    Complete {
+        id: String,
+        revision: u32,
+        artifact: PathBuf,
+        evaluation: PathBuf,
+    },
+    Cancel {
+        id: String,
+        revision: u32,
+    },
+    Interrupt {
+        id: String,
+        revision: u32,
+    },
+    Fail {
+        id: String,
+        revision: u32,
+        reason_code: String,
+    },
 }
 #[derive(Subcommand)]
 enum CandidateAction {
@@ -1274,6 +1328,126 @@ async fn run_cli() -> Result<()> {
         cogfabric::projects::Selection::parse(reference)?;
     }
     let cfg = Config::load(cli.home, cli.backend)?;
+    if let Command::TrainingJob { action } = &cli.command {
+        let prepared_spec = if let TrainingJobAction::Create { spec } = action {
+            let bytes = security::read_regular_bytes(
+                spec,
+                cogfabric::store::training_jobs::MAX_JOB_SPEC_BYTES,
+            )?;
+            let parsed = cogfabric::strict_json::value(
+                &bytes,
+                cogfabric::store::training_jobs::MAX_JOB_SPEC_BYTES,
+            )?;
+            let spec: cogfabric::store::training_jobs::TrainingJobSpec =
+                serde_json::from_value(parsed)?;
+            spec.validate()?;
+            Some(spec)
+        } else {
+            None
+        };
+        cfg.prepare()?;
+        let store = Store::open_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+        let artifact_root = cfg.home.join("training-artifacts");
+        let value = match action {
+            TrainingJobAction::Create { .. } => serde_json::to_value(
+                store.create_training_job(prepared_spec.expect("create spec was preflighted"))?,
+            )?,
+            TrainingJobAction::List { limit } => {
+                serde_json::to_value(store.training_jobs(*limit)?)?
+            }
+            TrainingJobAction::Show { id } => serde_json::to_value(store.training_job(id)?)?,
+            TrainingJobAction::Events { id } => {
+                serde_json::to_value(store.training_job_events(id)?)?
+            }
+            TrainingJobAction::Start { id, revision } => {
+                serde_json::to_value(store.start_training_job(id, *revision, &artifact_root)?)?
+            }
+            TrainingJobAction::Checkpoint {
+                id,
+                revision,
+                step,
+                file,
+            } => {
+                let bytes = security::read_regular_bytes(
+                    file,
+                    cogfabric::store::training_jobs::MAX_CHECKPOINT_BYTES,
+                )?;
+                serde_json::to_value(store.checkpoint_training_job(
+                    id,
+                    *revision,
+                    *step,
+                    &bytes,
+                    &artifact_root,
+                )?)?
+            }
+            TrainingJobAction::Complete {
+                id,
+                revision,
+                artifact,
+                evaluation,
+            } => {
+                let artifact_bytes = security::read_regular_bytes(
+                    artifact,
+                    cogfabric::store::training_jobs::MAX_CHECKPOINT_BYTES,
+                )?;
+                let evaluation_bytes = security::read_regular_bytes(
+                    evaluation,
+                    cogfabric::store::training_jobs::MAX_JOB_RESULT_BYTES,
+                )?;
+                let report = cogfabric::strict_json::value(
+                    &evaluation_bytes,
+                    cogfabric::store::training_jobs::MAX_JOB_RESULT_BYTES,
+                )?;
+                let field = |key: &str| {
+                    report
+                        .get(key)
+                        .ok_or_else(|| anyhow!("Evaluation report is missing {key}"))
+                };
+                let result = cogfabric::store::training_jobs::TrainingResult {
+                    artifact_sha256: format!("{:x}", Sha256::digest(&artifact_bytes)),
+                    artifact_bytes: artifact_bytes.len() as u64,
+                    evaluation_sha256: format!("{:x}", Sha256::digest(&evaluation_bytes)),
+                    evaluation_bytes: evaluation_bytes.len() as u64,
+                    evaluator_id: field("evaluator_id")?
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Evaluation evaluator_id must be text"))?
+                        .to_owned(),
+                    held_out_examples: u32::try_from(
+                        field("held_out_examples")?.as_u64().ok_or_else(|| {
+                            anyhow!("Evaluation held_out_examples must be a positive integer")
+                        })?,
+                    )?,
+                    metric_name: field("metric_name")?
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Evaluation metric_name must be text"))?
+                        .to_owned(),
+                    metric_value: field("metric_value")?
+                        .as_f64()
+                        .ok_or_else(|| anyhow!("Evaluation metric_value must be numeric"))?,
+                };
+                serde_json::to_value(store.finish_training_job(
+                    id,
+                    *revision,
+                    result,
+                    &artifact_bytes,
+                    &evaluation_bytes,
+                    &artifact_root,
+                )?)?
+            }
+            TrainingJobAction::Cancel { id, revision } => {
+                serde_json::to_value(store.cancel_training_job(id, *revision)?)?
+            }
+            TrainingJobAction::Interrupt { id, revision } => {
+                serde_json::to_value(store.interrupt_training_job(id, *revision)?)?
+            }
+            TrainingJobAction::Fail {
+                id,
+                revision,
+                reason_code,
+            } => serde_json::to_value(store.fail_training_job(id, *revision, reason_code)?)?,
+        };
+        return output(&value, cli.json);
+    }
     if let Command::ConfigureAgentCollective { enabled } = &cli.command {
         security::authorize("human-cli", "resources.configure")?;
         let mut changed = cfg.clone();
@@ -1893,6 +2067,9 @@ async fn run_cli() -> Result<()> {
     let response: Value = match cli.command {
         Command::RetryStudyEvaluate { .. } => {
             bail!("Retry study evaluation must run before runtime initialization")
+        }
+        Command::TrainingJob { .. } => {
+            bail!("Training job management must run before runtime initialization")
         }
         Command::ModuleWorker { .. }
         | Command::AgentWorker { .. }

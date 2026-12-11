@@ -202,6 +202,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "model.residency.change"
                 | "candidate.promote"
                 | "candidate.rollback"
+                | "training.job.manage"
                 | "skill.register"
                 | "skill.activate"
                 | "skill.disable"

@@ -9061,3 +9061,27 @@ execution, or independent quality and physical-resource evidence. Continue
 with the persistent training-job/checkpoint path as the next implementation
 milestone; keep candidate registration inactive until independent evaluation
 and operator approval.
+
+## Persistent native training-job ledger — 2026-12-12
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Durable bounded job specifications, revisions and audit | Implemented as an operator-managed ledger | `src/store/training_jobs.rs`, schema-12 migration in `src/store.rs`, `training-job` CLI; migration/reopen/state/audit tests and `tests/training_job_cli.rs` | The CLI records operator declarations; no trusted trainer process is launched or supervised. |
+| Checkpoint and output artifact persistence | Implemented as content-addressed file storage | Private job directories, SHA-256 checks, no-follow reads, immutable SQL inventory, 64 MB per-file and 1 GB total limits | This is local integrity/quota accounting, not hostile-owner isolation or host filesystem quotas; crash or audit failure may leave unreferenced files. |
+| Explicit checkpoint continuation and cancellation state | Partial | Revision-checked state transitions; resume verifies saved checkpoint bytes; cancel/interrupt events have negative transition coverage | No optimizer/RNG/schema compatibility loader is connected, and cancellation does not stop any separately launched process. |
+| Held-out report recording and candidate handoff | Partial | `TrainingResult` binds artifact/report hashes, sizes and report fields; completed output remains outside active registries | Evaluator identity and report content are operator declarations; the runtime does not run an independent evaluator or create an inactive model candidate. |
+
+Focused validation passes six training-job store tests and one CLI workflow test.
+The full `cargo test --workspace --all-targets --quiet` run passes 916 root-library
+tests (one intentionally ignored) and all workspace integration targets. The corrected
+`modular_noesis::tests::artifact_roundtrip_binds_state_to_role_and_hash` regression
+also passes; it now guarantees a changed digest even when the original begins with
+`0`. `cargo fmt --all -- --check`, `git diff --check`,
+`cargo check --workspace --all-targets`, and
+`cargo clippy --workspace --all-targets -- -D warnings` pass. Artifact-dependent
+Engine smokes and installed OpenCode tests remain intentionally ignored.
+
+The next milestone is a fixed trusted native trainer supervisor that consumes these
+pinned descriptors, enforces wall/resource limits, writes compatible optimizer/RNG
+checkpoints, executes the held-out evaluator, and registers output only as an
+inactive candidate.

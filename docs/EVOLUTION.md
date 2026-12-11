@@ -2,8 +2,46 @@
 
 Level A uses persistent task traces and operator-ingested documentation.
 Level B supports RAG candidates with source, license, content hash and version.
-Level C remains an optional offline Python training experiment; neural promotion
-is disabled. Level D architecture reconstruction remains future research.
+Level C has a durable operator-managed native training-job ledger, but no
+integrated trusted trainer runner yet. Offline LoRA training remains a separate
+optional Python experiment; neural promotion is disabled. Level D architecture
+reconstruction remains future research.
+
+## Native training-job ledger (schema 12)
+
+The operator can create and inspect bounded immutable training descriptors with
+`training-job create SPEC.json`, `training-job list`, and `training-job show ID`.
+The descriptor pins the capability/role, architecture and trainer revisions,
+dataset and split hashes, source/license, seed, epoch/update/parameter/wall-time
+ceilings, and a CUDA ceiling no higher than 4 GiB. Specs reject unknown JSON
+fields, invalid split identities, oversized values, and unsupported roles.
+
+The current CLI lifecycle records operator-supplied run state and artifacts; it
+does not launch a trainer. `training-job start ID REVISION` records the operator's
+start declaration, `checkpoint` copies a bounded checkpoint into the private
+content-addressed store, `start` from `checkpointed`/`interrupted` verifies its
+hash before explicit continuation, and `complete` records an artifact plus a
+strict JSON evaluation report. The evaluation identity and reported metric are
+consistent with that report, but the runtime does not execute or independently
+attest the evaluator. Completion is an audit record, not candidate registration,
+quality approval, or promotion. `cancel`, `interrupt`, and `fail` append bounded
+state transitions.
+
+SQLite stores immutable spec snapshots, compare-and-set revisions, append-only
+events and a content-addressed blob inventory. Checkpoint, artifact and report
+bytes are kept outside the database; local checksums, private directory modes,
+no-follow file reads, per-file limits and a shared 1 GB inventory ceiling bound
+the supported local workflow. A failed database append may leave an unreferenced
+artifact file; it never creates a successful job record. The inventory is owner
+local consistency evidence, not protection against the same owner modifying the
+database or files.
+
+This foundation does not yet execute/recover a live training process, persist
+optimizer/RNG state compatibility metadata, independently run held-out evaluation,
+automatically register the output as an inactive model candidate, or connect a
+new expert into Praxis/Noesis. The existing Jev research runners remain separate
+experimental programs. Do not treat this ledger as proof that a model was trained
+or acquired a useful capability.
 
 ## Offline training experiment validation
 

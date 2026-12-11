@@ -1056,7 +1056,12 @@ mod tests {
         assert!(state
             .validate(&wrong_role, NoesisMechanism::Solver)
             .is_err());
-        state.artifact_sha256.replace_range(..1, "0");
+        let replacement = if state.artifact_sha256.starts_with('0') {
+            "1"
+        } else {
+            "0"
+        };
+        state.artifact_sha256.replace_range(..1, replacement);
         assert!(state.validate(&manifest, NoesisMechanism::Critic).is_err());
     }
 

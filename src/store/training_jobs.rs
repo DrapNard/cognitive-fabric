@@ -1,0 +1,1235 @@
+//! Durable operator-controlled records for bounded native model training runs.
+//!
+//! This ledger does not execute trainers or certify model quality. Checkpoint
+//! bytes are stored outside SQLite and addressed by their content hash.
+
+use super::{now, sha256, Store};
+use anyhow::{bail, ensure, Result};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
+
+pub const MAX_TRAINING_JOBS: u64 = 1024;
+pub const MAX_CHECKPOINT_BYTES: usize = 64_000_000;
+pub const MAX_CHECKPOINT_TOTAL_BYTES: u64 = 1_000_000_000;
+pub const MAX_JOB_SPEC_BYTES: usize = 16_384;
+pub const MAX_JOB_RESULT_BYTES: usize = 16_384;
+pub const MAX_CUDA_VRAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const MAX_JOB_REVISIONS: u32 = 1_000;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrainingJobSpec {
+    pub format_version: u16,
+    pub capability: String,
+    pub role: String,
+    pub architecture_id: String,
+    pub architecture_revision: String,
+    pub trainer_id: String,
+    pub trainer_revision: String,
+    pub dataset_sha256: String,
+    pub train_split_sha256: String,
+    pub validation_split_sha256: String,
+    pub test_split_sha256: String,
+    pub source: String,
+    pub license: String,
+    pub seed: u64,
+    pub max_epochs: u32,
+    pub max_updates: u32,
+    pub max_trainable_parameters: u32,
+    pub max_wall_seconds: u32,
+    pub max_cuda_vram_bytes: u64,
+}
+
+impl TrainingJobSpec {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.format_version == 1, "Unsupported training job format");
+        for (name, value, max) in [
+            ("capability", self.capability.as_str(), 96),
+            ("role", self.role.as_str(), 32),
+            ("architecture id", self.architecture_id.as_str(), 96),
+            (
+                "architecture revision",
+                self.architecture_revision.as_str(),
+                64,
+            ),
+            ("trainer id", self.trainer_id.as_str(), 96),
+            ("trainer revision", self.trainer_revision.as_str(), 64),
+        ] {
+            ensure!(
+                !value.trim().is_empty() && value.len() <= max,
+                "Invalid training {name}"
+            );
+            ensure!(
+                value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-+/".contains(&byte)),
+                "Invalid characters in training {name}"
+            );
+        }
+        for hash in [
+            &self.dataset_sha256,
+            &self.train_split_sha256,
+            &self.validation_split_sha256,
+            &self.test_split_sha256,
+        ] {
+            ensure!(
+                is_sha256(hash),
+                "Training dataset identities must be lowercase SHA-256 values"
+            );
+        }
+        ensure!(
+            self.train_split_sha256 != self.validation_split_sha256
+                && self.train_split_sha256 != self.test_split_sha256
+                && self.validation_split_sha256 != self.test_split_sha256,
+            "Training splits must have distinct identities"
+        );
+        crate::security::validate_provenance(&self.source, &self.license)?;
+        ensure!(
+            matches!(
+                self.role.as_str(),
+                "praxis"
+                    | "planner"
+                    | "solver"
+                    | "explorer"
+                    | "critic"
+                    | "verifier"
+                    | "reflector"
+                    | "expert"
+            ),
+            "Unsupported native training role"
+        );
+        ensure!(
+            (1..=1000).contains(&self.max_epochs)
+                && (1..=20_000).contains(&self.max_updates)
+                && (1..=10_000_000).contains(&self.max_trainable_parameters)
+                && (1..=86_400).contains(&self.max_wall_seconds)
+                && self.max_cuda_vram_bytes <= MAX_CUDA_VRAM_BYTES,
+            "Training resource budget exceeds supported bounds"
+        );
+        let encoded = serde_json::to_vec(self)?;
+        ensure!(
+            encoded.len() <= MAX_JOB_SPEC_BYTES,
+            "Training specification exceeds storage bound"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrainingJobState {
+    Queued,
+    Running,
+    Checkpointed,
+    Interrupted,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TrainingJobState {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Checkpointed => "checkpointed",
+            Self::Interrupted => "interrupted",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "checkpointed" => Ok(Self::Checkpointed),
+            "interrupted" => Ok(Self::Interrupted),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => bail!("Unknown persisted training state"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrainingJob {
+    pub id: String,
+    pub spec: TrainingJobSpec,
+    pub spec_sha256: String,
+    pub state: TrainingJobState,
+    pub revision: u32,
+    pub checkpoint_sha256: Option<String>,
+    pub checkpoint_bytes: Option<u64>,
+    pub checkpoint_step: Option<u32>,
+    pub result_json: Option<String>,
+    pub created: f64,
+    pub updated: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrainingResult {
+    pub artifact_sha256: String,
+    pub artifact_bytes: u64,
+    pub evaluation_sha256: String,
+    pub evaluation_bytes: u64,
+    pub evaluator_id: String,
+    pub held_out_examples: u32,
+    pub metric_name: String,
+    pub metric_value: f64,
+}
+
+impl TrainingResult {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            is_sha256(&self.artifact_sha256) && is_sha256(&self.evaluation_sha256),
+            "Training result hashes are invalid"
+        );
+        ensure!(
+            self.artifact_bytes > 0
+                && self.artifact_bytes <= MAX_CHECKPOINT_BYTES as u64
+                && self.evaluation_bytes > 0
+                && self.evaluation_bytes <= MAX_JOB_RESULT_BYTES as u64,
+            "Training result artifact sizes exceed bounds"
+        );
+        ensure!(
+            !self.evaluator_id.trim().is_empty() && self.evaluator_id.len() <= 96,
+            "Training result requires a bounded evaluator identity"
+        );
+        ensure!(
+            !self.metric_name.trim().is_empty() && self.metric_name.len() <= 64,
+            "Training result requires a bounded metric name"
+        );
+        ensure!(
+            self.held_out_examples > 0 && self.metric_value.is_finite(),
+            "Training result must include a finite held-out measurement"
+        );
+        ensure!(
+            serde_json::to_vec(self)?.len() <= MAX_JOB_RESULT_BYTES,
+            "Training result exceeds storage bound"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TrainingJobEvent {
+    pub revision: u32,
+    pub kind: String,
+    pub payload: serde_json::Value,
+    pub created: f64,
+}
+
+struct JobTransition<'a> {
+    id: &'a str,
+    expected_revision: u32,
+    next: TrainingJobState,
+    event: &'a str,
+    payload: serde_json::Value,
+    checkpoint: Option<(&'a str, u64, u32)>,
+    result: Option<String>,
+    blobs: Vec<(&'a str, &'a str, u64)>,
+}
+
+struct TrainingJobRecord {
+    spec_json: String,
+    spec_sha256: String,
+    state: String,
+    revision: i64,
+    checkpoint_sha256: Option<String>,
+    checkpoint_bytes: Option<u64>,
+    checkpoint_step: Option<u32>,
+    result_json: Option<String>,
+    created: f64,
+    updated: f64,
+}
+
+impl Store {
+    /// Create an immutable bounded job descriptor. No model or task actor may create jobs.
+    pub fn create_training_job(&self, spec: TrainingJobSpec) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        spec.validate()?;
+        let raw = serde_json::to_string(&spec)?;
+        let checksum = sha256(raw.as_bytes());
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let count: u64 =
+            tx.query_row("SELECT count(*) FROM training_jobs", [], |row| row.get(0))?;
+        ensure!(count < MAX_TRAINING_JOBS, "Training job capacity exhausted");
+        let timestamp = now();
+        tx.execute(
+            "INSERT INTO training_jobs(id,format_version,spec_json,spec_sha256,state,revision,created,updated) VALUES(?1,1,?2,?3,'queued',0,?4,?4)",
+            params![id, raw, checksum, timestamp],
+        )?;
+        insert_event(
+            &tx,
+            &id,
+            0,
+            "created",
+            serde_json::json!({"spec_sha256":checksum,"permissions_granted":false,"automatic_promotion":false}),
+            timestamp,
+        )?;
+        tx.commit()?;
+        drop(connection);
+        self.training_job(&id)
+    }
+
+    pub fn training_job(&self, id: &str) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        uuid::Uuid::parse_str(id)?;
+        let db = self.lock()?;
+        read_job(&db, id)?.ok_or_else(|| anyhow::anyhow!("Unknown training job"))
+    }
+
+    pub fn training_jobs(&self, limit: u32) -> Result<Vec<TrainingJob>> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        ensure!(
+            (1..=256).contains(&limit),
+            "Training job list limit must be from 1 to 256"
+        );
+        let db = self.lock()?;
+        let mut statement =
+            db.prepare("SELECT id FROM training_jobs ORDER BY updated DESC,id LIMIT ?1")?;
+        let ids = statement
+            .query_map([limit], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.iter()
+            .map(|id| {
+                read_job(&db, id)?
+                    .ok_or_else(|| anyhow::anyhow!("Training job disappeared during inspection"))
+            })
+            .collect()
+    }
+
+    pub fn training_job_events(&self, id: &str) -> Result<Vec<TrainingJobEvent>> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        uuid::Uuid::parse_str(id)?;
+        let db = self.lock()?;
+        if read_job(&db, id)?.is_none() {
+            bail!("Unknown training job")
+        }
+        let mut statement = db.prepare("SELECT revision,kind,payload_json,created FROM training_job_events WHERE job_id=?1 ORDER BY revision LIMIT 1000")?;
+        let rows = statement
+            .query_map([id], |row| {
+                let raw: String = row.get(2)?;
+                let payload = crate::strict_json::value(raw.as_bytes(), 4096).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            error.to_string(),
+                        )),
+                    )
+                })?;
+                Ok(TrainingJobEvent {
+                    revision: row.get(0)?,
+                    kind: row.get(1)?,
+                    payload,
+                    created: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Start a queued job or explicitly resume a checkpoint after content verification.
+    pub fn start_training_job(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        checkpoint_root: &Path,
+    ) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        uuid::Uuid::parse_str(id)?;
+        let current = self.training_job(id)?;
+        ensure!(
+            current.revision == expected_revision,
+            "Training job revision changed"
+        );
+        let (next_state, event_kind, payload) = match current.state {
+            TrainingJobState::Queued => (
+                TrainingJobState::Running,
+                "started",
+                serde_json::json!({"resume":false}),
+            ),
+            TrainingJobState::Checkpointed | TrainingJobState::Interrupted => {
+                self.read_training_checkpoint(&current, checkpoint_root)?;
+                (
+                    TrainingJobState::Running,
+                    "resumed",
+                    serde_json::json!({"resume":true,"checkpoint_sha256":current.checkpoint_sha256}),
+                )
+            }
+            _ => bail!("Training job cannot be started from its current state"),
+        };
+        self.transition(id, expected_revision, next_state, event_kind, payload)
+    }
+
+    /// Persist an immutable checkpoint before atomically advancing the job revision.
+    pub fn checkpoint_training_job(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        step: u32,
+        bytes: &[u8],
+        checkpoint_root: &Path,
+    ) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        uuid::Uuid::parse_str(id)?;
+        let current = self.training_job(id)?;
+        ensure!(
+            current.revision == expected_revision && current.state == TrainingJobState::Running,
+            "Training job is not running at the expected revision"
+        );
+        ensure!(
+            step > current.checkpoint_step.unwrap_or(0) && step <= current.spec.max_updates,
+            "Checkpoint step exceeds the pinned job budget"
+        );
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= MAX_CHECKPOINT_BYTES,
+            "Checkpoint exceeds its byte bound"
+        );
+        let digest = sha256(bytes);
+        publish_checkpoint(checkpoint_root, id, &digest, bytes)?;
+        self.transition_with_checkpoint(id, expected_revision, &digest, bytes.len() as u64, step)
+    }
+
+    pub fn read_training_checkpoint(
+        &self,
+        job: &TrainingJob,
+        checkpoint_root: &Path,
+    ) -> Result<Vec<u8>> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        uuid::Uuid::parse_str(&job.id)?;
+        let digest = job
+            .checkpoint_sha256
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Training job has no resumable checkpoint"))?;
+        let relative = PathBuf::from(&job.id).join(format!("{digest}.ckpt"));
+        ensure!(
+            relative.components().count() == 2 && is_sha256(digest),
+            "Stored checkpoint reference is invalid"
+        );
+        ensure_real_directory(checkpoint_root)?;
+        let job_dir = checkpoint_root.join(&job.id);
+        ensure_real_directory(&job_dir)?;
+        let path = job_dir.join(format!("{digest}.ckpt"));
+        let bytes = crate::security::read_regular_bytes(&path, MAX_CHECKPOINT_BYTES)?;
+        ensure!(
+            sha256(&bytes) == digest && Some(bytes.len() as u64) == job.checkpoint_bytes,
+            "Training checkpoint integrity check failed"
+        );
+        Ok(bytes)
+    }
+
+    /// Read a completed run's content-addressed artifact or held-out report.
+    pub fn read_training_job_blob(
+        &self,
+        job: &TrainingJob,
+        kind: &str,
+        artifact_root: &Path,
+    ) -> Result<Vec<u8>> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        uuid::Uuid::parse_str(&job.id)?;
+        ensure!(
+            job.state == TrainingJobState::Completed,
+            "Training job has no completed artifacts"
+        );
+        let result_bytes = job
+            .result_json
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Completed training job has no result"))?
+            .as_bytes();
+        let result: TrainingResult = serde_json::from_value(crate::strict_json::value(
+            result_bytes,
+            MAX_JOB_RESULT_BYTES,
+        )?)?;
+        let (digest, extension, maximum) = match kind {
+            "artifact" => (result.artifact_sha256, "artifact", MAX_CHECKPOINT_BYTES),
+            "evaluation" => (result.evaluation_sha256, "evaluation", MAX_JOB_RESULT_BYTES),
+            _ => bail!("Unknown training artifact type"),
+        };
+        ensure!(
+            is_sha256(&digest),
+            "Stored training artifact digest is invalid"
+        );
+        ensure_real_directory(artifact_root)?;
+        let job_dir = artifact_root.join(&job.id);
+        ensure_real_directory(&job_dir)?;
+        let bytes = crate::security::read_regular_bytes(
+            &job_dir.join(format!("{digest}.{extension}")),
+            maximum,
+        )?;
+        ensure!(
+            sha256(&bytes) == digest,
+            "Stored training artifact integrity check failed"
+        );
+        Ok(bytes)
+    }
+
+    pub fn finish_training_job(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        result: TrainingResult,
+        artifact_bytes: &[u8],
+        evaluation_bytes: &[u8],
+        artifact_root: &Path,
+    ) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        result.validate()?;
+        ensure!(
+            !artifact_bytes.is_empty()
+                && artifact_bytes.len() <= MAX_CHECKPOINT_BYTES
+                && artifact_bytes.len() as u64 == result.artifact_bytes
+                && sha256(artifact_bytes) == result.artifact_sha256,
+            "Training artifact bytes do not match the declared content hash"
+        );
+        ensure!(
+            !evaluation_bytes.is_empty()
+                && evaluation_bytes.len() <= MAX_JOB_RESULT_BYTES
+                && evaluation_bytes.len() as u64 == result.evaluation_bytes
+                && sha256(evaluation_bytes) == result.evaluation_sha256,
+            "Evaluation report bytes do not match the declared content hash"
+        );
+        let evaluation = crate::strict_json::value(evaluation_bytes, MAX_JOB_RESULT_BYTES)?;
+        ensure!(
+            evaluation
+                .get("evaluator_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(result.evaluator_id.as_str())
+                && evaluation
+                    .get("held_out_examples")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(result.held_out_examples))
+                && evaluation
+                    .get("metric_name")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(result.metric_name.as_str())
+                && evaluation
+                    .get("metric_value")
+                    .and_then(serde_json::Value::as_f64)
+                    == Some(result.metric_value),
+            "Evaluation report does not match the recorded result fields"
+        );
+        let current = self.training_job(id)?;
+        ensure!(
+            current.revision == expected_revision && current.state == TrainingJobState::Running,
+            "Training job is not running at the expected revision"
+        );
+        ensure!(
+            current.checkpoint_sha256.is_some(),
+            "Training completion requires a durable checkpoint"
+        );
+        publish_blob(
+            artifact_root,
+            id,
+            &result.artifact_sha256,
+            "artifact",
+            artifact_bytes,
+        )?;
+        publish_blob(
+            artifact_root,
+            id,
+            &result.evaluation_sha256,
+            "evaluation",
+            evaluation_bytes,
+        )?;
+        let raw = serde_json::to_string(&result)?;
+        self.transition_with_result(id, expected_revision, raw)
+    }
+
+    pub fn cancel_training_job(&self, id: &str, expected_revision: u32) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        let current = self.training_job(id)?;
+        ensure!(
+            matches!(
+                current.state,
+                TrainingJobState::Queued
+                    | TrainingJobState::Running
+                    | TrainingJobState::Checkpointed
+                    | TrainingJobState::Interrupted
+            ),
+            "Terminal training job cannot be cancelled"
+        );
+        self.transition(
+            id,
+            expected_revision,
+            TrainingJobState::Cancelled,
+            "cancelled",
+            serde_json::json!({"authority":"human-cli"}),
+        )
+    }
+
+    pub fn interrupt_training_job(&self, id: &str, expected_revision: u32) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        self.transition(
+            id,
+            expected_revision,
+            TrainingJobState::Interrupted,
+            "interrupted",
+            serde_json::json!({"recovery_required":true}),
+        )
+    }
+
+    pub fn fail_training_job(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        reason_code: &str,
+    ) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        ensure!(
+            (1..=64).contains(&reason_code.len())
+                && reason_code.bytes().all(|byte| byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || b"._-".contains(&byte)),
+            "Invalid fixed training failure code"
+        );
+        self.transition(
+            id,
+            expected_revision,
+            TrainingJobState::Failed,
+            "failed",
+            serde_json::json!({"reason_code":reason_code}),
+        )
+    }
+
+    fn transition(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        next: TrainingJobState,
+        event: &str,
+        payload: serde_json::Value,
+    ) -> Result<TrainingJob> {
+        self.transition_record(JobTransition {
+            id,
+            expected_revision,
+            next,
+            event,
+            payload,
+            checkpoint: None,
+            result: None,
+            blobs: Vec::new(),
+        })
+    }
+
+    fn transition_with_checkpoint(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        digest: &str,
+        bytes: u64,
+        step: u32,
+    ) -> Result<TrainingJob> {
+        self.transition_record(JobTransition {
+            id,
+            expected_revision,
+            next: TrainingJobState::Checkpointed,
+            event: "checkpointed",
+            payload: serde_json::json!({"checkpoint_sha256":digest,"bytes":bytes,"step":step}),
+            checkpoint: Some((digest, bytes, step)),
+            result: None,
+            blobs: vec![("checkpoint", digest, bytes)],
+        })
+    }
+
+    fn transition_with_result(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        result_json: String,
+    ) -> Result<TrainingJob> {
+        let result: serde_json::Value = serde_json::from_str(&result_json)?;
+        self.transition_record(JobTransition {
+            id,
+            expected_revision,
+            next: TrainingJobState::Completed,
+            event: "completed",
+            payload: serde_json::json!({
+                "result_sha256":sha256(result_json.as_bytes()),
+                "artifact_sha256":result["artifact_sha256"],
+                "evaluation_sha256":result["evaluation_sha256"],
+                "evaluator_id":result["evaluator_id"],
+            }),
+            checkpoint: None,
+            result: Some(result_json),
+            blobs: vec![
+                (
+                    "artifact",
+                    result["artifact_sha256"].as_str().unwrap_or_default(),
+                    result["artifact_bytes"].as_u64().unwrap_or_default(),
+                ),
+                (
+                    "evaluation",
+                    result["evaluation_sha256"].as_str().unwrap_or_default(),
+                    result["evaluation_bytes"].as_u64().unwrap_or_default(),
+                ),
+            ],
+        })
+    }
+
+    fn transition_record(&self, transition: JobTransition<'_>) -> Result<TrainingJob> {
+        let JobTransition {
+            id,
+            expected_revision,
+            next,
+            event,
+            payload,
+            checkpoint,
+            result,
+            blobs,
+        } = transition;
+        let raw_payload = serde_json::to_string(&payload)?;
+        ensure!(
+            raw_payload.len() <= 4096,
+            "Training event payload exceeds bound"
+        );
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current = read_job(&tx, id)?.ok_or_else(|| anyhow::anyhow!("Unknown training job"))?;
+        ensure!(
+            current.revision == expected_revision,
+            "Training job revision changed"
+        );
+        ensure!(
+            allowed_transition(&current.state, &next),
+            "Invalid training job state transition"
+        );
+        for (kind, digest, bytes) in &blobs {
+            ensure!(
+                is_sha256(digest) && *bytes > 0 && *bytes <= MAX_CHECKPOINT_BYTES as u64,
+                "Invalid training blob reference"
+            );
+            tx.execute("INSERT OR IGNORE INTO training_job_blobs(job_id,kind,sha256,bytes,created) VALUES(?1,?2,?3,?4,?5)",params![id,kind,digest,bytes,now()])?;
+            let recorded_bytes: u64 = tx.query_row(
+                "SELECT bytes FROM training_job_blobs WHERE job_id=?1 AND kind=?2 AND sha256=?3",
+                params![id, kind, digest],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                recorded_bytes == *bytes,
+                "Training blob identity conflicts with persisted size"
+            );
+        }
+        let revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("Training job revision exhausted"))?;
+        ensure!(
+            revision <= MAX_JOB_REVISIONS,
+            "Training job revision exhausted"
+        );
+        let timestamp = now();
+        let changed = if let Some((digest, bytes, step)) = checkpoint {
+            tx.execute("UPDATE training_jobs SET state=?1,revision=?2,checkpoint_sha256=?3,checkpoint_bytes=?4,checkpoint_step=?5,updated=?6 WHERE id=?7 AND revision=?8",params![next.as_str(),revision,digest,bytes,step,timestamp,id,expected_revision])?
+        } else if let Some(result) = result {
+            tx.execute("UPDATE training_jobs SET state=?1,revision=?2,result_json=?3,updated=?4 WHERE id=?5 AND revision=?6",params![next.as_str(),revision,result,timestamp,id,expected_revision])?
+        } else {
+            tx.execute("UPDATE training_jobs SET state=?1,revision=?2,updated=?3 WHERE id=?4 AND revision=?5",params![next.as_str(),revision,timestamp,id,expected_revision])?
+        };
+        ensure!(changed == 1, "Training job changed concurrently");
+        insert_event(&tx, id, revision, event, payload, timestamp)?;
+        tx.commit()?;
+        drop(connection);
+        self.training_job(id)
+    }
+}
+
+fn allowed_transition(from: &TrainingJobState, to: &TrainingJobState) -> bool {
+    matches!(
+        (from, to),
+        (
+            TrainingJobState::Queued,
+            TrainingJobState::Running | TrainingJobState::Cancelled
+        ) | (
+            TrainingJobState::Running,
+            TrainingJobState::Checkpointed
+                | TrainingJobState::Interrupted
+                | TrainingJobState::Completed
+                | TrainingJobState::Failed
+                | TrainingJobState::Cancelled
+        ) | (
+            TrainingJobState::Checkpointed,
+            TrainingJobState::Running | TrainingJobState::Cancelled | TrainingJobState::Failed
+        ) | (
+            TrainingJobState::Interrupted,
+            TrainingJobState::Running | TrainingJobState::Cancelled | TrainingJobState::Failed
+        )
+    )
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn read_job(db: &rusqlite::Connection, id: &str) -> Result<Option<TrainingJob>> {
+    let raw: Option<TrainingJobRecord> = db.query_row(
+        "SELECT spec_json,spec_sha256,state,revision,checkpoint_sha256,checkpoint_bytes,checkpoint_step,result_json,created,updated FROM training_jobs WHERE id=?1",[id],
+        |row| Ok(TrainingJobRecord {
+            spec_json: row.get(0)?,
+            spec_sha256: row.get(1)?,
+            state: row.get(2)?,
+            revision: row.get(3)?,
+            checkpoint_sha256: row.get(4)?,
+            checkpoint_bytes: row.get(5)?,
+            checkpoint_step: row.get(6)?,
+            result_json: row.get(7)?,
+            created: row.get(8)?,
+            updated: row.get(9)?,
+        })
+    ).optional()?;
+    raw.map(|record| {
+        ensure!(
+            sha256(record.spec_json.as_bytes()) == record.spec_sha256,
+            "Training job spec checksum mismatch"
+        );
+        let spec: TrainingJobSpec = serde_json::from_str(&record.spec_json)?;
+        spec.validate()?;
+        Ok(TrainingJob {
+            id: id.to_string(),
+            spec,
+            spec_sha256: record.spec_sha256,
+            state: TrainingJobState::parse(&record.state)?,
+            revision: u32::try_from(record.revision)?,
+            checkpoint_sha256: record.checkpoint_sha256,
+            checkpoint_bytes: record.checkpoint_bytes,
+            checkpoint_step: record.checkpoint_step,
+            result_json: record.result_json,
+            created: record.created,
+            updated: record.updated,
+        })
+    })
+    .transpose()
+}
+
+fn insert_event(
+    db: &rusqlite::Connection,
+    id: &str,
+    revision: u32,
+    kind: &str,
+    payload: serde_json::Value,
+    timestamp: f64,
+) -> Result<()> {
+    let raw = serde_json::to_string(&payload)?;
+    ensure!(raw.len() <= 4096, "Training event payload exceeds bound");
+    db.execute("INSERT INTO training_job_events(job_id,revision,kind,payload_json,created) VALUES(?1,?2,?3,?4,?5)",params![id,revision,kind,raw,timestamp])?;
+    Ok(())
+}
+
+fn ensure_real_directory(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "Checkpoint path must be a real directory"
+    );
+    ensure!(
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
+        "Checkpoint directories must be private and owned by the current user"
+    );
+    Ok(())
+}
+
+fn publish_checkpoint(root: &Path, job_id: &str, digest: &str, bytes: &[u8]) -> Result<()> {
+    publish_blob(root, job_id, digest, "ckpt", bytes)
+}
+
+fn publish_blob(
+    root: &Path,
+    job_id: &str,
+    digest: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    ensure!(
+        is_sha256(digest)
+            && sha256(bytes) == digest
+            && matches!(extension, "ckpt" | "artifact" | "evaluation"),
+        "Training artifact content hash or type is invalid"
+    );
+    if !root.exists() {
+        fs::DirBuilder::new().mode(0o700).create(root)?;
+    }
+    ensure_real_directory(root)?;
+    let directory = root.join(job_id);
+    if !directory.exists() {
+        fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        fs::File::open(root)?.sync_all()?;
+    }
+    ensure_real_directory(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    let target = directory.join(format!("{digest}.{extension}"));
+    if target.exists() {
+        let old = crate::security::read_regular_bytes(&target, MAX_CHECKPOINT_BYTES)?;
+        ensure!(
+            sha256(&old) == digest && old == bytes,
+            "Existing checkpoint content does not match its identity"
+        );
+        return Ok(());
+    }
+    check_training_artifact_quota(root, bytes.len() as u64)?;
+    let temporary = directory.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        file.set_permissions(fs::Permissions::from_mode(0o400))?;
+        file.sync_all()?;
+        match fs::hard_link(&temporary, &target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let old = crate::security::read_regular_bytes(&target, MAX_CHECKPOINT_BYTES)?;
+                ensure!(
+                    sha256(&old) == digest && old == bytes,
+                    "Training artifact publication race had conflicting content"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+        fs::File::open(&directory)?.sync_all()?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(temporary);
+    result
+}
+
+fn check_training_artifact_quota(root: &Path, additional_bytes: u64) -> Result<()> {
+    let mut total = 0u64;
+    let mut entries = 0usize;
+    for job in fs::read_dir(root)? {
+        entries += 1;
+        ensure!(
+            entries <= MAX_TRAINING_JOBS as usize,
+            "Training artifact directory count exceeds bound"
+        );
+        let job_path = job?.path();
+        ensure_real_directory(&job_path)?;
+        for artifact in fs::read_dir(job_path)? {
+            entries += 1;
+            ensure!(
+                entries <= 65_536,
+                "Training artifact inventory exceeds bound"
+            );
+            let path = artifact?.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            ensure!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "Unexpected entry in training artifact storage"
+            );
+            total = total.saturating_add(metadata.len());
+            ensure!(
+                total <= MAX_CHECKPOINT_TOTAL_BYTES,
+                "Training artifact store exceeds its byte ceiling"
+            );
+        }
+    }
+    ensure!(
+        total.saturating_add(additional_bytes) <= MAX_CHECKPOINT_TOTAL_BYTES,
+        "Training artifact store capacity exhausted"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> TrainingJobSpec {
+        TrainingJobSpec {
+            format_version: 1,
+            capability: "noesis.solver".into(),
+            role: "solver".into(),
+            architecture_id: "arche.graph_recurrent".into(),
+            architecture_revision: "0.1.0".into(),
+            trainer_id: "jev_lab.noesis_roles".into(),
+            trainer_revision: "0.1.0".into(),
+            dataset_sha256: sha256(b"dataset"),
+            train_split_sha256: sha256(b"train"),
+            validation_split_sha256: sha256(b"validation"),
+            test_split_sha256: sha256(b"test"),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed: 7,
+            max_epochs: 8,
+            max_updates: 1000,
+            max_trainable_parameters: 100_000,
+            max_wall_seconds: 3600,
+            max_cuda_vram_bytes: MAX_CUDA_VRAM_BYTES,
+        }
+    }
+
+    #[test]
+    fn lifecycle_persists_checkpoints_and_requires_explicit_verified_resume() {
+        let store = Store::in_memory().unwrap();
+        let root = std::env::temp_dir().join(format!("training-jobs-{}", uuid::Uuid::new_v4()));
+        let job = store.create_training_job(spec()).unwrap();
+        assert_eq!(job.state, TrainingJobState::Queued);
+        let running = store
+            .start_training_job(&job.id, job.revision, &root)
+            .unwrap();
+        let checkpoint = b"deterministic native checkpoint";
+        let saved = store
+            .checkpoint_training_job(&job.id, running.revision, 5, checkpoint, &root)
+            .unwrap();
+        assert_eq!(saved.state, TrainingJobState::Checkpointed);
+        assert_eq!(
+            store.read_training_checkpoint(&saved, &root).unwrap(),
+            checkpoint
+        );
+        let resumed = store
+            .start_training_job(&saved.id, saved.revision, &root)
+            .unwrap();
+        assert_eq!(resumed.state, TrainingJobState::Running);
+        let artifact = b"trained model checkpoint artifact";
+        let evaluation = serde_json::to_vec(&serde_json::json!({"evaluator_id":"heldout.fixed.v1","held_out_examples":12,"metric_name":"success_rate","metric_value":0.5})).unwrap();
+        let result = TrainingResult {
+            artifact_sha256: sha256(artifact),
+            artifact_bytes: artifact.len() as u64,
+            evaluation_sha256: sha256(&evaluation),
+            evaluation_bytes: evaluation.len() as u64,
+            evaluator_id: "heldout.fixed.v1".into(),
+            held_out_examples: 12,
+            metric_name: "success_rate".into(),
+            metric_value: 0.5,
+        };
+        let completed = store
+            .finish_training_job(
+                &resumed.id,
+                resumed.revision,
+                result,
+                artifact,
+                &evaluation,
+                &root,
+            )
+            .unwrap();
+        assert_eq!(completed.state, TrainingJobState::Completed);
+        assert_eq!(
+            store
+                .read_training_job_blob(&completed, "artifact", &root)
+                .unwrap(),
+            artifact
+        );
+        assert_eq!(
+            store
+                .read_training_job_blob(&completed, "evaluation", &root)
+                .unwrap(),
+            evaluation
+        );
+        assert_eq!(store.training_job_events(&completed.id).unwrap().len(), 5);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transitions_are_revision_checked_bounded_and_operator_only() {
+        let store = Store::in_memory().unwrap();
+        let job = store.create_training_job(spec()).unwrap();
+        assert!(store
+            .start_training_job(&job.id, 4, Path::new("/tmp/no-checkpoint"))
+            .is_err());
+        assert!(TrainingJobSpec {
+            max_cuda_vram_bytes: MAX_CUDA_VRAM_BYTES + 1,
+            ..spec()
+        }
+        .validate()
+        .is_err());
+        assert!(TrainingJobSpec {
+            train_split_sha256: spec().validation_split_sha256,
+            ..spec()
+        }
+        .validate()
+        .is_err());
+        assert!(!allowed_transition(
+            &TrainingJobState::Completed,
+            &TrainingJobState::Running
+        ));
+        let cancelled = store.cancel_training_job(&job.id, job.revision).unwrap();
+        assert_eq!(cancelled.state, TrainingJobState::Cancelled);
+        assert!(store
+            .cancel_training_job(&job.id, cancelled.revision)
+            .is_err());
+    }
+
+    #[test]
+    fn corrupted_checkpoint_cannot_be_resumed() {
+        let store = Store::in_memory().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("training-job-corrupt-{}", uuid::Uuid::new_v4()));
+        let job = store.create_training_job(spec()).unwrap();
+        let running = store
+            .start_training_job(&job.id, job.revision, &root)
+            .unwrap();
+        let checkpoint = store
+            .checkpoint_training_job(&job.id, running.revision, 1, b"checkpoint", &root)
+            .unwrap();
+        let path = root.join(&job.id).join(format!(
+            "{}.ckpt",
+            checkpoint.checkpoint_sha256.as_ref().unwrap()
+        ));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, b"tampered checkpoint").unwrap();
+        assert!(store
+            .start_training_job(&checkpoint.id, checkpoint.revision, &root)
+            .is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_backed_job_and_checkpoint_survive_reopen_and_schema_eleven_migrates() {
+        let root =
+            std::env::temp_dir().join(format!("training-job-recovery-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let database = root.join("runtime.db");
+        let checkpoints = root.join("checkpoints");
+        let store = Store::open(&database).unwrap();
+        let job = store.create_training_job(spec()).unwrap();
+        let running = store
+            .start_training_job(&job.id, job.revision, &checkpoints)
+            .unwrap();
+        let saved = store
+            .checkpoint_training_job(
+                &job.id,
+                running.revision,
+                4,
+                b"persisted model and optimizer state",
+                &checkpoints,
+            )
+            .unwrap();
+        drop(store);
+
+        let reopened = Store::open(&database).unwrap();
+        let recovered = reopened.training_job(&job.id).unwrap();
+        assert_eq!(recovered.state, TrainingJobState::Checkpointed);
+        assert_eq!(recovered.checkpoint_sha256, saved.checkpoint_sha256);
+        assert_eq!(
+            reopened
+                .read_training_checkpoint(&recovered, &checkpoints)
+                .unwrap(),
+            b"persisted model and optimizer state"
+        );
+        assert_eq!(reopened.training_job_events(&job.id).unwrap().len(), 3);
+        drop(reopened);
+
+        let migration = Store::open(&database).unwrap();
+        migration
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs; PRAGMA user_version=11;")
+            .unwrap();
+        drop(migration);
+        let migrated = Store::open(&database).unwrap();
+        assert_eq!(
+            migrated
+                .lock()
+                .unwrap()
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            12
+        );
+        assert!(migrated.training_job(&job.id).is_err());
+        drop(migrated);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn job_audit_is_append_only_and_training_authority_stays_operator_only() {
+        let store = Store::in_memory().unwrap();
+        let job = store.create_training_job(spec()).unwrap();
+        assert!(crate::security::authorize("noesis", "training.job.manage").is_err());
+        let db = store.lock().unwrap();
+        assert!(db
+            .execute(
+                "UPDATE training_job_events SET kind='failed' WHERE job_id=?1",
+                [&job.id]
+            )
+            .is_err());
+        assert!(db
+            .execute("DELETE FROM training_jobs WHERE id=?1", [&job.id])
+            .is_err());
+        assert!(db
+            .execute(
+                "UPDATE training_jobs SET state='completed' WHERE id=?1",
+                [&job.id]
+            )
+            .is_err());
+        db.execute(
+            "INSERT INTO training_job_blobs(job_id,kind,sha256,bytes,created) VALUES(?1,'checkpoint',?2,1,0)",
+            params![job.id, sha256(b"fixture")],
+        )
+        .unwrap();
+        assert!(db
+            .execute("DELETE FROM training_job_blobs WHERE job_id=?1", [&job.id])
+            .is_err());
+    }
+
+    #[test]
+    fn failed_checkpoint_audit_rolls_back_state_and_blob_reference() {
+        let store = Store::in_memory().unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "training-job-audit-failure-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let job = store.create_training_job(spec()).unwrap();
+        let running = store
+            .start_training_job(&job.id, job.revision, &root)
+            .unwrap();
+        store.lock().unwrap().execute_batch("CREATE TRIGGER deny_checkpoint_event BEFORE INSERT ON training_job_events WHEN NEW.kind='checkpointed' BEGIN SELECT RAISE(ABORT,'injected audit failure'); END;").unwrap();
+        assert!(store
+            .checkpoint_training_job(
+                &job.id,
+                running.revision,
+                1,
+                b"orphaned but immutable",
+                &root
+            )
+            .is_err());
+        let unchanged = store.training_job(&job.id).unwrap();
+        assert_eq!(unchanged.revision, running.revision);
+        assert_eq!(unchanged.state, TrainingJobState::Running);
+        let references: u64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM training_job_blobs WHERE job_id=?1",
+                [&job.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(references, 0);
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER deny_checkpoint_event")
+            .unwrap();
+        let saved = store
+            .checkpoint_training_job(
+                &job.id,
+                running.revision,
+                1,
+                b"orphaned but immutable",
+                &root,
+            )
+            .unwrap();
+        assert_eq!(saved.state, TrainingJobState::Checkpointed);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

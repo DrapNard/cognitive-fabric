@@ -1,0 +1,127 @@
+use serde_json::Value;
+use std::{fs, path::Path, process::Command};
+use uuid::Uuid;
+
+fn run(home: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_cogfabric"))
+        .arg("--home")
+        .arg(home)
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn require_success(output: std::process::Output) -> Value {
+    assert!(
+        output.status.success(),
+        "command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn cli_runs_durable_training_job_checkpoint_and_artifact_handoff() {
+    let home = std::env::temp_dir().join(format!("cgf-training-job-cli-{}", Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+    let spec = home.join("job.json");
+    fs::write(
+        &spec,
+        serde_json::json!({
+            "format_version":1,
+            "capability":"noesis.solver",
+            "role":"solver",
+            "architecture_id":"arche.graph_recurrent",
+            "architecture_revision":"0.1.0",
+            "trainer_id":"jev_lab.noesis_roles",
+            "trainer_revision":"0.1.0",
+            "dataset_sha256":"a".repeat(64),
+            "train_split_sha256":"b".repeat(64),
+            "validation_split_sha256":"c".repeat(64),
+            "test_split_sha256":"d".repeat(64),
+            "source":"authored-fixture",
+            "license":"CC0",
+            "seed":17,
+            "max_epochs":8,
+            "max_updates":1000,
+            "max_trainable_parameters":100000,
+            "max_wall_seconds":3600,
+            "max_cuda_vram_bytes":4294967296u64
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let created = require_success(run(
+        &home,
+        &["training-job", "create", spec.to_str().unwrap()],
+    ));
+    assert_eq!(created["state"], "queued");
+    let id = created["id"].as_str().unwrap();
+    let revision = created["revision"].as_u64().unwrap().to_string();
+    let started = require_success(run(&home, &["training-job", "start", id, &revision]));
+    assert_eq!(started["state"], "running");
+
+    let checkpoint = home.join("checkpoint.bin");
+    fs::write(&checkpoint, b"native model and optimizer checkpoint").unwrap();
+    let revision = started["revision"].as_u64().unwrap().to_string();
+    let saved = require_success(run(
+        &home,
+        &[
+            "training-job",
+            "checkpoint",
+            id,
+            &revision,
+            "12",
+            checkpoint.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(saved["state"], "checkpointed");
+
+    let revision = saved["revision"].as_u64().unwrap().to_string();
+    let resumed = require_success(run(&home, &["training-job", "start", id, &revision]));
+    assert_eq!(resumed["state"], "running");
+    let artifact = home.join("model.safetensors");
+    let evaluation = home.join("heldout.json");
+    fs::write(&artifact, b"inactive model artifact fixture").unwrap();
+    fs::write(
+        &evaluation,
+        serde_json::json!({
+            "evaluator_id":"operator.fixture.v1",
+            "held_out_examples":16,
+            "metric_name":"exact_match",
+            "metric_value":0.75
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let revision = resumed["revision"].as_u64().unwrap().to_string();
+    let completed = require_success(run(
+        &home,
+        &[
+            "training-job",
+            "complete",
+            id,
+            &revision,
+            artifact.to_str().unwrap(),
+            evaluation.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(completed["state"], "completed");
+
+    let inspected = require_success(run(&home, &["training-job", "show", id]));
+    assert_eq!(inspected["state"], "completed");
+    assert_eq!(inspected["spec"]["dataset_sha256"], "a".repeat(64));
+    let listed = require_success(run(&home, &["training-job", "list", "--limit", "8"]));
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let events = require_success(run(&home, &["training-job", "events", id]));
+    assert_eq!(events.as_array().unwrap().len(), 5);
+
+    let mut invalid: Value = serde_json::from_slice(&fs::read(&spec).unwrap()).unwrap();
+    invalid["max_cuda_vram_bytes"] = serde_json::json!(4294967297u64);
+    fs::write(&spec, invalid.to_string()).unwrap();
+    let rejected = run(&home, &["training-job", "create", spec.to_str().unwrap()]);
+    assert!(!rejected.status.success());
+
+    fs::remove_dir_all(home).unwrap();
+}

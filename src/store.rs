@@ -15,6 +15,7 @@ use uuid::Uuid;
 mod agent_sessions_migration_tests;
 #[cfg(test)]
 mod skill_inventory_tests;
+pub mod training_jobs;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS tasks (
@@ -54,7 +55,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 11;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 const MANAGED_RESIDENCY_SCHEMA: &str = r#"
 CREATE TABLE managed_residency_receipts (
@@ -270,6 +271,85 @@ CREATE TRIGGER project_memory_records_no_delete BEFORE DELETE ON project_memory_
  SELECT RAISE(ABORT,'project memory revisions are immutable');
 END;
 PRAGMA user_version=11;
+"#;
+
+const TRAINING_JOBS_SCHEMA_V12: &str = r#"
+CREATE TABLE training_jobs (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ format_version INTEGER NOT NULL CHECK(format_version=1),
+ spec_json TEXT NOT NULL CHECK(length(CAST(spec_json AS BLOB)) BETWEEN 2 AND 16384),
+ spec_sha256 TEXT NOT NULL CHECK(length(spec_sha256)=64 AND spec_sha256 NOT GLOB '*[^0-9a-f]*'),
+ state TEXT NOT NULL CHECK(state IN ('queued','running','checkpointed','interrupted','completed','failed','cancelled')),
+ revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 1000),
+ checkpoint_sha256 TEXT CHECK(checkpoint_sha256 IS NULL OR (length(checkpoint_sha256)=64 AND checkpoint_sha256 NOT GLOB '*[^0-9a-f]*')),
+ checkpoint_bytes INTEGER CHECK(checkpoint_bytes IS NULL OR checkpoint_bytes BETWEEN 1 AND 64000000),
+ checkpoint_step INTEGER CHECK(checkpoint_step IS NULL OR checkpoint_step BETWEEN 1 AND 20000),
+ result_json TEXT CHECK(result_json IS NULL OR length(CAST(result_json AS BLOB))<=16384),
+ created REAL NOT NULL,
+ updated REAL NOT NULL,
+ CHECK((checkpoint_sha256 IS NULL AND checkpoint_bytes IS NULL AND checkpoint_step IS NULL)
+    OR (checkpoint_sha256 IS NOT NULL AND checkpoint_bytes IS NOT NULL AND checkpoint_step IS NOT NULL))
+);
+CREATE INDEX training_jobs_state_updated ON training_jobs(state,updated,id);
+CREATE TRIGGER training_jobs_identity_immutable
+BEFORE UPDATE OF id,format_version,spec_json,spec_sha256,created ON training_jobs BEGIN
+ SELECT RAISE(ABORT,'training job identity and specification are immutable');
+END;
+CREATE TRIGGER training_jobs_revision_guard
+BEFORE UPDATE ON training_jobs
+WHEN NEW.revision != OLD.revision + 1
+  OR NOT (
+    (OLD.state='queued' AND NEW.state IN ('running','cancelled'))
+    OR (OLD.state='running' AND NEW.state IN ('checkpointed','interrupted','completed','failed','cancelled'))
+    OR (OLD.state='checkpointed' AND NEW.state IN ('running','failed','cancelled'))
+    OR (OLD.state='interrupted' AND NEW.state IN ('running','failed','cancelled'))
+  )
+BEGIN SELECT RAISE(ABORT,'invalid training job transition'); END;
+CREATE TRIGGER training_jobs_checkpoint_quota
+BEFORE UPDATE OF checkpoint_bytes ON training_jobs
+WHEN (SELECT coalesce(sum(checkpoint_bytes),0) FROM training_jobs)
+     - coalesce(OLD.checkpoint_bytes,0) + coalesce(NEW.checkpoint_bytes,0) > 1000000000
+BEGIN SELECT RAISE(ABORT,'training checkpoint store capacity exhausted'); END;
+CREATE TRIGGER training_jobs_no_delete BEFORE DELETE ON training_jobs BEGIN
+ SELECT RAISE(ABORT,'training job records are retained');
+END;
+CREATE TABLE training_job_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ job_id TEXT NOT NULL REFERENCES training_jobs(id) ON DELETE RESTRICT,
+ revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 1000),
+ kind TEXT NOT NULL CHECK(kind IN ('created','started','checkpointed','resumed','interrupted','completed','failed','cancelled')),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL,
+ UNIQUE(job_id,revision)
+);
+CREATE INDEX training_job_events_job_revision ON training_job_events(job_id,revision);
+CREATE TABLE training_job_blobs (
+ job_id TEXT NOT NULL REFERENCES training_jobs(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind IN ('checkpoint','artifact','evaluation')),
+ sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+ bytes INTEGER NOT NULL CHECK(bytes BETWEEN 1 AND 64000000),
+ created REAL NOT NULL,
+ PRIMARY KEY(job_id,kind,sha256)
+);
+CREATE INDEX training_job_blobs_kind ON training_job_blobs(kind,job_id);
+CREATE TRIGGER training_job_blobs_quota
+BEFORE INSERT ON training_job_blobs
+WHEN NOT EXISTS(SELECT 1 FROM training_job_blobs WHERE job_id=NEW.job_id AND kind=NEW.kind AND sha256=NEW.sha256)
+ AND (SELECT coalesce(sum(bytes),0) FROM training_job_blobs) + NEW.bytes > 1000000000
+BEGIN SELECT RAISE(ABORT,'training artifact store capacity exhausted'); END;
+CREATE TRIGGER training_job_blobs_no_update BEFORE UPDATE ON training_job_blobs BEGIN
+ SELECT RAISE(ABORT,'training artifacts are immutable');
+END;
+CREATE TRIGGER training_job_blobs_no_delete BEFORE DELETE ON training_job_blobs BEGIN
+ SELECT RAISE(ABORT,'training artifacts are retained');
+END;
+CREATE TRIGGER training_job_events_no_update BEFORE UPDATE ON training_job_events BEGIN
+ SELECT RAISE(ABORT,'training job events are append-only');
+END;
+CREATE TRIGGER training_job_events_no_delete BEFORE DELETE ON training_job_events BEGIN
+ SELECT RAISE(ABORT,'training job events are append-only');
+END;
+PRAGMA user_version=12;
 "#;
 
 pub(crate) const MAX_MANAGED_RESIDENCY_RESOLUTIONS: u64 = 1024;
@@ -622,6 +702,9 @@ impl Store {
         }
         if version < 11 {
             tx.execute_batch(PROJECT_MEMORY_SCHEMA_V11)?;
+        }
+        if version < 12 {
+            tx.execute_batch(TRAINING_JOBS_SCHEMA_V12)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -1999,7 +2082,8 @@ mod tests {
         {
             let db = store.lock().unwrap();
             db.execute_batch(
-                "DROP TABLE agent_session_calls; DROP TABLE agent_sessions;
+                "DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs;
+                 DROP TABLE agent_session_calls; DROP TABLE agent_sessions;
                  DROP TRIGGER project_memory_records_no_update; DROP TRIGGER project_memory_records_no_delete; DROP INDEX project_memory_project_revision; DROP TABLE project_memory_records;
                  DROP TRIGGER project_profiles_no_update; DROP TRIGGER project_profiles_no_delete; DROP INDEX project_profiles_inventory; DROP TABLE project_profiles;
                  DROP INDEX native_task_lifecycle_history; DROP TABLE managed_residency_resolution_members; DROP TABLE managed_residency_resolutions; DROP TABLE managed_residency_receipt_archive; DROP TRIGGER managed_residency_hot_no_archive_duplicate; DROP TRIGGER managed_residency_identity_immutable;
