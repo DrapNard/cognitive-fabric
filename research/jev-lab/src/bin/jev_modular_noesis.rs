@@ -1003,7 +1003,7 @@ mod tests {
             .iter()
             .take(graph_size)
             .map(|&color| COLOR_PERMUTATIONS[3][color as usize])
-            .chain(std::iter::repeat(0).take(N - graph_size))
+            .chain(std::iter::repeat_n(0, N - graph_size))
             .collect::<Vec<_>>();
         let active_logits = target
             .iter()

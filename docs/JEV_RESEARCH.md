@@ -2,6 +2,77 @@
 
 **Status: active research; no general cognitive capability is claimed.**
 
+## Corrected Praxis policy gradient and Noesis maze supervision — 11 December 2026
+
+The earlier Praxis policy-gradient results are invalid: multiplying cross-
+entropy by negative normalized advantage reversed the policy update. The
+objective now multiplies cross-entropy by the advantage. Autodiff regression
+tests verify that positive advantage raises the selected-action probability
+and negative advantage lowers it, for both REINFORCE and clipped PPO. A
+single-action episode retains its raw advantage instead of normalizing it to
+zero. The runner compares unnormalized, per-episode and eight-episode
+collection-batch normalization, REINFORCE, actor-critic and clipped PPO; its
+optional heuristic behavior-cloning warm start is reported separately from
+outcome-based updates.
+
+The corrected historical 2,048-update actor-critic setting was rerun for seeds
+73191, 73192 and 73193. Every sampled and greedy policy scored 0% task success;
+the heuristic scored 63.28–66.41% and random scored 0–0.78%. On seed 73191,
+unnormalized actor-critic, batch-normalized actor-critic, REINFORCE and PPO also
+scored 0%. A four-epoch heuristic warm start followed by PPO reached 25.00%
+sampled and 25.39% greedy success after 3,072 total optimizer updates, still
+below the heuristic's 63.67%. The matched four-epoch warm-start-only control
+reached 22.27% sampled and 27.34% greedy success. Thus, outcome fine-tuning
+raised sampled success slightly but did not improve greedy success over the
+warm-start control. This remains a single synthetic two-task environment and
+does not establish useful Praxis generalization.
+
+The Noesis maze Solver now learns from every reachable state, with a set-valued
+target containing every shortest-path action, a Stop target only at the goal,
+and a legal-action mask; walls and unreachable cells are excluded from loss.
+Solver training, validation and inference receive no candidate conditioning.
+Evaluation reports action-wise target recall, a training-majority baseline,
+and autonomous complete-route success. Starts and goals are randomized and
+exact maze-plus-endpoint cases are kept disjoint across train, validation and
+test. The fixed board is still 4×4.
+
+Three 80/24/32 train/validation/test runs (seeds 101, 211 and 307) produce a
+small-dataset overfit check and fresh held-out autonomous rollouts. In the
+candidate-selection experiment, mixed pools contain a guaranteed BFS answer:
+their pass@k is therefore not a Critic capability measure. Learned Solver
+samples are evaluated separately, with eight sampled candidates and no
+search-inserted answer. Across the three seeds, sampled-pool pass@k and learned
+Critic selection are 59.4/59.4%, 65.6/65.6%, and 71.9/71.9%; random selection
+is 21.9%, 25.0%, and 18.8%. The shortest-complete-route heuristic reaches
+56.3%, 65.6%, and 71.9%, so it matches Critic on two seeds and is 3.1 points
+lower on one. Mean Critic gain over this simple cue is only about 1.0 point
+across three seeds. In the mixed pools, a guaranteed BFS answer lets the
+shortest-complete-route rule reach 100%; Critic reaches 75–84%. The greedy
+Solver reaches 31.3–34.4%, while individual Solver-sampled candidates succeed
+only 12.4–15.2% of the time. Per-action recall is unstable across seeds (Up
+0–70%, Right 16–42%, Down 48–77%, Left 18–43%, Stop 0–9%), close to or only
+modestly above majority-action baselines. This is a narrow procedural
+navigation result, not evidence of general reflection. The CPU run took about
+eight minutes. Full per-action metrics are in
+`/tmp/jev-noesis-role-final-corrected.json`; role checkpoints are under
+`/tmp/jev-noesis-role-final-corrected/` and are not committed.
+
+The full research-lab all-target test command passes 105 tests, including
+Praxis (17 tests) and Noesis roles (six tests for maze overfit, complete
+navigation, disjoint splits, candidate-input alignment and sampled-pool
+provenance). The new seed-101 trained Solver, Critic, Explorer, Planner and
+Reflector checkpoints also pass the ignored Engine smoke test: each artifact
+loads through the standard Engine path and executes one bounded inference
+cycle, returning unverified output. This is artifact/runtime compatibility,
+not an Engine-completed maze task. Strict Clippy for the full lab passes. Root
+format, all-target check and strict Clippy pass. The root all-target test command still
+has six failures in `crates/cogfabric-server/tests/http.rs`; they concern old
+agent/tool-call expectations, effort alias behavior, admission timing and
+disconnect cancellation. No legacy LLM cognitive path was restored to make
+those tests pass. Noesis remains a narrow experimental maze policy; distance
+prediction, variable board sizes, broader task families, and native task-level
+Praxis–Noesis integration remain open.
+
 ## Independent modular Noesis roles and orchestration policy — 11 December 2026
 
 The shared Arche library now exposes independent versioned Solver, Critic,

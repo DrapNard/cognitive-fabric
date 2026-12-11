@@ -33,8 +33,7 @@ const MESSAGE_WIDTH: usize = 12;
 const OUTPUTS: usize = 5; // up, right, down, left, stop
 const CONTROL_CLASSES: usize = 5; // continue, revise, explore, backtrack, terminate
 const REASON_STEPS: usize = 3;
-const START: usize = 0;
-const GOAL: usize = CELLS - 1;
+const LEARNED_PROPOSALS_PER_MAZE: usize = 8;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -61,10 +60,15 @@ struct Args {
 
 #[derive(Clone, Debug)]
 struct Maze {
+    start: usize,
+    goal: usize,
     walls: Vec<bool>,
     observation: Vec<f32>,
     mask: Vec<f32>,
     shortest: Vec<usize>,
+    solver_action_targets: Vec<f32>,
+    solver_valid_action_mask: Vec<f32>,
+    solver_reachable_mask: Vec<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +109,10 @@ struct RoleResult {
     confidence_selected_success: Option<f64>,
     shortest_path_selected_success: Option<f64>,
     oracle_selection_ceiling: Option<f64>,
+    learned_only_pass_at_k: Option<f64>,
+    learned_only_critic_selected_success: Option<f64>,
+    learned_only_random_selected_success: Option<f64>,
+    learned_only_shortest_complete_success: Option<f64>,
     all_entity_action_accuracy: f64,
     active_move_accuracy: f64,
     control_accuracy: Option<f64>,
@@ -113,6 +121,10 @@ struct RoleResult {
     majority_control_accuracy: Option<f64>,
     solver_generated_success_rate: f64,
     search_generated_success_rate: f64,
+    learned_solver_sample_success_rate: f64,
+    solver_per_action_recall: Option<Vec<f64>>,
+    solver_majority_action_baseline: Option<f64>,
+    solver_trajectory_success_rate: Option<f64>,
     checkpoint_sha256: String,
     manifest_path: String,
     checkpoint_path: String,
@@ -155,9 +167,12 @@ fn main() -> Result<()> {
 
     for seed in args.seeds.iter().copied() {
         device.clone().seed(seed);
-        let train_mazes = make_mazes(args.train_instances, seed ^ 0x0074_7261_696e);
-        let validation_mazes = make_mazes(args.validation_instances, seed ^ 0x7661_6c69_0064);
-        let test_mazes = make_mazes(args.test_instances, seed ^ 0x7465_7374);
+        let (train_mazes, validation_mazes, test_mazes) = make_distinct_maze_splits(
+            args.train_instances,
+            args.validation_instances,
+            args.test_instances,
+            seed,
+        )?;
 
         let (solver, solver_training) = train_solver(&args, seed, &train_mazes, &device)?;
         let train_episodes = make_episodes(&train_mazes, &solver, seed ^ 0x534f_4c56);
@@ -179,6 +194,7 @@ fn main() -> Result<()> {
             solver_validation_loss,
             &test_episodes,
             &device,
+            Some(majority_solver_action(&train_mazes)),
         )?;
         role_results.push(solver_result);
 
@@ -203,7 +219,7 @@ fn main() -> Result<()> {
 
     let report = Report {
         experiment: "jev_modular_noesis_roles_v1",
-        task: "4x4 procedural maze route planning with candidate outcome feedback",
+        task: "4x4 procedural maze navigation with randomized start/goal, all-reachable-state shortest-action targets, and candidate outcome feedback",
         seeds: args.seeds,
         train_instances_per_seed: args.train_instances,
         validation_instances_per_seed: args.validation_instances,
@@ -292,6 +308,7 @@ fn train_and_evaluate_role(
         validation_loss,
         test,
         device,
+        None,
     )
 }
 
@@ -361,13 +378,14 @@ fn episode_loss(
     let peer = Tensor::zeros([CELLS, MESSAGE_WIDTH], device);
     let mut total: Option<Tensor<1>> = None;
     for candidate in &episode.candidates {
+        let candidate_features = if mechanism == NoesisMechanism::Solver {
+            vec![0.0; CELLS * CANDIDATE_WIDTH]
+        } else {
+            candidate.features.clone()
+        };
         let out = model.forward_training(ModularNoesisTrainInput {
             observation: obs.clone(),
-            candidate_features: tensor2(
-                candidate.features.clone(),
-                [CELLS, CANDIDATE_WIDTH],
-                device,
-            ),
+            candidate_features: tensor2(candidate_features, [CELLS, CANDIDATE_WIDTH], device),
             attention_mask: mask.clone(),
             peer_message: peer.clone(),
             latent,
@@ -381,8 +399,44 @@ fn episode_loss(
         } else {
             candidate.action_targets.clone()
         };
-        let targets = Tensor::<1, Int>::from_data(TensorData::new(action_targets, [CELLS]), device);
-        let mut action_loss = ce.forward(out.candidate_logits, targets);
+        let mut action_loss = if mechanism == NoesisMechanism::Solver {
+            let valid_action_logits = tensor2(
+                episode.maze.solver_valid_action_mask.clone(),
+                [CELLS, OUTPUTS],
+                device,
+            );
+            let masked_probabilities = burn::tensor::activation::softmax(
+                // Masking is applied before softmax so illegal moves cannot
+                // absorb probability mass during Solver training.
+                out.candidate_logits + (valid_action_logits.clone().neg() + 1.0) * -10_000.0,
+                1,
+            );
+            let valid_actions = tensor2(
+                episode.maze.solver_action_targets.clone(),
+                [CELLS, OUTPUTS],
+                device,
+            );
+            let reachable = tensor2(
+                episode.maze.solver_reachable_mask.to_vec(),
+                [CELLS, 1],
+                device,
+            );
+            let reachable_count = episode
+                .maze
+                .solver_reachable_mask
+                .iter()
+                .sum::<f32>()
+                .max(1.0);
+            let valid_probability = (masked_probabilities * valid_actions)
+                .sum_dim(1)
+                .clamp_min(1.0e-8)
+                .log();
+            ((valid_probability * reachable).sum().mean() * -1.0) / reachable_count
+        } else {
+            let targets =
+                Tensor::<1, Int>::from_data(TensorData::new(action_targets, [CELLS]), device);
+            ce.forward(out.candidate_logits, targets)
+        };
         if mechanism == NoesisMechanism::Critic {
             action_loss = action_loss * 0.1;
         }
@@ -452,6 +506,7 @@ fn evaluate_role(
     validation_loss: f64,
     test: &[Episode],
     device: &Device,
+    solver_majority_action: Option<usize>,
 ) -> Result<RoleResult> {
     let mut action_correct = 0usize;
     let mut action_total = 0usize;
@@ -468,12 +523,24 @@ fn evaluate_role(
     let mut solver_total = 0usize;
     let mut search_success = 0usize;
     let mut search_total = 0usize;
+    let mut learned_solver_sample_success = 0usize;
+    let mut learned_solver_sample_total = 0usize;
     let mut rng = ChaCha8Rng::seed_from_u64(seed ^ role_salt(mechanism) ^ 0x4556_414c);
     let mut pool_success_count = 0usize;
     let mut random_selected_success_count = 0usize;
     let mut model_selected_success_count = 0usize;
     let mut confidence_selected_success_count = 0usize;
     let mut shortest_selected_success_count = 0usize;
+    let mut learned_pool_count = 0usize;
+    let mut learned_pool_pass_count = 0usize;
+    let mut learned_critic_success_count = 0usize;
+    let mut learned_random_success_count = 0usize;
+    let mut learned_shortest_success_count = 0usize;
+    let mut solver_action_target_counts = [0usize; OUTPUTS];
+    let mut solver_action_target_hits = [0usize; OUTPUTS];
+    let mut solver_majority_hits = 0usize;
+    let mut solver_reachable_states = 0usize;
+    let mut solver_trajectory_successes = 0usize;
     let checkpoint = checkpoint_bytes(&model)?;
     let manifest = ModularNoesisManifest::for_model(
         format!("noesis.{}.maze.seed-{seed}", mechanism.canonical_name()),
@@ -486,14 +553,43 @@ fn evaluate_role(
     let loaded = LoadedModularNoesis::load_bytes(&manifest_bytes, &checkpoint, device.clone())?;
 
     for episode in test {
-        let mut state =
-            loaded.initialize_state((0..CELLS).map(|idx| format!("cell-{idx}")).collect())?;
+        if mechanism == NoesisMechanism::Solver {
+            let solver_logits = solver_action_logits(&episode.maze, &model);
+            for cell in 0..CELLS {
+                if episode.maze.solver_reachable_mask[cell] == 0.0 {
+                    continue;
+                }
+                solver_reachable_states += 1;
+                let predicted = argmax(&solver_logits[cell * OUTPUTS..(cell + 1) * OUTPUTS]);
+                if let Some(action) = solver_majority_action {
+                    solver_majority_hits += usize::from(
+                        episode.maze.solver_action_targets[cell * OUTPUTS + action] > 0.0,
+                    );
+                }
+                for action in 0..OUTPUTS {
+                    if episode.maze.solver_action_targets[cell * OUTPUTS + action] > 0.0 {
+                        solver_action_target_counts[action] += 1;
+                        solver_action_target_hits[action] += usize::from(predicted == action);
+                    }
+                }
+            }
+            let path = rollout_from_logits(&episode.maze, &solver_logits);
+            solver_trajectory_successes += usize::from(route_is_success(&episode.maze, &path));
+        }
         let mut pool_scores = Vec::new();
         for candidate in &episode.candidates {
-            let mut input = ModularNoesisInput::new(
-                episode.maze.observation.clone(),
-                candidate.features.clone(),
-            );
+            // Fixed-pool selection compares candidates from the same pristine
+            // per-task cognitive state; a prior candidate's message/state
+            // must not bias the next candidate's score by iteration order.
+            let state =
+                loaded.initialize_state((0..CELLS).map(|idx| format!("cell-{idx}")).collect())?;
+            let candidate_features = if mechanism == NoesisMechanism::Solver {
+                vec![0.0; CELLS * CANDIDATE_WIDTH]
+            } else {
+                candidate.features.clone()
+            };
+            let mut input =
+                ModularNoesisInput::new(episode.maze.observation.clone(), candidate_features);
             if mechanism == NoesisMechanism::Critic {
                 input =
                     input.with_candidate(cogfabric_jev_model::modular_noesis::TypedHypothesis {
@@ -508,7 +604,6 @@ fn evaluate_role(
                     });
             }
             let loaded_output = inference_from_model(&loaded, &input, state, episode)?;
-            state = loaded_output.state;
             let control = argmax(&loaded_output.control_logits);
             control_correct += usize::from(control == candidate.control_target as usize);
             control_counts[candidate.control_target as usize] += 1;
@@ -524,12 +619,14 @@ fn evaluate_role(
                 } else {
                     *target
                 };
-                let correct = argmax(logits) == expected as usize;
-                action_correct += usize::from(correct);
-                action_total += 1;
-                if expected < 4 {
-                    active_action_correct += usize::from(correct);
-                    active_action_total += 1;
+                if mechanism != NoesisMechanism::Solver {
+                    let correct = argmax(logits) == expected as usize;
+                    action_correct += usize::from(correct);
+                    action_total += 1;
+                    if expected < 4 {
+                        active_action_correct += usize::from(correct);
+                        active_action_total += 1;
+                    }
                 }
             }
             test_success += usize::from(candidate.success);
@@ -537,6 +634,9 @@ fn evaluate_role(
             if candidate.source == "solver" {
                 solver_success += usize::from(candidate.success);
                 solver_total += 1;
+            } else if candidate.source == "solver_sampled" {
+                learned_solver_sample_success += usize::from(candidate.success);
+                learned_solver_sample_total += 1;
             } else {
                 search_success += usize::from(candidate.success);
                 search_total += 1;
@@ -546,7 +646,8 @@ fn evaluate_role(
                 candidate.solver_confidence,
                 candidate.path.len(),
                 candidate.success,
-                candidate.path.last() == Some(&GOAL),
+                candidate.path.last() == Some(&episode.maze.goal),
+                candidate.source == "solver_sampled",
             ));
         }
         pool_success_count += usize::from(pool_scores.iter().any(|entry| entry.3));
@@ -574,6 +675,32 @@ fn evaluate_role(
             .map(|pair| pair.0)
             .unwrap_or(0);
         shortest_selected_success_count += usize::from(pool_scores[shortest_index].3);
+
+        if mechanism == NoesisMechanism::Critic {
+            let learned_pool = pool_scores
+                .iter()
+                .filter(|entry| entry.5)
+                .collect::<Vec<_>>();
+            if !learned_pool.is_empty() {
+                learned_pool_count += 1;
+                learned_pool_pass_count += usize::from(learned_pool.iter().any(|entry| entry.3));
+                let random = rng.next_u32() as usize % learned_pool.len();
+                learned_random_success_count += usize::from(learned_pool[random].3);
+                let critic = learned_pool
+                    .iter()
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+                    .copied()
+                    .unwrap();
+                learned_critic_success_count += usize::from(critic.3);
+                let shortest = learned_pool
+                    .iter()
+                    .filter(|entry| entry.4)
+                    .min_by_key(|entry| entry.2)
+                    .copied()
+                    .unwrap_or(learned_pool[0]);
+                learned_shortest_success_count += usize::from(shortest.3);
+            }
+        }
     }
 
     let (train_loss_start, train_loss_end, training_seconds) = training;
@@ -620,8 +747,29 @@ fn evaluate_role(
             .then_some(shortest_selected_success_count as f64 / test.len().max(1) as f64),
         oracle_selection_ceiling: (mechanism == NoesisMechanism::Critic)
             .then_some(pool_success_count as f64 / test.len().max(1) as f64),
-        all_entity_action_accuracy: action_correct as f64 / action_total.max(1) as f64,
-        active_move_accuracy: active_action_correct as f64 / active_action_total.max(1) as f64,
+        learned_only_pass_at_k: (mechanism == NoesisMechanism::Critic)
+            .then_some(learned_pool_pass_count as f64 / learned_pool_count.max(1) as f64),
+        learned_only_critic_selected_success: (mechanism == NoesisMechanism::Critic)
+            .then_some(learned_critic_success_count as f64 / learned_pool_count.max(1) as f64),
+        learned_only_random_selected_success: (mechanism == NoesisMechanism::Critic)
+            .then_some(learned_random_success_count as f64 / learned_pool_count.max(1) as f64),
+        learned_only_shortest_complete_success: (mechanism == NoesisMechanism::Critic)
+            .then_some(learned_shortest_success_count as f64 / learned_pool_count.max(1) as f64),
+        all_entity_action_accuracy: if mechanism == NoesisMechanism::Solver {
+            solver_action_target_hits.iter().sum::<usize>() as f64
+                / solver_action_target_counts.iter().sum::<usize>().max(1) as f64
+        } else {
+            action_correct as f64 / action_total.max(1) as f64
+        },
+        active_move_accuracy: if mechanism == NoesisMechanism::Solver {
+            solver_action_target_hits[..4].iter().sum::<usize>() as f64
+                / solver_action_target_counts[..4]
+                    .iter()
+                    .sum::<usize>()
+                    .max(1) as f64
+        } else {
+            active_action_correct as f64 / active_action_total.max(1) as f64
+        },
         control_accuracy: (mechanism != NoesisMechanism::Solver)
             .then_some(control_correct as f64 / controls_total.max(1) as f64),
         random_control_accuracy: (mechanism != NoesisMechanism::Solver)
@@ -632,6 +780,20 @@ fn evaluate_role(
             .then_some(majority_control_correct as f64 / controls_total.max(1) as f64),
         solver_generated_success_rate: solver_success as f64 / solver_total.max(1) as f64,
         search_generated_success_rate: search_success as f64 / search_total.max(1) as f64,
+        learned_solver_sample_success_rate: learned_solver_sample_success as f64
+            / learned_solver_sample_total.max(1) as f64,
+        solver_per_action_recall: (mechanism == NoesisMechanism::Solver).then(|| {
+            (0..OUTPUTS)
+                .map(|action| {
+                    solver_action_target_hits[action] as f64
+                        / solver_action_target_counts[action].max(1) as f64
+                })
+                .collect()
+        }),
+        solver_majority_action_baseline: (mechanism == NoesisMechanism::Solver)
+            .then_some(solver_majority_hits as f64 / solver_reachable_states.max(1) as f64),
+        solver_trajectory_success_rate: (mechanism == NoesisMechanism::Solver)
+            .then_some(solver_trajectory_successes as f64 / test.len().max(1) as f64),
         checkpoint_sha256: manifest.checkpoint_sha256,
         manifest_path: manifest_path.display().to_string(),
         checkpoint_path: checkpoint_path.display().to_string(),
@@ -658,14 +820,12 @@ fn inference_from_model(
         1.0,
     )?;
     Ok(InferOutput {
-        state: output.state,
         candidate_logits: output.candidate_logits,
         control_logits: output.control_logits,
     })
 }
 
 struct InferOutput {
-    state: cogfabric_jev_model::modular_noesis::ModularNoesisState,
     candidate_logits: Vec<f32>,
     control_logits: Vec<f32>,
 }
@@ -725,27 +885,82 @@ fn role_salt(mechanism: NoesisMechanism) -> u64 {
 fn make_mazes(count: usize, seed: u64) -> Vec<Maze> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     (0..count)
-        .map(|_| loop {
+        .map(|_| {
+            let start = rng.next_u32() as usize % CELLS;
+            let mut goal = rng.next_u32() as usize % CELLS;
+            while goal == start {
+                goal = rng.next_u32() as usize % CELLS;
+            }
             let mut walls = (0..CELLS)
                 .map(|_| rng.next_u32() % 100 < 25)
                 .collect::<Vec<_>>();
-            walls[START] = false;
-            walls[GOAL] = false;
-            if let Some(shortest) = shortest_path(&walls, START, GOAL, None) {
-                break make_maze(walls, shortest);
+            walls[start] = false;
+            walls[goal] = false;
+            if let Some(shortest) = shortest_path(&walls, start, goal, None) {
+                return make_maze(walls, shortest, start, goal);
             }
-            // Bounded fallback ensures dataset construction always terminates.
-            for row in 0..SIDE {
-                walls[row * SIDE + row] = false;
-            }
-            if let Some(shortest) = shortest_path(&walls, START, GOAL, None) {
-                break make_maze(walls, shortest);
-            }
+            // Bounded fallback preserves the sampled endpoints and guarantees
+            // that every generated instance has a valid route.
+            walls.fill(false);
+            let shortest =
+                shortest_path(&walls, start, goal, None).expect("open grid is connected");
+            make_maze(walls, shortest, start, goal)
         })
         .collect()
 }
 
-fn make_maze(walls: Vec<bool>, shortest: Vec<usize>) -> Maze {
+fn make_distinct_maze_splits(
+    train_count: usize,
+    validation_count: usize,
+    test_count: usize,
+    seed: u64,
+) -> Result<(Vec<Maze>, Vec<Maze>, Vec<Maze>)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut splits = Vec::with_capacity(3);
+    for (split_index, count) in [train_count, validation_count, test_count]
+        .into_iter()
+        .enumerate()
+    {
+        let split_seed = seed ^ [0x0054_5241_494e, 0x0056_414c_4944, 0x0000_5445_5354][split_index];
+        let mut mazes = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut selected = None;
+            for attempt in 0..10_000 {
+                let candidate = make_mazes(1, maze_seed(split_seed, index, attempt))
+                    .pop()
+                    .expect("one maze was requested");
+                let key = (candidate.start, candidate.goal, candidate.walls.clone());
+                if seen.insert(key) {
+                    selected = Some(candidate);
+                    break;
+                }
+            }
+            mazes.push(selected.ok_or_else(|| {
+                anyhow::anyhow!("could not create a disjoint procedural maze split")
+            })?);
+        }
+        splits.push(mazes);
+    }
+    let mut iter = splits.into_iter();
+    Ok((
+        iter.next().expect("three splits created"),
+        iter.next().expect("three splits created"),
+        iter.next().expect("three splits created"),
+    ))
+}
+
+fn maze_seed(seed: u64, index: usize, attempt: usize) -> u64 {
+    let mut value = seed
+        ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (attempt as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn make_maze(walls: Vec<bool>, shortest: Vec<usize>, start: usize, goal: usize) -> Maze {
     let mut observation = Vec::with_capacity(CELLS * OBS_WIDTH);
     let mut mask = vec![0.0; CELLS * CELLS];
     for cell in 0..CELLS {
@@ -759,8 +974,8 @@ fn make_maze(walls: Vec<bool>, shortest: Vec<usize>) -> Maze {
             row as f32 / (SIDE - 1) as f32,
             col as f32 / (SIDE - 1) as f32,
             f32::from(!walls[cell]),
-            f32::from(cell == START),
-            f32::from(cell == GOAL),
+            f32::from(cell == start),
+            f32::from(cell == goal),
             open_neighbors.len() as f32 / 4.0,
         ]);
         mask[cell * CELLS + cell] = 1.0;
@@ -770,12 +985,67 @@ fn make_maze(walls: Vec<bool>, shortest: Vec<usize>) -> Maze {
             }
         }
     }
+    let (solver_action_targets, solver_valid_action_mask, solver_reachable_mask) =
+        all_state_shortest_action_targets(&walls, goal);
     Maze {
+        start,
+        goal,
         walls,
         observation,
         mask,
         shortest,
+        solver_action_targets,
+        solver_valid_action_mask,
+        solver_reachable_mask,
     }
+}
+
+fn all_state_shortest_action_targets(
+    walls: &[bool],
+    goal: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let mut distances = vec![None; CELLS];
+    let mut queue = std::collections::VecDeque::from([goal]);
+    distances[goal] = Some(0usize);
+    while let Some(cell) = queue.pop_front() {
+        let next_distance = distances[cell].expect("queued cells have distances") + 1;
+        for neighbor in neighbors(cell) {
+            if !walls[neighbor] && distances[neighbor].is_none() {
+                distances[neighbor] = Some(next_distance);
+                queue.push_back(neighbor);
+            }
+        }
+    }
+
+    let mut targets = vec![0.0; CELLS * OUTPUTS];
+    let mut valid_actions = vec![0.0; CELLS * OUTPUTS];
+    let mut reachable = vec![0.0; CELLS];
+    for cell in 0..CELLS {
+        let Some(distance) = distances[cell] else {
+            continue;
+        };
+        if walls[cell] {
+            continue;
+        }
+        reachable[cell] = 1.0;
+        if distance == 0 {
+            targets[cell * OUTPUTS + 4] = 1.0;
+            valid_actions[cell * OUTPUTS + 4] = 1.0;
+            continue;
+        }
+        for neighbor in neighbors(cell) {
+            if walls[neighbor] {
+                continue;
+            }
+            if let Some(action) = direction(cell, neighbor) {
+                valid_actions[cell * OUTPUTS + action] = 1.0;
+                if distances[neighbor] == Some(distance - 1) {
+                    targets[cell * OUTPUTS + action] = 1.0;
+                }
+            }
+        }
+    }
+    (targets, valid_actions, reachable)
 }
 
 fn make_episodes(mazes: &[Maze], solver: &ModularNoesisModel, seed: u64) -> Vec<Episode> {
@@ -792,13 +1062,16 @@ fn make_episode_with_solver(
     rng: &mut ChaCha8Rng,
 ) -> Episode {
     let mut paths = vec![(maze.shortest.clone(), "search_bfs")];
-    if let Some(path) = shortest_path(maze.walls.as_slice(), START, GOAL, Some(rng)) {
+    if let Some(path) = shortest_path(maze.walls.as_slice(), maze.start, maze.goal, Some(rng)) {
         paths.push((path, "search_randomized_bfs"));
     }
     paths.push((random_walk(maze, rng, 12), "search_random_walk"));
     paths.push((insert_loop(&maze.shortest, rng), "search_corrupted_loop"));
     let solver_logits = solver_action_logits(maze, solver);
     paths.push((rollout_from_logits(maze, &solver_logits), "solver"));
+    for path in sampled_model_paths(maze, &solver_logits, rng, LEARNED_PROPOSALS_PER_MAZE) {
+        paths.push((path, "solver_sampled"));
+    }
     let candidates = paths
         .iter()
         .enumerate()
@@ -806,7 +1079,9 @@ fn make_episode_with_solver(
             let alternative = paths
                 .iter()
                 .enumerate()
-                .find(|(other_idx, (other, _))| *other_idx != idx && other.last() == Some(&GOAL))
+                .find(|(other_idx, (other, _))| {
+                    *other_idx != idx && other.last() == Some(&maze.goal)
+                })
                 .map(|(_, (other, _))| other.as_slice())
                 .unwrap_or(&maze.shortest);
             candidate_from_path(
@@ -853,7 +1128,7 @@ fn candidate_from_path(
             break;
         }
     }
-    let success = invalid_step.is_none() && duplicate.is_none() && path.last() == Some(&GOAL);
+    let success = invalid_step.is_none() && duplicate.is_none() && path.last() == Some(&maze.goal);
     let control_target = if success {
         4
     } else if invalid_step.is_some() {
@@ -927,10 +1202,16 @@ fn solver_action_logits(maze: &Maze, model: &ModularNoesisModel) -> Vec<f32> {
 }
 
 fn rollout_from_logits(maze: &Maze, logits: &[f32]) -> Vec<usize> {
-    let mut path = vec![START];
-    let mut current = START;
+    let mut path = vec![maze.start];
+    let mut current = maze.start;
     for _ in 0..CELLS {
-        let action = argmax(&logits[current * OUTPUTS..(current + 1) * OUTPUTS]);
+        let valid = &maze.solver_valid_action_mask[current * OUTPUTS..(current + 1) * OUTPUTS];
+        let action = (0..OUTPUTS)
+            .filter(|action| valid[*action] > 0.0)
+            .max_by(|left, right| {
+                logits[current * OUTPUTS + *left].total_cmp(&logits[current * OUTPUTS + *right])
+            })
+            .unwrap_or(4);
         if action == 4 {
             break;
         }
@@ -947,11 +1228,87 @@ fn rollout_from_logits(maze: &Maze, logits: &[f32]) -> Vec<usize> {
         }
         path.push(next);
         current = next;
-        if current == GOAL {
+        if current == maze.goal {
             break;
         }
     }
     path
+}
+
+fn sampled_model_paths(
+    maze: &Maze,
+    logits: &[f32],
+    rng: &mut ChaCha8Rng,
+    count: usize,
+) -> Vec<Vec<usize>> {
+    let mut routes = Vec::new();
+    for _ in 0..count {
+        let mut path = vec![maze.start];
+        let mut current = maze.start;
+        for _ in 0..CELLS {
+            if current == maze.goal {
+                break;
+            }
+            let row = &logits[current * OUTPUTS..(current + 1) * OUTPUTS];
+            let valid = &maze.solver_valid_action_mask[current * OUTPUTS..(current + 1) * OUTPUTS];
+            let action = sample_logits_masked(row, valid, rng);
+            let Some(next) = move_in_direction(current, action) else {
+                break;
+            };
+            path.push(next);
+            current = next;
+        }
+        if !routes.contains(&path) {
+            routes.push(path);
+        }
+    }
+    routes
+}
+
+fn sample_logits_masked(logits: &[f32], valid: &[f32], rng: &mut ChaCha8Rng) -> usize {
+    let max = (0..OUTPUTS)
+        .filter(|action| valid[*action] > 0.0)
+        .map(|action| logits[action])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let weights = (0..OUTPUTS)
+        .filter(|action| valid[*action] > 0.0)
+        .map(|action| (action, (logits[action] - max).exp()))
+        .collect::<Vec<_>>();
+    let total = weights.iter().map(|(_, weight)| *weight).sum::<f32>();
+    let mut target = (rng.next_u32() as f64 / u32::MAX as f64) as f32 * total;
+    for (action, weight) in weights.iter().copied() {
+        target -= weight;
+        if target <= 0.0 {
+            return action;
+        }
+    }
+    weights.last().map_or(4, |entry| entry.0)
+}
+
+fn route_is_success(maze: &Maze, path: &[usize]) -> bool {
+    path.first() == Some(&maze.start)
+        && path.last() == Some(&maze.goal)
+        && path.iter().all(|cell| *cell < CELLS && !maze.walls[*cell])
+        && path
+            .windows(2)
+            .all(|edge| direction(edge[0], edge[1]).is_some())
+        && path.iter().collect::<std::collections::HashSet<_>>().len() == path.len()
+}
+
+fn majority_solver_action(mazes: &[Maze]) -> usize {
+    let mut counts = [0usize; OUTPUTS];
+    for maze in mazes {
+        for (index, target) in maze.solver_action_targets.iter().enumerate() {
+            if *target > 0.0 {
+                counts[index % OUTPUTS] += 1;
+            }
+        }
+    }
+    counts
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, count)| *count)
+        .map_or(4, |(action, _)| action)
 }
 
 fn route_confidence(logits: &[f32], path: &[usize]) -> f32 {
@@ -979,15 +1336,15 @@ fn route_confidence(logits: &[f32], path: &[usize]) -> f32 {
 }
 
 fn random_walk(maze: &Maze, rng: &mut ChaCha8Rng, steps: usize) -> Vec<usize> {
-    let mut path = vec![START];
-    let mut current = START;
+    let mut path = vec![maze.start];
+    let mut current = maze.start;
     for _ in 0..steps {
         let direction = (rng.next_u32() % 4) as usize;
         let Some(next) = move_in_direction(current, direction) else {
             break;
         };
         path.push(next);
-        if maze.walls[next] || next == GOAL {
+        if maze.walls[next] || next == maze.goal {
             break;
         }
         current = next;
@@ -1071,4 +1428,206 @@ fn direction(from: usize, to: usize) -> Option<usize> {
 
 fn tensor2(values: Vec<f32>, shape: [usize; 2], device: &Device) -> Tensor<2> {
     Tensor::from_data(TensorData::new(values, shape), device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const START: usize = 0;
+    const GOAL: usize = CELLS - 1;
+
+    fn open_maze() -> Maze {
+        let walls = vec![false; CELLS];
+        let shortest = shortest_path(&walls, START, GOAL, None).unwrap();
+        make_maze(walls, shortest, START, GOAL)
+    }
+
+    #[test]
+    fn solver_targets_cover_reachable_cells_and_only_stop_at_goal() {
+        let maze = open_maze();
+        assert!(maze.solver_reachable_mask.iter().all(|value| *value == 1.0));
+        let start = &maze.solver_action_targets[START * OUTPUTS..(START + 1) * OUTPUTS];
+        assert_eq!(start.iter().filter(|value| **value > 0.0).count(), 2);
+        let goal = &maze.solver_action_targets[GOAL * OUTPUTS..(GOAL + 1) * OUTPUTS];
+        assert_eq!(goal, &[0.0, 0.0, 0.0, 0.0, 1.0]);
+        for cell in 0..GOAL {
+            assert_eq!(maze.solver_action_targets[cell * OUTPUTS + 4], 0.0);
+        }
+        for cell in 0..CELLS {
+            for action in 0..OUTPUTS {
+                assert!(
+                    maze.solver_action_targets[cell * OUTPUTS + action]
+                        <= maze.solver_valid_action_mask[cell * OUTPUTS + action]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unreachable_cells_are_ignored_and_illegal_actions_are_masked() {
+        let mut walls = vec![true; CELLS];
+        for cell in [0, 1, 2, 3, 7, 11, 15] {
+            walls[cell] = false;
+        }
+        let shortest = shortest_path(&walls, START, GOAL, None).unwrap();
+        let maze = make_maze(walls, shortest, START, GOAL);
+        assert_eq!(maze.solver_reachable_mask[5], 0.0);
+        assert!(maze.solver_action_targets[5 * OUTPUTS..(5 + 1) * OUTPUTS]
+            .iter()
+            .all(|value| *value == 0.0));
+        for cell in 0..CELLS {
+            if maze.solver_reachable_mask[cell] == 1.0 {
+                assert!(
+                    maze.solver_valid_action_mask[cell * OUTPUTS..(cell + 1) * OUTPUTS]
+                        .iter()
+                        .any(|value| *value > 0.0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn solver_overfits_a_small_maze_and_executes_a_complete_route() {
+        let maze = open_maze();
+        let mut teacher = candidate_from_path(
+            &maze,
+            maze.shortest.clone(),
+            "search_bfs",
+            &maze.shortest,
+            0.0,
+        );
+        teacher.features.fill(0.0);
+        let episode = Episode {
+            maze: maze.clone(),
+            candidates: vec![teacher],
+        };
+        let args = Args {
+            output_dir: PathBuf::from("/tmp/jev-noesis-test-artifacts"),
+            report: PathBuf::from("/tmp/jev-noesis-test-report.json"),
+            seeds: vec![3],
+            train_instances: 8,
+            validation_instances: 4,
+            test_instances: 4,
+            epochs: 80,
+            learning_rate: 0.003,
+        };
+        let device = Device::flex();
+        let (solver, (start_loss, end_loss, _)) =
+            train_solver(&args, 3, std::slice::from_ref(&maze), &device).unwrap();
+        assert!(
+            end_loss < start_loss * 0.5,
+            "loss did not overfit: {start_loss} -> {end_loss}"
+        );
+        let logits = solver_action_logits(&maze, &solver);
+        let path = rollout_from_logits(&maze, &logits);
+        assert!(route_is_success(&maze, &path), "incomplete route: {path:?}");
+        assert_eq!(episode.candidates[0].features.iter().sum::<f32>(), 0.0);
+    }
+
+    #[test]
+    fn randomized_endpoint_splits_are_disjoint_and_include_longer_routes() {
+        let (train, validation, test) = make_distinct_maze_splits(48, 24, 24, 101).unwrap();
+        let key = |maze: &Maze| (maze.start, maze.goal, maze.walls.clone());
+        let train_keys = train
+            .iter()
+            .map(key)
+            .collect::<std::collections::HashSet<_>>();
+        let validation_keys = validation
+            .iter()
+            .map(key)
+            .collect::<std::collections::HashSet<_>>();
+        let test_keys = test
+            .iter()
+            .map(key)
+            .collect::<std::collections::HashSet<_>>();
+        assert!(train_keys.is_disjoint(&validation_keys));
+        assert!(train_keys.is_disjoint(&test_keys));
+        assert!(validation_keys.is_disjoint(&test_keys));
+        assert!(
+            train
+                .iter()
+                .map(|maze| (maze.start, maze.goal))
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                > 16
+        );
+        assert!(train.iter().map(|maze| maze.shortest.len()).max().unwrap() > 5);
+    }
+
+    #[test]
+    fn solver_validation_ignores_candidate_features_like_training_and_inference() {
+        let device = Device::flex();
+        let maze = open_maze();
+        let mut candidate = candidate_from_path(
+            &maze,
+            maze.shortest.clone(),
+            "search_bfs",
+            &maze.shortest,
+            0.0,
+        );
+        let conditioned = candidate.clone();
+        candidate.features.fill(0.0);
+        let episode_zero = Episode {
+            maze: maze.clone(),
+            candidates: vec![candidate],
+        };
+        let episode_conditioned = Episode {
+            maze,
+            candidates: vec![conditioned],
+        };
+        let model = new_model(NoesisMechanism::Solver, &device).unwrap();
+        let ce = CrossEntropyLossConfig::new().init(&device);
+        let loss_zero = episode_loss(
+            &model,
+            &episode_zero,
+            NoesisMechanism::Solver,
+            &ce,
+            None,
+            &device,
+        )
+        .unwrap()
+        .into_scalar::<f32>();
+        let loss_conditioned = episode_loss(
+            &model,
+            &episode_conditioned,
+            NoesisMechanism::Solver,
+            &ce,
+            None,
+            &device,
+        )
+        .unwrap()
+        .into_scalar::<f32>();
+        assert_eq!(loss_zero, loss_conditioned);
+    }
+
+    #[test]
+    fn learned_candidate_pool_contains_only_solver_sampled_paths() {
+        let maze = open_maze();
+        let device = Device::flex();
+        let model = new_model(NoesisMechanism::Solver, &device).unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let episode = make_episode_with_solver(&maze, &model, &mut rng);
+        let learned = episode
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.source == "solver_sampled")
+            .collect::<Vec<_>>();
+        assert!(!learned.is_empty());
+        assert!(learned.iter().all(|candidate| {
+            let path = &candidate.path;
+            path.first() == Some(&maze.start)
+                && path.windows(2).all(|edge| {
+                    direction(edge[0], edge[1]).is_some()
+                        && !maze.walls[edge[1]]
+                        && maze.solver_valid_action_mask
+                            [edge[0] * OUTPUTS + direction(edge[0], edge[1]).unwrap()]
+                            > 0.0
+                })
+        }));
+        assert!(episode
+            .candidates
+            .iter()
+            .any(|candidate| candidate.source == "search_bfs"));
+    }
 }
