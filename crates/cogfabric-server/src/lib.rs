@@ -71,11 +71,48 @@ impl Server {
         Router::new()
             .route("/v1/models", get(models))
             .route("/v1/chat/completions", post(chat))
+            .route("/v1/jev/graph-step", post(jev_graph_step))
+            .route("/v1/jev/noesis-step", post(jev_noesis_step))
             .fallback(|| async { error(StatusCode::NOT_FOUND, "Unknown API route") })
             .layer(DefaultBodyLimit::max(512 * 1024))
             .layer(middleware::from_fn_with_state(self.clone(), authorize))
             .with_state(self)
     }
+}
+
+/// A bounded structured-inference request for an operator-selected native Jev
+/// Praxis/Noesis pair. State is caller-persisted and bound to artifact hashes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JevGraphStepRequest {
+    schema_version: u16,
+    praxis_observation: Vec<f32>,
+    noesis_observations: Vec<f32>,
+    entity_ids: Vec<String>,
+    attention_mask: Vec<u8>,
+    state: cogfabric::jev_model::PersistentCognitiveState,
+    #[serde(default)]
+    stream: bool,
+}
+
+/// A bounded modular Noesis call. Omit state for a fresh artifact-bound state;
+/// otherwise return the state from the previous call to continue the episode.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModularNoesisStepRequest {
+    schema_version: u16,
+    mechanism: cogfabric::jev_model::modular_noesis::NoesisMechanism,
+    input: cogfabric::jev_model::modular_noesis::ModularNoesisInput,
+    #[serde(default)]
+    entity_ids: Vec<String>,
+    attention_mask: Vec<u8>,
+    peer_message: Vec<f32>,
+    #[serde(default)]
+    state: Option<cogfabric::jev_model::modular_noesis::ModularNoesisState>,
+    max_steps: usize,
+    halt_threshold: f32,
+    #[serde(default)]
+    stream: bool,
 }
 pub fn validate_bind(addr: SocketAddr) -> anyhow::Result<()> {
     if !addr.ip().is_loopback() {
@@ -159,6 +196,278 @@ async fn models() -> Json<Value> {
     .collect::<Vec<_>>();
     Json(json!({"object":"list","data":models}))
 }
+
+async fn jev_graph_step(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 512 * 1024)
+        .and_then(|value| Ok(serde_json::from_value::<JevGraphStepRequest>(value)?))
+    {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => return error(StatusCode::BAD_REQUEST, "Invalid Jev graph-step request"),
+    };
+    if request.entity_ids.is_empty() || request.entity_ids.len() > 512 {
+        return error(StatusCode::BAD_REQUEST, "Jev graph entity limit exceeded");
+    }
+    let permit = match server.admission.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server request capacity exhausted",
+            )
+        }
+    };
+
+    if !request.stream {
+        let _permit = permit;
+        return match run_jev_graph_step(&server, request, stop_signal(&server)).await {
+            Ok(result) => Json(jev_graph_response(result)).into_response(),
+            Err(_) => error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Native Jev graph inference failed",
+            ),
+        };
+    }
+
+    let (tx, rx) = mpsc::channel::<String>(1);
+    tokio::spawn(async move {
+        let _permit = permit;
+        let cancelled = tx.closed();
+        match run_jev_graph_step(&server, request, stop_or_disconnect(&server, cancelled)).await {
+            Ok(result) => {
+                if let Ok(data) = serde_json::to_string(&jev_graph_response(result)) {
+                    let _ = tx.send(data).await;
+                }
+            }
+            Err(_) => {
+                let _ = tx
+                    .send(r#"{"error":{"message":"Native Jev graph inference failed","type":"server_error"}}"#.into())
+                    .await;
+            }
+        }
+        let _ = tx.send("[DONE]".into()).await;
+    });
+    let events = stream::unfold(rx, |mut receiver| async move {
+        receiver.recv().await.map(|data| {
+            (
+                Ok::<Event, Infallible>(Event::default().data(data)),
+                receiver,
+            )
+        })
+    });
+    Sse::new(events)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+async fn run_jev_graph_step(
+    server: &Server,
+    request: JevGraphStepRequest,
+    cancel: impl std::future::Future<Output = ()> + Send,
+) -> anyhow::Result<cogfabric::engine::ExperimentalJevGraphPairOutcome> {
+    anyhow::ensure!(
+        request.schema_version == 1,
+        "Unsupported Jev graph-step schema"
+    );
+    server
+        .engine
+        .infer_jev_graph_pair(
+            request.praxis_observation,
+            request.noesis_observations,
+            request.entity_ids,
+            request.attention_mask,
+            request.state,
+            cancel,
+        )
+        .await
+}
+
+fn jev_graph_response(result: cogfabric::engine::ExperimentalJevGraphPairOutcome) -> Value {
+    json!({
+        "schema_version": 1,
+        "task_id": result.task_id,
+        "status": result.status,
+        "verified": result.verified,
+        "calls": result.calls,
+        "cycles": result.cycles,
+        "elapsed_ms": result.elapsed_ms,
+        "state": result.state,
+        "praxis": result.praxis,
+        "noesis_entities": result.noesis_entities,
+    })
+}
+
+fn stop_signal(server: &Server) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let mut stopped = server.stop.subscribe();
+    async move {
+        if !*stopped.borrow() {
+            let _ = stopped.changed().await;
+        }
+    }
+}
+
+fn stop_or_disconnect<'a>(
+    server: &'a Server,
+    disconnected: impl std::future::Future<Output = ()> + Send + 'a,
+) -> impl std::future::Future<Output = ()> + Send + 'a {
+    let mut stopped = server.stop.subscribe();
+    async move {
+        if *stopped.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = disconnected => (),
+            _ = stopped.changed() => (),
+        }
+    }
+}
+
+async fn jev_noesis_step(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 512 * 1024)
+        .and_then(|value| Ok(serde_json::from_value::<ModularNoesisStepRequest>(value)?))
+    {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => return error(StatusCode::BAD_REQUEST, "Invalid modular Noesis request"),
+    };
+    if request.entity_ids.len() > cogfabric::jev_model::modular_noesis::MAX_REASONING_ENTITIES {
+        return error(StatusCode::BAD_REQUEST, "Noesis entity limit exceeded");
+    }
+    let permit = match server.admission.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server request capacity exhausted",
+            )
+        }
+    };
+    if !request.stream {
+        let _permit = permit;
+        return match run_jev_noesis_step(&server, request, stop_signal(&server)).await {
+            Ok(result) => Json(jev_noesis_response(result)).into_response(),
+            Err(_) => error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Native Noesis inference failed",
+            ),
+        };
+    }
+    let (tx, rx) = mpsc::channel::<String>(1);
+    tokio::spawn(async move {
+        let _permit = permit;
+        let disconnected = tx.closed();
+        match run_jev_noesis_step(&server, request, stop_or_disconnect(&server, disconnected)).await
+        {
+            Ok(result) => {
+                if let Ok(data) = serde_json::to_string(&jev_noesis_response(result)) {
+                    let _ = tx.send(data).await;
+                }
+            }
+            Err(_) => {
+                let _ = tx
+                    .send(r#"{"error":{"message":"Native Noesis inference failed","type":"server_error"}}"#.into())
+                    .await;
+            }
+        }
+        let _ = tx.send("[DONE]".into()).await;
+    });
+    let events = stream::unfold(rx, |mut receiver| async move {
+        receiver.recv().await.map(|data| {
+            (
+                Ok::<Event, Infallible>(Event::default().data(data)),
+                receiver,
+            )
+        })
+    });
+    Sse::new(events)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+async fn run_jev_noesis_step(
+    server: &Server,
+    request: ModularNoesisStepRequest,
+    cancel: impl std::future::Future<Output = ()> + Send,
+) -> anyhow::Result<cogfabric::engine::ModularNoesisOutcome> {
+    anyhow::ensure!(
+        request.schema_version == 1,
+        "Unsupported modular Noesis schema"
+    );
+    let state = match request.state {
+        Some(state) => {
+            if !request.entity_ids.is_empty() {
+                anyhow::ensure!(
+                    request.entity_ids == state.entity_ids,
+                    "State/entity mismatch"
+                );
+            }
+            state
+        }
+        None => server
+            .engine
+            .initialize_modular_noesis_state(request.mechanism, request.entity_ids)?,
+    };
+    server
+        .engine
+        .infer_modular_noesis(
+            request.mechanism,
+            request.input,
+            request.attention_mask,
+            request.peer_message,
+            state,
+            request.max_steps,
+            request.halt_threshold,
+            cancel,
+        )
+        .await
+}
+
+fn jev_noesis_response(result: cogfabric::engine::ModularNoesisOutcome) -> Value {
+    json!({
+        "schema_version": 1,
+        "task_id": result.task_id,
+        "mechanism": result.mechanism,
+        "model_id": result.model_id,
+        "artifact_sha256": result.artifact_sha256,
+        "status": result.status,
+        "verified": result.verified,
+        "elapsed_ms": result.elapsed_ms,
+        "state": result.state,
+        "candidate_logits": result.candidate_logits,
+        "diagnosis_logits": result.diagnosis_logits,
+        "control_logits": result.control_logits,
+        "halt_probability": result.halt_probability,
+        "steps": result.steps,
+        "next_peer_message": result.next_peer_message,
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatRequest {

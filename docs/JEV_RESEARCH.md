@@ -2,6 +2,50 @@
 
 **Status: active research; no general cognitive capability is claimed.**
 
+## Independent modular Noesis roles and orchestration policy — 11 December 2026
+
+The shared Arche library now exposes independent versioned Solver, Critic,
+Explorer, Planner, and Reflector artifacts. The `noesis_roles` runner trains
+these roles as separate models on executable 4×4 maze trajectories. It trains
+Solver first, then builds role datasets from generated and bounded-search
+candidates, including success/failure outcomes and localized loop diagnoses.
+Train and inference candidate inputs are aligned: Solver training receives a
+zero candidate tensor, as do its inference rollouts. Three held-out seeds were
+trained with the same small synthetic maze family. All five role artifacts
+were reloaded through the shared loader; an ignored Engine smoke test also
+loaded and executed each trained artifact through the production Engine path.
+
+The measured Solver pass@1 was 0% on all three seeds. Search generated a
+successful candidate in 50% of the evaluated cases; the fixed pool pass@k and
+oracle ceiling were 100% because every pool contains a BFS solution. Critic
+selection also scored 100%, while random selection scored 37.5–43.75% and
+Solver-confidence selection scored 0%. This apparent Critic result is not
+evidence of reflection: the fixed pool exposes goal membership and always
+includes a known successful route, making its selection ceiling trivial. A
+shortest-complete-route rule also reaches that ceiling. The independent
+trained roles are loadable and produce outputs, but the trained Solver does
+not solve these mazes and learned reflection has not been demonstrated. The
+role report is `/tmp/jev-noesis-role-measured-20261211.json`; checkpoints live
+under `/tmp/jev-noesis-role-measured-20261211/` and are intentionally not
+committed.
+
+Praxis now has a sampled-outcome orchestration trainer with executable
+dependent tasks, experts, typed tools, finite compute/credit budgets,
+uncertain outcomes, verification and evidence-gated recovery. On its one
+synthetic environment, three 2,048-update runs reached only 4.30–10.16%
+success versus 63.28–66.41% for a task-aware heuristic. An 8,192-update run and
+several objective adjustments did not close the gap. This is a negative
+training result, not a capable orchestration policy.
+
+The release boundary remains experimental. The six old server HTTP tests for
+provider-backed agent tool selection/pending calls still fail under the
+language-only architecture; native Jev endpoints and their auth, bounds,
+state-resume, cancellation, and malformed-input tests pass. There is not yet a
+trained task-level Praxis–Noesis tool workflow or durable server-owned Jev
+session API. No independently sourced reasoning dataset, cross-family
+generalization, useful learned communication, or capability promotion is
+demonstrated by these runs.
+
 ## Candidate-conditioned reflection audit and paired held-out experiment — 10 December 2026
 
 The earlier critic saw the recurrent state before candidate sampling. The
@@ -1506,3 +1550,124 @@ and a narrow learned capability, not broad task generalization or Praxis
 effectiveness. Run with
 `CGF_PRAXIS_MANIFEST` and `CGF_NOESIS_MANIFEST` pointing to the trained
 manifests, then `cargo test --test jev_trained_checkpoint_smoke -- --ignored`.
+
+## Praxis outcome-trained orchestration environment — 11 December 2026
+
+`research/jev-lab/src/bin/praxis_orchestration.rs` adds a standalone
+Arche-based Praxis experiment. The procedural environment executes two typed
+subtasks, with optional dependency edges, visible expert requirements, compute
+allocations, optional bounded tools, uncertain execution outcomes, one-time
+evidence checks, verified-failure recovery and an explicit action to select an
+independent subtask. Compute, tool calls, retries, total credits and episode
+horizon are bounded. Recovery requires a failed verification; verification
+cannot be repeated to drain credits, and completed failed subtasks cannot be
+reselected in a free loop. A regression also covers reallocation after a
+previous allocation is consumed.
+
+The 21,849-parameter shared `PraxisModel` trains on-policy with per-episode
+return-to-go policy/value losses over its own sampled trajectories; it receives
+no teacher action labels. Heuristic, masked-random and exhaustively enumerated
+static expert/tool/retry plans are reported. The oracle computes expected
+environment return with a conservative worst-case budget check, but is optimal
+only within that static plan family and is not an optimal adaptive policy. The
+heuristic sees task kinds directly, so it is a task-aware reference rather than
+a learned baseline.
+
+The initial release-mode pilot used 64 training episodes for 4 epochs (256
+optimizer updates), learning rate 0.001 and seed 73191. Across 64 fresh
+procedural evaluation episodes it achieved 1.56% success and mean return
+-0.029; the task-aware heuristic achieved 60.94% and 0.930; masked random
+achieved 0% and 0.129. The restricted static-plan oracle's expected return was
+1.226. Peak process RSS was 9,768 KiB and training took 526 ms. Its full
+training episode stream hash is
+`cfa186bb5460e9cdeff63f931ec34f814bf8773a54114384e25d2e91f7f96219`.
+
+A scale/tuning comparison then used 256 training episodes, 8 epochs (2,048
+updates), 256 held-out procedural evaluation seeds per run and three model/data
+seeds (73191, 73192, 73193). With learning rate 0.001, sampled success was
+0.00%, 0.00%, 0.39%; greedy success was 0% for all three seeds. At learning
+rate 0.0001, sampled success was 6.64%, 10.16%, 4.30%, while greedy success
+was 8.98%, 9.38%, 9.77%. These low-rate policies beat masked random on success
+in these seeds, but sampled mean returns were -0.018, 0.055, -0.027 and greedy
+returns were -0.009, -0.008, 0.010. The task-aware heuristic achieved
+63.67%, 63.28%, 66.41% success and mean returns 1.025, 1.021, 1.065. Random
+success was 0.78%, 0%, 0%; the static-plan oracle's expected returns were
+1.224, 1.227, 1.186. RSS was roughly 9.6 MiB and low-rate 2,048-update runs
+took 4.3–5.4 seconds each. Increasing the run to 8,192 updates at seed 73191
+and learning rate 0.0001 regressed to 0.39% sampled success, 0% greedy success,
+and respective returns -0.136 and -0.083 after 29.35 seconds. Thus the current
+policy-gradient experiment shows a small success-rate signal above random at
+the lower learning rate, but remains far below the task-aware heuristic and
+restricted static-plan oracle. It does not demonstrate useful Praxis
+effectiveness or justify promotion.
+
+Focused verification passed: ten binary tests, strict binary Clippy and a
+release train/evaluate run. The report marks the experiment
+`experimental_not_engine_integrated`; no checkpoint was emitted in the reported
+run. Evaluation uses held-out seeds only, not a held-out distribution, and the
+environment remains a small synthetic benchmark. It is an executable Praxis
+training slice, not evidence of general orchestration, cross-family transfer or
+production integration.
+
+Two follow-up outcome-only variants were tested on the same 2,048-update seed
+73191 run. Version 3 standardized advantages within each episode and added
+masked categorical entropy regularization (coefficient 0.01): at learning rate
+0.0001, sampled success was 0.39%, greedy success 0%, and mean return 0.118 / a
+greedy 0.150. The greedy policy stopped immediately, averaging 2.73 steps. A
+version 4 reward variant imposed an explicit penalty for unfinished tasks; with
+the same training settings it still achieved 0% success and mean return -0.331
+(3.21 steps). Raising entropy regularization to 0.1 did not improve success.
+The heuristic held at 63.67%, and the finite plan baseline expected 1.137
+under the adjusted reward. The optimizer still preferred cheap stopping over
+exploration and recovery. Advantage normalization, entropy and stronger
+completion penalties therefore do not resolve the search problem; these are
+negative training results, not a basis for promotion.
+
+## Candidate-specific modular Noesis and Engine execution — 11 December 2026
+
+The fixed-pool Solver/Critic pilot now computes candidate confidence from the
+sampled assignment's normalized log-likelihood over active nodes, then fits
+Platt calibration only on a separate validation split. Candidate schema v2
+records each active graph size; 4–8-node graphs are padded to eight and padded
+labels are excluded from the permutation-invariant objective. Solver loss is
+minimized across the six global color permutations. This addresses color-label
+symmetry, not the set of all valid graph colorings.
+
+Two small release runs used 64 training, 32 validation, and 32 test graphs,
+four Solver epochs, three Critic epochs, six candidates per graph, and seeds 71
+and 72. Both seeds had 87.5% pass@6 and 87.5% oracle selection. For seed 71,
+calibrated confidence selected 68.75%, random 50.00%, and the Critic 75.00%;
+for seed 72, confidence selected 62.50%, random 62.50%, and the Critic 59.38%.
+Brier scores were 0.2394 and 0.2612; Critic pairwise accuracy was 88.89% and
+67.59%. Correction rate was 9.38% and 3.13%. Critic performance is mixed and
+does not establish a reliable benefit over confidence or random selection.
+Reports and weights remain outside Git.
+
+`cogfabric-jev-model::modular_noesis` provides independently loadable Solver,
+Critic, Explorer, Planner, and Reflector artifacts with hash-bound state,
+distinct candidate and observation features, typed candidates/actions,
+relational attention, recurrent memory, bounded recursive inference and a
+learned halt head. Critic inference requires an exact typed hypothesis and
+candidate feature tensor. Unit tests show candidate features alter diagnosis
+under the same observation/state and reject shape, role, and hash mismatches.
+Only the separate small graph Solver/Critic pilot has been trained. The other
+mechanisms have architecture/inference support but no trained checkpoints; the
+typed-candidate-to-feature encoder is not yet a shared trainer/runtime
+component.
+
+Engine loads per-mechanism manifests/checkpoints after operator approval and
+runs one bounded, resource-accounted mechanism under the native security
+policy. A CPU Engine test uses random fixture weights to exercise loading,
+execute and resume a Critic state across two calls, and reject a call that
+exceeds the cumulative cycle budget; it does not demonstrate trained capability.
+The HTTP `/v1/jev/noesis-step` endpoint now loads and runs one pinned modular
+Noesis role, while `/v1/jev/graph-step` runs the pinned Praxis/Noesis pair.
+Both enforce auth/bounds and report unverified output; SSE disconnect is tested.
+State is returned to and resubmitted by the client; a durable server-managed
+session store is not implemented.
+
+Three native HTTP tests pass, and the full HTTP suite remains 10/16. Six untouched
+legacy tests still require `cogfabric-agent` provider-generated tool selection
+or provider calls. No native task-level tool selection has replaced that path,
+so those failures remain open rather than being converted to provider-denial
+tests.

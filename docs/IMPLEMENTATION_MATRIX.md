@@ -1,5 +1,67 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Modular Noesis Engine path and native HTTP workflow — 2026-12-11
+
+**Modular Noesis architecture and artifact loading: Implemented experimentally.**
+`crates/cogfabric-jev-model/src/modular_noesis.rs` exposes separately
+parameterized Solver, Critic, Explorer, Planner, and Reflector artifacts with
+a version-2 input schema, typed hypotheses/actions, separate observation and
+candidate tensors, recurrent per-entity/global state, relational attention,
+bounded refinement and learned halting. Critic inference requires an exact
+typed candidate and consumes its separate candidate feature tensor. The
+artifacts are independently hash-pinned and replaceable. `research/jev-lab/src/bin/noesis_roles.rs` now trains all five roles as separate artifacts on procedural 4×4 maze trajectories. Three held-out seeds produced 0% Solver pass@1. Search pass@k and Critic selection were both 100% only because each fixed pool includes a BFS solution and exposes goal membership; treat these as a trivial ceiling, not a reflection result. The trained artifacts were loaded through `LoadedModularNoesis` and executed in the ignored Engine smoke test. They remain research artifacts and have not been promoted. A canonical typed-candidate feature encoder is still outstanding.
+
+**Engine loading and bounded inference: Implemented experimentally.**
+`Engine::with_modular_noesis_artifacts` loads per-mechanism JSON manifests and
+Burn checkpoints under operator approval, validates role/hash/dimensions, and
+`Engine::infer_modular_noesis` schedules one bounded CPU inference with
+resource accounting, cancellation, audit records, and explicit unverified
+status. An Engine regression test executes and resumes a Critic snapshot across
+two calls and enforces the cumulative cycle limit. The fixture weights are
+random; this test verifies loading and recurrent state, not trained capability.
+State is caller-carried;
+durable server-owned session IDs and recovery are not implemented.
+
+**Native HTTP cognitive workflow: Implemented experimentally.**
+`POST /v1/jev/graph-step` accepts strict, bounded JSON and bearer auth, invokes
+the operator-loaded concurrent Praxis/Noesis graph path, and returns a
+hash-bound updated state marked unverified. `POST /v1/jev/noesis-step` loads and
+executes one separately pinned modular Noesis mechanism and supports caller-
+initialized or resumed hash-bound state. SSE disconnect/shutdown cancellation
+is covered. Three native HTTP tests pass. The full HTTP suite is 10/16: six
+legacy `cogfabric-agent` tests still expect provider-generated tool selection
+and pending LLM calls. Those failures are not hidden by denial assertions; the
+native endpoint currently has no learned task-level tool selection or
+server-managed task resume API.
+
+**Candidate confidence and permutation-invariant Solver targets: Experimental.**
+`research/jev-lab/src/bin/jev_modular_noesis.rs` now scores the sampled active
+assignment by normalized log-likelihood, fits calibration only on a separate
+validation split, masks padded nodes, records graph size, and minimizes Solver
+loss over all six color renamings. On 4–8-node generated graphs, two small seeds
+both had 87.5% pass@6/oracle ceiling. Critic selection was 75.0% versus 68.75%
+confidence and 50.0% random for seed 71, but 59.38% versus 62.5% confidence
+and 62.5% random for seed 72. This is mixed evidence; color permutation
+invariance does not cover every valid coloring and no cross-family transfer is
+shown.
+
+**Native orchestration training: Experimental.** A new
+`research/jev-lab/src/bin/praxis_orchestration.rs` trains from model-generated
+trajectories in an executable task/expert/resource/tool/verification/recovery
+simulator using policy/value returns rather than teacher action labels. See
+`docs/JEV_RESEARCH.md` for measured outcomes and limitations. The prior scalar
+state simulator remains only a regression baseline.
+
+**Remaining blockers:** Solver has 0% pass@1 on the current procedural maze
+task; the 100% Critic result is a pool-leakage ceiling and does not establish
+reflection. A shared canonical typed-candidate encoder, nontrivial role
+composition and task-level Engine execution remain. Praxis training is below
+the task-aware heuristic. Independently sourced/multifamily data, durable
+server-owned cognitive sessions, and native tool routing plus evidence
+verification remain. Six provider-agent HTTP tests still fail; see
+`docs/JEV_RESEARCH.md` for exact behavior and the required architecture-safe
+replacement coverage.
+
 ## Typed Noesis observations, fixed-pool reflection and multitask Praxis — 2026-12-11
 
 **Noesis observation schema v2: Implemented experimentally.** The trained
@@ -8942,3 +9004,9 @@ no-provider-call policy tests because their prior LLM-backed cognitive path is
 forbidden. Deep resource-profile scheduling and LLM-assisted resume behavior
 still need native Jev-backed end-to-end coverage. No test failure is being
 claimed as a successful cognitive capability.
+
+## Praxis orchestration research slice — 2026-12-11
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Outcome-trained Praxis orchestration environment | Experimental | `research/jev-lab/src/bin/praxis_orchestration.rs`; executable two-task DAG, typed expert/tool choices, bounded resource ledger, stochastic outcomes, evidence-gated verification/recovery; ten focused tests; policy-gradient and normalized-advantage/entropy variants, including incomplete-task penalty | Best base-policy success 4.30–10.16% at 2,048 updates vs task-aware heuristic 63.28–66.41%; normalized-advantage/entropy variants collapsed to stopping; one synthetic family only, not Engine-integrated or promoted; improve exploration and test diverse task families |

@@ -19,6 +19,12 @@ struct ExperimentalJevModel {
     artifact_sha256: String,
 }
 
+#[derive(Clone)]
+struct LoadedNoesisMechanism {
+    model: Arc<cogfabric_jev_model::modular_noesis::LoadedModularNoesis>,
+    artifact_sha256: String,
+}
+
 /// Explicit opt-in result from the isolated structured-input Jev inference path.
 /// It is an unverified cognitive proposal and carries no tool permissions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -64,6 +70,27 @@ pub struct ExperimentalJevGraphPairOutcome {
     pub verified: bool,
     pub calls: u32,
     pub cycles: u32,
+    pub elapsed_ms: f64,
+}
+
+/// Result from one independently loaded native Noesis mechanism. Proposals
+/// stay unverified and carry no authority to execute external actions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModularNoesisOutcome {
+    pub format_version: u16,
+    pub task_id: String,
+    pub mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+    pub model_id: String,
+    pub artifact_sha256: String,
+    pub state: cogfabric_jev_model::modular_noesis::ModularNoesisState,
+    pub candidate_logits: Vec<f32>,
+    pub diagnosis_logits: Vec<f32>,
+    pub control_logits: Vec<f32>,
+    pub halt_probability: f32,
+    pub steps: usize,
+    pub next_peer_message: Vec<f32>,
+    pub status: String,
+    pub verified: bool,
     pub elapsed_ms: f64,
 }
 
@@ -176,6 +203,14 @@ pub struct Engine {
     native_lifecycle_config_digest: Option<String>,
     experimental_jev_models:
         Option<Arc<std::collections::BTreeMap<crate::jev::Role, ExperimentalJevModel>>>,
+    modular_noesis_models: Option<
+        Arc<
+            std::collections::BTreeMap<
+                cogfabric_jev_model::modular_noesis::NoesisMechanism,
+                LoadedNoesisMechanism,
+            >,
+        >,
+    >,
     experimental_jev_slots: Arc<tokio::sync::Semaphore>,
 }
 impl Engine {
@@ -188,11 +223,11 @@ impl Engine {
         engine
     }
 
-    /// Opt in to a fixed set of operator-selected Jev artifacts for
-    /// experimental structured inference. Artifacts are loaded and pinned in
-    /// memory here; this does not change `run`, client workflows, or provider
-    /// routing. Every role must have a trained, role-matched artifact.
-    pub fn with_experimental_jev_artifacts(
+    /// Load and pin a fixed set of operator-selected native Jev artifacts.
+    /// Every supplied role must have a trained, role-matched artifact. This
+    /// enables structured Jev inference; it does not grant tool permissions or
+    /// mark model proposals as verified.
+    pub fn with_jev_artifacts(
         mut self,
         artifact_paths: std::collections::BTreeMap<crate::jev::Role, std::path::PathBuf>,
         human_approve: bool,
@@ -245,6 +280,316 @@ impl Engine {
         }
         self.experimental_jev_models = Some(Arc::new(models));
         Ok(self)
+    }
+
+    /// Execute one independently loaded Noesis role over structured inputs.
+    /// The exact hypothesis features supplied to a Critic are encoded in the
+    /// typed, versioned input and are audited with the observation digest.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn infer_modular_noesis<F>(
+        &self,
+        mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+        input: cogfabric_jev_model::modular_noesis::ModularNoesisInput,
+        attention_mask: Vec<u8>,
+        peer_message: Vec<f32>,
+        state: cogfabric_jev_model::modular_noesis::ModularNoesisState,
+        max_steps: usize,
+        halt_threshold: f32,
+        cancel: F,
+    ) -> Result<ModularNoesisOutcome>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        use cogfabric_jev_model::modular_noesis::{MAX_REASONING_ENTITIES, MAX_REASONING_STEPS};
+
+        self.cfg.validate()?;
+        input.validate(mechanism)?;
+        let models = self
+            .modular_noesis_models
+            .as_ref()
+            .context("Modular Noesis artifacts are not enabled on this Engine")?;
+        let pinned = models
+            .get(&mechanism)
+            .with_context(|| format!("No approved {:?} artifact is loaded", mechanism))?
+            .clone();
+        let dimensions = pinned.model.dimensions();
+        let entities = state.entity_ids.len();
+        anyhow::ensure!(
+            (1..=MAX_REASONING_ENTITIES).contains(&entities)
+                && input.observation_features.len() == entities * dimensions.observation_width
+                && input.candidate_features.len() == entities * dimensions.candidate_width
+                && attention_mask.len() == entities * entities
+                && attention_mask.iter().all(|value| *value <= 1)
+                && peer_message.len() == dimensions.message_width
+                && input
+                    .observation_features
+                    .iter()
+                    .chain(&input.candidate_features)
+                    .all(|value| value.is_finite() && value.abs() <= 32.0)
+                && peer_message
+                    .iter()
+                    .all(|value| value.is_finite() && value.abs() <= 1.0)
+                && (1..=MAX_REASONING_STEPS).contains(&max_steps)
+                && state.cycle.saturating_add(max_steps as u64) <= self.cfg.max_cycles as u64
+                && halt_threshold.is_finite()
+                && (0.0..=1.0).contains(&halt_threshold),
+            "Modular Noesis input or inference budget is malformed"
+        );
+        anyhow::ensure!(
+            attention_mask
+                .iter()
+                .enumerate()
+                .all(|(index, value)| *value == 1 || index / entities != index % entities)
+                && (0..entities).all(|row| {
+                    attention_mask[row * entities..(row + 1) * entities].contains(&1)
+                }),
+            "Noesis relation mask must be reflexive and row-nonempty"
+        );
+        state.validate(&pinned.model.manifest, mechanism)?;
+
+        tokio::pin!(cancel);
+        let admission_timeout =
+            std::time::Duration::from_secs(self.cfg.timeout_seconds.min(self.cfg.max_wall_seconds));
+        let _slot = tokio::select! {
+            biased;
+            _ = &mut cancel => bail!("Noesis inference cancelled before admission"),
+            slot = tokio::time::timeout(admission_timeout, self.experimental_jev_slots.clone().acquire_owned()) => {
+                slot.context("Noesis admission timed out")?
+                    .context("Noesis local compute admission is closed")?
+            },
+        };
+
+        let task = self.store.create_task(
+            &format!("Native Noesis {} inference", mechanism.canonical_name()),
+            "fast",
+        )?;
+        let policy = crate::security::TaskPolicy::experimental_jev(&task, "noesis")?;
+        policy.authorize(&task, "noesis", "cognitive.infer")?;
+        let input_digest = crate::store::sha256(&serde_json::to_vec(&(
+            &input,
+            &attention_mask,
+            &peer_message,
+            &state,
+        ))?);
+        self.store.event(
+            &task,
+            "jev_modular_dispatch",
+            "cognitive-fabric",
+            json!({
+                "format_version":1,
+                "mechanism":mechanism.canonical_name(),
+                "model_id":pinned.model.manifest.model_id,
+                "artifact_sha256":pinned.artifact_sha256,
+                "input_sha256":input_digest,
+                "candidate_conditioned":mechanism == cogfabric_jev_model::modular_noesis::NoesisMechanism::Critic,
+                "max_steps":max_steps,
+                "external_effect":false,
+                "verified":false,
+            }),
+        )?;
+
+        let activation_bytes = entities
+            .saturating_mul(
+                dimensions.observation_width
+                    + dimensions.candidate_width
+                    + dimensions.hidden_width.saturating_mul(4)
+                    + dimensions.message_width,
+            )
+            .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_mul(max_steps);
+        let estimated_bytes = pinned
+            .model
+            .manifest
+            .parameter_count
+            .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_add(activation_bytes.saturating_mul(2));
+        let pool = self.configured_resource_pool()?;
+        let resource = if let Some(pool) = pool.as_ref() {
+            let allocation = crate::resource_scheduler::Allocation {
+                compute_slots: 1,
+                host_memory_bytes: estimated_bytes as u64,
+                device_memory_bytes: 0,
+            };
+            tokio::select! {
+                biased;
+                _ = &mut cancel => {
+                    self.store.finish_task(&task, "cancelled", "Cancelled before Noesis resource admission")?;
+                    bail!("Noesis inference cancelled during resource admission")
+                },
+                result = pool.acquire_native_jev(&task, allocation) => Some(result?),
+            }
+        } else {
+            None
+        };
+        if let Some(resource) = resource.as_ref() {
+            if let Err(error) = resource.dispatch() {
+                self.store
+                    .finish_task(&task, "failed", "Noesis resource dispatch was rejected")?;
+                return Err(error);
+            }
+        }
+        let model = pinned.model.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            model.infer_bounded(
+                &attention_mask,
+                &peer_message,
+                &input,
+                state,
+                max_steps,
+                halt_threshold,
+            )
+        });
+        let started = Instant::now();
+        let mut worker = worker;
+        let deadline = std::time::Duration::from_secs(self.cfg.max_wall_seconds);
+        let mut cancelled = false;
+        let mut timed_out = false;
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancel => { cancelled = true; (&mut worker).await },
+            _ = tokio::time::sleep(deadline) => { timed_out = true; (&mut worker).await },
+            result = &mut worker => result,
+        };
+        if let Some(resource) = resource {
+            resource.release()?;
+        }
+        if cancelled || timed_out || started.elapsed() > deadline {
+            self.store.finish_task(
+                &task,
+                if cancelled { "cancelled" } else { "failed" },
+                if cancelled {
+                    "Cancelled after bounded Noesis inference"
+                } else {
+                    "Noesis inference exceeded wall-clock budget"
+                },
+            )?;
+            bail!(
+                "Noesis inference {}",
+                if cancelled { "cancelled" } else { "timed out" }
+            );
+        }
+        let output = result
+            .context("Noesis worker panicked")?
+            .context("Noesis inference failed")?;
+        let elapsed = started.elapsed();
+        self.store.event(
+            &task,
+            "jev_modular_result",
+            "cognitive-fabric",
+            json!({
+                "format_version":1,
+                "mechanism":mechanism.canonical_name(),
+                "cycle":output.state.cycle,
+                "steps":output.steps,
+                "halt_probability":output.halt_probability,
+                "state_sha256":crate::store::sha256(&serde_json::to_vec(&output.state)?),
+                "verified":false,
+                "provider_calls":0,
+            }),
+        )?;
+        self.store.finish_task(
+            &task,
+            "unverified",
+            "Native Noesis output requires independent verification",
+        )?;
+        Ok(ModularNoesisOutcome {
+            format_version: 1,
+            task_id: task,
+            mechanism,
+            model_id: pinned.model.manifest.model_id.clone(),
+            artifact_sha256: pinned.artifact_sha256,
+            state: output.state,
+            candidate_logits: output.candidate_logits,
+            diagnosis_logits: output.diagnosis_logits,
+            control_logits: output.control_logits,
+            halt_probability: output.halt_probability,
+            steps: output.steps,
+            next_peer_message: output.next_peer_message,
+            status: "unverified".into(),
+            verified: false,
+            elapsed_ms: elapsed.as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Compatibility wrapper for callers using the earlier research API.
+    pub fn with_experimental_jev_artifacts(
+        self,
+        artifact_paths: std::collections::BTreeMap<crate::jev::Role, std::path::PathBuf>,
+        human_approve: bool,
+    ) -> Result<Self> {
+        self.with_jev_artifacts(artifact_paths, human_approve)
+    }
+
+    /// Load independently pinned Solver, Critic, Explorer, Planner, and/or
+    /// Reflector artifacts through the production Engine path. Each mechanism
+    /// retains its own hash, state identity, and replacement boundary.
+    pub fn with_modular_noesis_artifacts(
+        mut self,
+        artifact_paths: std::collections::BTreeMap<
+            cogfabric_jev_model::modular_noesis::NoesisMechanism,
+            std::path::PathBuf,
+        >,
+        human_approve: bool,
+    ) -> Result<Self> {
+        use cogfabric_jev_model::modular_noesis::LoadedModularNoesis;
+
+        crate::security::authorize("human-cli", "model.select")?;
+        if !human_approve {
+            bail!("Modular Noesis artifacts require explicit operator approval")
+        }
+        if artifact_paths.is_empty() || artifact_paths.len() > 5 {
+            bail!("Modular Noesis requires one to five explicit mechanism artifacts")
+        }
+        let mut models = std::collections::BTreeMap::new();
+        for (mechanism, path) in artifact_paths {
+            let manifest_bytes = crate::security::read_regular_bytes(&path, 16 * 1024)
+                .with_context(|| format!("read {:?} manifest", mechanism))?;
+            let checkpoint_path = path.with_extension("bpk");
+            let checkpoint_bytes = crate::security::read_regular_bytes(
+                &checkpoint_path,
+                cogfabric_jev_model::MAX_ARTIFACT_BYTES,
+            )
+            .with_context(|| format!("read {:?} checkpoint", mechanism))?;
+            let model = LoadedModularNoesis::load_bytes(
+                &manifest_bytes,
+                &checkpoint_bytes,
+                cogfabric_jev_model::cpu_device(),
+            )?;
+            if model.manifest.mechanism != mechanism || model.manifest.training_steps == 0 {
+                bail!("Noesis artifact mechanism identity or training metadata mismatch")
+            }
+            let artifact_sha256 = format!(
+                "{}:{}",
+                crate::store::sha256(&manifest_bytes),
+                crate::store::sha256(&checkpoint_bytes)
+            );
+            models.insert(
+                mechanism,
+                LoadedNoesisMechanism {
+                    model: Arc::new(model),
+                    artifact_sha256,
+                },
+            );
+        }
+        self.modular_noesis_models = Some(Arc::new(models));
+        Ok(self)
+    }
+
+    /// Initialize a state snapshot bound to the currently loaded role artifact.
+    /// The caller can persist this snapshot and resume only against the same
+    /// mechanism manifest and checkpoint hash.
+    pub fn initialize_modular_noesis_state(
+        &self,
+        mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+        entity_ids: Vec<String>,
+    ) -> Result<cogfabric_jev_model::modular_noesis::ModularNoesisState> {
+        self.modular_noesis_models
+            .as_ref()
+            .context("Modular Noesis artifacts are not enabled on this Engine")?
+            .get(&mechanism)
+            .with_context(|| format!("No approved {:?} artifact is loaded", mechanism))?
+            .model
+            .initialize_state(entity_ids)
     }
 
     /// Run one bounded native inference against a structured state. The API
@@ -694,7 +1039,7 @@ impl Engine {
     /// Execute a variable-entity Noesis graph and one Praxis graph decision.
     /// The relation mask bounds learned attention; per-entity Noesis state is
     /// carried across calls and both roles consume only previous-cycle messages.
-    pub async fn infer_experimental_jev_graph_pair<F>(
+    pub async fn infer_jev_graph_pair<F>(
         &self,
         praxis_observation: Vec<f32>,
         noesis_observations: Vec<f32>,
@@ -993,6 +1338,30 @@ impl Engine {
         })
     }
 
+    /// Compatibility wrapper for the earlier experimental method name.
+    pub async fn infer_experimental_jev_graph_pair<F>(
+        &self,
+        praxis_observation: Vec<f32>,
+        noesis_observations: Vec<f32>,
+        entity_ids: Vec<String>,
+        attention_mask: Vec<u8>,
+        state: cogfabric_jev_model::PersistentCognitiveState,
+        cancel: F,
+    ) -> Result<ExperimentalJevGraphPairOutcome>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        self.infer_jev_graph_pair(
+            praxis_observation,
+            noesis_observations,
+            entity_ids,
+            attention_mask,
+            state,
+            cancel,
+        )
+        .await
+    }
+
     pub fn with_backend(
         cfg: Config,
         store: Arc<Store>,
@@ -1032,6 +1401,7 @@ impl Engine {
             native_lifecycle_activation: None,
             native_lifecycle_config_digest: None,
             experimental_jev_models: None,
+            modular_noesis_models: None,
             experimental_jev_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -3873,6 +4243,148 @@ mod execution_settings_tests {
         assert!(!events
             .iter()
             .any(|event| event.to_string().contains("fixture.evidence")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn modular_noesis_critic_loads_independently_and_carries_state() {
+        use cogfabric_jev_model::modular_noesis::{
+            LoadedModularNoesis, ModularNoesisInput, ModularNoesisManifest, ModularNoesisModel,
+            NoesisMechanism,
+        };
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        store::bootstrap(&store).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("engine-modular-noesis-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let device = cogfabric_jev_model::cpu_device();
+        let model =
+            ModularNoesisModel::new(NoesisMechanism::Critic, 3, 2, 12, 4, 5, &device).unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let manifest = ModularNoesisManifest::for_model(
+            "noesis.critic.engine-test.v1",
+            NoesisMechanism::Critic,
+            &model,
+            1,
+            &checkpoint,
+        );
+        let manifest_bytes = manifest.to_json_bytes().unwrap();
+        let manifest_path = root.join("critic.manifest.json");
+        std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+        std::fs::write(manifest_path.with_extension("bpk"), &checkpoint).unwrap();
+        let loaded = LoadedModularNoesis::load_bytes(&manifest_bytes, &checkpoint, device).unwrap();
+        let state = loaded
+            .initialize_state(vec!["entity-a".into(), "entity-b".into()])
+            .unwrap();
+        let mut artifacts = std::collections::BTreeMap::new();
+        artifacts.insert(NoesisMechanism::Critic, manifest_path);
+        let engine = Engine::new(
+            Config {
+                max_cycles: 4,
+                ..Config::default()
+            },
+            store.clone(),
+        )
+        .with_modular_noesis_artifacts(artifacts, true)
+        .unwrap();
+        let input = ModularNoesisInput::new(
+            vec![0.1, 0.2, 0.3, -0.1, -0.2, -0.3],
+            vec![0.0, 1.0, 0.0, 1.0],
+        )
+        .with_candidate(cogfabric_jev_model::modular_noesis::TypedHypothesis {
+            id: "candidate.1".into(),
+            values: vec![
+                cogfabric_jev_model::modular_noesis::StructuredValue::IntegerVector(vec![0, 1]),
+            ],
+            confidence: 0.5,
+            origin: NoesisMechanism::Solver,
+        });
+        let result = engine
+            .infer_modular_noesis(
+                NoesisMechanism::Critic,
+                input,
+                vec![1, 1, 1, 1],
+                vec![0.0; 4],
+                state,
+                2,
+                0.99,
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.mechanism, NoesisMechanism::Critic);
+        assert_eq!(result.state.cycle, 2);
+        assert_eq!(result.state.entity_ids, ["entity-a", "entity-b"]);
+        assert_eq!(result.diagnosis_logits.len(), 2);
+        assert_eq!(result.next_peer_message.len(), 4);
+        assert_eq!(result.status, "unverified");
+        assert!(!result.verified);
+        let trace = store.task(&result.task_id).unwrap();
+        let events = trace["events"].as_array().unwrap();
+        let dispatch = events
+            .iter()
+            .find(|event| event["kind"] == "jev_modular_dispatch")
+            .unwrap();
+        assert_eq!(dispatch["payload"]["candidate_conditioned"], true);
+        assert!(events
+            .iter()
+            .any(|event| event["kind"] == "jev_modular_result"));
+        assert!(!events.iter().any(|event| event["kind"] == "model_dispatch"));
+        let resumed = engine
+            .infer_modular_noesis(
+                NoesisMechanism::Critic,
+                ModularNoesisInput::new(
+                    vec![0.1, 0.2, 0.3, -0.1, -0.2, -0.3],
+                    vec![0.0, 1.0, 0.0, 1.0],
+                )
+                .with_candidate(
+                    cogfabric_jev_model::modular_noesis::TypedHypothesis {
+                        id: "candidate.2".into(),
+                        values: vec![
+                            cogfabric_jev_model::modular_noesis::StructuredValue::IntegerVector(
+                                vec![1, 0],
+                            ),
+                        ],
+                        confidence: 0.5,
+                        origin: NoesisMechanism::Solver,
+                    },
+                ),
+                vec![1, 1, 1, 1],
+                vec![0.0; 4],
+                result.state.clone(),
+                2,
+                0.99,
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.state.cycle, 4);
+        assert_ne!(resumed.state.memory, result.state.memory);
+        assert!(engine
+            .infer_modular_noesis(
+                NoesisMechanism::Critic,
+                ModularNoesisInput::new(vec![0.0; 6], vec![0.0; 4]).with_candidate(
+                    cogfabric_jev_model::modular_noesis::TypedHypothesis {
+                        id: "candidate.3".into(),
+                        values: vec![
+                            cogfabric_jev_model::modular_noesis::StructuredValue::IntegerVector(
+                                vec![0, 0],
+                            ),
+                        ],
+                        confidence: 0.5,
+                        origin: NoesisMechanism::Solver,
+                    }
+                ),
+                vec![1, 1, 1, 1],
+                vec![0.0; 4],
+                resumed.state,
+                1,
+                0.99,
+                std::future::pending::<()>(),
+            )
+            .await
+            .is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 

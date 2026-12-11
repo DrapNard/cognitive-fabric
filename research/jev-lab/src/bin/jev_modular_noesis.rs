@@ -25,13 +25,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, time::Instant};
 
-const SCHEMA_VERSION: u16 = 1;
+const SCHEMA_VERSION: u16 = 2;
 const N: usize = 8;
 const COLORS: usize = 3;
 const OBS: usize = N + 2; // active flag, normalized degree, adjacency row
 const CRITIC_OBS: usize = OBS + COLORS + 1; // graph, candidate color, confidence
 const HIDDEN: usize = 24;
 const RELATIONAL_CYCLES: usize = 4;
+const COLOR_PERMUTATIONS: [[u8; COLORS]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
 
 #[derive(Parser)]
 #[command(about = "Train a frozen Noesis Solver and an independent candidate-conditioned Critic")]
@@ -44,6 +52,8 @@ struct Args {
     report: PathBuf,
     #[arg(long, default_value_t = 384)]
     train_graphs: usize,
+    #[arg(long, default_value_t = 128)]
+    validation_graphs: usize,
     #[arg(long, default_value_t = 128)]
     test_graphs: usize,
     #[arg(long, default_value_t = 8)]
@@ -74,27 +84,40 @@ enum ReasoningAction {
 /// Candidate values and actions have their own typed fields; they are never
 /// packed into graph coordinates or observation features.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct TypedCandidateV1 {
+struct TypedCandidateV2 {
     schema_version: u16,
     source: CandidateSource,
+    graph_size: usize,
     colors: Vec<u8>,
     confidence: f32,
     actions: Vec<ReasoningAction>,
 }
 
-impl TypedCandidateV1 {
+impl TypedCandidateV2 {
     fn validate(&self) -> Result<()> {
         ensure!(
             self.schema_version == SCHEMA_VERSION,
             "unsupported candidate schema"
         );
         ensure!(
-            self.colors.len() == N && self.colors.iter().all(|c| (*c as usize) < COLORS),
+            (1..=N).contains(&self.graph_size)
+                && self.colors.len() == N
+                && self.colors.iter().all(|c| (*c as usize) < COLORS),
             "invalid typed color assignment"
         );
         ensure!(
-            self.actions.len() == N + 1,
-            "candidate must carry one action per entity and a termination action"
+            self.actions.len() == self.graph_size + 1,
+            "candidate must carry one action per active entity and a termination action"
+        );
+        ensure!(
+            self.actions
+                .iter()
+                .take(self.graph_size)
+                .enumerate()
+                .all(|(node, action)| matches!(action, ReasoningAction::AssignColor { node: action_node, color }
+                    if *action_node == node && *color as usize == self.colors[node] as usize))
+                && matches!(self.actions.last(), Some(ReasoningAction::Terminate)),
+            "candidate reasoning actions disagree with its structured assignment"
         );
         Ok(())
     }
@@ -105,6 +128,7 @@ struct Graph {
     adjacency: Vec<f32>,
     target: Vec<u8>,
     obs: Vec<f32>,
+    node_count: usize,
 }
 
 #[derive(Module, Debug)]
@@ -168,7 +192,8 @@ impl Critic {
 #[derive(Clone)]
 struct PoolItem {
     graph_index: usize,
-    candidate: TypedCandidateV1,
+    candidate: TypedCandidateV2,
+    normalized_log_likelihood: f32,
     node_errors: Vec<f32>,
     exact_conflicts: usize,
 }
@@ -179,7 +204,10 @@ struct Report {
     candidate_schema_version: u16,
     task: &'static str,
     train_graphs: usize,
+    validation_graphs: usize,
     test_graphs: usize,
+    min_test_graph_nodes: usize,
+    max_test_graph_nodes: usize,
     seed: u64,
     learning_rate: f64,
     solver_epochs: usize,
@@ -197,6 +225,9 @@ struct Report {
     critic_train_loss_end: f64,
     pass_at_k: f64,
     confidence_selected_success: f64,
+    confidence_brier_score: f64,
+    confidence_calibration_slope: f64,
+    confidence_calibration_intercept: f64,
     random_selected_success: f64,
     critic_selected_success: f64,
     oracle_selected_success: f64,
@@ -208,6 +239,7 @@ struct Report {
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.train_graphs < 4
+        || args.validation_graphs < 4
         || args.test_graphs == 0
         || args.solver_epochs == 0
         || args.critic_epochs == 0
@@ -226,13 +258,9 @@ fn main() -> Result<()> {
             bail!("refusing to overwrite {}", path.display());
         }
     }
-    let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
-    let train = (0..args.train_graphs)
-        .map(|_| make_graph(&mut rng))
-        .collect::<Vec<_>>();
-    let test = (0..args.test_graphs)
-        .map(|_| make_graph(&mut rng))
-        .collect::<Vec<_>>();
+    let train = make_graphs(args.train_graphs, args.seed ^ 0x0054_5241_494e);
+    let validation = make_graphs(args.validation_graphs, args.seed ^ 0x0056_414c_4944);
+    let test = make_graphs(args.test_graphs, args.seed ^ 0x5445_5354);
     let device = Device::flex();
     device.seed(args.seed);
 
@@ -249,14 +277,13 @@ fn main() -> Result<()> {
                 tensor2(graph.obs.clone(), [N, OBS], &train_device),
                 tensor2(graph.adjacency.clone(), [N, N], &train_device),
             );
-            let target = Tensor::<1, Int>::from_data(
-                TensorData::new(
-                    graph.target.iter().map(|&c| c as i32).collect::<Vec<_>>(),
-                    [N],
-                ),
+            let loss = permutation_invariant_ce(
+                logits,
+                &graph.target,
+                graph.node_count,
+                &ce,
                 &train_device,
             );
-            let loss = ce.forward(logits, target);
             let grads = GradientsParams::from_grads(loss.backward(), &solver);
             solver = solver_optim.step(args.learning_rate, solver, grads);
         }
@@ -277,20 +304,30 @@ fn main() -> Result<()> {
         .context("reloading the frozen Solver checkpoint")?
         .valid();
 
-    let train_pools = make_pools(
+    let mut train_pools = make_pools(
         &frozen_solver,
         &train,
         args.candidates_per_graph,
         args.seed ^ 0x51,
         &device,
     );
-    let test_pools = make_pools(
+    let validation_pools = make_pools(
+        &frozen_solver,
+        &validation,
+        args.candidates_per_graph,
+        args.seed ^ 0x91 ^ 0x0056_414c_4944,
+        &device,
+    );
+    let mut test_pools = make_pools(
         &frozen_solver,
         &test,
         args.candidates_per_graph,
         args.seed ^ 0x91,
         &device,
     );
+    let confidence_calibration = Calibrator::fit(&validation_pools)?;
+    apply_calibration(&mut train_pools, confidence_calibration);
+    apply_calibration(&mut test_pools, confidence_calibration);
     // Freeze candidate identity/order before Critic training. The same test pools
     // are scored by confidence, random, Critic, and exact oracle selectors.
     let critic_device = device.clone().autodiff();
@@ -339,19 +376,25 @@ fn main() -> Result<()> {
 
     let metrics = evaluate(&critic, &test_pools, &test, &device, args.seed ^ 0xe7)?;
     let report = Report {
-        experiment: "jev_modular_noesis_solver_critic_v1", candidate_schema_version: SCHEMA_VERSION,
-        task: "procedurally generated planted 3-coloring on fixed 8-node graphs; exact validity checks every edge",
-        train_graphs: train.len(), test_graphs: test.len(), seed: args.seed, learning_rate: args.learning_rate,
+        experiment: "jev_modular_noesis_solver_critic_v2", candidate_schema_version: SCHEMA_VERSION,
+        task: "procedurally generated planted 3-coloring on variable 4-8 node graphs padded to 8; exact active-edge validity checks",
+        train_graphs: train.len(), validation_graphs: validation.len(), test_graphs: test.len(),
+        min_test_graph_nodes: test.iter().map(|graph| graph.node_count).min().unwrap_or(0),
+        max_test_graph_nodes: test.iter().map(|graph| graph.node_count).max().unwrap_or(0),
+        seed: args.seed, learning_rate: args.learning_rate,
         solver_epochs: args.solver_epochs, critic_epochs: args.critic_epochs, candidates_per_graph: args.candidates_per_graph,
         solver_parameters: solver_params, critic_parameters: critic_params,
         solver_checkpoint_sha256: solver_hash, critic_checkpoint_sha256: critic_hash,
         solver_training_seconds: solver_seconds, critic_training_seconds: critic_seconds,
         solver_train_loss_start: first_solver_loss, solver_train_loss_end: final_solver_loss,
         critic_train_loss_start: first_critic_loss, critic_train_loss_end: final_critic_loss,
-        pass_at_k: metrics.pass_at_k, confidence_selected_success: metrics.confidence, random_selected_success: metrics.random,
+        pass_at_k: metrics.pass_at_k, confidence_selected_success: metrics.confidence, confidence_brier_score: metrics.confidence_brier,
+        confidence_calibration_slope: confidence_calibration.slope as f64,
+        confidence_calibration_intercept: confidence_calibration.intercept as f64,
+        random_selected_success: metrics.random,
         critic_selected_success: metrics.critic, oracle_selected_success: metrics.oracle,
         critic_pairwise_ranking_accuracy: metrics.pairwise, critic_correction_rate: metrics.correction,
-        unsupported_claims: "Synthetic fixed-size coloring only; no learned Explorer/Reflector, no out-of-family generalization, and no production Engine integration.",
+        unsupported_claims: "Synthetic 4-8 node coloring only; supervision is invariant to global color renaming but does not cover every valid coloring; no learned Explorer/Reflector, no out-of-family generalization, and no production Engine integration.",
     };
     if let Some(parent) = args.report.parent() {
         fs::create_dir_all(parent)?;
@@ -364,6 +407,7 @@ fn main() -> Result<()> {
 struct Metrics {
     pass_at_k: f64,
     confidence: f64,
+    confidence_brier: f64,
     random: f64,
     critic: f64,
     oracle: f64,
@@ -382,12 +426,17 @@ fn evaluate(
     let mut totals = [0usize; 6]; // pass, confidence, random, critic, oracle, correction
     let mut pairs = 0usize;
     let mut pair_correct = 0usize;
+    let mut confidence_brier = 0.0_f64;
     for (g, graph) in graphs.iter().enumerate() {
         let items = pools
             .iter()
             .filter(|x| x.graph_index == g)
             .collect::<Vec<_>>();
         ensure!(!items.is_empty(), "candidate pool missing graph");
+        for item in &items {
+            let valid = f64::from(item.exact_conflicts == 0);
+            confidence_brier += (item.candidate.confidence as f64 - valid).powi(2);
+        }
         totals[0] += usize::from(items.iter().any(|x| x.exact_conflicts == 0));
         let confidence_idx = items
             .iter()
@@ -440,6 +489,7 @@ fn evaluate(
     Ok(Metrics {
         pass_at_k: totals[0] as f64 / denom,
         confidence: totals[1] as f64 / denom,
+        confidence_brier: confidence_brier / pools.len() as f64,
         random: totals[2] as f64 / denom,
         critic: totals[3] as f64 / denom,
         oracle: totals[4] as f64 / denom,
@@ -465,14 +515,39 @@ fn solver_loss(
                 tensor2(g.obs.clone(), [N, OBS], device),
                 tensor2(g.adjacency.clone(), [N, N], device),
             );
-            let y = Tensor::<1, Int>::from_data(
-                TensorData::new(g.target.iter().map(|&x| x as i32).collect::<Vec<_>>(), [N]),
-                device,
-            );
-            loss_fn.forward(logits, y).into_scalar::<f32>() as f64
+            permutation_invariant_ce(logits, &g.target, g.node_count, loss_fn, device)
+                .into_scalar::<f32>() as f64
         })
         .sum::<f64>();
     sum / graphs.len() as f64
+}
+
+fn permutation_invariant_ce(
+    logits: Tensor<2>,
+    target: &[u8],
+    graph_size: usize,
+    loss_fn: &burn::nn::loss::CrossEntropyLoss,
+    device: &Device,
+) -> Tensor<1> {
+    assert_eq!(target.len(), N);
+    assert!((1..=N).contains(&graph_size));
+    // Padded nodes do not participate in coloring semantics. Excluding them
+    // prevents their arbitrary sentinel color from choosing the preferred
+    // global color permutation.
+    let active_logits = logits.slice([0..graph_size, 0..COLORS]);
+    let losses = COLOR_PERMUTATIONS
+        .iter()
+        .map(|permutation| {
+            let labels = target
+                .iter()
+                .take(graph_size)
+                .map(|&color| permutation[color as usize] as i32)
+                .collect::<Vec<_>>();
+            let labels = Tensor::<1, Int>::from_data(TensorData::new(labels, [graph_size]), device);
+            loss_fn.forward(active_logits.clone(), labels)
+        })
+        .collect::<Vec<_>>();
+    Tensor::stack::<2>(losses, 0).min_dim(0).reshape([1])
 }
 
 fn critic_loss(
@@ -527,26 +602,27 @@ fn make_pools(
         drop(logits);
         for _ in 0..k {
             let mut colors = Vec::with_capacity(N);
-            let mut confidence = 0.0;
             for i in 0..N {
                 let p = &probabilities[i * COLORS..(i + 1) * COLORS];
-                confidence += p.iter().copied().fold(0.0, f32::max);
                 let color = sample(p, &mut rng);
                 colors.push(color as u8);
             }
-            confidence /= N as f32;
-            let mut actions = (0..N)
+            let normalized_log_likelihood =
+                candidate_log_likelihood(&probabilities, &colors, g.node_count)
+                    .expect("sampled candidate shape");
+            let mut actions = (0..g.node_count)
                 .map(|node| ReasoningAction::AssignColor {
                     node,
                     color: colors[node],
                 })
                 .collect::<Vec<_>>();
             actions.push(ReasoningAction::Terminate);
-            let candidate = TypedCandidateV1 {
+            let candidate = TypedCandidateV2 {
                 schema_version: SCHEMA_VERSION,
                 source: CandidateSource::SolverSample,
+                graph_size: g.node_count,
                 colors,
-                confidence,
+                confidence: 0.0,
                 actions,
             };
             candidate.validate().expect("generated candidate schema");
@@ -555,12 +631,112 @@ fn make_pools(
             out.push(PoolItem {
                 graph_index: gi,
                 candidate,
+                normalized_log_likelihood,
                 node_errors: errors,
                 exact_conflicts,
             });
         }
     }
     out
+}
+
+fn candidate_log_likelihood(
+    probabilities: &[f32],
+    colors: &[u8],
+    graph_size: usize,
+) -> Result<f32> {
+    ensure!(
+        (1..=N).contains(&graph_size) && colors.len() == N && probabilities.len() == N * COLORS,
+        "candidate probability shape mismatch"
+    );
+    let mut total = 0.0_f64;
+    for (node, &color) in colors.iter().take(graph_size).enumerate() {
+        ensure!((color as usize) < COLORS, "candidate color out of range");
+        let probability = probabilities[node * COLORS + color as usize];
+        ensure!(
+            probability.is_finite() && (0.0..=1.0).contains(&probability),
+            "invalid candidate probability"
+        );
+        total += (probability.max(f32::MIN_POSITIVE) as f64).ln();
+    }
+    Ok((total / graph_size as f64) as f32)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Calibrator {
+    slope: f32,
+    intercept: f32,
+}
+
+impl Calibrator {
+    fn fit(validation_pools: &[PoolItem]) -> Result<Self> {
+        ensure!(
+            validation_pools.len() >= 4,
+            "confidence calibration requires at least four candidates"
+        );
+        let positives = validation_pools
+            .iter()
+            .filter(|item| item.exact_conflicts == 0)
+            .count();
+        let prevalence = (positives as f64 + 0.5) / (validation_pools.len() as f64 + 1.0);
+        let mut slope = 0.0_f64;
+        let mut intercept = (prevalence / (1.0 - prevalence)).ln();
+        for _ in 0..100 {
+            let (mut grad_slope, mut grad_intercept) = (1.0e-4 * slope, 0.0);
+            let (mut h_ss, mut h_si, mut h_ii) = (1.0e-4, 0.0, 0.0);
+            for item in validation_pools {
+                let x = item.normalized_log_likelihood as f64;
+                let y = f64::from(item.exact_conflicts == 0);
+                let p = logistic(slope * x + intercept);
+                let residual = p - y;
+                let weight = p * (1.0 - p);
+                grad_slope += residual * x;
+                grad_intercept += residual;
+                h_ss += weight * x * x;
+                h_si += weight * x;
+                h_ii += weight;
+            }
+            let determinant = h_ss * h_ii - h_si * h_si;
+            if determinant.abs() < 1.0e-12 {
+                break;
+            }
+            let step_slope = (h_ii * grad_slope - h_si * grad_intercept) / determinant;
+            let step_intercept = (-h_si * grad_slope + h_ss * grad_intercept) / determinant;
+            slope = (slope - step_slope).clamp(-100.0, 100.0);
+            intercept = (intercept - step_intercept).clamp(-20.0, 20.0);
+            if step_slope.abs() + step_intercept.abs() < 1.0e-8 {
+                break;
+            }
+        }
+        Ok(Self {
+            slope: slope as f32,
+            intercept: intercept as f32,
+        })
+    }
+
+    fn predict(self, normalized_log_likelihood: f32) -> f32 {
+        logistic((self.slope * normalized_log_likelihood + self.intercept) as f64) as f32
+    }
+}
+
+fn logistic(value: f64) -> f64 {
+    if value >= 0.0 {
+        1.0 / (1.0 + (-value).exp())
+    } else {
+        let exp = value.exp();
+        exp / (1.0 + exp)
+    }
+}
+
+fn apply_calibration(pools: &mut [PoolItem], calibrator: Calibrator) {
+    for item in pools {
+        item.candidate.confidence = calibrator.predict(item.normalized_log_likelihood);
+    }
+}
+
+fn make_graphs(count: usize, seed: u64) -> Vec<Graph> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    (0..count).map(|_| make_graph(&mut rng)).collect()
 }
 
 fn critic_score(model: &Critic, item: &PoolItem, g: &Graph, device: &Device) -> Result<f32> {
@@ -574,7 +750,7 @@ fn critic_score(model: &Critic, item: &PoolItem, g: &Graph, device: &Device) -> 
     Ok(probabilities.iter().sum::<f32>() / N as f32)
 }
 
-fn critic_features(g: &Graph, c: &TypedCandidateV1) -> Vec<f32> {
+fn critic_features(g: &Graph, c: &TypedCandidateV2) -> Vec<f32> {
     let mut out = Vec::with_capacity(N * CRITIC_OBS);
     for i in 0..N {
         out.extend_from_slice(&g.obs[i * OBS..(i + 1) * OBS]);
@@ -591,12 +767,14 @@ fn critic_features(g: &Graph, c: &TypedCandidateV1) -> Vec<f32> {
 }
 
 fn make_graph(rng: &mut ChaCha8Rng) -> Graph {
-    let target = (0..N)
-        .map(|_| (rng.next_u32() as usize % COLORS) as u8)
-        .collect::<Vec<_>>();
+    let node_count = 4 + rng.next_u32() as usize % (N - 3);
+    let mut target = vec![0_u8; N];
+    for color in target.iter_mut().take(node_count) {
+        *color = (rng.next_u32() as usize % COLORS) as u8;
+    }
     let mut adj = vec![0.0; N * N];
-    for i in 0..N {
-        for j in i + 1..N {
+    for i in 0..node_count {
+        for j in i + 1..node_count {
             if target[i] != target[j] && rng.next_u32() % 100 < 34 {
                 adj[i * N + j] = 1.0;
                 adj[j * N + i] = 1.0;
@@ -605,20 +783,29 @@ fn make_graph(rng: &mut ChaCha8Rng) -> Graph {
     }
     let mut obs = Vec::with_capacity(N * OBS);
     for i in 0..N {
+        if i >= node_count {
+            obs.extend([0.0, 0.0]);
+            obs.extend(std::iter::repeat_n(0.0, N));
+            continue;
+        }
         let deg = adj[i * N..(i + 1) * N].iter().sum::<f32>();
-        obs.extend([1.0, deg / (N as f32 - 1.0)]);
+        obs.extend([1.0, deg / (node_count as f32 - 1.0)]);
         obs.extend_from_slice(&adj[i * N..(i + 1) * N]);
     }
     Graph {
         adjacency: adj,
         target,
         obs,
+        node_count,
     }
 }
 
 fn conflict_labels(g: &Graph, colors: &[u8]) -> Vec<f32> {
     (0..N)
         .map(|i| {
+            if i >= g.node_count {
+                return 0.0;
+            }
             let mut bad = false;
             for j in 0..N {
                 if g.adjacency[i * N + j] > 0.5 && colors[i] == colors[j] {
@@ -655,10 +842,11 @@ fn hash_file(path: &PathBuf) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn candidate_v1_keeps_payload_and_actions_separate() {
-        let c = TypedCandidateV1 {
-            schema_version: 1,
+    fn candidate_v2_keeps_size_payload_and_actions_separate() {
+        let c = TypedCandidateV2 {
+            schema_version: SCHEMA_VERSION,
             source: CandidateSource::SolverSample,
+            graph_size: N,
             colors: vec![0; N],
             confidence: 0.5,
             actions: (0..N)
@@ -683,5 +871,200 @@ mod tests {
         colors[2] = 1;
         let labels = conflict_labels(&g, &colors);
         assert_eq!(labels.iter().filter(|&&x| x > 0.5).count(), 2);
+    }
+
+    #[test]
+    fn sampled_candidate_log_likelihood_is_assignment_specific_and_repeatable() {
+        let mut probabilities = vec![1.0 / COLORS as f32; N * COLORS];
+        for node in 0..N {
+            probabilities[node * COLORS] = 0.8;
+            probabilities[node * COLORS + 1] = 0.1;
+            probabilities[node * COLORS + 2] = 0.1;
+        }
+        let favored = vec![0; N];
+        let disfavored = vec![1; N];
+        let favored_score = candidate_log_likelihood(&probabilities, &favored, N).unwrap();
+        let repeated_score = candidate_log_likelihood(&probabilities, &favored, N).unwrap();
+        let disfavored_score = candidate_log_likelihood(&probabilities, &disfavored, N).unwrap();
+        assert_eq!(favored_score, repeated_score);
+        assert!(favored_score > disfavored_score);
+
+        let calibrator = Calibrator {
+            slope: 2.0,
+            intercept: 0.0,
+        };
+        let mut candidates = [
+            (vec![0; N], favored_score),
+            (vec![1; N], disfavored_score),
+            (vec![0; N], repeated_score),
+        ]
+        .into_iter()
+        .map(|(colors, score)| PoolItem {
+            graph_index: 0,
+            candidate: TypedCandidateV2 {
+                schema_version: SCHEMA_VERSION,
+                source: CandidateSource::SolverSample,
+                graph_size: N,
+                colors,
+                confidence: 0.0,
+                actions: (0..N)
+                    .map(|node| ReasoningAction::AssignColor { node, color: 0 })
+                    .chain([ReasoningAction::Terminate])
+                    .collect(),
+            },
+            normalized_log_likelihood: score,
+            node_errors: vec![0.0; N],
+            exact_conflicts: 0,
+        })
+        .collect::<Vec<_>>();
+        apply_calibration(&mut candidates, calibrator);
+        assert!(candidates[0].candidate.confidence > candidates[1].candidate.confidence);
+        assert_eq!(
+            candidates[0].candidate.confidence, candidates[2].candidate.confidence,
+            "identical sampled assignments must receive identical confidence"
+        );
+        assert!((0.0..=1.0).contains(&candidates[0].candidate.confidence));
+    }
+
+    #[test]
+    fn validation_platt_calibration_is_candidate_specific_and_finite() {
+        let calibration_pools = (-16..16)
+            .map(|index| {
+                let score = index as f32 / 32.0 - 0.5;
+                PoolItem {
+                    graph_index: 0,
+                    candidate: TypedCandidateV2 {
+                        schema_version: SCHEMA_VERSION,
+                        source: CandidateSource::SolverSample,
+                        graph_size: N,
+                        colors: vec![0; N],
+                        confidence: 0.0,
+                        actions: (0..N)
+                            .map(|node| ReasoningAction::AssignColor { node, color: 0 })
+                            .chain([ReasoningAction::Terminate])
+                            .collect(),
+                    },
+                    normalized_log_likelihood: score,
+                    node_errors: vec![0.0; N],
+                    exact_conflicts: usize::from(score < -0.05),
+                }
+            })
+            .collect::<Vec<_>>();
+        let calibrator = Calibrator::fit(&calibration_pools).unwrap();
+        assert!(calibrator.slope.is_finite() && calibrator.intercept.is_finite());
+        let low_likelihood = calibrator.predict(-0.45);
+        let high_likelihood = calibrator.predict(-0.05);
+        assert!((0.0..=1.0).contains(&low_likelihood));
+        assert!((0.0..=1.0).contains(&high_likelihood));
+        assert!(high_likelihood > low_likelihood);
+    }
+
+    #[test]
+    fn permutation_invariant_supervision_treats_global_color_renamings_equally() {
+        let device = Device::flex().autodiff();
+        let loss_fn = CrossEntropyLossConfig::new().init(&device);
+        let target = (0..N).map(|node| (node % COLORS) as u8).collect::<Vec<_>>();
+        let renamed = target
+            .iter()
+            .map(|&color| COLOR_PERMUTATIONS[4][color as usize])
+            .collect::<Vec<_>>();
+        let logits = target
+            .iter()
+            .flat_map(|&color| {
+                (0..COLORS).map(move |candidate| if candidate as u8 == color { 2.0 } else { -1.0 })
+            })
+            .collect::<Vec<_>>();
+        let original_loss = permutation_invariant_ce(
+            tensor2(logits.clone(), [N, COLORS], &device),
+            &target,
+            N,
+            &loss_fn,
+            &device,
+        )
+        .into_scalar::<f32>();
+        let renamed_loss = permutation_invariant_ce(
+            tensor2(logits, [N, COLORS], &device),
+            &renamed,
+            N,
+            &loss_fn,
+            &device,
+        )
+        .into_scalar::<f32>();
+        assert!((original_loss - renamed_loss).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn permutation_invariant_supervision_ignores_padded_nodes() {
+        let device = Device::flex().autodiff();
+        let loss_fn = CrossEntropyLossConfig::new().init(&device);
+        let graph_size = 4;
+        let target = vec![0, 1, 2, 0, 0, 0, 0, 0];
+        let renamed = target
+            .iter()
+            .take(graph_size)
+            .map(|&color| COLOR_PERMUTATIONS[3][color as usize])
+            .chain(std::iter::repeat(0).take(N - graph_size))
+            .collect::<Vec<_>>();
+        let active_logits = target
+            .iter()
+            .take(graph_size)
+            .flat_map(|&color| {
+                (0..COLORS).map(move |candidate| if candidate as u8 == color { 2.0 } else { -1.0 })
+            })
+            .collect::<Vec<_>>();
+        // Padded rows intentionally favor one color strongly. They must not
+        // bias which global color permutation is selected by the objective.
+        let mut logits = active_logits;
+        logits.extend((0..N - graph_size).flat_map(|_| [9.0, -9.0, -9.0]));
+        let original_loss = permutation_invariant_ce(
+            tensor2(logits.clone(), [N, COLORS], &device),
+            &target,
+            graph_size,
+            &loss_fn,
+            &device,
+        )
+        .into_scalar::<f32>();
+        let renamed_loss = permutation_invariant_ce(
+            tensor2(logits, [N, COLORS], &device),
+            &renamed,
+            graph_size,
+            &loss_fn,
+            &device,
+        )
+        .into_scalar::<f32>();
+        assert!((original_loss - renamed_loss).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn graph_generation_covers_variable_active_sizes_with_fixed_padding() {
+        let graphs = make_graphs(256, 91);
+        let sizes = graphs
+            .iter()
+            .map(|graph| graph.node_count)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!((4..=N).all(|size| sizes.contains(&size)));
+        for graph in graphs {
+            assert_eq!(graph.obs.len(), N * OBS);
+            assert_eq!(graph.adjacency.len(), N * N);
+            for inactive in graph.node_count..N {
+                let offset = inactive * OBS;
+                assert_eq!(graph.obs[offset], 0.0);
+                assert!(graph.obs[offset..offset + OBS]
+                    .iter()
+                    .all(|value| *value == 0.0));
+            }
+            let candidate = TypedCandidateV2 {
+                schema_version: SCHEMA_VERSION,
+                source: CandidateSource::SolverSample,
+                graph_size: graph.node_count,
+                colors: vec![0; N],
+                confidence: 0.5,
+                actions: (0..graph.node_count)
+                    .map(|node| ReasoningAction::AssignColor { node, color: 0 })
+                    .chain([ReasoningAction::Terminate])
+                    .collect(),
+            };
+            candidate.validate().unwrap();
+        }
     }
 }

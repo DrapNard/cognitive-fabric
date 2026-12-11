@@ -46,7 +46,7 @@ impl ChatBackend for Fixture {
             if self.pending {
                 std::future::pending::<()>().await;
             }
-            let tools = r.messages.last().unwrap().role != "tool";
+            let tools = !r.tools.is_empty() && r.messages.last().unwrap().role != "tool";
             Ok(Completion {
                 content: if tools {
                     None
@@ -101,8 +101,356 @@ async fn setup(
     }));
     (base, store, fixture, tx, handle)
 }
+
+async fn setup_jev() -> (
+    String,
+    Value,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    use cogfabric::jev_model::{
+        checkpoint_bytes, cpu_device, ArtifactManifest, CognitiveRole, LoadedJevArtifact,
+        NoesisModel, PersistentCognitiveState, PraxisModel,
+    };
+    let cfg = Config::default();
+    let store = Arc::new(Store::in_memory().unwrap());
+    let fixture = Arc::new(Fixture {
+        calls: AtomicUsize::new(0),
+        efforts: std::sync::Mutex::new(Vec::new()),
+        pending: false,
+        entered: tokio::sync::Notify::new(),
+        exited: AtomicUsize::new(0),
+    });
+    let runtime = AgentRuntime::with_backend(cfg.clone(), store.clone(), fixture).unwrap();
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("fabric-http-jev-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let device = cpu_device();
+    let praxis = PraxisModel::new(3, 8, 4, 3, &device).unwrap();
+    let noesis = NoesisModel::new(2, 8, 4, &device).unwrap();
+    let praxis_bytes = checkpoint_bytes(&praxis).unwrap();
+    let noesis_bytes = checkpoint_bytes(&noesis).unwrap();
+    let praxis_manifest =
+        ArtifactManifest::for_praxis("praxis.http-fixture.v1", &praxis, 1, &praxis_bytes);
+    let noesis_manifest =
+        ArtifactManifest::for_noesis("noesis.http-fixture.v1", &noesis, 1, &noesis_bytes);
+    let praxis_path = root.join("praxis.manifest.json");
+    let noesis_path = root.join("noesis.manifest.json");
+    std::fs::write(&praxis_path, praxis_manifest.to_json_bytes().unwrap()).unwrap();
+    std::fs::write(&noesis_path, noesis_manifest.to_json_bytes().unwrap()).unwrap();
+    std::fs::write(praxis_path.with_extension("bpk"), &praxis_bytes).unwrap();
+    std::fs::write(noesis_path.with_extension("bpk"), &noesis_bytes).unwrap();
+    let praxis_loaded = LoadedJevArtifact::load_bytes(
+        &praxis_manifest.to_json_bytes().unwrap(),
+        &praxis_bytes,
+        CognitiveRole::Praxis,
+        device.clone(),
+    )
+    .unwrap();
+    let noesis_loaded = LoadedJevArtifact::load_bytes(
+        &noesis_manifest.to_json_bytes().unwrap(),
+        &noesis_bytes,
+        CognitiveRole::Noesis,
+        device,
+    )
+    .unwrap();
+    let state = PersistentCognitiveState::initialize_graph(
+        &praxis_loaded,
+        &noesis_loaded,
+        vec!["task-a".into(), "task-b".into()],
+    )
+    .unwrap();
+    let mut paths = std::collections::BTreeMap::new();
+    paths.insert(cogfabric::jev::Role::Praxis, praxis_path);
+    paths.insert(cogfabric::jev::Role::Noesis, noesis_path);
+    let engine = Engine::new(cfg.clone(), store.clone())
+        .with_jev_artifacts(paths, true)
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    let server = Server::new(runtime, engine, KEY).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(serve_until(server, listener, async {
+        let _ = rx.await;
+    }));
+    (base, serde_json::to_value(state).unwrap(), tx, handle)
+}
+
+async fn setup_modular_jev() -> (
+    String,
+    Arc<Fixture>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    use cogfabric::jev_model::modular_noesis::{
+        ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
+    };
+    let cfg = Config {
+        max_cycles: 4,
+        ..Config::default()
+    };
+    let store = Arc::new(Store::in_memory().unwrap());
+    let fixture = Arc::new(Fixture {
+        calls: AtomicUsize::new(0),
+        efforts: std::sync::Mutex::new(Vec::new()),
+        pending: false,
+        entered: tokio::sync::Notify::new(),
+        exited: AtomicUsize::new(0),
+    });
+    let runtime = AgentRuntime::with_backend(cfg.clone(), store.clone(), fixture.clone()).unwrap();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "fabric-http-modular-jev-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let device = cogfabric::jev_model::cpu_device();
+    let model = ModularNoesisModel::new(NoesisMechanism::Critic, 3, 2, 12, 4, 5, &device).unwrap();
+    let checkpoint = cogfabric::jev_model::checkpoint_bytes(&model).unwrap();
+    let manifest = ModularNoesisManifest::for_model(
+        "noesis.http-critic-fixture.v1",
+        NoesisMechanism::Critic,
+        &model,
+        1,
+        &checkpoint,
+    );
+    let path = root.join("critic.manifest.json");
+    std::fs::write(&path, manifest.to_json_bytes().unwrap()).unwrap();
+    std::fs::write(path.with_extension("bpk"), checkpoint).unwrap();
+    let mut artifacts = std::collections::BTreeMap::new();
+    artifacts.insert(NoesisMechanism::Critic, path);
+    let engine = Engine::new(cfg, store)
+        .with_modular_noesis_artifacts(artifacts, true)
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    let server = Server::new(runtime, engine, KEY).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(serve_until(server, listener, async {
+        let _ = rx.await;
+    }));
+    (base, fixture, tx, handle)
+}
+
+fn modular_noesis_body(state: Option<Value>) -> Value {
+    let mut body = json!({
+        "schema_version": 1,
+        "mechanism": "critic",
+        "input": {
+            "schema_version": 2,
+            "observation_features": [0.1, 0.2, 0.3, -0.1, -0.2, -0.3],
+            "candidate_hypothesis": {
+                "id": "candidate.http.1",
+                "values": [{"type":"integer_vector","value":[0,1]}],
+                "confidence": 0.5,
+                "origin": "solver"
+            },
+            "candidate_features": [0.0, 1.0, 1.0, 0.0]
+        },
+        "entity_ids": ["entity-a", "entity-b"],
+        "attention_mask": [1,1,1,1],
+        "peer_message": [0.0,0.0,0.0,0.0],
+        "max_steps": 2,
+        "halt_threshold": 1.0,
+        "stream": false
+    });
+    if let Some(state) = state {
+        body["state"] = state;
+    }
+    body
+}
+
+#[tokio::test]
+async fn modular_noesis_http_loads_critic_and_resumes_hash_bound_state() {
+    let (base, fixture, stop, handle) = setup_modular_jev().await;
+    let client = reqwest::Client::new();
+    let url = format!("{base}/v1/jev/noesis-step");
+    let unauthorized = client
+        .post(&url)
+        .json(&modular_noesis_body(None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let mut missing_candidate = modular_noesis_body(None);
+    missing_candidate["input"]
+        .as_object_mut()
+        .unwrap()
+        .remove("candidate_hypothesis");
+    let rejected = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&missing_candidate)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let first = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&modular_noesis_body(None))
+        .send()
+        .await
+        .unwrap();
+    assert!(first.status().is_success());
+    let first: Value = first.json().await.unwrap();
+    assert_eq!(first["schema_version"], 1);
+    assert_eq!(first["mechanism"], "critic");
+    assert_eq!(first["status"], "unverified");
+    assert_eq!(first["verified"], false);
+    assert_eq!(first["state"]["cycle"], 2);
+    assert_eq!(first["diagnosis_logits"].as_array().unwrap().len(), 2);
+
+    let second = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&modular_noesis_body(Some(first["state"].clone())))
+        .send()
+        .await
+        .unwrap();
+    assert!(second.status().is_success());
+    let second: Value = second.json().await.unwrap();
+    assert_eq!(second["state"]["cycle"], 4);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    let _ = stop.send(());
+    handle.await.unwrap().unwrap();
+}
+
+fn jev_body(state: Value, stream: bool) -> Value {
+    json!({
+        "schema_version": 1,
+        "praxis_observation": [0.1, 0.2, 0.3],
+        "noesis_observations": [0.2, 0.3, 0.4, -0.1],
+        "entity_ids": ["task-a", "task-b"],
+        "attention_mask": [1, 1, 1, 1],
+        "state": state,
+        "stream": stream
+    })
+}
+
+#[tokio::test]
+async fn native_jev_graph_step_is_authenticated_structured_and_persistent() {
+    let (base, mut state, stop, handle) = setup_jev().await;
+    let client = reqwest::Client::new();
+    let url = format!("{base}/v1/jev/graph-step");
+
+    assert_eq!(
+        client
+            .post(&url)
+            .json(&jev_body(state.clone(), false))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let mut invalid = jev_body(state.clone(), false);
+    invalid["unexpected"] = json!(true);
+    assert_eq!(
+        client
+            .post(&url)
+            .bearer_auth(KEY)
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    for expected_cycle in [1, 2] {
+        let response = client
+            .post(&url)
+            .bearer_auth(KEY)
+            .json(&jev_body(state, false))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let output: Value = response.json().await.unwrap();
+        assert_eq!(output["schema_version"], 1);
+        assert_eq!(output["status"], "unverified");
+        assert_eq!(output["verified"], false);
+        assert_eq!(output["calls"], 2);
+        assert_eq!(output["cycles"], 1);
+        assert_eq!(output["state"]["cycle"], expected_cycle);
+        assert_eq!(output["state"]["entity_ids"], json!(["task-a", "task-b"]));
+        assert_eq!(output["noesis_entities"].as_array().unwrap().len(), 2);
+        assert_eq!(output["praxis"]["role"], "praxis");
+        state = output["state"].clone();
+    }
+
+    let mut wrong_schema = jev_body(state, false);
+    wrong_schema["schema_version"] = json!(2);
+    assert_eq!(
+        client
+            .post(&url)
+            .bearer_auth(KEY)
+            .json(&wrong_schema)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn native_jev_stream_disconnect_releases_admission_for_next_request() {
+    let (base, state, stop, handle) = setup_jev().await;
+    let client = reqwest::Client::new();
+    let url = format!("{base}/v1/jev/graph-step");
+    let streamed = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&jev_body(state.clone(), true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(streamed.headers()["content-type"], "text/event-stream");
+    let events = streamed.text().await.unwrap();
+    assert!(events.contains("\"verified\":false"));
+    assert!(events.contains("[DONE]"));
+
+    let response = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&jev_body(state.clone(), true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    drop(response);
+
+    let followup = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&jev_body(state, false))
+        .send()
+        .await
+        .unwrap();
+    assert!(followup.status().is_success());
+    let output: Value = followup.json().await.unwrap();
+    assert_eq!(output["verified"], false);
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
 fn body() -> Value {
     json!({"model":MODEL,"messages":[{"role":"user","content":[{"type":"text","text":"Read fixture.txt"}]}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}],"max_completion_tokens":128,"store":false})
+}
+fn language_body() -> Value {
+    json!({"model":MODEL,"messages":[{"role":"user","content":"Explain the fixture result briefly."}],"max_completion_tokens":128,"store":false})
 }
 #[tokio::test]
 async fn native_two_turn_tools_and_streams_preserve_client_results() {
@@ -119,7 +467,10 @@ async fn native_two_turn_tools_and_streams_preserve_client_results() {
         .json()
         .await
         .unwrap();
-    assert_eq!(first["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(
+        first["choices"][0]["finish_reason"], "tool_calls",
+        "response={first}"
+    );
     let mut next = body();
     next["messages"] = json!([{"role":"user","content":"Read fixture.txt"},first["choices"][0]["message"],{"role":"tool","tool_call_id":"read_1","content":"fixture contents"}]);
     next["stream"] = json!(true);
@@ -239,7 +590,7 @@ async fn disconnect_and_shutdown_cancel_pending_streams() {
             .pool_max_idle_per_host(0)
             .build()
             .unwrap();
-        let mut request = body();
+        let mut request = language_body();
         request["stream"] = json!(true);
         let response = client
             .post(format!("{base}/v1/chat/completions"))
@@ -278,7 +629,7 @@ async fn disconnect_and_shutdown_cancel_pending_streams() {
 async fn bounded_admission_rejects_a_ninth_pending_turn() {
     let (base, _store, fixture, stop, handle) = setup(true).await;
     let client = reqwest::Client::new();
-    let mut request = body();
+    let mut request = language_body();
     request["stream"] = json!(true);
     let mut responses = Vec::new();
     for _ in 0..8 {
@@ -557,7 +908,7 @@ async fn disconnect_cancels_pending_nonstreaming_inference() {
         client
             .post(format!("{base}/v1/chat/completions"))
             .bearer_auth(KEY)
-            .json(&body())
+            .json(&language_body())
             .send()
             .await
     });
@@ -700,7 +1051,7 @@ async fn reasoning_effort_uses_same_agent_alias_and_rejects_invalid_values() {
     let (base, _store, fixture, stop, handle) = setup(false).await;
     let client = reqwest::Client::new();
     for effort in ["none", "low", "medium", "high"] {
-        let mut request = body();
+        let mut request = language_body();
         request["reasoning_effort"] = json!(effort);
         let response = client
             .post(format!("{base}/v1/chat/completions"))
