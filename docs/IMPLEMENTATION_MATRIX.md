@@ -8924,7 +8924,7 @@ activation, overlap, GPU execution, and speed remain unverified.
 
 `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, and
 strict Clippy for the root workspace pass. The separate research lab also
-passes format, check, all-target tests, and strict Clippy (73 tests across lab
+passes format, check, all-target tests, and strict Clippy (77 tests across lab
 targets). The ignored Engine artifact smoke test ran eight persistent graph
 cycles on one six-node coloring instance. One Noesis seed passed the external
 edge check; another failed. The Engine reported `unverified` in both cases.
