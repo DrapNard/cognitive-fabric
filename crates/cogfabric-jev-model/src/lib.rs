@@ -563,13 +563,99 @@ impl PraxisModel {
     }
 }
 
-pub const ARTIFACT_FORMAT_VERSION: u16 = 1;
+pub const ARTIFACT_FORMAT_VERSION: u16 = 2;
 pub const ARTIFACT_ARCHITECTURE_ID: &str = "jev_shared_recurrent_graph_v2";
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
-/// Feature slot reserved by candidate-conditioned Noesis evaluation. A task
-/// encoder may leave it zero for proposal generation, then set the proposed
-/// binary decision before the evaluator pass.
-pub const NOESIS_CANDIDATE_CONDITION_FEATURE: usize = 17;
+pub const LEGACY_OBSERVATION_SCHEMA_ID: &str = "jev.observation.flat/v1";
+pub const NOESIS_OBSERVATION_SCHEMA_V2_ID: &str = "jev.noesis.entity/v2";
+pub const NOESIS_OBSERVATION_SCHEMA_V2_WIDTH: usize = 25;
+
+fn default_observation_schema_id() -> String {
+    LEGACY_OBSERVATION_SCHEMA_ID.into()
+}
+
+/// Stable field positions for the typed Noesis entity observation v2.
+/// CandidateProposal is independent of GridColumn; schema tests keep the two
+/// fields distinct so conditioning cannot overwrite spatial information.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub enum NoesisObservationField {
+    TaskRelationalLogic = 0,
+    TaskConstraintColoring = 1,
+    TaskPrefixArithmetic = 2,
+    TaskDelayedMemory = 3,
+    TaskGridAbstraction = 4,
+    SourceNode = 5,
+    QueryNode = 6,
+    SymbolInput = 7,
+    MemoryKeyBit0 = 8,
+    MemoryKeyBit1 = 9,
+    MemoryKeyBit2 = 10,
+    MemoryKeyBit3 = 11,
+    MemoryValue = 12,
+    ActiveEntity = 13,
+    PreviousCandidate = 14,
+    VerifierFeedback = 15,
+    Position = 16,
+    GridColumn = 17,
+    GridReflectHorizontal = 18,
+    GridReflectVertical = 19,
+    GridInvertSymbol = 20,
+    Reserved21 = 21,
+    MemoryKeyBit4 = 22,
+    Reserved23 = 23,
+    CandidateProposal = 24,
+}
+
+impl NoesisObservationField {
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Typed, versioned per-entity observation used by candidate-conditioned
+/// Noesis experiments. Runtime checkpoints bind this schema ID in the
+/// artifact manifest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoesisObservationV2 {
+    values: [f32; NOESIS_OBSERVATION_SCHEMA_V2_WIDTH],
+}
+
+impl NoesisObservationV2 {
+    pub fn from_slice(values: &[f32]) -> Result<Self> {
+        ensure!(
+            values.len() == NOESIS_OBSERVATION_SCHEMA_V2_WIDTH
+                && values
+                    .iter()
+                    .all(|value| value.is_finite() && value.abs() <= 32.0),
+            "Noesis observation v2 has an invalid width or value"
+        );
+        let mut typed = [0.0; NOESIS_OBSERVATION_SCHEMA_V2_WIDTH];
+        typed.copy_from_slice(values);
+        Ok(Self { values: typed })
+    }
+
+    pub fn set(&mut self, field: NoesisObservationField, value: f32) -> Result<()> {
+        ensure!(
+            value.is_finite() && value.abs() <= 32.0,
+            "Invalid Noesis feature value"
+        );
+        self.values[field.index()] = value;
+        Ok(())
+    }
+
+    pub fn get(&self, field: NoesisObservationField) -> f32 {
+        self.values[field.index()]
+    }
+
+    pub fn as_slice(&self) -> &[f32] {
+        &self.values
+    }
+
+    pub fn into_vec(self) -> Vec<f32> {
+        self.values.into()
+    }
+}
 
 pub fn cpu_device() -> Device {
     Device::flex()
@@ -594,6 +680,8 @@ pub struct ArtifactManifest {
     pub architecture_id: String,
     pub architecture_revision: String,
     pub role: CognitiveRole,
+    #[serde(default = "default_observation_schema_id")]
+    pub observation_schema_id: String,
     pub observation_width: usize,
     pub hidden_width: usize,
     pub message_width: usize,
@@ -616,6 +704,13 @@ impl ArtifactManifest {
             architecture_id: ARTIFACT_ARCHITECTURE_ID.into(),
             architecture_revision: "2".into(),
             role: CognitiveRole::Noesis,
+            observation_schema_id: if model.core.observation_width()
+                == NOESIS_OBSERVATION_SCHEMA_V2_WIDTH
+            {
+                NOESIS_OBSERVATION_SCHEMA_V2_ID.into()
+            } else {
+                LEGACY_OBSERVATION_SCHEMA_ID.into()
+            },
             observation_width: model.core.observation_width(),
             hidden_width: model.core.hidden_width(),
             message_width: model.core.message_width(),
@@ -638,6 +733,7 @@ impl ArtifactManifest {
             architecture_id: ARTIFACT_ARCHITECTURE_ID.into(),
             architecture_revision: "2".into(),
             role: CognitiveRole::Praxis,
+            observation_schema_id: LEGACY_OBSERVATION_SCHEMA_ID.into(),
             observation_width: model.core.observation_width(),
             hidden_width: model.core.hidden_width(),
             message_width: model.core.message_width(),
@@ -658,7 +754,7 @@ impl ArtifactManifest {
 
     fn validate(&self, expected_role: CognitiveRole, checkpoint: &[u8]) -> Result<()> {
         ensure!(
-            self.format_version == ARTIFACT_FORMAT_VERSION
+            (self.format_version == 1 || self.format_version == ARTIFACT_FORMAT_VERSION)
                 && self.architecture_id == ARTIFACT_ARCHITECTURE_ID
                 && self.architecture_revision == "2"
                 && !self.model_id.is_empty()
@@ -668,6 +764,10 @@ impl ArtifactManifest {
                     .bytes()
                     .all(|byte| { byte.is_ascii_alphanumeric() || b"._-".contains(&byte) })
                 && self.role == expected_role
+                && ((self.observation_schema_id == LEGACY_OBSERVATION_SCHEMA_ID)
+                    || (self.observation_schema_id == NOESIS_OBSERVATION_SCHEMA_V2_ID
+                        && expected_role == CognitiveRole::Noesis
+                        && self.observation_width == NOESIS_OBSERVATION_SCHEMA_V2_WIDTH))
                 && (1..=4096).contains(&self.observation_width)
                 && (1..=2048).contains(&self.hidden_width)
                 && (1..=512).contains(&self.message_width)
@@ -1284,7 +1384,7 @@ mod tests {
     #[test]
     fn candidate_conditioned_noesis_checkpoint_matches_loaded_graph_inference() {
         let device = Device::flex();
-        let model = NoesisModel::new(24, 16, 8, &device).unwrap();
+        let model = NoesisModel::new(NOESIS_OBSERVATION_SCHEMA_V2_WIDTH, 16, 8, &device).unwrap();
         let checkpoint = checkpoint_bytes(&model).unwrap();
         let manifest =
             ArtifactManifest::for_noesis("noesis.candidate-test", &model, 1, &checkpoint);
@@ -1295,8 +1395,15 @@ mod tests {
             device.clone(),
         )
         .unwrap();
-        let mut observations = vec![0.0_f32; 2 * 24];
-        observations[NOESIS_CANDIDATE_CONDITION_FEATURE] = 1.0;
+        let mut observations = vec![0.0_f32; 2 * NOESIS_OBSERVATION_SCHEMA_V2_WIDTH];
+        let mut typed =
+            NoesisObservationV2::from_slice(&observations[..NOESIS_OBSERVATION_SCHEMA_V2_WIDTH])
+                .unwrap();
+        typed.set(NoesisObservationField::GridColumn, 0.75).unwrap();
+        typed
+            .set(NoesisObservationField::CandidateProposal, 1.0)
+            .unwrap();
+        observations[..NOESIS_OBSERVATION_SCHEMA_V2_WIDTH].copy_from_slice(typed.as_slice());
         let state = vec![0.0_f32; 2 * 16];
         let peer = vec![0.0_f32; 8];
         let attention = vec![1_u8; 4];
@@ -1306,7 +1413,10 @@ mod tests {
 
         let direct = model
             .forward_graph(
-                Tensor::from_data(TensorData::new(observations, [2, 24]), &device),
+                Tensor::from_data(
+                    TensorData::new(observations, [2, NOESIS_OBSERVATION_SCHEMA_V2_WIDTH]),
+                    &device,
+                ),
                 Tensor::zeros([2, 16], &device),
                 Tensor::zeros([2, 8], &device),
                 Tensor::from_data(TensorData::new(vec![1.0; 4], [2, 2]), &device),
@@ -1326,6 +1436,71 @@ mod tests {
     fn peer_message_width_adapter_pads_and_truncates() {
         assert_eq!(adapt_peer_message(&[1.0, 2.0], 4), vec![1.0, 2.0, 0.0, 0.0]);
         assert_eq!(adapt_peer_message(&[1.0, 2.0, 3.0], 2), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn noesis_schema_v2_has_independent_candidate_and_grid_coordinates() {
+        assert_ne!(
+            NoesisObservationField::CandidateProposal.index(),
+            NoesisObservationField::GridColumn.index()
+        );
+        let mut observation = NoesisObservationV2::from_slice(&[0.0; 25]).unwrap();
+        observation
+            .set(NoesisObservationField::GridColumn, 0.75)
+            .unwrap();
+        observation
+            .set(NoesisObservationField::CandidateProposal, 1.0)
+            .unwrap();
+        assert_eq!(observation.get(NoesisObservationField::GridColumn), 0.75);
+        assert_eq!(
+            observation.get(NoesisObservationField::CandidateProposal),
+            1.0
+        );
+    }
+
+    #[test]
+    fn artifact_binds_noesis_observation_schema_and_loads_legacy_v1_manifests() {
+        let device = Device::flex();
+        let noesis = NoesisModel::new(25, 16, 8, &device).unwrap();
+        let checkpoint = checkpoint_bytes(&noesis).unwrap();
+        let manifest = ArtifactManifest::for_noesis("noesis.schema.v2", &noesis, 1, &checkpoint);
+        assert_eq!(
+            manifest.observation_schema_id,
+            NOESIS_OBSERVATION_SCHEMA_V2_ID
+        );
+        let loaded = LoadedJevArtifact::load_bytes(
+            &manifest.to_json_bytes().unwrap(),
+            &checkpoint,
+            CognitiveRole::Noesis,
+            device.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.manifest.observation_schema_id,
+            NOESIS_OBSERVATION_SCHEMA_V2_ID
+        );
+
+        let legacy = NoesisModel::new(24, 16, 8, &device).unwrap();
+        let legacy_checkpoint = checkpoint_bytes(&legacy).unwrap();
+        let mut legacy_manifest =
+            ArtifactManifest::for_noesis("noesis.legacy.v1", &legacy, 1, &legacy_checkpoint);
+        legacy_manifest.format_version = 1;
+        let mut legacy_json = serde_json::to_value(&legacy_manifest).unwrap();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("observation_schema_id");
+        let loaded_legacy = LoadedJevArtifact::load_bytes(
+            &serde_json::to_vec(&legacy_json).unwrap(),
+            &legacy_checkpoint,
+            CognitiveRole::Noesis,
+            device,
+        )
+        .unwrap();
+        assert_eq!(
+            loaded_legacy.manifest.observation_schema_id,
+            LEGACY_OBSERVATION_SCHEMA_ID
+        );
     }
 
     #[test]

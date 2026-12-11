@@ -5,8 +5,8 @@
 ## Candidate-conditioned reflection audit and paired held-out experiment — 10 December 2026
 
 The earlier critic saw the recurrent state before candidate sampling. The
-current runner now samples a proposal, writes that exact proposal into reserved
-observation feature 17, and evaluates it in a second Noesis forward pass from
+current runner now samples a proposal, writes that exact proposal into the
+versioned typed `CandidateProposal` observation field (v2 index 24), and evaluates it in a second Noesis forward pass from
 the same pre-proposal latent state. The critic and value estimates are thus
 conditional on the candidate. A candidate and its evaluated latent state are
 saved together; a later candidate replaces them only when its learned failure
@@ -1236,3 +1236,139 @@ cargo run --manifest-path research/jev-lab/Cargo.toml -- train-clrs \
 7. Integrate only models that pass independent benchmarks into the Engine, then
    remove legacy cognitive LLM routes. Until then, provider-free tasks remain
    limited to currently available deterministic solvers and tools.
+
+## Typed Noesis candidate selection and multitask Praxis — 11 December 2026
+
+### Observation and recurrent-state correction
+
+The candidate proposal observation is now bound by the v2 typed schema
+`jev.noesis.entity/v2`: its proposal field is index 24 and the grid column is
+index 17. The collision regression test preserves both. The artifact manifest
+stores the observation schema ID; legacy v1 manifest loading remains covered.
+
+Noesis episode training uses a `CandidateSnapshot` for historical proposals,
+so proposal, critic score and diagnostic travel together. The same keep/restore
+decision controls the recurrent state. Both active and saved-best state tensors
+are detached at TBPTT boundaries. The value head uses a Brier loss over sigmoid
+probabilities against binary episode-outcome targets, consistent with the
+inference probability interpretation. Solver, Critic, Explorer and Reflector
+do not yet have independently optimized parameter groups or typed action
+interfaces.
+
+### Fixed-pool selector result
+
+Command (release/CUDA, seed 73133):
+
+```sh
+cargo run --release --manifest-path research/jev-lab/Cargo.toml \
+  --features cuda --bin jev_multitask_noesis -- \
+  --train-examples 512 --epochs 8 --batch-size 8 --tbptt-window 4 \
+  --hidden-width 128 --learning-rate 0.001 --training-mode scheduled-diagnosis \
+  --seed 73133 --device cuda --max-vram-mib 4096 \
+  --output-dir /tmp/cgf-noesis-v2-reflection-20261211-128
+```
+
+The model has 141,587 parameters and trained for 512 updates in 22.724 seconds.
+On 320 size-shifted held-out examples, eight autoregressively generated
+candidates gave 34.375% pass@8. A later fixed-pool-only evaluation corrected a
+state-input mismatch in the initial selector scorer: it now evaluates each
+candidate from the same pre-proposal recurrent state used by training and
+closed-loop inference. On this identical pool, confidence selection solved
+15.000%, random selection 15.313%, candidate-conditioned critic selection
+19.063%, and exact oracle selection 34.375%; the critic selected a
+minimum-error candidate in 33.438% of pools. Closed-loop exact-episode results
+were 16.563% for same-checkpoint no-feedback, 17.500% learned critic, 17.500%
+random revision, and 17.813% adaptive learned stopping. This is not a robust
+reflection improvement: the candidate ceiling is low, learned ranking has a
+modest absolute advantage over confidence/random, and the result is one seed.
+Corrected fixed-pool scoring used 2,560 candidate-generation and 2,560
+candidate-evaluation forward passes and took 0.791 s on the CPU backend.
+
+A separately trained no-feedback model used the same weight initialization
+seed, dataset size, hidden width, update count, data split and compute settings.
+Its raw no-feedback exact-episode success was 25.00%, versus 16.56% for the
+scheduled-diagnosis model without feedback and 17.50% with learned-critic
+revision. Corrected fixed-pool scoring reports 38.125% pass@8. Confidence
+selection solved 25.625%, random selection 19.063%, the untrained critic head
+selected 25.000%, and the exact oracle selected 38.125%. The no-feedback critic
+number is only a random-head selector control, not a learned-critic score. This matched training condition
+confirms that the current reflection objective underperforms the independent
+no-feedback Solver on this benchmark.
+
+Reproduce the corrected selector metrics by running the same command with
+`--fixed-pool-checkpoint` set to either saved v2 manifest and a new output
+directory. This loads the checkpoint and generates the fixed eight-candidate
+pools without retraining; test examples are regenerated from the original
+held-out split seed:
+
+```sh
+cargo run --release --manifest-path research/jev-lab/Cargo.toml --bin jev_multitask_noesis -- \
+  --train-examples 512 --epochs 1 --batch-size 8 --tbptt-window 4 \
+  --hidden-width 128 --learning-rate 0.001 --seed 73133 --device flex \
+  --fixed-pool-checkpoint /tmp/cgf-noesis-v2-reflection-20261211-128/noesis.manifest.json \
+  --output-dir /tmp/cgf-fixed-pool-scheduled-20261211
+```
+
+Sampled process VRAM peak was 2,581,594,112 bytes (2.40 GiB), peak RSS was
+1,591,624 KiB. VRAM instrumentation is a 25-ms sampler plus batch-boundary
+stop, not a hard allocation cap. Full report, schema-bound artifact and
+checkpoint are in `/tmp/cgf-noesis-v2-reflection-20261211-128`, outside Git.
+
+### Praxis multitask curriculum
+
+`research/jev-lab/src/bin/praxis_multitask.rs` adds a separately parameterized
+recurrent Praxis model with a 20-field observation and eight typed action
+classes: decompose, select expert, use tool, allocate resources, explore,
+verify, execute and stop. One policy is trained over six simulator families
+(logic, mathematics, planning, tool selection, memory and resource allocation)
+and exports the shared role-tagged model artifact. An Engine smoke test loads
+the trained Praxis and Noesis artifacts and executes one structured graph
+cycle; the output stays explicitly unverified.
+
+Reproduce the smoke check with actual trainer outputs (weights are not checked
+into Git):
+
+```sh
+CGF_PRAXIS_MANIFEST=/tmp/cgf-praxis-multitask-20261211/praxis.manifest.json \
+CGF_NOESIS_MANIFEST=/tmp/cgf-noesis-v2-reflection-20261211-128/noesis.manifest.json \
+cargo test --test jev_trained_checkpoint_smoke -- --ignored
+```
+
+Four independently seeded runs each used 512 episodes, 20 epochs and 320
+optimizer updates at 75,801 parameters. Held-out action accuracy was 96.74% to
+98.11%; closed-loop success was 90.10% to 95.31%; the hand-authored teacher
+achieved 100% in each split. The model learned to
+imitate this generated teacher but did not exceed it. The environment and
+teacher are generated from hand-authored rules, so the results show simulator
+imitation only and do not meet the independent-source dataset requirement.
+The fourth run additionally measured 69.49% action accuracy and 79.95% success
+on validation, versus 96.74% and 92.19% on its held-out test. The gap indicates
+that the generated validation and test distributions are not yet a reliable
+checkpoint-selection scheme. No checkpoint was selected using test outcomes.
+That run used the Flex backend and peaked at 13,292 KiB RSS; prior three reports
+do not include an RSS measurement.
+Praxis reports and artifacts are under `/tmp/cgf-praxis-multitask-20261211*`,
+not in the repository.
+
+Candidate future data sources include Google's [CLRS code and algorithmic
+traces](https://github.com/google-deepmind/clrs) and public [planning benchmark
+suites](https://github.com/AI-Planning/planning-domains); neither was ingested
+in these runs. Verify individual dataset licenses and source provenance before
+using them.
+
+### Next experimental gates
+
+1. Split Solver, Critic, Explorer and Reflector optimization and artifacts;
+   freeze Solver before critic training, then measure gradient interference
+   during controlled joint fine-tuning.
+2. Introduce structured candidates that can express revision or an alternative
+   instead of sampling only binary entity labels.
+3. Keep fixed-pool selectors and add independently trained no-feedback models
+   on the same candidate-generation checkpoints and budgets across multiple
+   seeds. Report candidate ceiling, critic ranking and closed-loop correction
+   separately.
+4. Add a provenance-preserving external data adapter, verify dataset terms,
+   and reserve untouched task/domain families for transfer evaluation.
+5. Replace deterministic width padding/truncation with a learned, versioned
+   communication protocol; pretrain Praxis and Noesis independently before
+   joint communication optimization.

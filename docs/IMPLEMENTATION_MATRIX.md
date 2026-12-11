@@ -1,5 +1,76 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Typed Noesis observations, fixed-pool reflection and multitask Praxis — 2026-12-11
+
+**Noesis observation schema v2: Implemented experimentally.** The trained
+Noesis runner now uses the versioned `jev.noesis.entity/v2` typed 25-field
+observation contract. Candidate proposals occupy a dedicated field (24); the
+grid horizontal coordinate remains field 17. Collision tests assert both
+values survive candidate conditioning. Artifact manifests carry schema IDs,
+and the loader retains format-1 legacy compatibility.
+
+**Rollback and recurrent training: Implemented experimentally.** Candidate
+selection now restores a single snapshot containing proposal, critic score,
+and diagnosis, and the same selection flag controls restoration of the matching
+latent state. The selected proposal is used in the next observation. TBPTT
+detaches both the live recurrent state and the saved-best state. The value head
+is trained with a Brier loss over sigmoid probabilities against binary
+episode-outcome targets, matching inference calibration. Tests cover rollback
+consistency and TBPTT windows 1, 2 and 8.
+
+**Fixed candidate-pool evaluation: Implemented experimentally.** On seed 73133,
+the 141,587-parameter CUDA Noesis model (512 generated episodes, 512 updates,
+8-step unroll, batch 8) produced the same eight-candidate pool for every
+selector on 320 shifted held-out examples. After correcting an evaluator-state
+mismatch and rerunning fixed-pool-only scoring from the saved checkpoint,
+pass@8 / exact oracle ceiling was 34.38%; confidence selection solved 15.00%,
+random 15.31%, and the learned critic 19.06%. Critic selection matched the
+oracle's minimum error 33.44% of the time. In closed-loop evaluation, same-checkpoint no-feedback reached
+16.56% exact episodes, learned-critic revision 17.50%, random revision 17.50%,
+and adaptive control 17.81%. This single-seed run does not establish a
+reflection benefit. Training took 22.7 s; corrected CPU fixed-pool evaluation
+made 2,560 generation and 2,560 candidate-evaluation forward passes in 0.79 s. The
+RTX 3060 process VRAM peak was 2,581,594,112 bytes (about 2.40 GiB); peak RSS
+was 1,591,624 KiB. Artifacts and full metrics are under
+`/tmp/cgf-noesis-v2-reflection-20261211-128`, outside Git.
+
+An independently trained no-feedback model, using the same initialization
+seed, data size, architecture, updates and held-out examples, scored 25.00% exact
+episodes
+without feedback, above 16.56% for the scheduled-diagnosis model without
+feedback and 17.50% with learned-critic revision. Corrected fixed-pool scoring
+from the saved model reports 38.13% pass@8, 25.63% confidence, 19.06% random,
+and 25.00% untrained-critic selection; in this no-feedback model the critic
+head was untrained, so its selector score is not a learned-critic result. This
+paired experiment reinforces that the trained reflection path remains behind
+the independent no-feedback control.
+
+**Multitask Praxis pretraining: Experimental.** New runner
+`research/jev-lab/src/bin/praxis_multitask.rs` trains an independent recurrent
+Praxis checkpoint over six generated task families (logic, mathematics,
+planning, tool use, memory, resource allocation) and eight typed orchestration
+actions. Across four seeds (75,801 parameters, 512 episodes, 20 epochs, 320
+optimizer updates), held-out teacher-action accuracy was 96.74–98.11%; closed-
+loop success was 90.10–95.31%, versus 100% for the hand-authored teacher.
+Checkpoints use the shared Jev artifact manifest and contain no provider calls.
+The environment and teacher are generated from hand-authored rules, so these
+results show simulator imitation only; the objective remains substantially
+short of independent-source training and autonomous decision validation.
+An additional run recorded only 69.49% action accuracy and 79.95% policy success
+on its validation split but 96.74%/92.19% on the test split, revealing split
+instability. Praxis checkpoints were not selected on validation scores; the
+held-out score range should not be read as a generalization claim.
+
+**Still Partial / not implemented:** Solver/Critic/Explorer/Reflector remain
+coupled in the current Noesis model; no typed strategy candidate or learned
+alternative generator has been trained. The Noesis fixed-pool result is one
+seed and critic selection remains far below the oracle candidate ceiling.
+Praxis does not yet ingest independently sourced task data, learn a
+versioned latent communication protocol, or demonstrate cross-family transfer.
+The new checkpoints have not been independently evaluated for capability
+promotion. Engine execution is checked separately and remains bounded and
+unverified; production integration is not implied by artifact compatibility.
+
 ## Candidate-conditioned Noesis evaluation and revision — 2026-12-10
 
 **Candidate-conditioned critic and rollback: Implemented experimentally; broad
@@ -8841,3 +8912,23 @@ continuous batching on compatible llama.cpp runtimes ([CLI](https://lmstudio.ai/
 no tests, benchmarks, model loads, or inference were run. Current workspace
 provider access and NVIDIA driver access remain unavailable, so actual
 activation, overlap, GPU execution, and speed remain unverified.
+
+## Verification update — 11 December 2026
+
+`cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, and
+strict Clippy for both the root workspace and separate research lab pass. The
+research lab's `cargo test --all-targets` passes all 73 tests. The trained
+artifact Engine smoke test passes when supplied the actual Praxis and Noesis
+manifest paths; it executes one graph cycle and deliberately returns
+`unverified`.
+
+The root library test target invoked by `cargo test --workspace --all-targets`
+reports 895 passed, 8 failed and 1 ignored. Failures are existing convergence checks
+(`failed_progress_audit_never_admits_further_revision_calls`,
+`nonadjacent_rejection_stops_before_more_work_but_successful_check_still_wins`,
+`recursive_ablation_ignores_solver_labelled_critique_and_reflection_content`)
+and legacy workflow/context/budget expectations in `src/engine.rs`. The stale
+artifact-version expectation introduced by format v2 was corrected and its
+focused regression test passes. No remaining failure was suppressed or
+weakened. Cargo stopped after the root library target failed, so later
+workspace integration and server targets were not reached in this run.

@@ -16,14 +16,16 @@ use cogfabric_jev_lab::{
     experiment::{
         estimate_training_memory, CudaBudgetMonitor, MemoryEstimate, CUDA_VRAM_CAP_BYTES,
     },
-    jev_model::NOESIS_CANDIDATE_CONDITION_FEATURE,
-    jev_model::{checkpoint_bytes, ArtifactManifest, NoesisModel},
+    jev_model::{
+        checkpoint_bytes, ArtifactManifest, NoesisModel, NoesisObservationField,
+        NoesisObservationV2, NOESIS_OBSERVATION_SCHEMA_V2_WIDTH,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Instant};
 
-const OBSERVATION_WIDTH: usize = 24;
+const OBSERVATION_WIDTH: usize = NOESIS_OBSERVATION_SCHEMA_V2_WIDTH;
 const MESSAGE_WIDTH: usize = 16;
 const MAX_NODES: usize = 25;
 const MAX_STEPS: usize = 8;
@@ -32,10 +34,8 @@ const TASK_COUNT: usize = 5;
 // VRAM despite a 14 MB tensor estimate. Keep a 3 GiB CUDA runtime/backend
 // reserve until allocator-level workspace telemetry is available.
 const CUDA_BACKEND_RESERVE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
-const PREVIOUS_PREDICTION: usize = 14;
-const VERIFIER_FEEDBACK: usize = 15;
-// Slot 17 is intentionally reserved: the evaluator receives this model
-// proposal as part of its input, after the generator has sampled it.
+const PREVIOUS_PREDICTION: NoesisObservationField = NoesisObservationField::PreviousCandidate;
+const VERIFIER_FEEDBACK: NoesisObservationField = NoesisObservationField::VerifierFeedback;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 enum DeviceChoice {
@@ -84,6 +84,10 @@ struct Args {
     max_vram_mib: u64,
     #[arg(long)]
     output_dir: PathBuf,
+    /// Run only the fixed candidate-pool evaluation from a saved manifest and
+    /// its sibling .bpk checkpoint; do not train or overwrite either artifact.
+    #[arg(long)]
+    fixed_pool_checkpoint: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -115,6 +119,7 @@ impl TaskFamily {
         Self::GridAbstraction,
     ];
 
+    #[cfg(test)]
     fn index(self) -> usize {
         match self {
             Self::RelationalLogic => 0,
@@ -122,6 +127,16 @@ impl TaskFamily {
             Self::PrefixArithmetic => 2,
             Self::DelayedMemory => 3,
             Self::GridAbstraction => 4,
+        }
+    }
+
+    fn observation_field(self) -> NoesisObservationField {
+        match self {
+            Self::RelationalLogic => NoesisObservationField::TaskRelationalLogic,
+            Self::ConstraintColoring => NoesisObservationField::TaskConstraintColoring,
+            Self::PrefixArithmetic => NoesisObservationField::TaskPrefixArithmetic,
+            Self::DelayedMemory => NoesisObservationField::TaskDelayedMemory,
+            Self::GridAbstraction => NoesisObservationField::TaskGridAbstraction,
         }
     }
 
@@ -149,6 +164,26 @@ struct Example {
     held_out_rule: Option<u8>,
 }
 
+#[derive(Clone, Debug)]
+struct CandidateSnapshot {
+    proposal: Vec<f32>,
+    critic_score: f32,
+    diagnostic: Option<f32>,
+}
+
+/// Selects one internally consistent proposal record. The boolean tells the
+/// recurrent-state selector whether to retain the current evaluation or restore
+/// the snapshot associated with the selected historical proposal.
+fn rank_candidate(
+    current: CandidateSnapshot,
+    previous_best: Option<&CandidateSnapshot>,
+) -> (CandidateSnapshot, bool) {
+    match previous_best {
+        Some(best) if best.critic_score < current.critic_score => (best.clone(), false),
+        _ => (current, true),
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct Metrics {
     examples: usize,
@@ -165,6 +200,22 @@ struct Metrics {
     mean_candidates_evaluated: f64,
     reachability_adversarial_cases: usize,
     reachability_false_acceptances: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct FixedPoolMetrics {
+    examples: usize,
+    candidates_per_example: usize,
+    pass_at_k: f64,
+    confidence_selected_success: f64,
+    random_selected_success: f64,
+    learned_critic_selected_success: f64,
+    oracle_selected_success: f64,
+    critic_selection_matches_oracle: f64,
+    candidate_generation_forward_passes: usize,
+    candidate_evaluation_forward_passes: usize,
+    evaluation_micros: u128,
+    caveat: &'static str,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -194,6 +245,7 @@ struct Report {
     training_millis: u128,
     validation_millis: u128,
     test_millis: u128,
+    fixed_candidate_pool: FixedPoolMetrics,
     peak_rss_after_data_kib: Option<u64>,
     peak_rss_after_training_kib: Option<u64>,
     peak_rss_kib: Option<u64>,
@@ -294,8 +346,20 @@ impl Example {
                     }
                 }
                 for node in 0..active {
-                    set_feature(&mut observation, node, task.index(), 13, 1.0);
-                    set_feature(&mut observation, node, 5, 5, f32::from(node == source));
+                    set_feature(
+                        &mut observation,
+                        node,
+                        task.observation_field(),
+                        NoesisObservationField::ActiveEntity,
+                        1.0,
+                    );
+                    set_feature(
+                        &mut observation,
+                        node,
+                        NoesisObservationField::SourceNode,
+                        NoesisObservationField::SourceNode,
+                        f32::from(node == source),
+                    );
                     targets[node] = f32::from(reachable[node]);
                     label_mask[node] = 1.0;
                 }
@@ -334,8 +398,20 @@ impl Example {
                 }
                 let source_color = colors[0];
                 for node in 0..active {
-                    set_feature(&mut observation, node, task.index(), 13, 1.0);
-                    set_feature(&mut observation, node, 5, 5, f32::from(node == 0));
+                    set_feature(
+                        &mut observation,
+                        node,
+                        task.observation_field(),
+                        NoesisObservationField::ActiveEntity,
+                        1.0,
+                    );
+                    set_feature(
+                        &mut observation,
+                        node,
+                        NoesisObservationField::SourceNode,
+                        NoesisObservationField::SourceNode,
+                        f32::from(node == 0),
+                    );
                     targets[node] = f32::from(colors[node] ^ source_color);
                     label_mask[node] = 1.0;
                 }
@@ -362,9 +438,27 @@ impl Example {
                 for node in 0..active {
                     let bit = rng.bit();
                     parity ^= bit;
-                    set_feature(&mut observation, node, task.index(), 13, 1.0);
-                    set_feature(&mut observation, node, 7, 7, f32::from(bit));
-                    set_feature(&mut observation, node, 16, 16, node as f32 / active as f32);
+                    set_feature(
+                        &mut observation,
+                        node,
+                        task.observation_field(),
+                        NoesisObservationField::ActiveEntity,
+                        1.0,
+                    );
+                    set_feature(
+                        &mut observation,
+                        node,
+                        NoesisObservationField::SymbolInput,
+                        NoesisObservationField::SymbolInput,
+                        f32::from(bit),
+                    );
+                    set_feature(
+                        &mut observation,
+                        node,
+                        NoesisObservationField::Position,
+                        NoesisObservationField::Position,
+                        node as f32 / active as f32,
+                    );
                     targets[node] = f32::from(parity);
                     label_mask[node] = 1.0;
                     if node > 0 {
@@ -400,70 +494,118 @@ impl Example {
                 let query_key = keys[rng.range(0, cells - 1)];
                 let values = (0..cells).map(|_| rng.bit()).collect::<Vec<_>>();
                 for node in 0..cells {
-                    set_feature(&mut observation, node, task.index(), 13, 1.0);
-                    set_feature(&mut observation, node, 8, 8, (keys[node] & 1) as f32);
-                    set_feature(&mut observation, node, 9, 9, ((keys[node] >> 1) & 1) as f32);
                     set_feature(
                         &mut observation,
                         node,
-                        10,
-                        10,
+                        task.observation_field(),
+                        NoesisObservationField::ActiveEntity,
+                        1.0,
+                    );
+                    set_feature(
+                        &mut observation,
+                        node,
+                        NoesisObservationField::MemoryKeyBit0,
+                        NoesisObservationField::MemoryKeyBit0,
+                        (keys[node] & 1) as f32,
+                    );
+                    set_feature(
+                        &mut observation,
+                        node,
+                        NoesisObservationField::MemoryKeyBit1,
+                        NoesisObservationField::MemoryKeyBit1,
+                        ((keys[node] >> 1) & 1) as f32,
+                    );
+                    set_feature(
+                        &mut observation,
+                        node,
+                        NoesisObservationField::MemoryKeyBit2,
+                        NoesisObservationField::MemoryKeyBit2,
                         ((keys[node] >> 2) & 1) as f32,
                     );
                     set_feature(
                         &mut observation,
                         node,
-                        11,
-                        11,
+                        NoesisObservationField::MemoryKeyBit3,
+                        NoesisObservationField::MemoryKeyBit3,
                         ((keys[node] >> 3) & 1) as f32,
                     );
                     set_feature(
                         &mut observation,
                         node,
-                        22,
-                        22,
+                        NoesisObservationField::MemoryKeyBit4,
+                        NoesisObservationField::MemoryKeyBit4,
                         ((keys[node] >> 4) & 1) as f32,
                     );
-                    set_feature(&mut observation, node, 12, 12, f32::from(values[node]));
-                    set_feature(&mut query_observation, node, task.index(), 13, 1.0);
+                    set_feature(
+                        &mut observation,
+                        node,
+                        NoesisObservationField::MemoryValue,
+                        NoesisObservationField::MemoryValue,
+                        f32::from(values[node]),
+                    );
+                    set_feature(
+                        &mut query_observation,
+                        node,
+                        task.observation_field(),
+                        NoesisObservationField::ActiveEntity,
+                        1.0,
+                    );
                     attention_mask[query_node * MAX_NODES + node] = 1;
                 }
-                set_feature(&mut observation, query_node, task.index(), 13, 1.0);
-                set_feature(&mut query_observation, query_node, task.index(), 13, 1.0);
-                set_feature(&mut query_observation, query_node, 6, 6, 1.0);
+                set_feature(
+                    &mut observation,
+                    query_node,
+                    task.observation_field(),
+                    NoesisObservationField::ActiveEntity,
+                    1.0,
+                );
                 set_feature(
                     &mut query_observation,
                     query_node,
-                    8,
-                    8,
+                    task.observation_field(),
+                    NoesisObservationField::ActiveEntity,
+                    1.0,
+                );
+                set_feature(
+                    &mut query_observation,
+                    query_node,
+                    NoesisObservationField::QueryNode,
+                    NoesisObservationField::QueryNode,
+                    1.0,
+                );
+                set_feature(
+                    &mut query_observation,
+                    query_node,
+                    NoesisObservationField::MemoryKeyBit0,
+                    NoesisObservationField::MemoryKeyBit0,
                     (query_key & 1) as f32,
                 );
                 set_feature(
                     &mut query_observation,
                     query_node,
-                    9,
-                    9,
+                    NoesisObservationField::MemoryKeyBit1,
+                    NoesisObservationField::MemoryKeyBit1,
                     ((query_key >> 1) & 1) as f32,
                 );
                 set_feature(
                     &mut query_observation,
                     query_node,
-                    10,
-                    10,
+                    NoesisObservationField::MemoryKeyBit2,
+                    NoesisObservationField::MemoryKeyBit2,
                     ((query_key >> 2) & 1) as f32,
                 );
                 set_feature(
                     &mut query_observation,
                     query_node,
-                    11,
-                    11,
+                    NoesisObservationField::MemoryKeyBit3,
+                    NoesisObservationField::MemoryKeyBit3,
                     ((query_key >> 3) & 1) as f32,
                 );
                 set_feature(
                     &mut query_observation,
                     query_node,
-                    22,
-                    22,
+                    NoesisObservationField::MemoryKeyBit4,
+                    NoesisObservationField::MemoryKeyBit4,
                     ((query_key >> 4) & 1) as f32,
                 );
                 let selected = keys.iter().position(|key| *key == query_key).unwrap();
@@ -492,37 +634,55 @@ impl Example {
                 for row in 0..side {
                     for col in 0..side {
                         let node = row * side + col;
-                        set_feature(&mut observation, node, task.index(), 13, 1.0);
-                        set_feature(&mut observation, node, 7, 7, f32::from(input[node]));
                         set_feature(
                             &mut observation,
                             node,
-                            16,
-                            16,
+                            task.observation_field(),
+                            NoesisObservationField::ActiveEntity,
+                            1.0,
+                        );
+                        set_feature(
+                            &mut observation,
+                            node,
+                            NoesisObservationField::SymbolInput,
+                            NoesisObservationField::SymbolInput,
+                            f32::from(input[node]),
+                        );
+                        set_feature(
+                            &mut observation,
+                            node,
+                            NoesisObservationField::Position,
+                            NoesisObservationField::Position,
                             row as f32 / (side - 1).max(1) as f32,
                         );
                         set_feature(
                             &mut observation,
                             node,
-                            17,
-                            17,
+                            NoesisObservationField::GridColumn,
+                            NoesisObservationField::GridColumn,
                             col as f32 / (side - 1).max(1) as f32,
                         );
                         set_feature(
                             &mut observation,
                             node,
-                            18,
-                            18,
+                            NoesisObservationField::GridReflectHorizontal,
+                            NoesisObservationField::GridReflectHorizontal,
                             f32::from(rule == 0 || rule == 4),
                         );
                         set_feature(
                             &mut observation,
                             node,
-                            19,
-                            19,
+                            NoesisObservationField::GridReflectVertical,
+                            NoesisObservationField::GridReflectVertical,
                             f32::from(rule == 1 || rule == 4),
                         );
-                        set_feature(&mut observation, node, 20, 20, f32::from(rule == 2));
+                        set_feature(
+                            &mut observation,
+                            node,
+                            NoesisObservationField::GridInvertSymbol,
+                            NoesisObservationField::GridInvertSymbol,
+                            f32::from(rule == 2),
+                        );
                         for other in 0..active {
                             attention_mask[node * MAX_NODES + other] = 1;
                         }
@@ -624,11 +784,22 @@ impl Example {
             self.label_mask.clone()
         }
     }
+
+    fn feature(&self, node: usize, field: NoesisObservationField) -> f32 {
+        self.initial_observation[node * OBSERVATION_WIDTH + field.index()]
+    }
 }
 
-fn set_feature(data: &mut [f32], node: usize, first: usize, second: usize, value: f32) {
-    data[node * OBSERVATION_WIDTH + first] = value;
-    data[node * OBSERVATION_WIDTH + second] = value;
+fn set_feature(
+    data: &mut [f32],
+    node: usize,
+    first: NoesisObservationField,
+    second: NoesisObservationField,
+    value: f32,
+) {
+    let offset = node * OBSERVATION_WIDTH;
+    data[offset + first.index()] = value;
+    data[offset + second.index()] = value;
 }
 
 fn main() -> Result<()> {
@@ -676,6 +847,34 @@ fn main() -> Result<()> {
         }
     };
     device.seed(args.seed);
+    if let Some(manifest_path) = &args.fixed_pool_checkpoint {
+        let manifest: ArtifactManifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
+        anyhow::ensure!(
+            manifest.observation_schema_id == "jev.noesis.entity/v2"
+                && manifest.observation_width == OBSERVATION_WIDTH,
+            "fixed-pool checkpoint does not use Noesis observation schema v2"
+        );
+        let checkpoint_path = manifest_path.with_extension("bpk");
+        let model = NoesisModel::new(
+            manifest.observation_width,
+            manifest.hidden_width,
+            manifest.message_width,
+            &device,
+        )?
+        .try_load_file(checkpoint_path)
+        .context("loading fixed-pool Noesis checkpoint")?
+        .valid();
+        let metrics = evaluate_fixed_candidate_pools(
+            &model,
+            &test,
+            &device,
+            args.seed ^ 0x504f_4f4c_4556_414c,
+        )?;
+        let report = serde_json::to_vec_pretty(&metrics)?;
+        fs::write(args.output_dir.join("fixed-candidate-pool.json"), &report)?;
+        println!("{}", String::from_utf8_lossy(&report));
+        return Ok(());
+    }
     let train_device = device.clone().autodiff();
     let mut model = NoesisModel::new(
         OBSERVATION_WIDTH,
@@ -702,8 +901,8 @@ fn main() -> Result<()> {
     } else {
         0
     };
-    let estimated_training_bytes = estimated_model_and_activation_bytes
-        .saturating_add(cuda_backend_reserve_bytes);
+    let estimated_training_bytes =
+        estimated_model_and_activation_bytes.saturating_add(cuda_backend_reserve_bytes);
     if estimated_training_bytes > args.max_vram_mib * 1024 * 1024 {
         bail!("training memory estimate exceeds the configured VRAM budget")
     }
@@ -785,9 +984,7 @@ fn main() -> Result<()> {
     }
     let measured_process_vram_training_peak_bytes =
         monitor.as_ref().map(CudaBudgetMonitor::peak_bytes);
-    let cuda_process_baseline_bytes = monitor
-        .as_ref()
-        .map(CudaBudgetMonitor::baseline_bytes);
+    let cuda_process_baseline_bytes = monitor.as_ref().map(CudaBudgetMonitor::baseline_bytes);
     let cuda_gpu_name = monitor
         .as_ref()
         .map(|monitor| monitor.gpu_name().to_owned());
@@ -913,6 +1110,8 @@ fn main() -> Result<()> {
         args.seed,
     )?;
     let test_millis = test_start.elapsed().as_millis();
+    let fixed_candidate_pool =
+        evaluate_fixed_candidate_pools(&model, &test, &device, args.seed ^ 0x504f_4f4c_4556_414c)?;
     if let Some(monitor) = &monitor {
         monitor.check_batch_boundary()?;
     }
@@ -934,7 +1133,7 @@ fn main() -> Result<()> {
     let noesis_artifact_sha256 = manifest.checkpoint_sha256.clone();
     let manifest_path = args.output_dir.join("noesis.manifest.json");
     fs::write(manifest_path, manifest.to_json_bytes()?)?;
-    fs::write(args.output_dir.join("noesis.bpk"), &checkpoint)?;
+    fs::write(args.output_dir.join("noesis.manifest.bpk"), &checkpoint)?;
     let report = Report {
         experiment: "jev_multitask_noesis_reflection_v1",
         claim: "Shared Noesis architecture trained across five generated structured task families; experimental, not general reasoning proof",
@@ -969,6 +1168,7 @@ fn main() -> Result<()> {
         training_millis,
         validation_millis,
         test_millis,
+        fixed_candidate_pool,
         peak_rss_after_data_kib,
         peak_rss_after_training_kib,
         peak_rss_kib: peak_rss_kib(),
@@ -1034,8 +1234,7 @@ fn episode_loss(
     let mut feedback = vec![0.0_f32; rows];
     let mut random = Rng(seed.max(1));
     let mut total_loss = Tensor::zeros([1], device);
-    let mut best_scores = vec![f32::INFINITY; batch];
-    let mut best_candidates = vec![None::<Vec<f32>>; batch];
+    let mut best_candidates = vec![None::<CandidateSnapshot>; batch];
     let mut best_state = Tensor::zeros([rows, model.core.hidden_width()], device);
     for step in 0..MAX_STEPS {
         let (observation_values, targets, label_mask) =
@@ -1057,7 +1256,7 @@ fn episode_loss(
         let candidate = sample_binary(&probabilities, &mut random);
         let conditioned = Tensor::from_data(
             TensorData::new(
-                candidate_conditioned_observations(&observation_values, &candidate, rows),
+                candidate_conditioned_observations(&observation_values, &candidate, rows)?,
                 [rows, OBSERVATION_WIDTH],
             ),
             device,
@@ -1072,9 +1271,11 @@ fn episode_loss(
             .sum()
             / count.clone();
         let mut diagnostic_severity = vec![None; batch];
-        let mut episode_rewards = vec![0.0_f32; batch];
         let mut process_failures = vec![None; batch];
+        let mut outcome_rewards = vec![0.0_f32; batch];
         let mut selected_scores = vec![0.0_f32; batch];
+        let mut selected_diagnostics = vec![None; batch];
+        let mut selected_candidates = candidate.clone();
         let mut choose_current = vec![1.0_f32; rows];
         let mut save_current = vec![0.0_f32; rows];
         let critic_probabilities = activation::sigmoid(evaluated.criticism_logits.clone())
@@ -1114,8 +1315,7 @@ fn episode_loss(
                 }
             }
             let outcome_reward = if labelled > 0 && correct { 1.0 } else { 0.0 };
-            let process_reward = severity.map_or(0.5, |value| 1.0 - value);
-            episode_rewards[sample_index] = 0.5 * outcome_reward + 0.5 * process_reward;
+            outcome_rewards[sample_index] = outcome_reward;
             let critic_score = critic_probabilities[base..base + MAX_NODES]
                 .iter()
                 .zip(&label_mask[base..base + MAX_NODES])
@@ -1126,24 +1326,26 @@ fn episode_loss(
                     .sum::<f32>()
                     .max(1.0);
             selected_scores[sample_index] = critic_score;
-            if labelled > 0
-                && matches!(training_mode, TrainingMode::ScheduledDiagnosis)
-                && critic_score > best_scores[sample_index]
-            {
-                choose_current[base..base + MAX_NODES].fill(0.0);
-                save_current[base..base + MAX_NODES].fill(0.0);
-                let selected = best_candidates[sample_index]
-                    .as_ref()
-                    .expect("a ranked candidate exists with a finite saved score");
-                previous[base..base + MAX_NODES].copy_from_slice(selected);
-                selected_scores[sample_index] = best_scores[sample_index];
-            } else if labelled > 0 && matches!(training_mode, TrainingMode::ScheduledDiagnosis) {
-                best_scores[sample_index] = critic_score;
-                best_candidates[sample_index] = Some(sample_candidate.to_vec());
-                save_current[base..base + MAX_NODES].fill(1.0);
-                previous[base..base + MAX_NODES].copy_from_slice(sample_candidate);
-            } else {
-                previous[base..base + MAX_NODES].copy_from_slice(sample_candidate);
+            if labelled > 0 && matches!(training_mode, TrainingMode::ScheduledDiagnosis) {
+                let current = CandidateSnapshot {
+                    proposal: sample_candidate.to_vec(),
+                    critic_score,
+                    diagnostic: severity,
+                };
+                let (selected, keep_current) =
+                    rank_candidate(current.clone(), best_candidates[sample_index].as_ref());
+                selected_candidates[base..base + MAX_NODES].copy_from_slice(&selected.proposal);
+                selected_scores[sample_index] = selected.critic_score;
+                selected_diagnostics[sample_index] = selected.diagnostic;
+                if keep_current {
+                    best_candidates[sample_index] = Some(current);
+                    save_current[base..base + MAX_NODES].fill(1.0);
+                } else {
+                    choose_current[base..base + MAX_NODES].fill(0.0);
+                    save_current[base..base + MAX_NODES].fill(0.0);
+                }
+            } else if labelled > 0 {
+                selected_diagnostics[sample_index] = severity;
             }
         }
 
@@ -1213,7 +1415,7 @@ fn episode_loss(
         let critic_loss = (critic_bce * critic_weights).sum() / critic_normalizer;
 
         let mut reward_targets = vec![0.0; rows];
-        for (sample_index, reward) in episode_rewards.iter().enumerate() {
+        for (sample_index, reward) in outcome_rewards.iter().enumerate() {
             let base = sample_index * MAX_NODES;
             for node in 0..MAX_NODES {
                 if label_mask[base + node] > 0.0 {
@@ -1222,13 +1424,15 @@ fn episode_loss(
             }
         }
         let reward_targets = Tensor::from_data(TensorData::new(reward_targets, [rows]), device);
-        let value_loss =
-            ((value_logits.clone() - reward_targets.clone()).powf_scalar(2.0) * mask.clone()).sum()
-                / count.clone();
+        let value_probabilities = activation::sigmoid(value_logits.clone());
+        let value_loss = ((value_probabilities.clone() - reward_targets.clone()).powf_scalar(2.0)
+            * mask.clone())
+        .sum()
+            / count.clone();
         let sampled = Tensor::from_data(TensorData::new(candidate.clone(), [rows]), device);
         let log_probability = -activation::softplus(-logits.clone(), 1.0) * sampled.clone()
             - activation::softplus(logits, 1.0) * (sampled.ones_like() - sampled);
-        let advantage = (reward_targets - value_logits.detach()).detach();
+        let advantage = (reward_targets - value_probabilities.detach()).detach();
         let policy_loss = -(log_probability * advantage * mask).sum() / count;
 
         total_loss = total_loss
@@ -1257,7 +1461,7 @@ fn episode_loss(
                     }
                 }
                 TrainingMode::ScheduledDiagnosis => {
-                    if let Some(severity) = diagnostic_severity[sample_index] {
+                    if let Some(severity) = selected_diagnostics[sample_index] {
                         let oracle_ratio = 1.0 - progress.clamp(0.0, 1.0);
                         let signal =
                             oracle_ratio * severity + (1.0 - oracle_ratio) * learned_feedback;
@@ -1266,9 +1470,12 @@ fn episode_loss(
                 }
             }
         }
-        previous = candidate;
+        // The next recurrent observation must consume the candidate whose
+        // latent state was selected above, never the rejected fresh proposal.
+        previous = selected_candidates;
         if (step + 1) % tbptt_window == 0 && step + 1 < MAX_STEPS {
             state = state.detach();
+            best_state = best_state.detach();
         }
     }
     Ok(total_loss / MAX_STEPS as f32)
@@ -1293,7 +1500,7 @@ fn process_diagnostic(example: &Example, candidate: &[f32]) -> Option<f32> {
     let violations = match example.task {
         TaskFamily::RelationalLogic => {
             let source = (0..active)
-                .find(|node| example.initial_observation[*node * OBSERVATION_WIDTH + 5] > 0.5)?;
+                .find(|node| example.feature(*node, NoesisObservationField::SourceNode) > 0.5)?;
             let mut reachable = vec![false; active];
             reachable[source] = true;
             let mut frontier = vec![source];
@@ -1331,7 +1538,7 @@ fn process_diagnostic(example: &Example, candidate: &[f32]) -> Option<f32> {
         TaskFamily::PrefixArithmetic => {
             let mut violations = 0_usize;
             for node in 0..active {
-                let bit = example.initial_observation[node * OBSERVATION_WIDTH + 7] >= 0.5;
+                let bit = example.feature(node, NoesisObservationField::SymbolInput) >= 0.5;
                 let previous = node > 0 && candidate[node - 1] >= 0.5;
                 let expected = previous ^ bit;
                 violations += usize::from((candidate[node] >= 0.5) != expected);
@@ -1372,18 +1579,20 @@ fn candidate_conditioned_observations(
     observations: &[f32],
     candidates: &[f32],
     rows: usize,
-) -> Vec<f32> {
+) -> Result<Vec<f32>> {
+    anyhow::ensure!(
+        rows > 0 && observations.len() == rows * OBSERVATION_WIDTH && candidates.len() == rows,
+        "Candidate-conditioned observation dimensions do not match schema v2"
+    );
     let mut conditioned = observations.to_vec();
-    for (row, candidate) in candidates.iter().copied().enumerate().take(rows) {
-        set_feature(
-            &mut conditioned,
-            row,
-            NOESIS_CANDIDATE_CONDITION_FEATURE,
-            NOESIS_CANDIDATE_CONDITION_FEATURE,
-            candidate,
-        );
+    for (row, candidate) in candidates.iter().copied().enumerate() {
+        let start = row * OBSERVATION_WIDTH;
+        let mut typed =
+            NoesisObservationV2::from_slice(&conditioned[start..start + OBSERVATION_WIDTH])?;
+        typed.set(NoesisObservationField::CandidateProposal, candidate)?;
+        conditioned[start..start + OBSERVATION_WIDTH].copy_from_slice(typed.as_slice());
     }
-    conditioned
+    Ok(conditioned)
 }
 
 fn batch_attention(samples: &[&Example]) -> Vec<f32> {
@@ -1575,7 +1784,7 @@ fn evaluate(
             let mut candidate = sample_binary(&probabilities, &mut rng);
             let conditioned = Tensor::from_data(
                 TensorData::new(
-                    candidate_conditioned_observations(&obs, &candidate, MAX_NODES),
+                    candidate_conditioned_observations(&obs, &candidate, MAX_NODES)?,
                     [MAX_NODES, OBSERVATION_WIDTH],
                 ),
                 device,
@@ -1808,6 +2017,153 @@ fn evaluate(
     })
 }
 
+/// Compares selectors on one immutable candidate pool per example. Candidate
+/// generation is autoregressive and uses only model predictions; labels are
+/// read only after the pool is complete to calculate the exact oracle ceiling.
+fn evaluate_fixed_candidate_pools(
+    model: &NoesisModel,
+    examples: &[Example],
+    device: &Device,
+    seed: u64,
+) -> Result<FixedPoolMetrics> {
+    #[derive(Clone)]
+    struct ScoredCandidate {
+        proposal: Vec<f32>,
+        critic: f32,
+        confidence: f32,
+        errors: usize,
+    }
+
+    let started = Instant::now();
+    let mut confidence_success = 0;
+    let mut random_success = 0;
+    let mut critic_success = 0;
+    let mut oracle_success = 0;
+    let mut critic_oracle_match = 0;
+    let mut pass_at_k = 0;
+    let mut random = Rng(seed.max(1));
+    for (example_index, example) in examples.iter().enumerate() {
+        let attention = Tensor::from_data(
+            TensorData::new(
+                example
+                    .attention_mask
+                    .iter()
+                    .map(|value| *value as f32)
+                    .collect(),
+                [MAX_NODES, MAX_NODES],
+            ),
+            device,
+        );
+        let labels = example.labels_at(MAX_STEPS - 1);
+        let mut state = model.core.initial_state(MAX_NODES, device)?;
+        let mut previous = vec![0.0; MAX_NODES];
+        let mut feedback = vec![0.0; MAX_NODES];
+        let mut episode_rng = Rng(seed.wrapping_add(example_index as u64).max(1));
+        let mut pool = Vec::with_capacity(MAX_STEPS);
+        for step in 0..MAX_STEPS {
+            let observation = example.observations_at(step, &previous, &feedback);
+            let output = model.forward_graph(
+                Tensor::from_data(
+                    TensorData::new(observation.clone(), [MAX_NODES, OBSERVATION_WIDTH]),
+                    device,
+                ),
+                state.clone(),
+                Tensor::zeros([MAX_NODES, MESSAGE_WIDTH], device),
+                attention.clone(),
+            )?;
+            let probabilities = activation::sigmoid(output.reachability_logits.clone())
+                .into_data()
+                .try_to_vec::<f32>()?;
+            let proposal = sample_binary(&probabilities, &mut episode_rng);
+            let conditioned =
+                candidate_conditioned_observations(&observation, &proposal, MAX_NODES)?;
+            let evaluated = model.forward_graph(
+                Tensor::from_data(
+                    TensorData::new(conditioned, [MAX_NODES, OBSERVATION_WIDTH]),
+                    device,
+                ),
+                state.clone(),
+                Tensor::zeros([MAX_NODES, MESSAGE_WIDTH], device),
+                attention.clone(),
+            )?;
+            let critic_probabilities = activation::sigmoid(evaluated.criticism_logits)
+                .into_data()
+                .try_to_vec::<f32>()?;
+            let critic = critic_probabilities
+                .iter()
+                .zip(&labels)
+                .map(|(score, active)| score * active)
+                .sum::<f32>()
+                / labels.iter().sum::<f32>().max(1.0);
+            let confidence = probabilities
+                .iter()
+                .zip(&labels)
+                .map(|(probability, active)| (2.0 * (probability - 0.5).abs()) * active)
+                .sum::<f32>()
+                / labels.iter().sum::<f32>().max(1.0);
+            let errors = proposal
+                .iter()
+                .zip(&example.targets)
+                .zip(&labels)
+                .filter(|((guess, target), active)| {
+                    **active > 0.0 && ((**guess >= 0.5) != (**target >= 0.5))
+                })
+                .count();
+            pool.push(ScoredCandidate {
+                proposal: proposal.clone(),
+                critic,
+                confidence,
+                errors,
+            });
+            state = evaluated.latent;
+            previous = proposal;
+            feedback.fill(0.0);
+        }
+        let confidence_index = pool
+            .iter()
+            .enumerate()
+            .max_by(|(_, left), (_, right)| left.confidence.total_cmp(&right.confidence))
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let critic_index = pool
+            .iter()
+            .enumerate()
+            .min_by(|(_, left), (_, right)| left.critic.total_cmp(&right.critic))
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let oracle_index = pool
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, candidate)| candidate.errors)
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        let random_index = random.range(0, pool.len() - 1);
+        confidence_success += usize::from(pool[confidence_index].errors == 0);
+        random_success += usize::from(pool[random_index].errors == 0);
+        critic_success += usize::from(pool[critic_index].errors == 0);
+        oracle_success += usize::from(pool[oracle_index].errors == 0);
+        critic_oracle_match += usize::from(pool[critic_index].errors == pool[oracle_index].errors);
+        pass_at_k += usize::from(pool.iter().any(|candidate| candidate.errors == 0));
+        debug_assert_eq!(pool[oracle_index].proposal.len(), MAX_NODES);
+    }
+    let examples_count = examples.len().max(1);
+    let ratio = |value: usize| value as f64 / examples_count as f64;
+    Ok(FixedPoolMetrics {
+        examples: examples.len(),
+        candidates_per_example: MAX_STEPS,
+        pass_at_k: ratio(pass_at_k),
+        confidence_selected_success: ratio(confidence_success),
+        random_selected_success: ratio(random_success),
+        learned_critic_selected_success: ratio(critic_success),
+        oracle_selected_success: ratio(oracle_success),
+        critic_selection_matches_oracle: ratio(critic_oracle_match),
+        candidate_generation_forward_passes: examples.len() * MAX_STEPS,
+        candidate_evaluation_forward_passes: examples.len() * MAX_STEPS,
+        evaluation_micros: started.elapsed().as_micros(),
+        caveat: "The pool contains eight autoregressive binary assignments generated by the evaluated checkpoint; selectors rank the same pool, with exact labels used only for outcome scoring and the oracle ceiling.",
+    })
+}
+
 fn gradient_norm(model: &NoesisModel, gradients: &GradientsParams) -> f64 {
     struct Visitor<'a> {
         gradients: &'a GradientsParams,
@@ -1880,7 +2236,7 @@ mod tests {
                 MAX_NODES * OBSERVATION_WIDTH
             );
             assert!((0..sample.active_nodes)
-                .all(|node| { sample.initial_observation[node * OBSERVATION_WIDTH + 13] == 1.0 }));
+                .all(|node| { sample.feature(node, NoesisObservationField::ActiveEntity) == 1.0 }));
             assert!(sample
                 .attention_mask
                 .chunks_exact(MAX_NODES)
@@ -1903,12 +2259,16 @@ mod tests {
         let query = sample
             .query_observation
             .chunks_exact(OBSERVATION_WIDTH)
-            .position(|row| row[6] == 1.0)
+            .position(|row| row[NoesisObservationField::QueryNode.index()] == 1.0)
             .unwrap();
         assert_eq!(sample.labels_at(0).iter().sum::<f32>(), 0.0);
         assert_eq!(sample.labels_at(1)[query], 1.0);
         for node in 0..sample.active_nodes - 1 {
-            assert_eq!(sample.query_observation[node * OBSERVATION_WIDTH + 12], 0.0);
+            assert_eq!(
+                sample.query_observation
+                    [node * OBSERVATION_WIDTH + NoesisObservationField::MemoryValue.index()],
+                0.0
+            );
         }
     }
 
@@ -1975,7 +2335,7 @@ mod tests {
         let mut all_reachable_graph = unreachable.clone();
         let source = (0..all_reachable_graph.active_nodes)
             .find(|node| {
-                all_reachable_graph.initial_observation[*node * OBSERVATION_WIDTH + 5] > 0.5
+                all_reachable_graph.feature(*node, NoesisObservationField::SourceNode) > 0.5
             })
             .unwrap();
         for node in 0..all_reachable_graph.active_nodes {
@@ -1992,16 +2352,52 @@ mod tests {
         let observation = vec![0.0; MAX_NODES * OBSERVATION_WIDTH];
         let mut candidate = vec![0.0; MAX_NODES];
         candidate[3] = 1.0;
-        let conditioned = candidate_conditioned_observations(&observation, &candidate, MAX_NODES);
+        let mut observation = observation;
+        let mut typed = NoesisObservationV2::from_slice(
+            &observation[3 * OBSERVATION_WIDTH..4 * OBSERVATION_WIDTH],
+        )
+        .unwrap();
+        typed.set(NoesisObservationField::GridColumn, 0.75).unwrap();
+        observation[3 * OBSERVATION_WIDTH..4 * OBSERVATION_WIDTH].copy_from_slice(typed.as_slice());
+        let conditioned =
+            candidate_conditioned_observations(&observation, &candidate, MAX_NODES).unwrap();
+        let typed = NoesisObservationV2::from_slice(
+            &conditioned[3 * OBSERVATION_WIDTH..4 * OBSERVATION_WIDTH],
+        )
+        .unwrap();
+        assert_eq!(typed.get(NoesisObservationField::CandidateProposal), 1.0);
+        assert_eq!(typed.get(NoesisObservationField::GridColumn), 0.75);
+        let unconditioned = NoesisObservationV2::from_slice(
+            &conditioned[2 * OBSERVATION_WIDTH..3 * OBSERVATION_WIDTH],
+        )
+        .unwrap();
         assert_eq!(
-            conditioned[3 * OBSERVATION_WIDTH + NOESIS_CANDIDATE_CONDITION_FEATURE],
-            1.0
-        );
-        assert_eq!(
-            conditioned[2 * OBSERVATION_WIDTH + NOESIS_CANDIDATE_CONDITION_FEATURE],
+            unconditioned.get(NoesisObservationField::CandidateProposal),
             0.0
         );
-        assert_eq!(conditioned[3 * OBSERVATION_WIDTH + 18], 0.0);
+        assert_ne!(
+            NoesisObservationField::GridColumn.index(),
+            NoesisObservationField::CandidateProposal.index()
+        );
+    }
+
+    #[test]
+    fn historical_candidate_rollback_preserves_proposal_score_and_diagnostic() {
+        let historical = CandidateSnapshot {
+            proposal: vec![0.0, 1.0, 1.0],
+            critic_score: 0.2,
+            diagnostic: Some(0.25),
+        };
+        let current = CandidateSnapshot {
+            proposal: vec![1.0, 0.0, 0.0],
+            critic_score: 0.8,
+            diagnostic: Some(0.75),
+        };
+        let (selected, keep_current) = rank_candidate(current, Some(&historical));
+        assert!(!keep_current);
+        assert_eq!(selected.proposal, historical.proposal);
+        assert_eq!(selected.critic_score, historical.critic_score);
+        assert_eq!(selected.diagnostic, historical.diagnostic);
     }
 
     #[test]
@@ -2020,6 +2416,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(metrics.mean_candidates_evaluated, 1.0);
+    }
+
+    #[test]
+    fn fixed_candidate_pool_reports_all_selectors_on_the_same_candidates() {
+        let device = Device::flex();
+        let model = NoesisModel::new(OBSERVATION_WIDTH, 32, MESSAGE_WIDTH, &device).unwrap();
+        let example = Example::generate(61, 0, false);
+        let metrics = evaluate_fixed_candidate_pools(&model, &[example], &device, 91).unwrap();
+        assert_eq!(metrics.examples, 1);
+        assert_eq!(metrics.candidates_per_example, MAX_STEPS);
+        assert_eq!(metrics.candidate_generation_forward_passes, MAX_STEPS);
+        assert_eq!(metrics.candidate_evaluation_forward_passes, MAX_STEPS);
+        for value in [
+            metrics.pass_at_k,
+            metrics.confidence_selected_success,
+            metrics.random_selected_success,
+            metrics.learned_critic_selected_success,
+            metrics.oracle_selected_success,
+            metrics.critic_selection_matches_oracle,
+        ] {
+            assert!((0.0..=1.0).contains(&value));
+        }
+        assert_eq!(metrics.pass_at_k, metrics.oracle_selected_success);
     }
 
     #[test]

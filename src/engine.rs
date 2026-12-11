@@ -3798,7 +3798,10 @@ mod execution_settings_tests {
             .await
             .unwrap();
         assert_eq!(result.format_version, 1);
-        assert_eq!(result.model_format_version, 1);
+        assert_eq!(
+            result.model_format_version,
+            cogfabric_jev_model::ARTIFACT_FORMAT_VERSION
+        );
         assert_eq!(result.role, crate::jev::Role::Noesis);
         assert_eq!(result.model_training_steps, 120);
         assert_eq!(
