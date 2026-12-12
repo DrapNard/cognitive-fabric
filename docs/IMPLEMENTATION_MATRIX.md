@@ -9172,8 +9172,9 @@ and operator approval.
 | Held-out report recording and candidate handoff | Partial | `TrainingResult` binds same-runner report/artifact hashes; schema 16 separately records the pinned native Solver evaluator report against an inactive candidate and artifact | Evaluator executable SHA is self-declared; the evaluator remains semantically non-independent and is not an approval or safety gate. |
 
 Focused validation passes six training-job store tests and one CLI workflow test.
-The full `cargo test --workspace --all-targets --quiet` run passes 916 root-library
-tests (one intentionally ignored) and all workspace integration targets. The corrected
+The full `cargo test --all-targets` run on 2026-12-12 passes 939 root-library
+tests (one intentionally ignored), all enabled binary tests, and all integration
+targets, including the all-role durable Noesis HTTP regression. The corrected
 `modular_noesis::tests::artifact_roundtrip_binds_state_to_role_and_hash` regression
 also passes; it now guarantees a changed digest even when the original begins with
 `0`. `cargo fmt --all -- --check`, `git diff --check`,
@@ -9232,7 +9233,7 @@ artifact/report validation remains part of the end-to-end training-job tests.
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
 | Versioned native Noesis artifact registration | Partial | Schema-14 `native_model_candidates`, `Store::register_native_candidate`, `native-candidate register/list`; validates completed runner-pinned v2 Solver, Critic, Explorer, Planner or Reflector job, role-specific metric, result hashes, bundle, Flex-loaded role/architecture/parameter cap; immutable inactive rows and append-only audit | Same-runner evaluation is non-independent; separate evaluator reports are Solver-only; no activation or promotion |
-| Execution of a registered bundle | Partial | `Store::native_candidate_bundle` revalidates provenance/content; `Engine::with_registered_modular_noesis_candidates` requires `model.select` and explicit approval; focused Critic Engine inference and Solver HTTP path return `unverified` and audit candidate ID/version | Fixed startup selection only; no dynamic unload/replacement, evaluator-backed result verification, or active registry state |
+| Execution of a registered bundle | Partial | `Store::native_candidate_bundle` revalidates provenance/content; `Engine::with_registered_modular_noesis_candidates` requires `model.select` and explicit approval; all five roles complete authenticated durable session steps and return `unverified`; guarded expected-revision replacement preserves in-flight `Arc` snapshots | No unload or evaluator-backed result verification; registry candidates remain inactive |
 | Schema migration and registry integrity | Implemented | v13→14 migration, atomic conflict rollback, duplicate job rejection, immutable/inactive-state triggers, artifact tamper checks and role/architecture validation | Same-user DB/file modification remains detectable integrity failure, not hostile-owner isolation |
 
 Focused verification: `cargo test --lib store::native_candidates::tests` and
@@ -9242,7 +9243,7 @@ Focused verification: `cargo test --lib store::native_candidates::tests` and
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Operator-pinned candidate service loading | Partial | `crates/cogfabric-server/src/main.rs`: repeated `--native-noesis-candidate ID@VERSION` plus required `--approve-native-noesis-candidates`; Store revalidates the artifact and Engine retains registry ID/version in dispatch audit; no client-supplied candidate selector | Candidate loading is limited to five Noesis roles and per-process memory; result verification, unloading, and linking the separate evaluator report remain |
+| Operator-pinned candidate service loading | Partial | `crates/cogfabric-server/src/main.rs`: repeated `--native-noesis-candidate ID@VERSION` or current selection plus required approval; Store revalidates the artifact and Engine retains registry ID/version in dispatch audit; authenticated expected-revision replacement is opt-in; no client-supplied candidate selector | Candidate loading is limited to five Noesis roles and per-process memory; result verification, unloading, and linking the separate evaluator report remain |
 
 `crates/cogfabric-server/tests/native_candidate_startup.rs` covers missing
 selection/approval denials. Core tests cover bundle provenance, explicit
@@ -9317,7 +9318,7 @@ SQLite, a model report or user-supplied payload is signaled.
 | Persist exact native candidate selection history | Partial | Schema 17 `native_model_selections` is append-only and bounded; operator `select` pins candidate ID/version/artifact SHA under capability+role with compare-and-swap revision; `current-selection`/`selection-history` inspection and startup loading resolve the current pin | Pins are per Store rather than a transactional engine routing state; model remains marked inactive; dynamic load/unload, task-level selection migration and production approval are absent |
 | Roll back to an earlier native selection | Partial | `native-candidate rollback` appends a new revision referencing an earlier exact selection; Store revalidates the candidate bundle and rejects stale revisions, mismatched capability/role, wrong artifact, and non-earlier targets for Noesis and Praxis | Rollback is an experimental startup pin, not candidate promotion or neural safety approval |
 | Guard selected-candidate startup loading | Implemented | Server requires explicit approval, resolves exact current Noesis and Praxis pins, rechecks candidate version/hash and full artifact bundle, and loads candidates into Engine; authenticated expected-revision routes can atomically replace loaded Praxis and Noesis roles after active durable sessions close; responses remain unverified | Unloading and aggregate residency accounting are absent; no incompatible-state migration or ordinary task-level candidate routing |
-| Execute registered Praxis candidate over HTTP | Partial | `crates/cogfabric-server/src/lib.rs` exposes authenticated bounded `/v1/jev/praxis-step`; Engine checks finite feature bounds and exact artifact observation width; caller-persisted recurrent memory is bound to model ID, artifact hash and candidate pin; tests cover auth/schema/dimension denial, continuation and stale-pin rejection; a real seed-7 candidate loaded from its current Store pin completed two consecutive HTTP steps | Multi-step state is caller-persisted rather than stored as a durable CGF session; no integration with broader task orchestration, tools or independent verification; the trained candidate scored 0/8 on its same-runner test split |
+| Execute registered Praxis candidate over HTTP | Partial | `crates/cogfabric-server/src/lib.rs` exposes authenticated bounded `/v1/jev/praxis-step` and SQLite-backed durable `/v1/jev/praxis-sessions` create/step/close; Engine checks finite feature bounds and exact artifact observation/action schema; session state is pinned to model ID, artifact hash and candidate selection, with atomic single-writer claims and a 64-step cap; tests cover auth/schema/dimension denial, continuation, stale-pin rejection and live replacement gating | No integration with broader task orchestration, tools or independent verification; the trained candidate scored 0/8 on its same-runner test split; aggregate residency limits and unload remain absent |
 
 Schema 17 selection history is a reversible operator deployment choice. It does
 not mutate the immutable candidate record or declare the artifact safe.
