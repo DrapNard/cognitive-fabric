@@ -13,8 +13,11 @@ bundle plus a same-runner held-out report. The lifecycle was exercised through
 runner registration, prepared-job creation and execution (16 episodes, one
 epoch, 16 updates). It completed and stored the artifact; test greedy success
 was 0% on eight episodes. This verifies training mechanics, not model quality
-or independent evaluation. Praxis artifacts are not yet supported by the
-native candidate registry or activation path; they remain inactive.
+or independent evaluation. A completed Praxis job can now be registered as an
+immutable inactive native candidate after Rust reloads its bundle and checks
+same-runner evaluation provenance. Native selection and Engine loading still
+accept Noesis only, so Praxis candidates remain inactive and cannot yet be
+selected or executed through the registry.
 
 The runner is constrained by fixed profile bounds, an operator-approved
 executable, the existing child time/address-space limits and CPU-only device.

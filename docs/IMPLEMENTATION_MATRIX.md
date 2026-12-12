@@ -15,14 +15,21 @@ job bounds, report drift, pin mismatch and generic bundle corruption. A real
 CLI smoke verified descriptor registration and completed a 16-episode,
 one-epoch job with 16 updates and 0% test greedy success on eight episodes.
 
-**Remaining lifecycle gap:** the native candidate registry and approved model
-selection still support Noesis only. Praxis artifacts remain stored job outputs;
-they cannot yet be registered, selected, dynamically replaced, or consumed by a
-durable task session. Generated split identities are not independent data
-provenance, and same-runner evaluation is not independent.
+**Praxis candidate registration: Implemented experimentally.** A completed
+Praxis job can be registered only after Rust checks its same-runner evaluation,
+job lineage, and generic manifest/checkpoint bundle on CPU. The candidate is
+immutable and inactive. A regression test verifies registration and bundle
+reload and confirms that selection is refused while the Engine lacks registered
+Praxis loading.
+
+**Remaining lifecycle gap:** native candidate selection, rollback and Engine
+consumption still support Noesis only. Praxis candidates cannot yet be selected,
+dynamically replaced, or consumed by a durable task session. Generated split
+identities are not independent data provenance, and same-runner evaluation is
+not independent.
 
 **Checks:** root `cargo fmt --all -- --check`, `cargo check --all-targets`,
-`cargo test --all-targets` (934 library tests passed, one ignored, plus all
+`cargo test --all-targets` (935 library tests passed, one ignored, plus all
 binary and integration targets), and `cargo clippy --all-targets -- -D warnings`
 passed on 2026-12-12. The end-to-end CLI CPU smoke also completed successfully.
 

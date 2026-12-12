@@ -382,6 +382,10 @@ impl Store {
                 && candidate.artifact_sha256 == artifact_sha256,
             "Native candidate does not match the requested capability, role, version and artifact"
         );
+        ensure!(
+            candidate.role != "praxis",
+            "Praxis candidates cannot be selected until the Engine supports registered Praxis artifacts"
+        );
 
         let created = now();
         let mut connection = self.lock()?;
@@ -460,6 +464,10 @@ impl Store {
                 && candidate.version == target.candidate_version
                 && candidate.artifact_sha256 == target.artifact_sha256,
             "Rollback target candidate no longer matches its pinned artifact"
+        );
+        ensure!(
+            candidate.role != "praxis",
+            "Praxis candidates cannot be selected until the Engine supports registered Praxis artifacts"
         );
 
         let created = now();
@@ -572,16 +580,32 @@ impl Store {
             job.state == TrainingJobState::Completed,
             "Only completed training jobs can register candidates"
         );
+        let praxis_candidate =
+            job.spec.trainer_id == training_jobs::PRAXIS_ORCHESTRATION_TRAINER_ID;
         ensure!(
             job.spec.format_version == 2
-                && job.spec.trainer_id == training_jobs::NOESIS_ROLE_TRAINER_ID
-                && job.spec.trainer_revision == training_jobs::NOESIS_ROLE_TRAINER_REVISION
-                && matches!(
-                    job.spec.role.as_str(),
-                    "solver" | "critic" | "explorer" | "planner" | "reflector"
-                )
-                && job.spec.architecture_id == training_jobs::NOESIS_ROLE_ARCHITECTURE_ID,
-            "Native candidates require a supported supervised Noesis role job contract"
+                && if praxis_candidate {
+                    job.spec.trainer_revision
+                        == training_jobs::PRAXIS_ORCHESTRATION_TRAINER_REVISION
+                        && job.spec.role == "praxis"
+                        && job.spec.architecture_id
+                            == training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+                        && job.spec.trainer_config.as_ref().is_some_and(|config| {
+                            matches!(
+                                config,
+                                training_jobs::TrainingJobConfig::PraxisOrchestration { .. }
+                            )
+                        })
+                } else {
+                    job.spec.trainer_id == training_jobs::NOESIS_ROLE_TRAINER_ID
+                        && job.spec.trainer_revision == training_jobs::NOESIS_ROLE_TRAINER_REVISION
+                        && matches!(
+                            job.spec.role.as_str(),
+                            "solver" | "critic" | "explorer" | "planner" | "reflector"
+                        )
+                        && job.spec.architecture_id == training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                },
+            "Native candidate requires a supported supervised Jev job contract"
         );
         let trainer_sha256 = job
             .trainer_sha256
@@ -602,19 +626,39 @@ impl Store {
                 test_instances,
                 ..
             }) => (*train_instances, *test_instances),
+            Some(training_jobs::TrainingJobConfig::PraxisOrchestration {
+                train_episodes,
+                test_episodes,
+                ..
+            }) if praxis_candidate => (*train_episodes, *test_episodes),
             _ => {
                 return Err(anyhow!(
-                    "Native Noesis candidate has no pinned role configuration"
+                    "Native candidate has no supported pinned training configuration"
                 ))
             }
         };
+        let update_multiplier = if praxis_candidate || job.spec.role == "solver" {
+            1
+        } else {
+            2
+        };
         let expected_updates = u64::from(job.spec.max_epochs)
             .checked_mul(u64::from(train_instances))
-            .and_then(|updates| updates.checked_mul(if job.spec.role == "solver" { 1 } else { 2 }))
+            .and_then(|updates| updates.checked_mul(update_multiplier))
             .ok_or_else(|| anyhow!("Training optimizer update total overflow"))?;
         let identity = evaluation.get("dataset_identity");
-        let expected_metric = noesis_training_metric_name(&job.spec.role)
-            .ok_or_else(|| anyhow!("Unsupported native Noesis candidate role"))?;
+        let (expected_metric, expected_evaluator) = if praxis_candidate {
+            (
+                "test_greedy_success",
+                "praxis_orchestration.same_runner_test_split.v1",
+            )
+        } else {
+            (
+                noesis_training_metric_name(&job.spec.role)
+                    .ok_or_else(|| anyhow!("Unsupported native Noesis candidate role"))?,
+                "noesis_roles.same_runner_test_split.v1",
+            )
+        };
         ensure!(
             evaluation
                 .get("evaluator_independent")
@@ -633,6 +677,7 @@ impl Store {
                     .and_then(serde_json::Value::as_str)
                     == Some(result.metric_name.as_str())
                 && result.metric_name == expected_metric
+                && result.evaluator_id == expected_evaluator
                 && evaluation
                     .get("metric_value")
                     .and_then(serde_json::Value::as_f64)
@@ -671,21 +716,45 @@ impl Store {
                     == Some(job.spec.test_split_sha256.as_str()),
             "Native candidate provenance requires a same-runner evaluation report for its exact role"
         );
-        let (manifest_bytes, checkpoint_bytes) =
-            cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&artifact)?;
-        let loaded = cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes_flex(
-            &manifest_bytes,
-            &checkpoint_bytes,
-        )?;
-        ensure!(
-            loaded.manifest.architecture_id == job.spec.architecture_id
-                && loaded.manifest.mechanism.canonical_name() == job.spec.role
-                && loaded.manifest.parameter_count <= job.spec.max_trainable_parameters as usize,
-            "Native artifact does not match the completed job contract"
-        );
+        if praxis_candidate {
+            let (manifest_bytes, checkpoint_bytes) =
+                cogfabric_jev_model::decode_jev_artifact_bundle(&artifact)?;
+            let loaded = cogfabric_jev_model::LoadedJevArtifact::load_bytes(
+                &manifest_bytes,
+                &checkpoint_bytes,
+                cogfabric_jev_model::CognitiveRole::Praxis,
+                cogfabric_jev_model::cpu_device(),
+            )?;
+            ensure!(
+                loaded.manifest.architecture_id == job.spec.architecture_id
+                    && loaded.manifest.role == cogfabric_jev_model::CognitiveRole::Praxis
+                    && loaded.manifest.parameter_count
+                        <= job.spec.max_trainable_parameters as usize
+                    && loaded.manifest.observation_width == 33
+                    && loaded.manifest.hidden_width == 64
+                    && loaded.manifest.message_width == 12
+                    && loaded.manifest.action_count == 12
+                    && loaded.manifest.training_steps == expected_updates,
+                "Praxis artifact does not match the completed job contract"
+            );
+        } else {
+            let (manifest_bytes, checkpoint_bytes) =
+                cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&artifact)?;
+            let loaded = cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes_flex(
+                &manifest_bytes,
+                &checkpoint_bytes,
+            )?;
+            ensure!(
+                loaded.manifest.architecture_id == job.spec.architecture_id
+                    && loaded.manifest.mechanism.canonical_name() == job.spec.role
+                    && loaded.manifest.parameter_count
+                        <= job.spec.max_trainable_parameters as usize,
+                "Native artifact does not match the completed job contract"
+            );
+        }
         ensure!(
             result.artifact_bytes == artifact.len() as u64
-                && result.evaluator_id == "noesis_roles.same_runner_test_split.v1",
+                && result.evaluator_id == expected_evaluator,
             "Training result does not match the supported native artifact lifecycle"
         );
         let created = now();
@@ -812,17 +881,33 @@ impl Store {
                 && super::sha256(&bundle) == candidate.artifact_sha256,
             "Native candidate artifact integrity check failed"
         );
-        let (manifest_bytes, checkpoint_bytes) =
-            cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&bundle)?;
-        let loaded = cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes_flex(
-            &manifest_bytes,
-            &checkpoint_bytes,
-        )?;
-        ensure!(
-            loaded.manifest.architecture_id == candidate.architecture_id
-                && loaded.manifest.mechanism.canonical_name() == candidate.role,
-            "Native candidate manifest identity changed"
-        );
+        if candidate.role == "praxis" {
+            let (manifest_bytes, checkpoint_bytes) =
+                cogfabric_jev_model::decode_jev_artifact_bundle(&bundle)?;
+            let loaded = cogfabric_jev_model::LoadedJevArtifact::load_bytes(
+                &manifest_bytes,
+                &checkpoint_bytes,
+                cogfabric_jev_model::CognitiveRole::Praxis,
+                cogfabric_jev_model::cpu_device(),
+            )?;
+            ensure!(
+                loaded.manifest.architecture_id == candidate.architecture_id
+                    && loaded.manifest.role == cogfabric_jev_model::CognitiveRole::Praxis,
+                "Native Praxis candidate manifest identity changed"
+            );
+        } else {
+            let (manifest_bytes, checkpoint_bytes) =
+                cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&bundle)?;
+            let loaded = cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes_flex(
+                &manifest_bytes,
+                &checkpoint_bytes,
+            )?;
+            ensure!(
+                loaded.manifest.architecture_id == candidate.architecture_id
+                    && loaded.manifest.mechanism.canonical_name() == candidate.role,
+                "Native candidate manifest identity changed"
+            );
+        }
         Ok((candidate, bundle))
     }
 }
@@ -833,6 +918,8 @@ mod tests {
     use crate::store::training_jobs::{
         TrainingJobConfig, TrainingJobSpec, TrainingResult, NOESIS_ROLE_ARCHITECTURE_ID,
         NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
+        PRAXIS_ORCHESTRATION_ARCHITECTURE_ID, PRAXIS_ORCHESTRATION_PARAMETER_COUNT,
+        PRAXIS_ORCHESTRATION_TRAINER_ID, PRAXIS_ORCHESTRATION_TRAINER_REVISION,
     };
     use cogfabric_jev_model::modular_noesis::{
         encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
@@ -1006,6 +1093,148 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.mechanism, NoesisMechanism::Critic);
         assert_eq!(loaded.status, "unverified");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn completed_praxis_job_registers_inactive_and_selection_stays_denied() {
+        let store = Store::in_memory().unwrap();
+        let root = std::env::temp_dir().join(format!("native-praxis-candidate-{}", Uuid::new_v4()));
+        let runner_root = root.join("runners");
+        let artifact_root = root.join("artifacts");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&runner_root)
+            .unwrap();
+        let runner = store
+            .register_training_runner(
+                PRAXIS_ORCHESTRATION_TRAINER_ID,
+                PRAXIS_ORCHESTRATION_TRAINER_REVISION,
+                b"\x7fELF-reviewed-praxis-test-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let job_spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "praxis.orchestration".into(),
+            role: "praxis".into(),
+            architecture_id: PRAXIS_ORCHESTRATION_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: PRAXIS_ORCHESTRATION_TRAINER_ID.into(),
+            trainer_revision: PRAXIS_ORCHESTRATION_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::PraxisOrchestration {
+                train_episodes: 16,
+                validation_episodes: 8,
+                test_episodes: 8,
+                learning_rate_micros: 1_000,
+            }),
+            dataset_sha256: hash(b"praxis dataset"),
+            train_split_sha256: hash(b"praxis train"),
+            validation_split_sha256: hash(b"praxis validation"),
+            test_split_sha256: hash(b"praxis test"),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            seed: 7,
+            max_epochs: 1,
+            max_updates: 16,
+            max_trainable_parameters: PRAXIS_ORCHESTRATION_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let job = store.create_training_job(job_spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+            .unwrap();
+
+        let device = cogfabric_jev_model::cpu_device();
+        let model = cogfabric_jev_model::PraxisModel::new(33, 64, 12, 12, &device).unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let manifest = cogfabric_jev_model::ArtifactManifest::for_praxis(
+            "praxis.orchestration.test",
+            &model,
+            16,
+            &checkpoint,
+        );
+        let bundle = cogfabric_jev_model::encode_jev_artifact_bundle(
+            &manifest.to_json_bytes().unwrap(),
+            &checkpoint,
+        )
+        .unwrap();
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"praxis_orchestration.same_runner_test_split.v1",
+            "evaluator_independent":false,
+            "held_out_examples":8,
+            "metric_name":"test_greedy_success",
+            "metric_value":0.0,
+            "trainer_sha256":runner.sha256,
+            "optimizer_updates":16,
+            "dataset_identity":{
+                "role":"praxis","seed":7,"dataset_sha256":job.spec.dataset_sha256,
+                "train_split_sha256":job.spec.train_split_sha256,
+                "validation_split_sha256":job.spec.validation_split_sha256,
+                "test_split_sha256":job.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        let result = TrainingResult {
+            artifact_sha256: hash(&bundle),
+            artifact_bytes: bundle.len() as u64,
+            evaluation_sha256: hash(&evaluation),
+            evaluation_bytes: evaluation.len() as u64,
+            evaluator_id: "praxis_orchestration.same_runner_test_split.v1".into(),
+            held_out_examples: 8,
+            metric_name: "test_greedy_success".into(),
+            metric_value: 0.0,
+        };
+        store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                result,
+                &bundle,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+
+        let candidate = store
+            .register_native_candidate(&job.id, &artifact_root)
+            .unwrap();
+        assert_eq!(candidate.state, "inactive");
+        assert_eq!(candidate.role, "praxis");
+        let (_, registered_bundle) = store
+            .native_candidate_bundle(&candidate.id, &artifact_root)
+            .unwrap();
+        let (manifest_bytes, checkpoint_bytes) =
+            cogfabric_jev_model::decode_jev_artifact_bundle(&registered_bundle).unwrap();
+        let loaded = cogfabric_jev_model::LoadedJevArtifact::load_bytes(
+            &manifest_bytes,
+            &checkpoint_bytes,
+            cogfabric_jev_model::CognitiveRole::Praxis,
+            cogfabric_jev_model::cpu_device(),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.manifest.parameter_count,
+            PRAXIS_ORCHESTRATION_PARAMETER_COUNT as usize
+        );
+        assert!(store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .native_candidate_selection_current(&candidate.capability, &candidate.role)
+            .unwrap()
+            .is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
 

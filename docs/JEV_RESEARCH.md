@@ -40,10 +40,12 @@ An actual CLI workflow registered runner revision 0.1.2, created a prepared
 job for seed 7 (16 train episodes, 8 validation, 8 test, one epoch), and
 completed 16 updates. The 21,849-parameter checkpoint reloaded successfully;
 test greedy success was 0/8. This confirms pipeline and artifact compatibility,
-not useful learned behavior or independent evaluation. Praxis artifacts remain
-unsupported by the native candidate registry and cannot yet be selected for
-task execution. The procedural split hashes are not external dataset
-provenance, and same-user process limits are not a complete sandbox.
+not useful learned behavior or independent evaluation. Praxis artifacts can
+register as immutable inactive native candidates after bundle and job-lineage
+validation. The Engine's registered-candidate selection/loading path remains
+Noesis-only, so Praxis candidates cannot yet be selected or executed through
+the registry. The procedural split hashes are not external dataset provenance,
+and same-user process limits are not a complete sandbox.
 
 ## Corrected Praxis policy gradient and Noesis maze supervision — 11 December 2026
 

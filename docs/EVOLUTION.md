@@ -9,14 +9,15 @@ actor-critic profile. Format-2 job specs pin role, trainer and architecture
 revisions, split identities, configuration, parameter floor, update budget and
 CPU-only device. Completed Noesis Solver bundles can be registered in a
 separate immutable native model registry and subsequently loaded into an
-explicitly approved Engine or server process. Praxis job artifacts are stored
-but are not yet accepted by that candidate registry. Registered candidates
-remain inactive, their same-runner evaluation is not independent, and model
-selection is pinned by the operator at server startup. A separate-process
-native Solver evaluator scores a hash-pinned input-only Maze snapshot, but its
-report is not stored with the candidate and does not claim semantic
-independence. Neural activation/promotion and compatible optimizer/RNG recovery
-remain unintegrated.
+explicitly approved Engine or server process. Completed Praxis job artifacts
+can also be validated and registered as immutable inactive candidates, but
+the selection and Engine loading paths still accept Noesis only. Registered
+candidates remain inactive, their same-runner evaluation is not independent,
+and model selection is pinned by the operator at server startup. A
+separate-process native Solver evaluator scores a hash-pinned input-only Maze
+snapshot, but its report is not stored with the candidate and does not claim
+semantic independence. Praxis runtime selection, neural activation/promotion
+and compatible optimizer/RNG recovery remain unintegrated.
 See [the Solver snapshot and evaluator procedure](../research/jev-lab/NOESIS_SOLVER_EVALUATION.md).
 Offline LoRA training remains a separate optional Python experiment; neural
 promotion is disabled. Level D architecture reconstruction remains future
@@ -28,8 +29,9 @@ outcome-actor-critic profile. `training-job create-prepared` accepts the report;
 an operator can register the reviewed runner and execute the job through the
 bounded Rust supervisor. A real 16-episode CPU run completed, reloaded the
 Praxis checkpoint and stored an artifact with a same-runner test report. Its
-test success was 0%. Praxis artifacts are not accepted by the native candidate
-registry, and no Praxis model can be activated through this lifecycle yet.
+test success was 0%. Completed Praxis artifacts can register as inactive native
+candidates, but the registry selection and Engine loading paths remain
+Noesis-only; no Praxis candidate can yet be selected for task execution.
 
 ## Native training-job ledger and runner registry (schema 13)
 
