@@ -501,6 +501,18 @@ async fn modular_noesis_pair_http_requires_auth_and_returns_unverified_composed_
     });
     let unauthorized = client.post(&url).json(&body).send().await.unwrap();
     assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let mut leaked_candidate = body.clone();
+    leaked_candidate["solver_input"]["candidate_features"] = json!([1.0, 0.0, 0.0, 1.0]);
+    leaked_candidate["solver_input"]["candidate_hypothesis"] =
+        body["critic_input"]["candidate_hypothesis"].clone();
+    let rejected = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&leaked_candidate)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
     let response = client
         .post(&url)
         .bearer_auth(KEY)
@@ -525,6 +537,19 @@ async fn modular_noesis_pair_http_requires_auth_and_returns_unverified_composed_
             .len(),
         4
     );
+    let mut streamed_body = body;
+    streamed_body["stream"] = json!(true);
+    let streamed = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&streamed_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(streamed.status().is_success());
+    let streamed_text = streamed.text().await.unwrap();
+    assert!(streamed_text.contains("data: [DONE]"));
+    assert!(streamed_text.contains("\"status\":\"unverified\""));
     let _ = stop.send(());
     handle.await.unwrap().unwrap();
 }
