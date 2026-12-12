@@ -41,11 +41,27 @@ async fn external_cli_cancel_kills_and_reaps_only_the_supervised_runner() {
         .start_training_job(&job.id, job.revision, &home.join("artifacts"))
         .unwrap();
 
-    let runner = Command::new("/bin/sleep")
-        .arg("30")
+    let descendant_ready = home.join("descendant-ready");
+    let descendant_marker = home.join("descendant-survived");
+    let descendant_script = format!(
+        "printf ready > {}; sleep 2; printf survived > {}",
+        descendant_ready.display(),
+        descendant_marker.display()
+    );
+    let runner = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("({descendant_script}) & wait"))
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    for _ in 0..100 {
+        if descendant_ready.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(descendant_ready.exists(), "runner descendant did not start");
     let mut wait_cancel = Command::new(env!("CARGO_BIN_EXE_cogfabric"));
     wait_cancel
         .arg("--home")
@@ -87,6 +103,11 @@ async fn external_cli_cancel_kills_and_reaps_only_the_supervised_runner() {
     assert_eq!(
         store.training_job(&job.id).unwrap().state,
         TrainingJobState::Cancelled
+    );
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    assert!(
+        !descendant_marker.exists(),
+        "trainer descendant survived process-group cancellation"
     );
     drop(store);
     fs::remove_dir_all(home).unwrap();

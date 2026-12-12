@@ -1120,6 +1120,7 @@ async fn validate_training_runner_descriptor(binary: &std::path::Path) -> Result
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    command.process_group(0);
     cogfabric::process_limits::apply(
         &mut command,
         Some(cogfabric::process_limits::Limits {
@@ -1336,6 +1337,7 @@ async fn execute_training_job(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    command.process_group(0);
     cogfabric::process_limits::apply(
         &mut command,
         Some(cogfabric::process_limits::Limits {
@@ -1628,6 +1630,7 @@ async fn execute_praxis_training_job(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    command.process_group(0);
     cogfabric::process_limits::apply(
         &mut command,
         Some(cogfabric::process_limits::Limits {

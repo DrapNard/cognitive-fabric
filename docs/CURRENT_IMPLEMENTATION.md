@@ -5465,9 +5465,13 @@ Human CLI authority, per-file/storage quotas, no-follow reads and audit events
 remain in force.
 
 The supervised path is one-shot: it does not persist compatible optimizer/RNG
-state or resume interrupted training. The supervisor now polls the durable job
-revision while its runner is live; when another operator process cancels or
-otherwise changes the job state, it kills and reaps only its owned child handle.
+state or resume interrupted training. The supervisor polls the durable job
+revision while its runner is live. Approved Noesis and Praxis runners start as
+the leader of a fresh process group; timeout, Ctrl-C or an external job-state
+change kills that owned group and reaps the direct child. The cancellation
+regression proves a spawned descendant cannot continue its delayed side effect.
+This process group is not a sandbox: a descendant can create a new session, and
+a supervisor crash can leave processes behind.
 The same trainer supplies the held-out metric, so it is not independent
 evaluation. Durable format-2 execution, candidate registration and approved
 startup loading support Solver, Critic, Explorer, Planner and Reflector.
