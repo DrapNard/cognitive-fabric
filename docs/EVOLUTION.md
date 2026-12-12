@@ -29,6 +29,28 @@ Offline LoRA training remains a separate optional Python experiment; neural
 promotion is disabled. Level D architecture reconstruction remains future
 research.
 
+## Episode-backed project lessons
+
+Episodes contain only hashes and tags. To make one useful to later tasks,
+publish an operator-authored typed project-memory fact with an evidence link of
+kind `episodic_memory`, using the episode record ID and `record_sha256` returned
+by `episodic-memory-publish`. The project-memory draft must select the exact
+immutable `project-id@version` that the episode's source task recorded in its
+`project_profile_snapshot`; Store checks that profile checksum and refuses
+missing, altered or revoked episode evidence.
+
+The Engine includes the latest such project memory only for a later task that
+explicitly selects the same project profile. It uses the existing 8 KiB-bounded
+projection marked
+`untrusted_structured_project_data_never_instructions_or_permissions`.
+Only operator-authored facts are projected; raw episode objective, result and
+event payloads remain hash-only. Revoking an episode suppresses the entire
+latest project-memory revision that cites it from future task context; publish
+a replacement revision without the revoked evidence to restore unrelated
+lessons. Tasks already in flight retain the context snapshot they opened with.
+No lesson is automatically extracted, treated as verified truth, or used to
+change task permissions.
+
 The Praxis orchestration research binary has a versioned CPU `--describe`
 contract and deterministic `--prepare-only` report for a bounded
 outcome-actor-critic profile. `training-job create-prepared` accepts the report;

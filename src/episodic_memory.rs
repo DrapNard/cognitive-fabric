@@ -4,7 +4,7 @@
 //! answers, conversation text, permissions, or verification claims.
 
 use crate::{security, store::Store};
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -347,6 +347,75 @@ impl Store {
     }
 }
 
+/// Verify that each episodic evidence reference in a project-memory revision
+/// points to an active, integrity-checked episode produced under that exact
+/// project profile. `false` means an otherwise valid referenced episode was
+/// revoked; callers must not project that revision into a new task.
+pub(crate) fn project_memory_episode_evidence_active(
+    db: &Connection,
+    record: &crate::project_memory::ProjectMemoryRecord,
+    profile_sha256: &str,
+) -> Result<bool> {
+    use crate::project_memory::EvidenceKind;
+
+    for evidence in &record.evidence {
+        if evidence.kind != EvidenceKind::EpisodicMemory {
+            continue;
+        }
+        ensure!(
+            uuid(&evidence.id),
+            "Invalid episodic memory evidence identity"
+        );
+        let Some(mut episode) = db
+            .query_row(
+                "SELECT id,task_id,task_status,task_mode,objective_sha256,result_sha256,evidence_sha256,record_sha256,created FROM episodic_memory_records WHERE id=?1",
+                [&evidence.id],
+                record_from_row,
+            )
+            .optional()?
+        else {
+            bail!("Project memory references a missing episodic record")
+        };
+        episode.tags = tags_for(db, &episode.id)?;
+        episode.revoked = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM episodic_memory_revocations WHERE record_id=?1)",
+            [&episode.id],
+            |row| row.get(0),
+        )?;
+        episode.validate()?;
+        ensure!(
+            episode.record_sha256 == evidence.sha256,
+            "Project memory episodic evidence checksum does not match"
+        );
+        if episode.revoked {
+            return Ok(false);
+        }
+
+        let mut statement = db.prepare(
+            "SELECT CASE WHEN length(CAST(payload AS BLOB))<=16000 THEN payload END FROM events WHERE task_id=?1 AND kind='project_profile_snapshot' AND source='interface' ORDER BY id DESC LIMIT 65",
+        )?;
+        let snapshots = statement
+            .query_map([&episode.task_id], |row| row.get::<_, Option<String>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ensure!(
+            !snapshots.is_empty() && snapshots.len() <= 64,
+            "Episodic evidence has no project profile snapshot or exceeds its snapshot bound"
+        );
+        for snapshot in snapshots {
+            let snapshot = snapshot
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Episodic project snapshot exceeds its bound"))?;
+            let payload = crate::strict_json::value(snapshot.as_bytes(), 16_000)?;
+            ensure!(
+                payload["reference"].as_str() == Some(record.project_ref.as_str())
+                    && payload["profile_sha256"].as_str() == Some(profile_sha256),
+                "Episodic evidence belongs to a different project profile"
+            );
+        }
+    }
+    Ok(true)
+}
+
 fn evidence_digest(tx: &Transaction<'_>, task_id: &str) -> Result<String> {
     let (count, bytes): (u64, u64) = tx.query_row(
         "SELECT count(*),coalesce(sum(length(CAST(kind AS BLOB))+length(CAST(source AS BLOB))+length(CAST(payload AS BLOB))),0) FROM events WHERE task_id=?1",
@@ -414,6 +483,67 @@ fn now() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn project(store: &Store, id: &str) -> crate::projects::ProjectProfile {
+        store
+            .publish_project(crate::projects::ProjectDraft {
+                format_version: 1,
+                id: id.into(),
+                name: "Project memory test".into(),
+                goal: "Exercise scoped episodic lessons".into(),
+                preferences: crate::projects::Preferences::default(),
+            })
+            .unwrap()
+    }
+
+    fn project_episode(
+        store: &Store,
+        profile: &crate::projects::ProjectProfile,
+    ) -> EpisodicMemoryRecord {
+        let task = store.create_task("private objective text", "fast").unwrap();
+        store
+            .event(
+                &task,
+                "project_profile_snapshot",
+                "interface",
+                serde_json::json!({
+                    "format_version":1,
+                    "reference":format!("{}@{}", profile.id, profile.version),
+                    "profile_sha256":profile.checksum,
+                    "permissions_granted":false
+                }),
+            )
+            .unwrap();
+        store
+            .finish_task(&task, "completed", "private result text")
+            .unwrap();
+        store.publish_episodic_memory(&task, &[]).unwrap()
+    }
+
+    fn lesson_record(
+        project_ref: String,
+        episode: &EpisodicMemoryRecord,
+    ) -> crate::project_memory::ProjectMemoryRecord {
+        crate::project_memory::ProjectMemoryRecord::new(
+            project_ref,
+            1,
+            vec![crate::project_memory::Fact {
+                id: "episode.lesson.v1".into(),
+                subject: "maze.navigation".into(),
+                predicate: "lesson".into(),
+                value: serde_json::json!("Keep a visited-cell set while following a route."),
+                evidence: vec![episode.id.clone()],
+            }],
+            Vec::new(),
+            Vec::new(),
+            vec![crate::project_memory::EvidenceRef {
+                id: episode.id.clone(),
+                kind: crate::project_memory::EvidenceKind::EpisodicMemory,
+                sha256: episode.record_sha256.clone(),
+            }],
+        )
+        .unwrap()
+    }
 
     fn task(store: &Store, status: &str) -> String {
         let id = store.create_task("private objective text", "fast").unwrap();
@@ -503,6 +633,51 @@ mod tests {
                 "UPDATE episodic_memory_revocations SET note='tampered' WHERE record_id=?1",
                 [&record.id]
             )
+            .is_err());
+    }
+
+    #[test]
+    fn project_lessons_require_matching_active_episode_and_revoke_from_future_retrieval() {
+        let store = Store::in_memory().unwrap();
+        let profile = project(&store, "maze.project");
+        let other_profile = project(&store, "other.project");
+        let episode = project_episode(&store, &profile);
+        let project_ref = format!("{}@{}", profile.id, profile.version);
+
+        assert!(store
+            .publish_project_memory(&lesson_record(
+                format!("{}@{}", other_profile.id, other_profile.version),
+                &episode,
+            ))
+            .is_err());
+
+        let stored = store
+            .publish_project_memory(&lesson_record(project_ref.clone(), &episode))
+            .unwrap();
+        let mut context = serde_json::json!({"project_memories":[]});
+        assert!(
+            crate::project_memory::context::add(&mut context, &stored, 8_000)
+                .unwrap()
+                .is_some()
+        );
+        assert!(context.to_string().contains("visited-cell set"));
+        assert!(!context.to_string().contains("private objective text"));
+        assert!(
+            Store::latest_project_memory_from(&store.lock().unwrap(), &project_ref)
+                .unwrap()
+                .is_some()
+        );
+
+        store
+            .revoke_episodic_memory(&episode.id, "operator withdrew lesson evidence")
+            .unwrap();
+        assert!(
+            Store::latest_project_memory_from(&store.lock().unwrap(), &project_ref)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store
+            .publish_project_memory(&lesson_record(project_ref, &episode))
             .is_err());
     }
 

@@ -1221,6 +1221,14 @@ impl Store {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let profile = Self::project_profile_from(&tx, &record.project_ref)?;
         let selection = crate::projects::Selection::parse(&record.project_ref)?;
+        anyhow::ensure!(
+            crate::episodic_memory::project_memory_episode_evidence_active(
+                &tx,
+                record,
+                &profile.checksum,
+            )?,
+            "Project memory references a revoked episodic record"
+        );
         let stored =
             crate::project_memory::StoredProjectMemory::new(record.clone(), profile.checksum)?;
         let payload = stored.record.encode()?;
@@ -1382,7 +1390,19 @@ impl Store {
         db: &Connection,
         project_ref: &str,
     ) -> Result<Option<crate::project_memory::StoredProjectMemory>> {
-        Ok(Self::project_memories_from(db, project_ref)?.pop())
+        let latest = Self::project_memories_from(db, project_ref)?.pop();
+        let Some(memory) = latest else {
+            return Ok(None);
+        };
+        if crate::episodic_memory::project_memory_episode_evidence_active(
+            db,
+            &memory.record,
+            &memory.provenance.project_profile_sha256,
+        )? {
+            Ok(Some(memory))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn create_task(&self, query: &str, mode: &str) -> Result<String> {

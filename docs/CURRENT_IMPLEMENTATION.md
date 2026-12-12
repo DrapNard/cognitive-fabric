@@ -1,5 +1,22 @@
 # Current Rust implementation
 
+## Episode-backed project lessons — 2026-12-12
+
+Episodic records remain hash-only. An operator can author a typed project-memory
+fact that cites an episode record by ID and record checksum using evidence kind
+`episodic_memory`. Publishing checks the episode's immutable record integrity,
+checksum, active revocation state, and the source task's exact project-profile
+snapshot. A lesson for one project cannot cite an episode from another project.
+
+The Engine retrieves the latest lesson only when a task explicitly selects that
+same immutable project profile. The existing bounded project-memory projection
+places the authored fact in context as untrusted structured data; the episode's
+objective, result and event payloads are never copied. Revoking a referenced
+episode makes the affected latest project-memory revision unavailable to future
+tasks until an operator publishes a new revision without that evidence. An
+already-running task keeps its opening snapshot. This is manual, project-scoped
+lesson reuse, not automatic lesson extraction or proof that the lesson is true.
+
 ## Authenticated Engine task endpoint — 2026-12-12
 
 `POST /v1/tasks` submits a bounded goal and one of the configured FAST,

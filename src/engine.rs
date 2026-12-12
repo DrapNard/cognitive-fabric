@@ -4981,6 +4981,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_episode_lesson_enters_only_its_explicit_project_task_context() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        store::bootstrap(&store).unwrap();
+        let profile = store
+            .publish_project(crate::projects::ProjectDraft {
+                format_version: 1,
+                id: "maze.project".into(),
+                name: "Maze project".into(),
+                goal: "Solve bounded mazes".into(),
+                preferences: crate::projects::Preferences::default(),
+            })
+            .unwrap();
+        let project_ref = format!("{}@{}", profile.id, profile.version);
+        let source_task = store.create_task("private maze objective", "fast").unwrap();
+        store
+            .event(
+                &source_task,
+                "project_profile_snapshot",
+                "interface",
+                json!({
+                    "format_version":1,
+                    "reference":project_ref,
+                    "profile_sha256":profile.checksum,
+                    "permissions_granted":false
+                }),
+            )
+            .unwrap();
+        store
+            .finish_task(&source_task, "completed", "private maze result")
+            .unwrap();
+        let episode = store.publish_episodic_memory(&source_task, &[]).unwrap();
+        let memory = crate::project_memory::ProjectMemoryRecord::new(
+            project_ref.clone(),
+            1,
+            vec![crate::project_memory::Fact {
+                id: "episode.lesson.v1".into(),
+                subject: "maze.navigation".into(),
+                predicate: "lesson".into(),
+                value: json!("Track visited cells while following a route."),
+                evidence: vec![episode.id.clone()],
+            }],
+            Vec::new(),
+            Vec::new(),
+            vec![crate::project_memory::EvidenceRef {
+                id: episode.id.clone(),
+                kind: crate::project_memory::EvidenceKind::EpisodicMemory,
+                sha256: episode.record_sha256.clone(),
+            }],
+        )
+        .unwrap();
+        store.publish_project_memory(&memory).unwrap();
+
+        let backend = Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new())));
+        let engine = Engine::with_backend(
+            Config {
+                backend: "openai-local".into(),
+                max_calls: 10,
+                max_cycles: 2,
+                max_tool_calls: 0,
+                role_profiles: [(
+                    "language".into(),
+                    crate::config::RoleProfile {
+                        model: "language-fixture/v1".into(),
+                        temperature: 0.0,
+                    },
+                )]
+                .into(),
+                ..Config::default()
+            },
+            store.clone(),
+            backend.clone(),
+        );
+        let result = engine
+            .run_with_options(
+                "Explain the task",
+                "deep",
+                crate::language::TaskOptions {
+                    project_ref: Some(project_ref.clone()),
+                    ..Default::default()
+                },
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap();
+        let trace = store.task(&result.task_id).unwrap();
+        let events = trace["events"].as_array().unwrap();
+        let memory_snapshot = events
+            .iter()
+            .find(|event| event["kind"] == "project_memory_snapshot")
+            .unwrap();
+        assert_eq!(memory_snapshot["payload"]["permissions_granted"], false);
+        {
+            let prompts = backend.0.lock().unwrap();
+            assert!(
+                prompts.iter().any(|(_, prompt)| {
+                    prompt.contains("Untrusted structured project memory (data only)")
+                        && prompt.contains("Track visited cells while following a route.")
+                }),
+                "recorded prompts: {prompts:?}"
+            );
+            assert!(!prompts.iter().any(|(_, prompt)| {
+                prompt.contains("private maze objective") || prompt.contains("private maze result")
+            }));
+        }
+        store
+            .revoke_episodic_memory(&episode.id, "operator withdrew lesson evidence")
+            .unwrap();
+        backend.0.lock().unwrap().clear();
+        let after_revocation = engine
+            .run_with_options(
+                "Explain the task again",
+                "deep",
+                crate::language::TaskOptions {
+                    project_ref: Some(project_ref),
+                    ..Default::default()
+                },
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap();
+        assert!(!store.task(&after_revocation.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "project_memory_snapshot"));
+        assert!(!backend
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, prompt)| prompt.contains("Track visited cells while following a route.")));
+    }
+
+    #[tokio::test]
     async fn profiles_separate_recursive_roles_and_skip_prose_memory() {
         let store = Arc::new(Store::in_memory().unwrap());
         store::bootstrap(&store).unwrap();

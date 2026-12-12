@@ -35,6 +35,7 @@ pub struct EvidenceRef {
 pub enum EvidenceKind {
     ProjectProfile,
     Task,
+    EpisodicMemory,
     Document,
     Candidate,
     ExternalReference,
