@@ -148,7 +148,9 @@ does not establish byte-for-byte weight equivalence. A separate Rust-supervised
 job was interrupted after its first update, adopted as a SQLite checkpoint,
 resumed to completion, and compared with an uninterrupted 160-update job; both
 stored the same evaluation digest and 0.0 held-out success metric. Codec
-integrity and job/runner binding are also covered by tests.
+integrity and job/runner binding are also covered by tests. A second smoke
+killed both supervisor and runner after a checkpoint, relaunched the still
+running job, adopted orphan step 2 into SQLite, and completed it.
 
 The modular Noesis differentiable training output exposes Arche's projected
 peer message. The lab now supports a joint Solver→Critic training mode with

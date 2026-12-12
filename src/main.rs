@@ -1465,7 +1465,7 @@ async fn execute_training_job(
         job.spec.trainer_config.as_ref(),
         Some(TrainingJobConfig::PraxisOrchestration { .. })
     ) {
-        return execute_praxis_training_job(store, cfg, id, expected_revision, run_lease).await;
+        return execute_praxis_training_job(store, cfg, id, job.revision, run_lease).await;
     }
     let (train_instances, validation_instances, test_instances, learning_rate_micros) =
         match job.spec.trainer_config.as_ref() {

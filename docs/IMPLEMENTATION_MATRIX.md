@@ -27,7 +27,10 @@ its first update, adopted into SQLite as `checkpointed`, resumed to completion,
 and compared with an uninterrupted 160-update job: both stored an identical
 same-runner evaluation digest and 0.0 held-out success metric. Their serialized
 artifact hashes differed, so byte-for-byte artifact equivalence is not claimed.
-These runs prove checkpoint mechanics only, not policy quality.
+A separate abrupt-death smoke killed both supervisor and runner after a local
+checkpoint, then relaunched the still-`running` job; orphan adoption stored
+checkpoint step 2 and the job completed. These runs prove checkpoint mechanics
+only, not policy quality.
 
 **Status:** Implemented experimentally for one pinned trainer profile; broader
 Praxis trainer resume and cross-process equivalence validation remain open.
