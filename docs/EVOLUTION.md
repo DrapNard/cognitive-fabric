@@ -4,28 +4,32 @@ Level A uses persistent task traces and operator-ingested documentation.
 Level B supports RAG candidates with source, license, content hash and version.
 Level C has a durable operator-managed native training-job ledger, an
 immutable, content-addressed native trainer registry, and supervised one-shot
-execution for the fixed Noesis role trainer. Format-2 job specs pin its role,
-data split identities, configuration, parameter floor, update budget and
+execution for the fixed Noesis role trainer and one fixed Praxis outcome
+actor-critic profile. Format-2 job specs pin role, trainer and architecture
+revisions, split identities, configuration, parameter floor, update budget and
 CPU-only device. Completed Noesis Solver bundles can be registered in a
 separate immutable native model registry and subsequently loaded into an
-explicitly approved Engine or server process. These candidates remain inactive,
-their same-runner evaluation is not independent, and model selection is pinned
-by the operator at server startup. A separate-process native Solver evaluator
-now scores a hash-pinned input-only Maze snapshot, but its report is not stored
-with the candidate and explicitly does not claim semantic independence. Neural
-activation/promotion and compatible optimizer/RNG recovery remain unintegrated.
+explicitly approved Engine or server process. Praxis job artifacts are stored
+but are not yet accepted by that candidate registry. Registered candidates
+remain inactive, their same-runner evaluation is not independent, and model
+selection is pinned by the operator at server startup. A separate-process
+native Solver evaluator scores a hash-pinned input-only Maze snapshot, but its
+report is not stored with the candidate and does not claim semantic
+independence. Neural activation/promotion and compatible optimizer/RNG recovery
+remain unintegrated.
 See [the Solver snapshot and evaluator procedure](../research/jev-lab/NOESIS_SOLVER_EVALUATION.md).
 Offline LoRA training remains a separate optional Python experiment; neural
 promotion is disabled. Level D architecture reconstruction remains future
 research.
 
-The Praxis orchestration research binary now has a versioned CPU `--describe`
-contract and a deterministic `--prepare-only` report for a bounded
-outcome-actor-critic profile. It reports distinct procedural train,
-validation, and test seed identities and enforces a 20,000-update ceiling.
-This is preparation metadata only: the durable job schema, reviewed runner
-registry, supervised executor, and inactive candidate registry still support
-Noesis roles only. No Praxis candidate is created or activated by this path.
+The Praxis orchestration research binary has a versioned CPU `--describe`
+contract and deterministic `--prepare-only` report for a bounded
+outcome-actor-critic profile. `training-job create-prepared` accepts the report;
+an operator can register the reviewed runner and execute the job through the
+bounded Rust supervisor. A real 16-episode CPU run completed, reloaded the
+Praxis checkpoint and stored an artifact with a same-runner test report. Its
+test success was 0%. Praxis artifacts are not accepted by the native candidate
+registry, and no Praxis model can be activated through this lifecycle yet.
 
 ## Native training-job ledger and runner registry (schema 13)
 

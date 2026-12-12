@@ -883,7 +883,7 @@ enum TrainingJobAction {
     Create {
         spec: PathBuf,
     },
-    /// Create a bounded role job directly from a versioned Noesis dataset-preparation report.
+    /// Create a bounded native training job from a supported versioned preparation report.
     CreatePrepared {
         report: PathBuf,
         #[arg(long)]
@@ -1086,7 +1086,28 @@ struct NoesisRunnerDescriptor {
     max_evaluation_instances: usize,
 }
 
-async fn validate_noesis_runner_descriptor(binary: &std::path::Path) -> Result<()> {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PraxisRunnerDescriptor {
+    format_version: u16,
+    trainer_id: String,
+    trainer_revision: String,
+    architecture_id: String,
+    architecture_revision: String,
+    role: String,
+    device: String,
+    observation_width: usize,
+    hidden_width: usize,
+    message_width: usize,
+    action_count: usize,
+    parameter_count: usize,
+    max_episodes: usize,
+    max_epochs: usize,
+    max_optimizer_updates: usize,
+    supports_prepare_only: bool,
+}
+
+async fn validate_training_runner_descriptor(binary: &std::path::Path) -> Result<()> {
     use tokio::io::AsyncReadExt;
 
     let mut command = tokio::process::Command::new(binary);
@@ -1132,27 +1153,61 @@ async fn validate_noesis_runner_descriptor(binary: &std::path::Path) -> Result<(
         }
     };
     let value = cogfabric::strict_json::value(&bytes, 4096)?;
-    let descriptor: NoesisRunnerDescriptor = serde_json::from_value(value)?;
-    let mut roles = descriptor.roles;
-    roles.sort();
-    anyhow::ensure!(
-        descriptor.format_version == 1
-            && descriptor.trainer_id == cogfabric::store::training_jobs::NOESIS_ROLE_TRAINER_ID
-            && descriptor.trainer_revision
-                == cogfabric::store::training_jobs::NOESIS_ROLE_TRAINER_REVISION
-            && descriptor.architecture_id
-                == cogfabric::store::training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
-            && descriptor.architecture_revision == "2"
-            && roles == ["critic", "explorer", "planner", "reflector", "solver"]
-            && descriptor.device == "flex-cpu"
-            && descriptor.parameter_count
-                == cogfabric::store::training_jobs::NOESIS_ROLE_PARAMETER_COUNT as usize
-            && descriptor.max_optimizer_updates == 20_000
-            && descriptor.max_train_instances == 10_000
-            && descriptor.max_evaluation_instances == 10_000,
-        "Training runner descriptor does not match the reviewed Noesis contract"
-    );
-    Ok(())
+    match value.get("trainer_id").and_then(Value::as_str) {
+        Some(cogfabric::store::training_jobs::NOESIS_ROLE_TRAINER_ID) => {
+            let descriptor: NoesisRunnerDescriptor = serde_json::from_value(value)?;
+            let mut roles = descriptor.roles;
+            roles.sort();
+            anyhow::ensure!(
+                descriptor.format_version == 1
+                    && descriptor.trainer_id
+                        == cogfabric::store::training_jobs::NOESIS_ROLE_TRAINER_ID
+                    && descriptor.trainer_revision
+                        == cogfabric::store::training_jobs::NOESIS_ROLE_TRAINER_REVISION
+                    && descriptor.architecture_id
+                        == cogfabric::store::training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                    && descriptor.architecture_revision == "2"
+                    && roles == ["critic", "explorer", "planner", "reflector", "solver"]
+                    && descriptor.device == "flex-cpu"
+                    && descriptor.parameter_count
+                        == cogfabric::store::training_jobs::NOESIS_ROLE_PARAMETER_COUNT as usize
+                    && descriptor.max_optimizer_updates == 20_000
+                    && descriptor.max_train_instances == 10_000
+                    && descriptor.max_evaluation_instances == 10_000,
+                "Training runner descriptor does not match the reviewed Noesis contract"
+            );
+            Ok(())
+        }
+        Some(cogfabric::store::training_jobs::PRAXIS_ORCHESTRATION_TRAINER_ID) => {
+            let descriptor: PraxisRunnerDescriptor = serde_json::from_value(value)?;
+            anyhow::ensure!(
+                descriptor.format_version == 1
+                    && descriptor.trainer_id
+                        == cogfabric::store::training_jobs::PRAXIS_ORCHESTRATION_TRAINER_ID
+                    && descriptor.trainer_revision
+                        == cogfabric::store::training_jobs::PRAXIS_ORCHESTRATION_TRAINER_REVISION
+                    && descriptor.architecture_id
+                        == cogfabric::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+                    && descriptor.architecture_revision == "2"
+                    && descriptor.role == "praxis"
+                    && descriptor.device == "cpu"
+                    && descriptor.observation_width == 33
+                    && descriptor.hidden_width == 64
+                    && descriptor.message_width == 12
+                    && descriptor.action_count == 12
+                    && descriptor.parameter_count
+                        == cogfabric::store::training_jobs::PRAXIS_ORCHESTRATION_PARAMETER_COUNT
+                            as usize
+                    && descriptor.max_episodes == 4096
+                    && descriptor.max_epochs == 100
+                    && descriptor.max_optimizer_updates == 20_000
+                    && descriptor.supports_prepare_only,
+                "Training runner descriptor does not match the reviewed Praxis contract"
+            );
+            Ok(())
+        }
+        _ => bail!("Training runner identity is not supported by this binary"),
+    }
 }
 
 async fn execute_training_job(
@@ -1173,6 +1228,12 @@ async fn execute_training_job(
             && job.spec.format_version == 2,
         "Only the expected queued format-2 job can execute"
     );
+    if matches!(
+        job.spec.trainer_config.as_ref(),
+        Some(TrainingJobConfig::PraxisOrchestration { .. })
+    ) {
+        return execute_praxis_training_job(store, cfg, id, expected_revision).await;
+    }
     let (train_instances, validation_instances, test_instances, learning_rate_micros) =
         match job.spec.trainer_config.as_ref() {
             Some(TrainingJobConfig::NoesisRoles {
@@ -1186,6 +1247,9 @@ async fn execute_training_job(
                 *test_instances,
                 *learning_rate_micros,
             ),
+            Some(TrainingJobConfig::PraxisOrchestration { .. }) => {
+                bail!("Praxis jobs use the dedicated Praxis execution path")
+            }
             None => bail!("The queued job has no executable trainer configuration"),
         };
     let runner_root = cfg.home.join("training-runners");
@@ -1194,7 +1258,7 @@ async fn execute_training_job(
         &job.spec.trainer_revision,
         &runner_root,
     )?;
-    validate_noesis_runner_descriptor(&runner.executable).await?;
+    validate_training_runner_descriptor(&runner.executable).await?;
 
     let run_root = cfg.home.join("training-runs");
     if !run_root.exists() {
@@ -1460,6 +1524,278 @@ async fn execute_training_job(
     }
 }
 
+async fn execute_praxis_training_job(
+    store: &Store,
+    cfg: &Config,
+    id: &str,
+    expected_revision: u32,
+) -> Result<cogfabric::store::training_jobs::TrainingJob> {
+    use cogfabric::store::training_jobs::{
+        RegisteredTrainingRunner, TrainingJob, TrainingJobConfig, TrainingJobState, TrainingResult,
+        MAX_CHECKPOINT_BYTES, MAX_JOB_RESULT_BYTES, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+    };
+
+    let job = store.training_job(id)?;
+    anyhow::ensure!(
+        job.revision == expected_revision
+            && job.state == TrainingJobState::Queued
+            && job.spec.format_version == 2,
+        "Only the expected queued format-2 job can execute"
+    );
+    let (train_episodes, validation_episodes, test_episodes, learning_rate_micros) =
+        match job.spec.trainer_config.as_ref() {
+            Some(TrainingJobConfig::PraxisOrchestration {
+                train_episodes,
+                validation_episodes,
+                test_episodes,
+                learning_rate_micros,
+            }) => (
+                *train_episodes,
+                *validation_episodes,
+                *test_episodes,
+                *learning_rate_micros,
+            ),
+            _ => bail!("The queued job has no Praxis orchestration configuration"),
+        };
+    let runner_root = cfg.home.join("training-runners");
+    let runner: RegisteredTrainingRunner = store.training_runner(
+        &job.spec.trainer_id,
+        &job.spec.trainer_revision,
+        &runner_root,
+    )?;
+    validate_training_runner_descriptor(&runner.executable).await?;
+
+    let run_root = cfg.home.join("training-runs");
+    if !run_root.exists() {
+        fs::DirBuilder::new().mode(0o700).create(&run_root)?;
+    }
+    let root_metadata = fs::symlink_metadata(&run_root)?;
+    anyhow::ensure!(
+        root_metadata.is_dir() && !root_metadata.file_type().is_symlink(),
+        "Training run root must be a real directory"
+    );
+    let run_directory = run_root.join(id);
+    fs::DirBuilder::new().mode(0o700).create(&run_directory)?;
+    let output_directory = run_directory.join("artifacts");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&output_directory)?;
+    let learning_rate = format!(
+        "{}.{:06}",
+        learning_rate_micros / 1_000_000,
+        learning_rate_micros % 1_000_000
+    );
+    let seed = job.spec.seed.to_string();
+    let episodes = train_episodes.to_string();
+    let epochs = job.spec.max_epochs.to_string();
+    let expected_hashes = [
+        "--expected-dataset-sha256",
+        &job.spec.dataset_sha256,
+        "--expected-train-split-sha256",
+        &job.spec.train_split_sha256,
+        "--expected-validation-split-sha256",
+        &job.spec.validation_split_sha256,
+        "--expected-test-split-sha256",
+        &job.spec.test_split_sha256,
+    ];
+    let mut command = tokio::process::Command::new(&runner.executable);
+    command
+        .args([
+            "--output-dir",
+            output_directory
+                .to_str()
+                .ok_or_else(|| anyhow!("Invalid Praxis training output path"))?,
+            "--allow-existing-output",
+            "--episodes",
+            &episodes,
+            "--epochs",
+            &epochs,
+            "--seed",
+            &seed,
+            "--learning-rate",
+            &learning_rate,
+        ])
+        .args(expected_hashes)
+        .current_dir(&run_directory)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    cogfabric::process_limits::apply(
+        &mut command,
+        Some(cogfabric::process_limits::Limits {
+            address_space_bytes: 4 * 1024 * 1024 * 1024,
+            cpu_seconds: u64::from(job.spec.max_wall_seconds.min(3600)),
+        }),
+    )?;
+    let running = store.start_training_job_with_runner(id, expected_revision, &runner.sha256)?;
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = store.fail_training_job(id, running.revision, "runner_spawn_failed");
+            return Err(error.into());
+        }
+    };
+    match cogfabric::training_supervisor::supervise_training_runner(
+        store,
+        id,
+        running.revision,
+        Duration::from_secs(u64::from(job.spec.max_wall_seconds)),
+        child,
+    )
+    .await?
+    {
+        cogfabric::training_supervisor::SupervisedRunnerOutcome::Completed(status)
+            if status.success() => {}
+        cogfabric::training_supervisor::SupervisedRunnerOutcome::Completed(_) => {
+            let _ = store.fail_training_job(id, running.revision, "runner_execution_failed");
+            bail!("Praxis training runner exited unsuccessfully")
+        }
+        cogfabric::training_supervisor::SupervisedRunnerOutcome::TimedOut(_) => {
+            let _ = store.fail_training_job(id, running.revision, "runner_execution_failed");
+            bail!("Praxis training runner exceeded its wall-time budget and was reaped")
+        }
+        cogfabric::training_supervisor::SupervisedRunnerOutcome::JobStateChanged {
+            state, ..
+        } => return Err(cogfabric::training_supervisor::state_change_error(&state)),
+        cogfabric::training_supervisor::SupervisedRunnerOutcome::Interrupted(_) => {
+            let current = store.training_job(id)?;
+            if current.state == TrainingJobState::Running && current.revision == running.revision {
+                store.interrupt_training_job(id, running.revision)?;
+            }
+            bail!("Praxis training job was interrupted and reaped")
+        }
+    }
+
+    let completion = (|| -> Result<TrainingJob> {
+        let report_path = output_directory.join("report.json");
+        let report_bytes = security::read_regular_bytes(&report_path, MAX_JOB_RESULT_BYTES)?;
+        let report = cogfabric::strict_json::value(&report_bytes, MAX_JOB_RESULT_BYTES)?;
+        let number = |value: &Value, field: &str| -> Result<u64> {
+            value
+                .get(field)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("Praxis report is missing integer field {field}"))
+        };
+        anyhow::ensure!(
+            report.get("experiment").and_then(Value::as_str)
+                == Some("jev_praxis_outcome_orchestration_v9")
+                && report.get("status").and_then(Value::as_str)
+                    == Some("experimental_not_engine_integrated")
+                && report.get("training_mode").and_then(Value::as_str) == Some("outcome")
+                && report.get("seed").and_then(Value::as_u64) == Some(job.spec.seed)
+                && number(&report, "train_episodes")? == u64::from(train_episodes)
+                && number(&report, "validation_episodes")? == u64::from(validation_episodes)
+                && number(&report, "test_episodes")? == u64::from(test_episodes),
+            "Praxis report does not match the pinned job configuration"
+        );
+        let expected_updates = u64::from(job.spec.max_epochs) * u64::from(train_episodes);
+        anyhow::ensure!(
+            number(&report, "optimizer_updates")? == expected_updates
+                && expected_updates <= u64::from(job.spec.max_updates)
+                && number(&report, "parameter_count")?
+                    <= u64::from(job.spec.max_trainable_parameters),
+            "Praxis runner exceeded the pinned update or parameter budget"
+        );
+        let identities = report
+            .get("dataset_identities")
+            .ok_or_else(|| anyhow!("Praxis report has no dataset identities"))?;
+        for (field, expected) in [
+            ("dataset_sha256", job.spec.dataset_sha256.as_str()),
+            ("train_split_sha256", job.spec.train_split_sha256.as_str()),
+            (
+                "validation_split_sha256",
+                job.spec.validation_split_sha256.as_str(),
+            ),
+            ("test_split_sha256", job.spec.test_split_sha256.as_str()),
+        ] {
+            anyhow::ensure!(
+                identities.get(field).and_then(Value::as_str) == Some(expected),
+                "Praxis report {field} does not match the job pin"
+            );
+        }
+        let metric_value = report
+            .get("test_greedy_success")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+            .ok_or_else(|| anyhow!("Praxis report has an invalid held-out metric"))?;
+        let manifest_path = output_directory.join("praxis.manifest.json");
+        let checkpoint_path = output_directory.join("praxis-orchestration.bpk");
+        let manifest_bytes = security::read_regular_bytes(&manifest_path, 16 * 1024)?;
+        let checkpoint_bytes =
+            security::read_regular_bytes(&checkpoint_path, MAX_CHECKPOINT_BYTES)?;
+        let loaded = cogfabric_jev_model::LoadedJevArtifact::load_bytes(
+            &manifest_bytes,
+            &checkpoint_bytes,
+            cogfabric_jev_model::CognitiveRole::Praxis,
+            cogfabric_jev_model::cpu_device(),
+        )?;
+        anyhow::ensure!(
+            loaded.manifest.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+                && loaded.manifest.architecture_revision == "2"
+                && loaded.manifest.role == cogfabric_jev_model::CognitiveRole::Praxis
+                && loaded.manifest.observation_width == 33
+                && loaded.manifest.hidden_width == 64
+                && loaded.manifest.message_width == 12
+                && loaded.manifest.action_count == 12
+                && loaded.manifest.parameter_count <= job.spec.max_trainable_parameters as usize
+                && number(&report, "parameter_count")? == loaded.manifest.parameter_count as u64
+                && number(&report, "optimizer_updates")? == loaded.manifest.training_steps,
+            "Praxis artifact does not match the pinned role or report"
+        );
+        let artifact_bytes =
+            cogfabric_jev_model::encode_jev_artifact_bundle(&manifest_bytes, &checkpoint_bytes)?;
+        anyhow::ensure!(
+            artifact_bytes.len() <= MAX_CHECKPOINT_BYTES,
+            "Bundled Praxis artifact exceeds the job artifact byte limit"
+        );
+        let identity = json!({
+            "role":"praxis",
+            "seed":job.spec.seed,
+            "dataset_sha256":job.spec.dataset_sha256,
+            "train_split_sha256":job.spec.train_split_sha256,
+            "validation_split_sha256":job.spec.validation_split_sha256,
+            "test_split_sha256":job.spec.test_split_sha256,
+        });
+        let evaluation_bytes = serde_json::to_vec(&json!({
+            "evaluator_id":"praxis_orchestration.same_runner_test_split.v1",
+            "evaluator_independent":false,
+            "held_out_examples":test_episodes,
+            "metric_name":"test_greedy_success",
+            "metric_value":metric_value,
+            "dataset_identity":identity,
+            "optimizer_updates":expected_updates,
+            "trainer_sha256":runner.sha256,
+        }))?;
+        let result = TrainingResult {
+            artifact_sha256: format!("{:x}", Sha256::digest(&artifact_bytes)),
+            artifact_bytes: artifact_bytes.len() as u64,
+            evaluation_sha256: format!("{:x}", Sha256::digest(&evaluation_bytes)),
+            evaluation_bytes: evaluation_bytes.len() as u64,
+            evaluator_id: "praxis_orchestration.same_runner_test_split.v1".into(),
+            held_out_examples: test_episodes,
+            metric_name: "test_greedy_success".into(),
+            metric_value,
+        };
+        store.finish_executed_training_job(
+            id,
+            running.revision,
+            result,
+            &artifact_bytes,
+            &evaluation_bytes,
+            &cfg.home.join("training-artifacts"),
+        )
+    })();
+    match completion {
+        Ok(job) => Ok(job),
+        Err(error) => {
+            let _ = store.fail_training_job(id, running.revision, "output_validation_failed");
+            Err(error)
+        }
+    }
+}
+
 fn noesis_training_metric_name(role: &str) -> &'static str {
     if role == "solver" {
         "solver_trajectory_success_rate"
@@ -1498,6 +1834,115 @@ struct NoesisRoleDatasetIdentity {
     test_split_sha256: String,
     dataset_sha256: String,
     teacher_model_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PraxisDatasetIdentities {
+    generator_id: String,
+    generator_revision: String,
+    train_split_sha256: String,
+    validation_split_sha256: String,
+    test_split_sha256: String,
+    dataset_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PraxisDatasetPreparationReport {
+    format_version: u16,
+    experiment: String,
+    trainer_id: String,
+    trainer_revision: String,
+    architecture_id: String,
+    architecture_revision: String,
+    role: String,
+    training_mode: String,
+    objective: String,
+    curriculum: bool,
+    pretrain_epochs: u32,
+    seed: u64,
+    train_episodes: u32,
+    validation_episodes: u32,
+    test_episodes: u32,
+    epochs: u32,
+    learning_rate_micros: u32,
+    max_optimizer_updates: u32,
+    parameter_count: u32,
+    dataset_identities: PraxisDatasetIdentities,
+}
+
+fn praxis_training_spec_from_preparation(
+    report: PraxisDatasetPreparationReport,
+    capability: String,
+    source: String,
+    license: String,
+    max_wall_seconds: u32,
+) -> Result<cogfabric::store::training_jobs::TrainingJobSpec> {
+    use cogfabric::store::training_jobs::{
+        TrainingJobConfig, TrainingJobSpec, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+        PRAXIS_ORCHESTRATION_PARAMETER_COUNT, PRAXIS_ORCHESTRATION_TRAINER_ID,
+        PRAXIS_ORCHESTRATION_TRAINER_REVISION,
+    };
+
+    let expected_validation = report.train_episodes.min(256) / 2;
+    let expected_test = report.train_episodes.min(256) - expected_validation;
+    let expected_updates = report
+        .epochs
+        .checked_mul(report.train_episodes)
+        .ok_or_else(|| anyhow!("Praxis update count overflow"))?;
+    anyhow::ensure!(
+        report.format_version == 1
+            && report.experiment == "jev_praxis_outcome_orchestration_dataset_preparation_v1"
+            && report.trainer_id == PRAXIS_ORCHESTRATION_TRAINER_ID
+            && report.trainer_revision == PRAXIS_ORCHESTRATION_TRAINER_REVISION
+            && report.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+            && report.architecture_revision == "2"
+            && report.role == "praxis"
+            && report.training_mode == "outcome"
+            && report.objective == "actor_critic"
+            && !report.curriculum
+            && report.pretrain_epochs == 0
+            && (16..=4096).contains(&report.train_episodes)
+            && report.validation_episodes == expected_validation
+            && report.test_episodes == expected_test
+            && (1..=100).contains(&report.epochs)
+            && report.max_optimizer_updates == expected_updates
+            && report.parameter_count == PRAXIS_ORCHESTRATION_PARAMETER_COUNT
+            && report.dataset_identities.generator_id == "jev_lab.praxis_orchestration_environment"
+            && report.dataset_identities.generator_revision == "1",
+        "Dataset-preparation report does not match the pinned Praxis contract"
+    );
+    let identities = report.dataset_identities;
+    let spec = TrainingJobSpec {
+        format_version: 2,
+        capability,
+        role: "praxis".into(),
+        architecture_id: PRAXIS_ORCHESTRATION_ARCHITECTURE_ID.into(),
+        architecture_revision: "2".into(),
+        trainer_id: PRAXIS_ORCHESTRATION_TRAINER_ID.into(),
+        trainer_revision: PRAXIS_ORCHESTRATION_TRAINER_REVISION.into(),
+        trainer_config: Some(TrainingJobConfig::PraxisOrchestration {
+            train_episodes: report.train_episodes,
+            validation_episodes: report.validation_episodes,
+            test_episodes: report.test_episodes,
+            learning_rate_micros: report.learning_rate_micros,
+        }),
+        dataset_sha256: identities.dataset_sha256,
+        train_split_sha256: identities.train_split_sha256,
+        validation_split_sha256: identities.validation_split_sha256,
+        test_split_sha256: identities.test_split_sha256,
+        source,
+        license,
+        seed: report.seed,
+        max_epochs: report.epochs,
+        max_updates: expected_updates,
+        max_trainable_parameters: PRAXIS_ORCHESTRATION_PARAMETER_COUNT,
+        max_wall_seconds,
+        max_cuda_vram_bytes: 0,
+    };
+    spec.validate()?;
+    Ok(spec)
 }
 
 fn noesis_training_spec_from_preparation(
@@ -2111,14 +2556,31 @@ async fn run_cli() -> Result<()> {
                     &bytes,
                     cogfabric::store::training_jobs::MAX_JOB_RESULT_BYTES,
                 )?;
-                let report: NoesisDatasetPreparationReport = serde_json::from_value(parsed)?;
-                Some(noesis_training_spec_from_preparation(
-                    report,
-                    capability.clone(),
-                    source.clone(),
-                    license.clone(),
-                    *max_wall_seconds,
-                )?)
+                match parsed.get("experiment").and_then(Value::as_str) {
+                    Some("jev_modular_noesis_dataset_preparation_v1") => {
+                        let report: NoesisDatasetPreparationReport =
+                            serde_json::from_value(parsed)?;
+                        Some(noesis_training_spec_from_preparation(
+                            report,
+                            capability.clone(),
+                            source.clone(),
+                            license.clone(),
+                            *max_wall_seconds,
+                        )?)
+                    }
+                    Some("jev_praxis_outcome_orchestration_dataset_preparation_v1") => {
+                        let report: PraxisDatasetPreparationReport =
+                            serde_json::from_value(parsed)?;
+                        Some(praxis_training_spec_from_preparation(
+                            report,
+                            capability.clone(),
+                            source.clone(),
+                            license.clone(),
+                            *max_wall_seconds,
+                        )?)
+                    }
+                    _ => bail!("Unknown training dataset-preparation report identity"),
+                }
             }
             _ => None,
         };
@@ -2143,7 +2605,7 @@ async fn run_cli() -> Result<()> {
                     binary,
                     cogfabric::store::training_jobs::MAX_TRAINER_BINARY_BYTES,
                 )?;
-                validate_noesis_runner_descriptor(binary).await?;
+                validate_training_runner_descriptor(binary).await?;
                 let after_descriptor = security::read_regular_bytes(
                     binary,
                     cogfabric::store::training_jobs::MAX_TRAINER_BINARY_BYTES,
@@ -3930,7 +4392,10 @@ mod training_metric_tests {
 
 #[cfg(test)]
 mod training_preparation_tests {
-    use super::{noesis_training_spec_from_preparation, NoesisDatasetPreparationReport};
+    use super::{
+        noesis_training_spec_from_preparation, praxis_training_spec_from_preparation,
+        NoesisDatasetPreparationReport, PraxisDatasetPreparationReport,
+    };
     use cogfabric::store::training_jobs::TrainingJobConfig;
     use serde_json::json;
 
@@ -3970,6 +4435,90 @@ mod training_preparation_tests {
             ]
         }))
         .unwrap()
+    }
+
+    fn praxis_report() -> PraxisDatasetPreparationReport {
+        serde_json::from_value(json!({
+            "format_version":1,
+            "experiment":"jev_praxis_outcome_orchestration_dataset_preparation_v1",
+            "trainer_id":"jev_lab.praxis_orchestration",
+            "trainer_revision":"0.1.2",
+            "architecture_id":"jev_shared_recurrent_graph_v2",
+            "architecture_revision":"2",
+            "role":"praxis",
+            "training_mode":"outcome",
+            "objective":"actor_critic",
+            "curriculum":false,
+            "pretrain_epochs":0,
+            "seed":7,
+            "train_episodes":16,
+            "validation_episodes":8,
+            "test_episodes":8,
+            "epochs":2,
+            "learning_rate_micros":1000,
+            "max_optimizer_updates":32,
+            "parameter_count":21849,
+            "dataset_identities":{
+                "generator_id":"jev_lab.praxis_orchestration_environment",
+                "generator_revision":"1",
+                "train_split_sha256":"a".repeat(64),
+                "validation_split_sha256":"b".repeat(64),
+                "test_split_sha256":"c".repeat(64),
+                "dataset_sha256":"d".repeat(64)
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn praxis_preparation_report_builds_exact_bounded_job() {
+        let spec = praxis_training_spec_from_preparation(
+            praxis_report(),
+            "praxis.orchestration".into(),
+            "authored-fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .unwrap();
+        assert_eq!(spec.role, "praxis");
+        assert_eq!(spec.seed, 7);
+        assert_eq!(spec.dataset_sha256, "d".repeat(64));
+        assert_eq!(spec.max_updates, 32);
+        assert_eq!(spec.max_cuda_vram_bytes, 0);
+        assert_eq!(
+            spec.trainer_config,
+            Some(TrainingJobConfig::PraxisOrchestration {
+                train_episodes: 16,
+                validation_episodes: 8,
+                test_episodes: 8,
+                learning_rate_micros: 1_000,
+            })
+        );
+    }
+
+    #[test]
+    fn praxis_preparation_report_rejects_split_or_budget_drift() {
+        let mut report = praxis_report();
+        report.max_optimizer_updates = 31;
+        assert!(praxis_training_spec_from_preparation(
+            report,
+            "praxis.orchestration".into(),
+            "fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .is_err());
+
+        let mut report = praxis_report();
+        report.test_episodes = 7;
+        assert!(praxis_training_spec_from_preparation(
+            report,
+            "praxis.orchestration".into(),
+            "fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .is_err());
     }
 
     #[test]

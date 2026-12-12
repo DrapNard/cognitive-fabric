@@ -27,6 +27,10 @@ pub const NOESIS_ROLE_TRAINER_ID: &str = "jev_lab.noesis_roles";
 pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.3";
 pub const NOESIS_ROLE_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
 pub const NOESIS_ROLE_PARAMETER_COUNT: u32 = 9_912;
+pub const PRAXIS_ORCHESTRATION_TRAINER_ID: &str = "jev_lab.praxis_orchestration";
+pub const PRAXIS_ORCHESTRATION_TRAINER_REVISION: &str = "0.1.2";
+pub const PRAXIS_ORCHESTRATION_ARCHITECTURE_ID: &str = "jev_shared_recurrent_graph_v2";
+pub const PRAXIS_ORCHESTRATION_PARAMETER_COUNT: u32 = 21_849;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -61,6 +65,12 @@ pub enum TrainingJobConfig {
         train_instances: u32,
         validation_instances: u32,
         test_instances: u32,
+        learning_rate_micros: u32,
+    },
+    PraxisOrchestration {
+        train_episodes: u32,
+        validation_episodes: u32,
+        test_episodes: u32,
         learning_rate_micros: u32,
     },
 }
@@ -179,6 +189,43 @@ impl TrainingJobSpec {
                 ensure!(
                     updates <= self.max_updates,
                     "Noesis training configuration exceeds the pinned update budget"
+                );
+            }
+            (
+                2,
+                Some(TrainingJobConfig::PraxisOrchestration {
+                    train_episodes,
+                    validation_episodes,
+                    test_episodes,
+                    learning_rate_micros,
+                }),
+            ) => {
+                ensure!(
+                    self.trainer_id == PRAXIS_ORCHESTRATION_TRAINER_ID
+                        && self.trainer_revision == PRAXIS_ORCHESTRATION_TRAINER_REVISION
+                        && self.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+                        && self.architecture_revision == "2"
+                        && self.role == "praxis",
+                    "Durable Praxis jobs require the reviewed orchestration trainer contract"
+                );
+                ensure!(
+                    (16..=4096).contains(train_episodes)
+                        && *validation_episodes == (*train_episodes).min(256) / 2
+                        && *test_episodes == (*train_episodes).min(256) - *validation_episodes
+                        && (10..=50_000).contains(learning_rate_micros)
+                        && (1..=100).contains(&self.max_epochs)
+                        && self
+                            .max_epochs
+                            .checked_mul(*train_episodes)
+                            .is_some_and(|updates| {
+                                updates <= 20_000 && updates <= self.max_updates
+                            }),
+                    "Praxis orchestration configuration exceeds supported bounds"
+                );
+                ensure!(
+                    self.max_cuda_vram_bytes == 0
+                        && self.max_trainable_parameters >= PRAXIS_ORCHESTRATION_PARAMETER_COUNT,
+                    "This Praxis trainer requires CPU mode and sufficient parameter capacity"
                 );
             }
             _ => bail!("Training job format and trainer configuration do not match"),
@@ -853,13 +900,22 @@ impl Store {
                 test_instances,
                 ..
             }) => (*train_instances, *test_instances),
+            Some(TrainingJobConfig::PraxisOrchestration {
+                train_episodes,
+                test_episodes,
+                ..
+            }) => (*train_episodes, *test_episodes),
             None => bail!("Executed job has no supported trainer configuration"),
+        };
+        let update_multiplier = if current.spec.role == "solver" { 1 } else { 2 };
+        let update_multiplier = if current.spec.role == "praxis" {
+            1
+        } else {
+            update_multiplier
         };
         let expected_updates = u64::from(current.spec.max_epochs)
             .checked_mul(u64::from(train_instances))
-            .and_then(|updates| {
-                updates.checked_mul(if current.spec.role == "solver" { 1 } else { 2 })
-            })
+            .and_then(|updates| updates.checked_mul(update_multiplier))
             .ok_or_else(|| anyhow::anyhow!("Executed update count overflow"))?;
         let identity = evaluation.get("dataset_identity");
         ensure!(
@@ -1304,8 +1360,10 @@ fn publish_blob(
 
 fn validate_runner_identity(trainer_id: &str, trainer_revision: &str) -> Result<()> {
     ensure!(
-        trainer_id == NOESIS_ROLE_TRAINER_ID && trainer_revision == NOESIS_ROLE_TRAINER_REVISION,
-        "Only the reviewed Noesis role trainer identity is supported"
+        (trainer_id == NOESIS_ROLE_TRAINER_ID && trainer_revision == NOESIS_ROLE_TRAINER_REVISION)
+            || (trainer_id == PRAXIS_ORCHESTRATION_TRAINER_ID
+                && trainer_revision == PRAXIS_ORCHESTRATION_TRAINER_REVISION),
+        "Training runner identity is not in the reviewed native trainer set"
     );
     for (name, value, maximum) in [
         ("trainer id", trainer_id, 96),
@@ -1649,6 +1707,64 @@ mod tests {
         let mut unknown: serde_json::Value = serde_json::to_value(valid).unwrap();
         unknown["trainer_config"]["unexpected"] = serde_json::json!(true);
         assert!(serde_json::from_value::<TrainingJobSpec>(unknown).is_err());
+    }
+
+    #[test]
+    fn praxis_job_format_pins_the_procedural_split_and_cpu_budget() {
+        let valid = TrainingJobSpec {
+            format_version: 2,
+            capability: "praxis.orchestration".into(),
+            role: "praxis".into(),
+            architecture_id: PRAXIS_ORCHESTRATION_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: PRAXIS_ORCHESTRATION_TRAINER_ID.into(),
+            trainer_revision: PRAXIS_ORCHESTRATION_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::PraxisOrchestration {
+                train_episodes: 16,
+                validation_episodes: 8,
+                test_episodes: 8,
+                learning_rate_micros: 1_000,
+            }),
+            dataset_sha256: sha256(b"procedural-dataset"),
+            train_split_sha256: sha256(b"procedural-train"),
+            validation_split_sha256: sha256(b"procedural-validation"),
+            test_split_sha256: sha256(b"procedural-test"),
+            max_epochs: 2,
+            max_updates: 32,
+            max_trainable_parameters: PRAXIS_ORCHESTRATION_PARAMETER_COUNT,
+            max_cuda_vram_bytes: 0,
+            ..spec()
+        };
+        valid.validate().unwrap();
+        assert!(TrainingJobSpec {
+            max_updates: 31,
+            ..valid.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(TrainingJobSpec {
+            max_cuda_vram_bytes: 1,
+            ..valid.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(TrainingJobSpec {
+            trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+            ..valid.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(TrainingJobSpec {
+            trainer_config: Some(TrainingJobConfig::PraxisOrchestration {
+                train_episodes: 16,
+                validation_episodes: 7,
+                test_episodes: 9,
+                learning_rate_micros: 1_000,
+            }),
+            ..valid
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]

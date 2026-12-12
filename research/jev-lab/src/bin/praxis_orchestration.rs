@@ -33,7 +33,7 @@ const PPO_VALUE_CLIP: f32 = 0.2;
 const PPO_VALUE_COEFFICIENT: f32 = 0.3;
 const MIN_EXPLAINED_VARIANCE_TARGET_VARIANCE: f32 = 1.0e-4;
 const TRAINER_ID: &str = "jev_lab.praxis_orchestration";
-const TRAINER_REVISION: &str = "0.1.1";
+const TRAINER_REVISION: &str = "0.1.2";
 const TRAINER_EXPERIMENT: &str = "jev_praxis_outcome_orchestration_v9";
 const TRAIN_SPLIT_DOMAIN: &[u8] = b"jev-praxis-train-seeds-v1\0";
 const VALIDATION_SPLIT_DOMAIN: &[u8] = b"jev-praxis-validation-seeds-v1\0";
@@ -78,6 +78,18 @@ struct Args {
     /// Emit deterministic split identities for the supported outcome-training profile.
     #[arg(long)]
     prepare_only: bool,
+    /// Optional durable job pins checked before training starts.
+    #[arg(long)]
+    expected_dataset_sha256: Option<String>,
+    #[arg(long)]
+    expected_train_split_sha256: Option<String>,
+    #[arg(long)]
+    expected_validation_split_sha256: Option<String>,
+    #[arg(long)]
+    expected_test_split_sha256: Option<String>,
+    /// Permit a pre-created empty private output directory from the Rust job supervisor.
+    #[arg(long)]
+    allow_existing_output: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -772,6 +784,29 @@ fn prepare_praxis_dataset(args: &Args) -> Result<PraxisDatasetPreparationReport>
     })
 }
 
+fn validate_expected_dataset_pins(args: &Args, identities: &PraxisDatasetIdentities) -> Result<()> {
+    let pins = [
+        args.expected_dataset_sha256.as_deref(),
+        args.expected_train_split_sha256.as_deref(),
+        args.expected_validation_split_sha256.as_deref(),
+        args.expected_test_split_sha256.as_deref(),
+    ];
+    anyhow::ensure!(
+        pins.iter().all(Option::is_some) || pins.iter().all(Option::is_none),
+        "Durable dataset pins must be supplied together"
+    );
+    if pins[0].is_some() {
+        anyhow::ensure!(
+            pins[0] == Some(identities.dataset_sha256.as_str())
+                && pins[1] == Some(identities.train_split_sha256.as_str())
+                && pins[2] == Some(identities.validation_split_sha256.as_str())
+                && pins[3] == Some(identities.test_split_sha256.as_str()),
+            "Praxis procedural dataset identities do not match the durable job pins"
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.describe {
@@ -838,11 +873,24 @@ fn main() -> Result<()> {
             "DAgger requires a behavior-cloning warm start and at least one collection iteration"
         );
     }
-    if args.output_dir.as_ref().is_some_and(|path| path.exists()) {
-        bail!("refusing to overwrite experiment output");
+    if let Some(directory) = args.output_dir.as_ref().filter(|path| path.exists()) {
+        anyhow::ensure!(
+            args.allow_existing_output,
+            "refusing to overwrite experiment output"
+        );
+        let metadata = fs::symlink_metadata(directory)?;
+        anyhow::ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "existing experiment output must be a real directory"
+        );
+        anyhow::ensure!(
+            fs::read_dir(directory)?.next().is_none(),
+            "existing experiment output directory must be empty"
+        );
     }
     if args.prepare_only {
         let report = prepare_praxis_dataset(&args)?;
+        validate_expected_dataset_pins(&args, &report.dataset_identities)?;
         let bytes = serde_json::to_vec_pretty(&report)?;
         if let Some(directory) = args.output_dir {
             fs::create_dir(&directory)?;
@@ -862,6 +910,16 @@ fn main() -> Result<()> {
         println!("{}", String::from_utf8(bytes)?);
         return Ok(());
     }
+    let evaluation_count = args.episodes.min(256);
+    let dataset_identities = dataset_identities(
+        args.seed,
+        args.episodes,
+        evaluation_count / 2,
+        evaluation_count - evaluation_count / 2,
+        args.epochs,
+        args.curriculum,
+    );
+    validate_expected_dataset_pins(&args, &dataset_identities)?;
     let device = cpu_device();
     device.seed(args.seed);
     let train_device = device.clone().autodiff();
@@ -1199,17 +1257,8 @@ fn main() -> Result<()> {
     }
     let training_millis = training_start.elapsed().as_millis();
     let model = model.valid();
-    let evaluation_count = args.episodes.min(256);
     let validation_episodes = evaluation_count / 2;
     let test_episodes = evaluation_count - validation_episodes;
-    let dataset_identities = dataset_identities(
-        args.seed,
-        args.episodes,
-        validation_episodes,
-        test_episodes,
-        args.epochs,
-        args.curriculum,
-    );
     let mut learned = Vec::new();
     let mut learned_greedy = Vec::new();
     let mut validation_greedy = Vec::new();
@@ -2608,5 +2657,46 @@ mod tests {
         args.epochs = 2;
         args.curriculum = true;
         assert!(prepare_praxis_dataset(&args).is_err());
+    }
+
+    #[test]
+    fn durable_dataset_pins_must_be_complete_and_match_before_training() {
+        let report = prepare_praxis_dataset(
+            &Args::try_parse_from([
+                "praxis_orchestration",
+                "--episodes",
+                "16",
+                "--epochs",
+                "1",
+                "--seed",
+                "7",
+                "--prepare-only",
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let mut args = Args::try_parse_from([
+            "praxis_orchestration",
+            "--episodes",
+            "16",
+            "--epochs",
+            "1",
+            "--seed",
+            "7",
+            "--expected-dataset-sha256",
+            &report.dataset_identities.dataset_sha256,
+            "--expected-train-split-sha256",
+            &report.dataset_identities.train_split_sha256,
+            "--expected-validation-split-sha256",
+            &report.dataset_identities.validation_split_sha256,
+            "--expected-test-split-sha256",
+            &report.dataset_identities.test_split_sha256,
+        ])
+        .unwrap();
+        validate_expected_dataset_pins(&args, &report.dataset_identities).unwrap();
+        args.expected_test_split_sha256 = Some("0".repeat(64));
+        assert!(validate_expected_dataset_pins(&args, &report.dataset_identities).is_err());
+        args.expected_test_split_sha256 = None;
+        assert!(validate_expected_dataset_pins(&args, &report.dataset_identities).is_err());
     }
 }

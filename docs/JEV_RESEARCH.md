@@ -21,8 +21,29 @@ run produced matching hashes: train
 `f822653489f5045cf7904048d063302578f5c3c36ead69ac722121073353f144`. The smoke
 run used 16 optimizer updates and reported 0% learned greedy success on each
 eight-episode held-out split. This small result is a mechanics check, not a
-capability evaluation. Praxis is not yet integrated with durable job creation,
-runner registration/execution, or native candidate storage.
+capability evaluation. A subsequent durable lifecycle slice is recorded below.
+
+## Praxis durable training job and artifact handoff — 12 December 2026
+
+The format-2 native job ledger now accepts a distinct Praxis orchestration
+configuration. The Rust CLI converts the versioned preparation report to an
+immutable job, checks a registered runner's exact `--describe` contract, and
+executes it with fixed arguments, cleared environment, CPU-only training, the
+existing address-space/CPU/wall limits, cancellation and child reaping. The
+runner checks all four pinned procedural data identities before training.
+Rust validates the final report's seed, profile, split hashes, update/parameter
+totals and held-out metric, reloads the Praxis manifest/checkpoint, and stores
+a bounded versioned artifact bundle with a hash-linked same-runner evaluation
+record.
+
+An actual CLI workflow registered runner revision 0.1.2, created a prepared
+job for seed 7 (16 train episodes, 8 validation, 8 test, one epoch), and
+completed 16 updates. The 21,849-parameter checkpoint reloaded successfully;
+test greedy success was 0/8. This confirms pipeline and artifact compatibility,
+not useful learned behavior or independent evaluation. Praxis artifacts remain
+unsupported by the native candidate registry and cannot yet be selected for
+task execution. The procedural split hashes are not external dataset
+provenance, and same-user process limits are not a complete sandbox.
 
 ## Corrected Praxis policy gradient and Noesis maze supervision — 11 December 2026
 

@@ -1,19 +1,26 @@
 # Current Rust implementation
 
-## Praxis trainer identity and preparation contract — 2026-12-12
+## Praxis durable training lifecycle — 2026-12-12
 
-`research/jev-lab/src/bin/praxis_orchestration.rs` now exposes a versioned
-`--describe` CPU contract and `--prepare-only` report for one bounded profile:
-outcome-based actor-critic training without curriculum or heuristic
-pretraining. It fixes the shared Praxis architecture dimensions, parameter
-count, deterministic procedural train/validation/test seed identities and a
-20,000-update ceiling. A 16-episode/one-epoch CPU smoke run completed and its
-report matched all three prepared split hashes; learned greedy success was 0%
-on both tiny held-out splits. This adds reproducible preparation metadata, not
-useful learned behavior. Praxis descriptors are not yet accepted by the
-durable training-job ledger, runner registry, executor or candidate registry.
+`research/jev-lab/src/bin/praxis_orchestration.rs` exposes a versioned CPU
+`--describe` contract and `--prepare-only` report for outcome actor-critic
+training without curriculum or heuristic pretraining. Format-2 durable jobs
+accept this fixed profile, pin deterministic procedural train/validation/test
+identities and run a reviewed, hash-pinned Praxis executable through the Rust
+supervisor. Rust validates the report and dataset pins, reloads the exact
+Praxis manifest/checkpoint on CPU, and stores a versioned checked artifact
+bundle plus a same-runner held-out report. The lifecycle was exercised through
+runner registration, prepared-job creation and execution (16 episodes, one
+epoch, 16 updates). It completed and stored the artifact; test greedy success
+was 0% on eight episodes. This verifies training mechanics, not model quality
+or independent evaluation. Praxis artifacts are not yet supported by the
+native candidate registry or activation path; they remain inactive.
 
-See `docs/JEV_RESEARCH.md` and `docs/EVOLUTION.md` for the experiment boundary.
+The runner is constrained by fixed profile bounds, an operator-approved
+executable, the existing child time/address-space limits and CPU-only device.
+Those process limits are not a same-user sandbox or VRAM enforcement. Split
+hashes identify generated environments and do not establish independently
+sourced data. See `docs/JEV_RESEARCH.md` and `docs/EVOLUTION.md`.
 
 ## Candidate-conditioned Noesis evaluation — 2026-12-10
 

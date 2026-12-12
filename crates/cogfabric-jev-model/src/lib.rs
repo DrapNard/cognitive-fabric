@@ -596,6 +596,7 @@ pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 pub const LEGACY_OBSERVATION_SCHEMA_ID: &str = "jev.observation.flat/v1";
 pub const NOESIS_OBSERVATION_SCHEMA_V2_ID: &str = "jev.noesis.entity/v2";
 pub const NOESIS_OBSERVATION_SCHEMA_V2_WIDTH: usize = 25;
+const JEV_ARTIFACT_BUNDLE_MAGIC: &[u8] = b"CGFJEVB1";
 
 fn default_observation_schema_id() -> String {
     LEGACY_OBSERVATION_SCHEMA_ID.into()
@@ -965,6 +966,78 @@ pub struct LoadedJevArtifact {
     pub manifest: ArtifactManifest,
     weights: RoleWeights,
     device: Device,
+}
+
+/// Encode a checked Praxis or Noesis manifest/checkpoint pair as a bounded blob.
+pub fn encode_jev_artifact_bundle(
+    manifest_bytes: &[u8],
+    checkpoint_bytes: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(
+        manifest_bytes.len() <= 16 * 1024 && checkpoint_bytes.len() <= MAX_ARTIFACT_BYTES,
+        "Jev artifact exceeds bundle bounds"
+    );
+    let manifest: ArtifactManifest = serde_json::from_slice(manifest_bytes)?;
+    LoadedJevArtifact::load_bytes(
+        manifest_bytes,
+        checkpoint_bytes,
+        manifest.role,
+        cpu_device(),
+    )?;
+    let manifest_len = u32::try_from(manifest_bytes.len())?;
+    let checkpoint_len = u64::try_from(checkpoint_bytes.len())?;
+    let mut bundle = Vec::with_capacity(
+        JEV_ARTIFACT_BUNDLE_MAGIC.len() + 4 + manifest_bytes.len() + 8 + checkpoint_bytes.len(),
+    );
+    bundle.extend_from_slice(JEV_ARTIFACT_BUNDLE_MAGIC);
+    bundle.extend_from_slice(&manifest_len.to_be_bytes());
+    bundle.extend_from_slice(manifest_bytes);
+    bundle.extend_from_slice(&checkpoint_len.to_be_bytes());
+    bundle.extend_from_slice(checkpoint_bytes);
+    ensure!(
+        bundle.len() <= MAX_ARTIFACT_BYTES,
+        "Jev artifact bundle exceeds byte limit"
+    );
+    Ok(bundle)
+}
+
+/// Decode a bounded Jev bundle. The returned pieces must still be loaded with
+/// `LoadedJevArtifact` for role, manifest and checkpoint validation.
+pub fn decode_jev_artifact_bundle(bundle: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let header = JEV_ARTIFACT_BUNDLE_MAGIC.len() + 4;
+    ensure!(
+        bundle.len() >= header + 8
+            && bundle.len() <= MAX_ARTIFACT_BYTES
+            && bundle.starts_with(JEV_ARTIFACT_BUNDLE_MAGIC),
+        "Invalid Jev artifact bundle header or length"
+    );
+    let manifest_len =
+        u32::from_be_bytes(bundle[JEV_ARTIFACT_BUNDLE_MAGIC.len()..header].try_into()?) as usize;
+    ensure!(
+        manifest_len <= 16 * 1024,
+        "Jev bundle manifest exceeds byte limit"
+    );
+    let checkpoint_len_offset = header
+        .checked_add(manifest_len)
+        .ok_or_else(|| anyhow::anyhow!("Jev bundle length overflow"))?;
+    let checkpoint_offset = checkpoint_len_offset
+        .checked_add(8)
+        .ok_or_else(|| anyhow::anyhow!("Jev bundle length overflow"))?;
+    ensure!(
+        checkpoint_offset <= bundle.len(),
+        "Truncated Jev artifact bundle"
+    );
+    let checkpoint_len =
+        u64::from_be_bytes(bundle[checkpoint_len_offset..checkpoint_offset].try_into()?);
+    ensure!(
+        checkpoint_len <= MAX_ARTIFACT_BYTES as u64
+            && checkpoint_offset as u64 + checkpoint_len == bundle.len() as u64,
+        "Jev artifact bundle length mismatch"
+    );
+    Ok((
+        bundle[header..checkpoint_len_offset].to_vec(),
+        bundle[checkpoint_offset..].to_vec(),
+    ))
 }
 
 impl LoadedJevArtifact {
@@ -1612,6 +1685,30 @@ mod tests {
         assert_eq!(actual.latent.len(), 8);
         assert_eq!(actual.peer_message.len(), 3);
         assert_eq!(loaded.manifest.model_id, "praxis.test.v1");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generic_artifact_bundle_roundtrips_and_rejects_trailing_bytes() {
+        use std::fs;
+
+        let device = Device::flex();
+        let root =
+            std::env::temp_dir().join(format!("jev-generic-bundle-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let checkpoint_path = root.join("praxis.bpk");
+        let model = PraxisModel::new(4, 8, 3, 5, &device).unwrap();
+        model.clone().save_file(&checkpoint_path).unwrap();
+        let checkpoint = fs::read(&checkpoint_path).unwrap();
+        let manifest = ArtifactManifest::for_praxis("praxis.bundle.v1", &model, 3, &checkpoint);
+        let manifest_bytes = manifest.to_json_bytes().unwrap();
+        let bundle = encode_jev_artifact_bundle(&manifest_bytes, &checkpoint).unwrap();
+        let (decoded_manifest, decoded_checkpoint) = decode_jev_artifact_bundle(&bundle).unwrap();
+        assert_eq!(decoded_manifest, manifest_bytes);
+        assert_eq!(decoded_checkpoint, checkpoint);
+        let mut trailing = bundle;
+        trailing.push(0);
+        assert!(decode_jev_artifact_bundle(&trailing).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,23 +1,30 @@
 # Implementation matrix — 1.1.0-alpha.1
 
-## Praxis preparation contract — 2026-12-12
+## Praxis durable training lifecycle — 2026-12-12
 
-**Praxis trainer descriptor and bounded preparation report: Implemented
-experimentally.** `research/jev-lab/src/bin/praxis_orchestration.rs` provides
-`--describe` for a pinned CPU architecture/trainer contract and `--prepare-only`
-for deterministic procedural train/validation/test seed hashes. The supported
-durable-preparation profile is outcome actor-critic with no curriculum or
-pretraining, 16–4,096 training episodes, 1–100 epochs, and at most 20,000
-updates. Tests cover descriptor bounds, rejected unsupported profiles,
-repeatable disjoint split identities and parameter/update counts. A real
-16-episode CPU smoke run matched the prepared hashes, but achieved 0% learned
-greedy success on both small held-out splits. This does not yet create or
-execute a durable Praxis training job, register an artifact, or prove capability.
+**Praxis preparation and durable job execution: Implemented experimentally.**
+`research/jev-lab/src/bin/praxis_orchestration.rs` exposes `--describe`,
+`--prepare-only`, and exact expected-hash checks. Rust accepts a strict format-2
+Praxis configuration, converts the preparation report to a queued job, and
+registers only the pinned trainer identity after checking its descriptor.
+`training-job execute` launches the approved CPU runner with fixed arguments,
+resource limits, cancellation/reaping and dataset pins; it then checks update
+and parameter totals, report identities, and reloads the Praxis artifact before
+storing an immutable checked bundle and same-runner held-out report. Tests cover
+job bounds, report drift, pin mismatch and generic bundle corruption. A real
+CLI smoke verified descriptor registration and completed a 16-episode,
+one-epoch job with 16 updates and 0% test greedy success on eight episodes.
 
-**Checks:** research-lab `cargo fmt -- --check`,
-`cargo test --all-targets`, and `cargo clippy --all-targets -- -D warnings`
-passed on 2026-12-12. No root workspace checks were rerun for this
-research-only slice.
+**Remaining lifecycle gap:** the native candidate registry and approved model
+selection still support Noesis only. Praxis artifacts remain stored job outputs;
+they cannot yet be registered, selected, dynamically replaced, or consumed by a
+durable task session. Generated split identities are not independent data
+provenance, and same-runner evaluation is not independent.
+
+**Checks:** root `cargo fmt --all -- --check`, `cargo check --all-targets`,
+`cargo test --all-targets` (934 library tests passed, one ignored, plus all
+binary and integration targets), and `cargo clippy --all-targets -- -D warnings`
+passed on 2026-12-12. The end-to-end CLI CPU smoke also completed successfully.
 
 ## Modular Noesis Engine path and native HTTP workflow — 2026-12-11
 
