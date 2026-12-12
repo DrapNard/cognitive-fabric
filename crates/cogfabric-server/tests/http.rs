@@ -649,6 +649,36 @@ async fn modular_noesis_pair_http_persists_both_role_states_and_closes_session()
         .await
         .unwrap();
     assert_eq!(after_close.status(), reqwest::StatusCode::CONFLICT);
+
+    let failed_session = client
+        .post(&create_url)
+        .bearer_auth(KEY)
+        .json(&create_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed_session.status(), reqwest::StatusCode::CREATED);
+    let failed_session: Value = failed_session.json().await.unwrap();
+    let failed_id = failed_session["session"]["id"].as_str().unwrap();
+    let failed_step_url = format!("{base}/v1/jev/noesis-pair-sessions/{failed_id}/step");
+    let mut invalid_step = step_body;
+    invalid_step["max_steps"] = json!(0);
+    let failure = client
+        .post(&failed_step_url)
+        .bearer_auth(KEY)
+        .json(&invalid_step)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failure.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let retry = client
+        .post(&failed_step_url)
+        .bearer_auth(KEY)
+        .json(&invalid_step)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), reqwest::StatusCode::CONFLICT);
     let _ = stop.send(());
     handle.await.unwrap().unwrap();
 }
