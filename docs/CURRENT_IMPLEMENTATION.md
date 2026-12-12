@@ -34,6 +34,14 @@ then retry against the latest selection revision. This applies only to
 already-loaded Noesis roles and does not provide cross-dimension migration or a
 process-wide resident-memory/VRAM budget.
 
+The same opt-in lifecycle gate exposes `POST /v1/jev/noesis/unload` for the
+exact currently selected native candidate. It refuses baseline artifacts,
+stale pins, and roles with active durable sessions; after removal, new inference
+cannot initialize that role until an explicit reload succeeds. Calls that
+already cloned the model may finish, so the response does not attest physical
+memory release. Selection history remains pinned and unchanged. Aggregate
+resident-memory accounting and measured CPU/GPU reclamation remain open.
+
 ## Guarded native Praxis replacement — 2026-12-12
 
 With `--allow-native-praxis-reload` and an explicitly approved current Praxis

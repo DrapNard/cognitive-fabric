@@ -958,14 +958,13 @@ impl Engine {
         let mut models = registry
             .write()
             .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
-        let current = models
-            .get(&mechanism)
-            .context("Noesis role is not loaded in this Engine")?;
-        anyhow::ensure!(
-            current.model.manifest.architecture_id == model.manifest.architecture_id
-                && current.model.dimensions() == model.dimensions(),
-            "Noesis candidate dimensions are incompatible with this running role"
-        );
+        if let Some(current) = models.get(&mechanism) {
+            anyhow::ensure!(
+                current.model.manifest.architecture_id == model.manifest.architecture_id
+                    && current.model.dimensions() == model.dimensions(),
+                "Noesis candidate dimensions are incompatible with this running role"
+            );
+        }
         let model_id = model.manifest.model_id.clone();
         let hidden_width = model.dimensions().hidden_width;
 
@@ -1015,6 +1014,90 @@ impl Engine {
             artifact_sha256,
             native_candidate: Some((candidate.id, candidate.version)),
             hidden_width,
+        })
+    }
+
+    /// Remove one operator-selected native Noesis role from the Engine map.
+    /// New inference fails until the role is explicitly loaded again. In-flight
+    /// calls retain their own `Arc` snapshot and may finish after this returns.
+    pub fn unload_current_native_noesis_candidate(
+        &self,
+        capability: &str,
+        mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+        expected_revision: u32,
+        human_approve: bool,
+    ) -> Result<ModularNoesisIdentity> {
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Native Noesis unload requires explicit approval"
+        );
+        anyhow::ensure!(
+            crate::registry::identifier(capability),
+            "Invalid native Noesis capability"
+        );
+        let role = mechanism.canonical_name();
+        let selection = self
+            .store
+            .native_candidate_selection_current(capability, role)?
+            .context("No current native Noesis selection exists")?;
+        anyhow::ensure!(
+            selection.revision == expected_revision,
+            "Native Noesis selection revision changed"
+        );
+        let registry = self
+            .modular_noesis_models
+            .as_ref()
+            .context("Modular Noesis artifacts are not enabled on this Engine")?;
+        let mut models = registry
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
+        let current = models
+            .get(&mechanism)
+            .context("Noesis role is not loaded in this Engine")?;
+        anyhow::ensure!(
+            current.native_candidate.as_ref()
+                == Some(&(selection.candidate_id.clone(), selection.candidate_version)),
+            "Loaded Noesis role does not match the current native selection"
+        );
+
+        let mut db = self.store.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_selection: (String, u32, String, u32) = tx.query_row(
+            "SELECT candidate_id,candidate_version,artifact_sha256,revision FROM native_model_selections WHERE capability=?1 AND role=?2 ORDER BY revision DESC LIMIT 1",
+            rusqlite::params![capability, role],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )?;
+        anyhow::ensure!(
+            current_selection
+                == (
+                    selection.candidate_id.clone(),
+                    selection.candidate_version,
+                    selection.artifact_sha256.clone(),
+                    expected_revision,
+                ),
+            "Native Noesis selection changed while the role was unloading"
+        );
+        let active_sessions: u32 = tx.query_row(
+            "SELECT count(*) FROM noesis_sessions WHERE mechanism=?1 AND status IN ('active','running')",
+            [role],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            active_sessions == 0,
+            "Close active Noesis sessions before unloading this role"
+        );
+        let loaded = models.remove(&mechanism).expect("loaded role was checked");
+        if let Err(error) = tx.commit() {
+            models.insert(mechanism, loaded);
+            return Err(error.into());
+        }
+        Ok(ModularNoesisIdentity {
+            mechanism,
+            model_id: loaded.model.manifest.model_id.clone(),
+            artifact_sha256: loaded.artifact_sha256.clone(),
+            native_candidate: loaded.native_candidate.clone(),
+            hidden_width: loaded.model.dimensions().hidden_width,
         })
     }
 

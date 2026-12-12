@@ -1171,6 +1171,17 @@ mod tests {
                 .is_err(),
             "active durable sessions must block role replacement"
         );
+        assert!(
+            engine
+                .unload_current_native_noesis_candidate(
+                    &candidate.capability,
+                    NoesisMechanism::Critic,
+                    first_selection.revision,
+                    true,
+                )
+                .is_err(),
+            "active durable sessions must block role unload"
+        );
         store.close_noesis_session(&session.id).unwrap();
         let replacement_identity = engine
             .reload_current_native_noesis_candidate(
@@ -1184,6 +1195,46 @@ mod tests {
         assert_eq!(
             replacement_identity.native_candidate,
             Some((replacement.id.clone(), 2))
+        );
+        let selection_revision = first_selection.revision + 1;
+        let unloaded = engine
+            .unload_current_native_noesis_candidate(
+                &replacement.capability,
+                NoesisMechanism::Critic,
+                selection_revision,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            unloaded.native_candidate,
+            replacement_identity.native_candidate
+        );
+        assert!(engine
+            .initialize_modular_noesis_state(
+                NoesisMechanism::Critic,
+                vec!["entity-a".into(), "entity-b".into()],
+            )
+            .is_err());
+        assert!(engine
+            .unload_current_native_noesis_candidate(
+                &replacement.capability,
+                NoesisMechanism::Critic,
+                selection_revision - 1,
+                true,
+            )
+            .is_err());
+        let reloaded = engine
+            .reload_current_native_noesis_candidate(
+                &replacement.capability,
+                NoesisMechanism::Critic,
+                selection_revision,
+                &artifact_root,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            reloaded.native_candidate,
+            replacement_identity.native_candidate
         );
         let state = engine
             .initialize_modular_noesis_state(

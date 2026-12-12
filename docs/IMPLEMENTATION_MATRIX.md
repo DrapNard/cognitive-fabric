@@ -22,7 +22,12 @@ model `Arc`; completed sessions can be closed explicitly. Regression coverage
 checks active-session refusal, replacement and execution under the new model,
 HTTP session closure, disabled-by-default behavior, and startup approval flags.
 Cross-dimension state migration and aggregate residency accounting remain
-incomplete.
+incomplete. The same opt-in gate now exposes `/v1/jev/noesis/unload` for the
+exact selected native candidate. Engine and HTTP tests cover active-session
+refusal, stale revision denial, inference unavailability after removal, and
+explicit reload from the retained pin. In-flight `Arc` snapshots may finish, so
+the endpoint does not claim physical memory release; baseline models cannot be
+unloaded through this route. Aggregate CPU/GPU residency budgets remain absent.
 
 **Guarded Praxis replacement: Implemented experimentally.** An opt-in
 authenticated loopback route loads one already-selected Praxis candidate at its

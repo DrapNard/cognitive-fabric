@@ -456,6 +456,14 @@ async fn modular_noesis_http_loads_critic_and_resumes_hash_bound_state() {
         .await
         .unwrap();
     assert_eq!(disabled_reload.status(), reqwest::StatusCode::FORBIDDEN);
+    let disabled_unload = client
+        .post(format!("{base}/v1/jev/noesis/unload"))
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"capability":"research.critic.s1","mechanism":"critic","expected_selection_revision":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_unload.status(), reqwest::StatusCode::FORBIDDEN);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     let _ = stop.send(());
     handle.await.unwrap().unwrap();
@@ -706,7 +714,7 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
         std::process::id()
     ));
     let runner_root = root.join("runners");
-    let artifact_root = root.join("artifacts");
+    let artifact_root = root.join("training-artifacts");
     std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
@@ -802,11 +810,24 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
     let candidate = store
         .register_native_candidate(&job.id, &artifact_root)
         .unwrap();
+    let selection = store
+        .select_native_candidate(
+            &candidate.id,
+            &candidate.capability,
+            &candidate.role,
+            candidate.version,
+            &candidate.artifact_sha256,
+            0,
+            true,
+            &artifact_root,
+        )
+        .unwrap();
     let (_, registered_bundle) = store
         .native_candidate_bundle(&candidate.id, &artifact_root)
         .unwrap();
 
     let cfg = Config {
+        home: root.clone(),
         max_cycles: 4,
         ..Config::default()
     };
@@ -829,31 +850,37 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
             true,
         )
         .unwrap();
-    let server = Server::new(runtime, engine, KEY).unwrap();
+    let server = Server::new(runtime, engine, KEY)
+        .unwrap()
+        .with_native_noesis_reload(true, true)
+        .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(serve_until(server, listener, async {
         let _ = stopped.await;
     }));
-    let response = reqwest::Client::new()
-        .post(format!("{base}/v1/jev/noesis-step"))
+    let client = reqwest::Client::new();
+    let step_request = json!({
+        "schema_version":1,
+        "mechanism":"solver",
+        "input":{
+            "schema_version":2,
+            "observation_features":[0.1,0.2,0.3,-0.1,-0.2,-0.3],
+            "candidate_features":[0.0,1.0,1.0,0.0]
+        },
+        "entity_ids":["entity-a","entity-b"],
+        "attention_mask":[1,1,1,1],
+        "peer_message":[0.0,0.0,0.0,0.0],
+        "max_steps":2,
+        "halt_threshold":1.0,
+        "stream":false
+    });
+    let step_url = format!("{base}/v1/jev/noesis-step");
+    let response = client
+        .post(&step_url)
         .bearer_auth(KEY)
-        .json(&json!({
-            "schema_version":1,
-            "mechanism":"solver",
-            "input":{
-                "schema_version":2,
-                "observation_features":[0.1,0.2,0.3,-0.1,-0.2,-0.3],
-                "candidate_features":[0.0,1.0,1.0,0.0]
-            },
-            "entity_ids":["entity-a","entity-b"],
-            "attention_mask":[1,1,1,1],
-            "peer_message":[0.0,0.0,0.0,0.0],
-            "max_steps":2,
-            "halt_threshold":1.0,
-            "stream":false
-        }))
+        .json(&step_request)
         .send()
         .await
         .unwrap();
@@ -878,6 +905,54 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
         store.native_model_candidates().unwrap()[0].state,
         "inactive"
     );
+    let unload = client
+        .post(format!("{base}/v1/jev/noesis/unload"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "schema_version":1,
+            "capability":candidate.capability,
+            "mechanism":"solver",
+            "expected_selection_revision":selection.revision
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unload.status(), reqwest::StatusCode::OK);
+    let unload: Value = unload.json().await.unwrap();
+    assert_eq!(unload["status"], "unloaded");
+    assert_eq!(unload["new_inference_allowed"], false);
+    assert_eq!(
+        client
+            .post(&step_url)
+            .bearer_auth(KEY)
+            .json(&step_request)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let reload = client
+        .post(format!("{base}/v1/jev/noesis/reload"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "schema_version":1,
+            "capability":candidate.capability,
+            "mechanism":"solver",
+            "expected_selection_revision":selection.revision
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload.status(), reqwest::StatusCode::OK);
+    let reloaded = client
+        .post(&step_url)
+        .bearer_auth(KEY)
+        .json(&step_request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reloaded.status(), reqwest::StatusCode::OK);
     let _ = stop.send(());
     handle.await.unwrap().unwrap();
     std::fs::remove_dir_all(root).unwrap();
