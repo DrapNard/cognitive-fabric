@@ -1231,14 +1231,23 @@ async fn execute_training_job(
     let job = store.training_job(id)?;
     anyhow::ensure!(
         job.revision == expected_revision
-            && job.state == TrainingJobState::Queued
+            && matches!(
+                job.state,
+                TrainingJobState::Queued
+                    | TrainingJobState::Checkpointed
+                    | TrainingJobState::Interrupted
+            )
             && job.spec.format_version == 2,
-        "Only the expected queued format-2 job can execute"
+        "Only the expected queued or resumable format-2 job can execute"
     );
     if matches!(
         job.spec.trainer_config.as_ref(),
         Some(TrainingJobConfig::PraxisOrchestration { .. })
     ) {
+        anyhow::ensure!(
+            job.state == TrainingJobState::Queued,
+            "Praxis orchestration checkpoints are not yet resumable"
+        );
         return execute_praxis_training_job(store, cfg, id, expected_revision).await;
     }
     let (train_instances, validation_instances, test_instances, learning_rate_micros) =
@@ -1267,6 +1276,38 @@ async fn execute_training_job(
     )?;
     validate_training_runner_descriptor(&runner.executable).await?;
 
+    let resume_checkpoint = if matches!(
+        job.state,
+        TrainingJobState::Checkpointed | TrainingJobState::Interrupted
+    ) {
+        let checkpoint_root = cfg.home.join("training-checkpoints");
+        let bytes = store.read_training_checkpoint(&job, &checkpoint_root)?;
+        let decoded =
+            cogfabric_jev_model::training_checkpoint::decode_noesis_training_checkpoint(&bytes)?;
+        let learning_rate = learning_rate_micros as f64 / 1_000_000.0;
+        let metadata = &decoded.metadata;
+        anyhow::ensure!(
+            metadata.trainer_id == job.spec.trainer_id
+                && metadata.trainer_revision == job.spec.trainer_revision
+                && metadata.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                && metadata.role == job.spec.role
+                && metadata.seed == job.spec.seed
+                && metadata.max_epochs == job.spec.max_epochs
+                && metadata.train_instances == train_instances
+                && metadata.learning_rate_bits == learning_rate.to_bits()
+                && metadata.dataset_sha256 == job.spec.dataset_sha256
+                && metadata.train_split_sha256 == job.spec.train_split_sha256
+                && metadata.validation_split_sha256 == job.spec.validation_split_sha256
+                && metadata.test_split_sha256 == job.spec.test_split_sha256
+                && Some(metadata.completed_updates) == job.checkpoint_step
+                && metadata.completed_updates <= job.spec.max_updates,
+            "Noesis training checkpoint does not match the durable job"
+        );
+        Some(bytes)
+    } else {
+        None
+    };
+
     let run_root = cfg.home.join("training-runs");
     if !run_root.exists() {
         fs::DirBuilder::new().mode(0o700).create(&run_root)?;
@@ -1277,12 +1318,46 @@ async fn execute_training_job(
         "Training run root must be a real directory"
     );
     let run_directory = run_root.join(id);
-    fs::DirBuilder::new().mode(0o700).create(&run_directory)?;
+    if run_directory.exists() {
+        let metadata = fs::symlink_metadata(&run_directory)?;
+        anyhow::ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "Training run directory must be a real directory"
+        );
+    } else {
+        anyhow::ensure!(
+            resume_checkpoint.is_none(),
+            "Resumable training run directory is missing"
+        );
+        fs::DirBuilder::new().mode(0o700).create(&run_directory)?;
+    }
     let output_directory = run_directory.join("artifacts");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&output_directory)?;
+    if !output_directory.exists() {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&output_directory)?;
+    }
+    let output_metadata = fs::symlink_metadata(&output_directory)?;
+    anyhow::ensure!(
+        output_metadata.is_dir() && !output_metadata.file_type().is_symlink(),
+        "Training artifact directory must be a real directory"
+    );
     let report_path = run_directory.join("report.json");
+    let checkpoint_path = run_directory.join("training-state.ckpt");
+    let mut resume_state_path = None;
+    if let Some(bytes) = &resume_checkpoint {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let resume_path = run_directory.join(format!("resume-{}.ckpt", uuid::Uuid::new_v4()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&resume_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        resume_state_path = Some(resume_path);
+    }
 
     let seed = job.spec.seed.to_string();
     let train = train_instances.to_string();
@@ -1331,6 +1406,12 @@ async fn execute_training_job(
             &job.spec.role,
         ])
         .args(expected_hashes)
+        .arg("--checkpoint-state")
+        .arg(&checkpoint_path);
+    if let Some(path) = &resume_state_path {
+        command.arg("--resume-state").arg(path);
+    }
+    command
         .current_dir(&run_directory)
         .env_clear()
         .stdin(Stdio::null())
@@ -1345,23 +1426,39 @@ async fn execute_training_job(
             cpu_seconds: u64::from(job.spec.max_wall_seconds.min(3600)),
         }),
     )?;
-    let running = store.start_training_job_with_runner(id, expected_revision, &runner.sha256)?;
+    let checkpoint_root = cfg.home.join("training-checkpoints");
+    let running = if resume_checkpoint.is_some() {
+        store.resume_training_job_with_runner(
+            id,
+            expected_revision,
+            &runner.sha256,
+            &checkpoint_root,
+        )?
+    } else {
+        store.start_training_job_with_runner(id, expected_revision, &runner.sha256)?
+    };
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             let _ = store.fail_training_job(id, running.revision, "runner_spawn_failed");
+            if let Some(path) = &resume_state_path {
+                let _ = fs::remove_file(path);
+            }
             return Err(error.into());
         }
     };
-    match cogfabric::training_supervisor::supervise_training_runner(
+    let supervised = cogfabric::training_supervisor::supervise_training_runner(
         store,
         id,
         running.revision,
         Duration::from_secs(u64::from(job.spec.max_wall_seconds)),
         child,
     )
-    .await?
-    {
+    .await?;
+    if let Some(path) = &resume_state_path {
+        let _ = fs::remove_file(path);
+    }
+    match supervised {
         cogfabric::training_supervisor::SupervisedRunnerOutcome::Completed(status)
             if status.success() => {}
         cogfabric::training_supervisor::SupervisedRunnerOutcome::Completed(_) => {
@@ -1380,7 +1477,50 @@ async fn execute_training_job(
         cogfabric::training_supervisor::SupervisedRunnerOutcome::Interrupted(_) => {
             let current = store.training_job(id)?;
             if current.state == TrainingJobState::Running && current.revision == running.revision {
-                store.interrupt_training_job(id, running.revision)?;
+                match security::read_regular_bytes(&checkpoint_path, MAX_CHECKPOINT_BYTES) {
+                    Ok(bytes) => {
+                        let checkpoint = cogfabric_jev_model::training_checkpoint::
+                            decode_noesis_training_checkpoint(&bytes)?;
+                        anyhow::ensure!(
+                            checkpoint.metadata.trainer_id == job.spec.trainer_id
+                                && checkpoint.metadata.trainer_revision
+                                    == job.spec.trainer_revision
+                                && checkpoint.metadata.architecture_id
+                                    == NOESIS_ROLE_ARCHITECTURE_ID
+                                && checkpoint.metadata.role == job.spec.role
+                                && checkpoint.metadata.seed == job.spec.seed
+                                && checkpoint.metadata.max_epochs == job.spec.max_epochs
+                                && checkpoint.metadata.train_instances == train_instances
+                                && checkpoint.metadata.learning_rate_bits
+                                    == (learning_rate_micros as f64 / 1_000_000.0).to_bits()
+                                && checkpoint.metadata.dataset_sha256 == job.spec.dataset_sha256
+                                && checkpoint.metadata.train_split_sha256
+                                    == job.spec.train_split_sha256
+                                && checkpoint.metadata.validation_split_sha256
+                                    == job.spec.validation_split_sha256
+                                && checkpoint.metadata.test_split_sha256
+                                    == job.spec.test_split_sha256
+                                && checkpoint.metadata.completed_updates <= job.spec.max_updates,
+                            "Interrupted Noesis checkpoint does not match the durable job"
+                        );
+                        if checkpoint.metadata.completed_updates
+                            > job.checkpoint_step.unwrap_or_default()
+                        {
+                            store.checkpoint_training_job(
+                                id,
+                                running.revision,
+                                checkpoint.metadata.completed_updates,
+                                &bytes,
+                                &checkpoint_root,
+                            )?;
+                        } else {
+                            store.interrupt_training_job(id, running.revision)?;
+                        }
+                    }
+                    Err(_) => {
+                        store.interrupt_training_job(id, running.revision)?;
+                    }
+                }
             }
             bail!("Training job was interrupted and reaped")
         }
@@ -4422,7 +4562,7 @@ mod training_preparation_tests {
             "format_version":1,
             "experiment":"jev_modular_noesis_dataset_preparation_v1",
             "trainer_id":"jev_lab.noesis_roles",
-            "trainer_revision":"0.1.3",
+            "trainer_revision":"0.1.4",
             "architecture_id":"jev.arche.modular_noesis/v2",
             "architecture_revision":"2",
             "selected_role":"critic",

@@ -4,12 +4,13 @@
 //! teacher/reference only. This is a small procedural pilot, not broad-reasoning
 //! evidence.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use burn::{
     module::Module,
     nn::loss::{BinaryCrossEntropyLossConfig, CrossEntropyLossConfig},
     optim::{AdamConfig, GradientsParams},
-    tensor::{Device, Int, Tensor, TensorData},
+    store::ModuleRecord,
+    tensor::{Bytes, Device, Int, Tensor, TensorData},
 };
 use clap::Parser;
 use cogfabric_jev_model::{
@@ -19,6 +20,10 @@ use cogfabric_jev_model::{
         ModularNoesisPairContract, ModularNoesisTrainInput, NoesisMechanism,
         MODULAR_NOESIS_ARCHITECTURE_ID, MODULAR_NOESIS_ARTIFACT_VERSION,
         MODULAR_NOESIS_PAIR_SCHEMA_ID,
+    },
+    training_checkpoint::{
+        decode_noesis_training_checkpoint, encode_noesis_training_checkpoint,
+        NoesisTrainingCheckpointMetadata, CHECKPOINT_FORMAT_VERSION, MAX_CHECKPOINT_STATE_BYTES,
     },
 };
 use rand_chacha::ChaCha8Rng;
@@ -44,6 +49,7 @@ const LEARNED_PROPOSALS_PER_MAZE: usize = 8;
 const MAX_OPTIMIZER_UPDATES: usize = 20_000;
 const MAX_TRAIN_INSTANCES: usize = 10_000;
 const MAX_EVALUATION_INSTANCES: usize = 10_000;
+const CHECKPOINT_INTERVAL_UPDATES: usize = 8;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -72,6 +78,12 @@ struct Args {
     epochs: usize,
     #[arg(long, default_value_t = 0.001)]
     learning_rate: f64,
+    /// Atomically persist versioned model and Adam state at bounded update intervals.
+    #[arg(long)]
+    checkpoint_state: Option<PathBuf>,
+    /// Resume the exact selected role from a previously validated state envelope.
+    #[arg(long)]
+    resume_state: Option<PathBuf>,
     /// Optional dataset identity pins supplied by the durable job supervisor.
     #[arg(long)]
     expected_dataset_sha256: Option<String>,
@@ -275,7 +287,7 @@ struct TrainerDescriptor {
     max_evaluation_instances: usize,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct RoleDatasetIdentity {
     seed: u64,
     role: String,
@@ -284,6 +296,13 @@ struct RoleDatasetIdentity {
     test_split_sha256: String,
     dataset_sha256: String,
     teacher_model_sha256: Option<String>,
+}
+
+struct RoleTrainingData<'a> {
+    identity: &'a RoleDatasetIdentity,
+    train: &'a [Episode],
+    validation: &'a [Episode],
+    test: &'a [Episode],
 }
 
 fn dataset_identity<T: Serialize>(
@@ -421,6 +440,20 @@ fn main() -> Result<()> {
             || (!args.prepare_only && expected_hashes.iter().all(|hash| hash.is_none())),
         "paired communication runs do not support prepare-only mode or standalone role pins"
     );
+    ensure!(
+        args.resume_state.is_none() || args.checkpoint_state.is_some(),
+        "resuming training requires an output checkpoint path"
+    );
+    if args.checkpoint_state.is_some() || args.resume_state.is_some() {
+        ensure!(
+            !args.prepare_only
+                && args.seeds.len() == 1
+                && args.role != "all"
+                && args.role != "solver_critic_pair"
+                && expected_hashes.iter().all(|hash| hash.is_some()),
+            "Noesis training checkpoints require pinned single-seed, single-role execution"
+        );
+    }
     if expected_hashes.iter().any(|hash| hash.is_some()) {
         ensure!(
             args.seeds.len() == 1 && args.role != "all",
@@ -466,12 +499,18 @@ fn main() -> Result<()> {
         if args.role == "solver" {
             verify_expected_dataset_identity(&args, &solver_dataset_identity)?;
         }
-        dataset_identities.push(solver_dataset_identity);
+        dataset_identities.push(solver_dataset_identity.clone());
         if args.prepare_only && args.role == "solver" {
             continue;
         }
 
-        let (solver, solver_training) = train_solver(&args, seed, &train_mazes, &device)?;
+        let (solver, solver_training) = train_solver(
+            &args,
+            seed,
+            &train_mazes,
+            &device,
+            (args.role == "solver").then_some(&solver_dataset_identity),
+        )?;
         let train_episodes = make_episodes(&train_mazes, &solver, seed ^ 0x534f_4c56);
         let validation_episodes =
             make_episodes(&validation_mazes, &solver, seed ^ 0x0056_414c_4944);
@@ -652,7 +691,7 @@ fn main() -> Result<()> {
             if args.role == mechanism.canonical_name() {
                 verify_expected_dataset_identity(&args, &role_dataset_identity)?;
             }
-            dataset_identities.push(role_dataset_identity);
+            dataset_identities.push(role_dataset_identity.clone());
             if args.prepare_only {
                 continue;
             }
@@ -660,9 +699,12 @@ fn main() -> Result<()> {
                 &args,
                 seed,
                 mechanism,
-                &train_episodes,
-                &validation_episodes,
-                &test_episodes,
+                RoleTrainingData {
+                    identity: &role_dataset_identity,
+                    train: &train_episodes,
+                    validation: &validation_episodes,
+                    test: &test_episodes,
+                },
                 &device,
             )?;
             role_results.push(result);
@@ -791,6 +833,7 @@ fn train_solver(
     seed: u64,
     mazes: &[Maze],
     device: &Device,
+    identity: Option<&RoleDatasetIdentity>,
 ) -> Result<(ModularNoesisModel, (f64, f64, f64))> {
     let train_device = device.clone().autodiff();
     train_device.seed(seed ^ 0x534f_4c56_4552);
@@ -820,6 +863,7 @@ fn train_solver(
         &mut model,
         &episodes,
         &train_device,
+        identity,
     )?;
     Ok((model.valid(), metrics))
 }
@@ -828,16 +872,21 @@ fn train_and_evaluate_role(
     args: &Args,
     seed: u64,
     mechanism: NoesisMechanism,
-    train: &[Episode],
-    validation: &[Episode],
-    test: &[Episode],
+    data: RoleTrainingData<'_>,
     device: &Device,
 ) -> Result<RoleResult> {
     let train_device = device.clone().autodiff();
     train_device.seed(seed ^ role_salt(mechanism));
     let mut model = new_model(mechanism, &train_device)?;
-    let metrics = train_model(args, mechanism, &mut model, train, &train_device)?;
-    let validation_loss = mean_loss(&model, mechanism, validation, &train_device)?;
+    let metrics = train_model(
+        args,
+        mechanism,
+        &mut model,
+        data.train,
+        &train_device,
+        Some(data.identity),
+    )?;
+    let validation_loss = mean_loss(&model, mechanism, data.validation, &train_device)?;
     let model = model.valid();
     evaluate_role(
         args,
@@ -846,7 +895,7 @@ fn train_and_evaluate_role(
         model,
         metrics,
         validation_loss,
-        test,
+        data.test,
         device,
         None,
     )
@@ -858,29 +907,85 @@ fn train_model(
     model: &mut ModularNoesisModel,
     episodes: &[Episode],
     device: &Device,
+    identity: Option<&RoleDatasetIdentity>,
+) -> Result<(f64, f64, f64)> {
+    train_model_until(args, mechanism, model, episodes, device, identity, None)
+}
+
+fn train_model_until(
+    args: &Args,
+    mechanism: NoesisMechanism,
+    model: &mut ModularNoesisModel,
+    episodes: &[Episode],
+    device: &Device,
+    identity: Option<&RoleDatasetIdentity>,
+    stop_after_updates: Option<usize>,
 ) -> Result<(f64, f64, f64)> {
     let ce = CrossEntropyLossConfig::new().init(device);
     let bce = BinaryCrossEntropyLossConfig::new()
         .with_logits(true)
         .init(device);
     let mut optimizer = AdamConfig::new().init();
+    let planned_updates = args
+        .epochs
+        .checked_mul(episodes.len())
+        .ok_or_else(|| anyhow::anyhow!("Noesis training update count overflow"))?;
+    let target_updates = stop_after_updates.unwrap_or(planned_updates);
+    ensure!(
+        target_updates <= planned_updates,
+        "Noesis training stop point exceeds its pinned update count"
+    );
+    let mut completed_updates = 0;
+    if let Some(resume_path) = &args.resume_state {
+        let identity = identity.context("resumable training needs a pinned dataset identity")?;
+        let checkpoint = decode_noesis_training_checkpoint(&read_checkpoint_state(resume_path)?)?;
+        validate_checkpoint_identity(
+            &checkpoint.metadata,
+            args,
+            mechanism,
+            identity,
+            planned_updates,
+        )?;
+        *model =
+            model
+                .clone()
+                .try_load_record(ModuleRecord::from_bytes(Bytes::from_bytes_vec(
+                    checkpoint.model_state,
+                ))?)?;
+        optimizer = optimizer.from_bytes(Bytes::from_bytes_vec(checkpoint.optimizer_state))?;
+        completed_updates = checkpoint.metadata.completed_updates as usize;
+    }
     let start_loss = mean_loss(model, mechanism, episodes, device)?;
     let started = Instant::now();
-    for _epoch in 0..args.epochs {
-        let mut sum = 0.0;
-        for episode in episodes {
-            let auxiliary = (mechanism != NoesisMechanism::Solver).then_some(&bce);
-            let loss = episode_loss(model, episode, mechanism, &ce, auxiliary, device)?;
-            let scalar = loss.clone().into_scalar::<f32>() as f64;
-            sum += scalar;
-            let gradients = GradientsParams::from_grads(loss.backward(), model);
-            *model = optimizer.step(args.learning_rate, model.clone(), gradients);
-        }
-        if !sum.is_finite() {
-            bail!(
-                "non-finite training loss for {}",
-                mechanism.canonical_name()
-            );
+    ensure!(
+        completed_updates <= target_updates,
+        "Noesis training checkpoint is past the requested stop point"
+    );
+    for update in completed_updates..target_updates {
+        let episode = &episodes[update % episodes.len()];
+        let auxiliary = (mechanism != NoesisMechanism::Solver).then_some(&bce);
+        let loss = episode_loss(model, episode, mechanism, &ce, auxiliary, device)?;
+        ensure!(
+            loss.clone().into_scalar::<f32>().is_finite(),
+            "non-finite training loss for {}",
+            mechanism.canonical_name()
+        );
+        let gradients = GradientsParams::from_grads(loss.backward(), model);
+        *model = optimizer.step(args.learning_rate, model.clone(), gradients);
+        let completed = update + 1;
+        if args.checkpoint_state.is_some()
+            && (completed % CHECKPOINT_INTERVAL_UPDATES == 0 || completed == target_updates)
+        {
+            let identity = identity.context("checkpoint output needs a pinned dataset identity")?;
+            write_training_checkpoint(
+                args.checkpoint_state.as_deref().unwrap(),
+                args,
+                mechanism,
+                identity,
+                completed,
+                model,
+                &optimizer,
+            )?;
         }
     }
     let final_loss = episodes
@@ -901,6 +1006,142 @@ fn train_model(
         .sum::<f64>()
         / episodes.len() as f64;
     Ok((start_loss, final_loss, started.elapsed().as_secs_f64()))
+}
+
+fn validate_checkpoint_identity(
+    metadata: &NoesisTrainingCheckpointMetadata,
+    args: &Args,
+    mechanism: NoesisMechanism,
+    identity: &RoleDatasetIdentity,
+    planned_updates: usize,
+) -> Result<()> {
+    ensure!(
+        metadata.trainer_id == "jev_lab.noesis_roles"
+            && metadata.trainer_revision == env!("CARGO_PKG_VERSION")
+            && metadata.architecture_id == MODULAR_NOESIS_ARCHITECTURE_ID
+            && metadata.architecture_revision == MODULAR_NOESIS_ARTIFACT_VERSION.to_string()
+            && metadata.role == mechanism.canonical_name()
+            && metadata.seed == identity.seed
+            && metadata.max_epochs == args.epochs as u32
+            && metadata.train_instances == args.train_instances as u32
+            && metadata.learning_rate_bits == args.learning_rate.to_bits()
+            && metadata.dataset_sha256 == identity.dataset_sha256
+            && metadata.train_split_sha256 == identity.train_split_sha256
+            && metadata.validation_split_sha256 == identity.validation_split_sha256
+            && metadata.test_split_sha256 == identity.test_split_sha256
+            && metadata.teacher_model_sha256 == identity.teacher_model_sha256
+            && metadata.planned_updates as usize == planned_updates,
+        "Noesis training checkpoint does not match this pinned run"
+    );
+    Ok(())
+}
+
+fn write_training_checkpoint(
+    path: &Path,
+    args: &Args,
+    mechanism: NoesisMechanism,
+    identity: &RoleDatasetIdentity,
+    completed_updates: usize,
+    model: &ModularNoesisModel,
+    optimizer: &burn::optim::ModuleOptimizer,
+) -> Result<()> {
+    let model_state = model.clone().into_record().into_bytes()?.to_vec();
+    let optimizer_state = optimizer.clone().into_bytes()?.to_vec();
+    let planned_updates = args
+        .epochs
+        .checked_mul(args.train_instances)
+        .ok_or_else(|| anyhow::anyhow!("Noesis training update count overflow"))?;
+    let metadata = NoesisTrainingCheckpointMetadata {
+        format_version: CHECKPOINT_FORMAT_VERSION,
+        trainer_id: "jev_lab.noesis_roles".into(),
+        trainer_revision: env!("CARGO_PKG_VERSION").into(),
+        architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID.into(),
+        architecture_revision: MODULAR_NOESIS_ARTIFACT_VERSION.to_string(),
+        role: mechanism.canonical_name().into(),
+        seed: identity.seed,
+        max_epochs: args.epochs as u32,
+        train_instances: args.train_instances as u32,
+        learning_rate_bits: args.learning_rate.to_bits(),
+        dataset_sha256: identity.dataset_sha256.clone(),
+        train_split_sha256: identity.train_split_sha256.clone(),
+        validation_split_sha256: identity.validation_split_sha256.clone(),
+        test_split_sha256: identity.test_split_sha256.clone(),
+        teacher_model_sha256: identity.teacher_model_sha256.clone(),
+        completed_updates: completed_updates as u32,
+        planned_updates: planned_updates as u32,
+        model_state_sha256: format!("{:x}", Sha256::digest(&model_state)),
+        optimizer_state_sha256: format!("{:x}", Sha256::digest(&optimizer_state)),
+    };
+    let bytes = encode_noesis_training_checkpoint(&metadata, &model_state, &optimizer_state)?;
+    atomic_write_checkpoint(path, &bytes)
+}
+
+fn read_checkpoint_state(path: &Path) -> Result<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && metadata.len() > 0
+            && metadata.len() <= MAX_CHECKPOINT_STATE_BYTES as u64,
+        "Noesis training checkpoint file is outside its bounds"
+    );
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == metadata.len(),
+        "Noesis training checkpoint changed while it was read"
+    );
+    Ok(bytes)
+}
+
+fn atomic_write_checkpoint(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::{
+        io::Write,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= MAX_CHECKPOINT_STATE_BYTES,
+        "Noesis training checkpoint exceeds its byte limit"
+    );
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Noesis checkpoint path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    ensure!(
+        parent_metadata.is_dir() && !parent_metadata.file_type().is_symlink(),
+        "Noesis checkpoint parent must be a real directory"
+    );
+    if let Ok(existing) = fs::symlink_metadata(path) {
+        ensure!(
+            existing.is_file() && !existing.file_type().is_symlink(),
+            "Noesis checkpoint destination must be a regular file"
+        );
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("Noesis checkpoint filename is invalid"))?;
+    let temporary = parent.join(format!(".{name}-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 fn train_solver_critic_pair(
@@ -2297,6 +2538,8 @@ mod tests {
             test_instances: 4,
             epochs,
             learning_rate: 0.001,
+            checkpoint_state: None,
+            resume_state: None,
             expected_dataset_sha256: None,
             expected_train_split_sha256: None,
             expected_validation_split_sha256: None,
@@ -2323,6 +2566,146 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_role_training_restores_model_adam_and_exact_update_position() {
+        let seed = 620;
+        let (train, validation, test) = make_distinct_maze_splits(8, 4, 4, seed).unwrap();
+        let identity = dataset_identity(seed, "solver", &train, &validation, &test, None).unwrap();
+        let episodes = train
+            .iter()
+            .map(|maze| {
+                let mut teacher = candidate_from_path(
+                    maze,
+                    maze.shortest.clone(),
+                    "search_bfs",
+                    &maze.shortest,
+                    0.0,
+                );
+                teacher.features.fill(0.0);
+                Episode {
+                    maze: maze.clone(),
+                    candidates: vec![teacher],
+                }
+            })
+            .collect::<Vec<_>>();
+        let root = std::env::temp_dir().join(format!("noesis-resume-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let checkpoint_path = root.join("resume.state");
+        let mut args = Args {
+            describe: false,
+            prepare_only: false,
+            output_dir: root.join("artifacts"),
+            report: root.join("report.json"),
+            seeds: vec![seed],
+            train_instances: 8,
+            validation_instances: 4,
+            test_instances: 4,
+            epochs: 2,
+            learning_rate: 0.001,
+            checkpoint_state: None,
+            resume_state: None,
+            expected_dataset_sha256: Some(identity.dataset_sha256.clone()),
+            expected_train_split_sha256: Some(identity.train_split_sha256.clone()),
+            expected_validation_split_sha256: Some(identity.validation_split_sha256.clone()),
+            expected_test_split_sha256: Some(identity.test_split_sha256.clone()),
+            role: "solver".into(),
+        };
+        let device = Device::flex().autodiff();
+        device.seed(seed ^ role_salt(NoesisMechanism::Solver));
+        let mut uninterrupted = new_model(NoesisMechanism::Solver, &device).unwrap();
+        let initial_model_record = uninterrupted
+            .clone()
+            .into_record()
+            .into_bytes()
+            .unwrap()
+            .to_vec();
+        let initial_uninterrupted =
+            mean_loss(&uninterrupted, NoesisMechanism::Solver, &episodes, &device).unwrap();
+        train_model(
+            &args,
+            NoesisMechanism::Solver,
+            &mut uninterrupted,
+            &episodes,
+            &device,
+            Some(&identity),
+        )
+        .unwrap();
+
+        args.checkpoint_state = Some(checkpoint_path.clone());
+        let interrupted_device = Device::flex().autodiff();
+        interrupted_device.seed(seed ^ role_salt(NoesisMechanism::Solver));
+        let mut interrupted = new_model(NoesisMechanism::Solver, &interrupted_device)
+            .unwrap()
+            .try_load_record(
+                ModuleRecord::from_bytes(Bytes::from_bytes_vec(initial_model_record)).unwrap(),
+            )
+            .unwrap();
+        let initial_interrupted = mean_loss(
+            &interrupted,
+            NoesisMechanism::Solver,
+            &episodes,
+            &interrupted_device,
+        )
+        .unwrap();
+        assert!((initial_uninterrupted - initial_interrupted).abs() < 1e-8);
+        train_model_until(
+            &args,
+            NoesisMechanism::Solver,
+            &mut interrupted,
+            &episodes,
+            &interrupted_device,
+            Some(&identity),
+            Some(4),
+        )
+        .unwrap();
+        let saved =
+            decode_noesis_training_checkpoint(&read_checkpoint_state(&checkpoint_path).unwrap())
+                .unwrap();
+        assert_eq!(saved.metadata.completed_updates, 4);
+
+        args.resume_state = Some(checkpoint_path.clone());
+        let resumed_device = Device::flex().autodiff();
+        resumed_device.seed(seed ^ role_salt(NoesisMechanism::Solver));
+        let mut resumed = new_model(NoesisMechanism::Solver, &resumed_device).unwrap();
+        train_model(
+            &args,
+            NoesisMechanism::Solver,
+            &mut resumed,
+            &episodes,
+            &resumed_device,
+            Some(&identity),
+        )
+        .unwrap();
+        let uninterrupted_loss =
+            mean_loss(&uninterrupted, NoesisMechanism::Solver, &episodes, &device).unwrap();
+        let resumed_loss = mean_loss(
+            &resumed,
+            NoesisMechanism::Solver,
+            &episodes,
+            &resumed_device,
+        )
+        .unwrap();
+        assert!(
+            (uninterrupted_loss - resumed_loss).abs() < 1e-8,
+            "resumed training loss {resumed_loss} differs from uninterrupted {uninterrupted_loss}"
+        );
+
+        args.epochs = 3;
+        let incompatible_device = Device::flex().autodiff();
+        incompatible_device.seed(seed ^ role_salt(NoesisMechanism::Solver));
+        let mut incompatible = new_model(NoesisMechanism::Solver, &incompatible_device).unwrap();
+        assert!(train_model(
+            &args,
+            NoesisMechanism::Solver,
+            &mut incompatible,
+            &episodes,
+            &incompatible_device,
+            Some(&identity),
+        )
+        .is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn job_dataset_pins_are_checked_before_the_selected_role_training_step() {
         let identity = RoleDatasetIdentity {
             seed: 991,
@@ -2344,6 +2727,8 @@ mod tests {
             test_instances: 4,
             epochs: 1,
             learning_rate: 0.001,
+            checkpoint_state: None,
+            resume_state: None,
             expected_dataset_sha256: Some("a".repeat(64)),
             expected_train_split_sha256: Some("b".repeat(64)),
             expected_validation_split_sha256: Some("c".repeat(64)),
@@ -2439,6 +2824,8 @@ mod tests {
             test_instances: 4,
             epochs: 80,
             learning_rate: 0.003,
+            checkpoint_state: None,
+            resume_state: None,
             expected_dataset_sha256: None,
             expected_train_split_sha256: None,
             expected_validation_split_sha256: None,
@@ -2447,7 +2834,7 @@ mod tests {
         };
         let device = Device::flex();
         let (solver, (start_loss, end_loss, _)) =
-            train_solver(&args, 3, std::slice::from_ref(&maze), &device).unwrap();
+            train_solver(&args, 3, std::slice::from_ref(&maze), &device, None).unwrap();
         assert!(
             end_loss < start_loss * 0.5,
             "loss did not overfit: {start_loss} -> {end_loss}"

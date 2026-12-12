@@ -194,7 +194,7 @@ fn cli_creates_a_bounded_role_job_from_a_preparation_report() {
             "format_version":1,
             "experiment":"jev_modular_noesis_dataset_preparation_v1",
             "trainer_id":"jev_lab.noesis_roles",
-            "trainer_revision":"0.1.3",
+            "trainer_revision":"0.1.4",
             "architecture_id":"jev.arche.modular_noesis/v2",
             "architecture_revision":"2",
             "selected_role":"critic",

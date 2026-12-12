@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub mod modular_noesis;
 pub mod praxis_schema;
+pub mod training_checkpoint;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

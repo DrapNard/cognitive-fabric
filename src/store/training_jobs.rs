@@ -24,7 +24,7 @@ pub const MAX_TRAINER_BINARY_BYTES: usize = 512_000_000;
 pub const MAX_TRAINER_REGISTRY_BYTES: u64 = 1_000_000_000;
 pub const MAX_TRAINER_REGISTRY_ENTRIES: u64 = 64;
 pub const NOESIS_ROLE_TRAINER_ID: &str = "jev_lab.noesis_roles";
-pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.3";
+pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.4";
 pub const NOESIS_ROLE_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
 pub const NOESIS_ROLE_PARAMETER_COUNT: u32 = 9_912;
 pub const PRAXIS_ORCHESTRATION_TRAINER_ID: &str = "jev_lab.praxis_orchestration";
@@ -659,6 +659,56 @@ impl Store {
             runner_sha256: Some(runner_sha256),
             blobs: Vec::new(),
         })
+    }
+
+    /// Resume a format-2 run only when its saved checkpoint and pinned runner
+    /// still match the durable job identity.
+    pub fn resume_training_job_with_runner(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        runner_sha256: &str,
+        checkpoint_root: &Path,
+    ) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        ensure!(is_sha256(runner_sha256), "Invalid training runner hash");
+        let current = self.training_job(id)?;
+        ensure!(
+            current.revision == expected_revision
+                && matches!(
+                    current.state,
+                    TrainingJobState::Checkpointed | TrainingJobState::Interrupted
+                )
+                && current.spec.format_version == 2
+                && current.trainer_sha256.as_deref() == Some(runner_sha256),
+            "Only a pinned, checkpointed format-2 job can resume"
+        );
+        self.read_training_checkpoint(&current, checkpoint_root)?;
+        let db = self.lock()?;
+        let expected: Option<String> = db
+            .query_row(
+                "SELECT sha256 FROM training_runners WHERE trainer_id=?1 AND trainer_revision=?2",
+                params![current.spec.trainer_id, current.spec.trainer_revision],
+                |row| row.get(0),
+            )
+            .optional()?;
+        ensure!(
+            expected.as_deref() == Some(runner_sha256),
+            "Training runner hash does not match the registered identity"
+        );
+        drop(db);
+        self.transition(
+            id,
+            expected_revision,
+            TrainingJobState::Running,
+            "resumed",
+            serde_json::json!({
+                "resume": true,
+                "runner_sha256": runner_sha256,
+                "checkpoint_sha256": current.checkpoint_sha256,
+                "step": current.checkpoint_step,
+            }),
+        )
     }
 
     /// Persist an immutable checkpoint before atomically advancing the job revision.
@@ -1931,6 +1981,31 @@ mod tests {
         assert!(store
             .start_training_job_with_runner(&job.id, running.revision, &runner.sha256)
             .is_err());
+        let checkpoint_root =
+            std::env::temp_dir().join(format!("training-runner-resume-{}", uuid::Uuid::new_v4()));
+        let checkpointed = store
+            .checkpoint_training_job(
+                &running.id,
+                running.revision,
+                1,
+                b"pinned runner state",
+                &checkpoint_root,
+            )
+            .unwrap();
+        let resumed = store
+            .resume_training_job_with_runner(
+                &checkpointed.id,
+                checkpointed.revision,
+                &runner.sha256,
+                &checkpoint_root,
+            )
+            .unwrap();
+        assert_eq!(resumed.state, TrainingJobState::Running);
+        assert_eq!(
+            resumed.trainer_sha256.as_deref(),
+            Some(runner.sha256.as_str())
+        );
+        fs::remove_dir_all(checkpoint_root).unwrap();
         assert!(crate::security::authorize("noesis", "training.job.manage").is_err());
         fs::remove_dir_all(runner_root).unwrap();
     }
