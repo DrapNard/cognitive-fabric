@@ -57,6 +57,9 @@ struct Args {
     epochs: usize,
     #[arg(long, default_value_t = 0.001)]
     learning_rate: f64,
+    /// Train one role only, or all five roles for the comparative experiment.
+    #[arg(long, default_value = "all", value_parser = ["all", "solver", "critic", "explorer", "planner", "reflector"])]
+    role: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -135,6 +138,7 @@ struct RoleResult {
 struct Report {
     experiment: &'static str,
     task: &'static str,
+    selected_role: String,
     seeds: Vec<u64>,
     train_instances_per_seed: usize,
     validation_instances_per_seed: usize,
@@ -206,6 +210,10 @@ fn dataset_identity_from_hashes(
 
 fn serialized_sha256<T: Serialize>(value: &T) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+fn role_selected(selection: &str, role: NoesisMechanism) -> bool {
+    selection == "all" || selection == role.canonical_name()
 }
 
 fn main() -> Result<()> {
@@ -287,6 +295,9 @@ fn main() -> Result<()> {
             NoesisMechanism::Planner,
             NoesisMechanism::Reflector,
         ] {
+            if !role_selected(&args.role, mechanism) {
+                continue;
+            }
             dataset_identities.push(dataset_identity_from_hashes(
                 seed,
                 mechanism.canonical_name(),
@@ -317,6 +328,7 @@ fn main() -> Result<()> {
         test_instances_per_seed: args.test_instances,
         epochs: args.epochs,
         learning_rate: args.learning_rate,
+        selected_role: args.role.clone(),
         dataset_identities,
         roles: role_results,
         controls: "random/majority control baselines and fixed-pool random, Solver-confidence, shortest-complete-route, learned Critic, and oracle selection",
@@ -1573,6 +1585,16 @@ mod tests {
     }
 
     #[test]
+    fn role_selection_supports_independent_training_without_changing_all_mode() {
+        assert!(role_selected("all", NoesisMechanism::Solver));
+        assert!(role_selected("all", NoesisMechanism::Critic));
+        assert!(role_selected("solver", NoesisMechanism::Solver));
+        assert!(!role_selected("solver", NoesisMechanism::Critic));
+        assert!(role_selected("reflector", NoesisMechanism::Reflector));
+        assert!(!role_selected("reflector", NoesisMechanism::Planner));
+    }
+
+    #[test]
     fn solver_targets_cover_reachable_cells_and_only_stop_at_goal() {
         let maze = open_maze();
         assert!(maze.solver_reachable_mask.iter().all(|value| *value == 1.0));
@@ -1640,6 +1662,7 @@ mod tests {
             test_instances: 4,
             epochs: 80,
             learning_rate: 0.003,
+            role: "all".to_owned(),
         };
         let device = Device::flex();
         let (solver, (start_loss, end_loss, _)) =

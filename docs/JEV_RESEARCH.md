@@ -1867,6 +1867,12 @@ produce their trajectories. These are reproducibility identities for the
 procedural generator; they do not establish independent-source data or held-out
 semantic independence.
 
+The runner accepts `--role solver|critic|explorer|planner|reflector`; selecting a
+non-Solver role trains and records its Solver teacher artifact plus only the
+requested role. The default `--role all` preserves the five-role comparative
+experiment. This allows one role to be improved without training every role in
+the family, while retaining the Solver dependency explicitly.
+
 The focused identity regression verifies deterministic repeated hashes, changed
 hashes after a row mutation, and changed role-dataset identity when the teacher
 checkpoint changes. A real CPU smoke run (seed 991, 8/4/4 instances, one epoch)

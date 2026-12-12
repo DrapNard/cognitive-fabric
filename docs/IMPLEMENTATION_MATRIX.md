@@ -9090,12 +9090,12 @@ inactive candidate.
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Reproducible role-level train/validation/test data identities | Implemented experimentally | `research/jev-lab/src/bin/noesis_roles.rs`; serialized split hashes; non-Solver dataset identity includes the Solver checkpoint digest; mutation and teacher-binding regression | The current generator is synthetic and fixed-size. This records data identity but does not prove semantic independence, external provenance, or independent evaluation. |
+| Role-scoped Noesis training and reproducible train/validation/test identities | Implemented experimentally | `research/jev-lab/src/bin/noesis_roles.rs`; `--role` trains one selected role plus the Solver teacher dependency; serialized split hashes bind all consumed maze/episode values and the teacher checkpoint; mutation and role-selection regressions | The current generator is synthetic and fixed-size. This records data identity but does not prove semantic independence, external provenance, or independent evaluation. |
 
-Verification: `cargo fmt --manifest-path research/jev-lab/Cargo.toml -- --check`,
-the focused identity test, all `noesis_roles` binary tests, and strict Clippy for
-that binary pass. A real CPU smoke run with seed 991 and 8/4/4 maze instances at
-one epoch emitted five role artifacts and corresponding identities. This run
-only verified trainer/report integration; its small sample is not a capability
-result. The persistent job ledger still does not launch or supervise this
-trainer.
+Verification: research-lab `cargo test --all-targets` passes, including all ten
+`noesis_roles` binary tests; research-lab format check and strict all-target
+Clippy pass. CPU smoke runs with seed 991 and 8/4/4 maze instances at one epoch
+verified both all-role mode (five artifacts/identities) and `--role critic`
+(Solver teacher plus Critic only). These runs only verified trainer/report
+integration; the tiny held-out sample is not a capability result. The
+persistent job ledger still does not launch or supervise this trainer.
