@@ -69,19 +69,76 @@ impl Store {
         let evaluation = self.read_training_job_blob(&job, "evaluation", artifact_root)?;
         let evaluation: serde_json::Value =
             crate::strict_json::value(&evaluation, training_jobs::MAX_JOB_RESULT_BYTES)?;
+        let (train_instances, test_instances) = match job.spec.trainer_config.as_ref() {
+            Some(training_jobs::TrainingJobConfig::NoesisRoles {
+                train_instances,
+                test_instances,
+                ..
+            }) => (*train_instances, *test_instances),
+            _ => {
+                return Err(anyhow!(
+                    "Native Solver candidate has no pinned role configuration"
+                ))
+            }
+        };
+        let expected_updates = u64::from(job.spec.max_epochs)
+            .checked_mul(u64::from(train_instances))
+            .ok_or_else(|| anyhow!("Training optimizer update total overflow"))?;
+        let identity = evaluation.get("dataset_identity");
         ensure!(
             evaluation
                 .get("evaluator_independent")
                 .and_then(serde_json::Value::as_bool)
                 == Some(false)
                 && evaluation
+                    .get("evaluator_id")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(result.evaluator_id.as_str())
+                && evaluation
+                    .get("held_out_examples")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(test_instances))
+                && evaluation
                     .get("metric_name")
                     .and_then(serde_json::Value::as_str)
-                    == Some("solver_trajectory_success_rate")
+                    == Some(result.metric_name.as_str())
+                && result.metric_name == "solver_trajectory_success_rate"
+                && evaluation
+                    .get("metric_value")
+                    .and_then(serde_json::Value::as_f64)
+                    == Some(result.metric_value)
                 && evaluation
                     .get("trainer_sha256")
                     .and_then(serde_json::Value::as_str)
-                    == Some(trainer_sha256),
+                    == Some(trainer_sha256)
+                && evaluation
+                    .get("optimizer_updates")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(expected_updates)
+                && identity
+                    .and_then(|value| value.get("role"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(job.spec.role.as_str())
+                && identity
+                    .and_then(|value| value.get("seed"))
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(job.spec.seed)
+                && identity
+                    .and_then(|value| value.get("dataset_sha256"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(job.spec.dataset_sha256.as_str())
+                && identity
+                    .and_then(|value| value.get("train_split_sha256"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(job.spec.train_split_sha256.as_str())
+                && identity
+                    .and_then(|value| value.get("validation_split_sha256"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(job.spec.validation_split_sha256.as_str())
+                && identity
+                    .and_then(|value| value.get("test_split_sha256"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(job.spec.test_split_sha256.as_str()),
             "Native candidate provenance requires a same-runner Solver evaluation report"
         );
         let (manifest_bytes, checkpoint_bytes) =
