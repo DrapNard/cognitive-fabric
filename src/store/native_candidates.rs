@@ -1549,6 +1549,26 @@ mod tests {
                 .unload_current_native_praxis_candidate(
                     &candidate.capability,
                     replacement_selection.revision,
+                    false,
+                )
+                .is_err(),
+            "unload requires explicit operator approval"
+        );
+        assert!(
+            engine
+                .unload_current_native_praxis_candidate(
+                    &candidate.capability,
+                    replacement_selection.revision.saturating_sub(1),
+                    true,
+                )
+                .is_err(),
+            "unload requires the current selection revision"
+        );
+        assert!(
+            engine
+                .unload_current_native_praxis_candidate(
+                    &candidate.capability,
+                    replacement_selection.revision,
                     true,
                 )
                 .is_err(),
