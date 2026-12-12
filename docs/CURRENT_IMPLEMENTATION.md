@@ -5572,8 +5572,10 @@ role, seed, update budget, learning rate, teacher lineage and exact data splits.
 The supervised runner validates those pins before restoring and records the
 last complete update on Ctrl-C interruption. An inherited per-job OS lease lets
 an operator retry recover a `running` job only after the supervisor and child
-have released it. If no checkpoint exists, the interrupted job starts from
-scratch. The trainer equivalence tests exercise deterministic synthetic data;
+have released it. Recovery validates and adopts a newer run-local checkpoint
+into durable content-addressed storage before resume; if none is valid, the job
+uses its earlier stored checkpoint or starts from scratch. The trainer
+equivalence tests exercise deterministic synthetic data;
 hard machine crashes, detached descendants, Praxis recovery and broad training
 competence remain unverified.
 

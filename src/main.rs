@@ -905,7 +905,7 @@ enum TrainingJobAction {
         approve: bool,
     },
     Runners,
-    /// Execute a pinned native trainer for a queued format-2 job.
+    /// Execute or recover a pinned native trainer for a format-2 job.
     Execute {
         id: String,
         revision: u32,
@@ -1217,6 +1217,106 @@ async fn validate_training_runner_descriptor(binary: &std::path::Path) -> Result
     }
 }
 
+fn validate_noesis_checkpoint_for_job(
+    job: &cogfabric::store::training_jobs::TrainingJob,
+    bytes: &[u8],
+) -> Result<cogfabric_jev_model::training_checkpoint::DecodedNoesisTrainingCheckpoint> {
+    use cogfabric::store::training_jobs::{
+        TrainingJobConfig, MAX_CHECKPOINT_BYTES, NOESIS_ROLE_ARCHITECTURE_ID,
+    };
+
+    anyhow::ensure!(
+        bytes.len() <= MAX_CHECKPOINT_BYTES,
+        "Noesis training checkpoint exceeds its storage bound"
+    );
+    let (train_instances, learning_rate_micros) = match job.spec.trainer_config.as_ref() {
+        Some(TrainingJobConfig::NoesisRoles {
+            train_instances,
+            learning_rate_micros,
+            ..
+        }) => (*train_instances, *learning_rate_micros),
+        _ => bail!("Checkpoint does not belong to a Noesis role job"),
+    };
+    let checkpoint =
+        cogfabric_jev_model::training_checkpoint::decode_noesis_training_checkpoint(bytes)?;
+    let metadata = &checkpoint.metadata;
+    let learning_rate = learning_rate_micros as f64 / 1_000_000.0;
+    anyhow::ensure!(
+        metadata.trainer_id == job.spec.trainer_id
+            && metadata.trainer_revision == job.spec.trainer_revision
+            && metadata.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+            && metadata.architecture_revision == job.spec.architecture_revision
+            && metadata.role == job.spec.role
+            && metadata.seed == job.spec.seed
+            && metadata.max_epochs == job.spec.max_epochs
+            && metadata.train_instances == train_instances
+            && metadata.learning_rate_bits == learning_rate.to_bits()
+            && metadata.dataset_sha256 == job.spec.dataset_sha256
+            && metadata.train_split_sha256 == job.spec.train_split_sha256
+            && metadata.validation_split_sha256 == job.spec.validation_split_sha256
+            && metadata.test_split_sha256 == job.spec.test_split_sha256
+            && job
+                .checkpoint_step
+                .is_none_or(|step| metadata.completed_updates >= step)
+            && metadata.completed_updates <= job.spec.max_updates,
+        "Noesis training checkpoint does not match the durable job"
+    );
+    Ok(checkpoint)
+}
+
+fn recover_orphaned_noesis_training_job(
+    store: &Store,
+    cfg: &Config,
+    job: &cogfabric::store::training_jobs::TrainingJob,
+    expected_revision: u32,
+) -> Result<(
+    cogfabric::store::training_jobs::TrainingJob,
+    cogfabric::training_supervisor::TrainingRunLease,
+)> {
+    use cogfabric::store::training_jobs::TrainingJobState;
+
+    anyhow::ensure!(
+        job.state == TrainingJobState::Running && job.revision == expected_revision,
+        "Orphan recovery requires the expected running job revision"
+    );
+    let run_root = cfg.home.join("training-runs");
+    let run_root_metadata = fs::symlink_metadata(&run_root)?;
+    anyhow::ensure!(
+        run_root_metadata.is_dir() && !run_root_metadata.file_type().is_symlink(),
+        "Orphaned training run root must be a real directory"
+    );
+    let run_directory = run_root.join(&job.id);
+    let run_metadata = fs::symlink_metadata(&run_directory)?;
+    anyhow::ensure!(
+        run_metadata.is_dir() && !run_metadata.file_type().is_symlink(),
+        "Orphaned training run directory must be a real directory"
+    );
+    let lease = cogfabric::training_supervisor::TrainingRunLease::acquire(
+        &run_directory.join("runner.lock"),
+        false,
+    )?;
+    let orphan_checkpoint = security::read_regular_bytes(
+        &run_directory.join("training-state.ckpt"),
+        cogfabric::store::training_jobs::MAX_CHECKPOINT_BYTES,
+    )
+    .and_then(|bytes| {
+        let checkpoint = validate_noesis_checkpoint_for_job(job, &bytes)?;
+        Ok((bytes, checkpoint.metadata.completed_updates))
+    });
+    let recovered = match orphan_checkpoint {
+        Ok((bytes, step)) if step > job.checkpoint_step.unwrap_or_default() => store
+            .checkpoint_training_job(
+                &job.id,
+                expected_revision,
+                step,
+                &bytes,
+                &cfg.home.join("training-checkpoints"),
+            )?,
+        _ => store.recover_orphaned_training_job(&job.id, expected_revision)?,
+    };
+    Ok((recovered, lease))
+}
+
 async fn execute_training_job(
     store: &Store,
     cfg: &Config,
@@ -1242,23 +1342,10 @@ async fn execute_training_job(
             ),
             "Praxis orchestration run recovery is not available"
         );
-        let run_root = cfg.home.join("training-runs");
-        let run_root_metadata = fs::symlink_metadata(&run_root)?;
-        anyhow::ensure!(
-            run_root_metadata.is_dir() && !run_root_metadata.file_type().is_symlink(),
-            "Orphaned training run root must be a real directory"
-        );
-        let run_directory = run_root.join(id);
-        let run_metadata = fs::symlink_metadata(&run_directory)?;
-        anyhow::ensure!(
-            run_metadata.is_dir() && !run_metadata.file_type().is_symlink(),
-            "Orphaned training run directory must be a real directory"
-        );
-        run_lease = Some(cogfabric::training_supervisor::TrainingRunLease::acquire(
-            &run_directory.join("runner.lock"),
-            false,
-        )?);
-        job = store.recover_orphaned_training_job(id, expected_revision)?;
+        let (recovered, lease) =
+            recover_orphaned_noesis_training_job(store, cfg, &job, expected_revision)?;
+        job = recovered;
+        run_lease = Some(lease);
     }
     anyhow::ensure!(
         matches!(
@@ -1310,25 +1397,9 @@ async fn execute_training_job(
     {
         let checkpoint_root = cfg.home.join("training-checkpoints");
         let bytes = store.read_training_checkpoint(&job, &checkpoint_root)?;
-        let decoded =
-            cogfabric_jev_model::training_checkpoint::decode_noesis_training_checkpoint(&bytes)?;
-        let learning_rate = learning_rate_micros as f64 / 1_000_000.0;
-        let metadata = &decoded.metadata;
+        let decoded = validate_noesis_checkpoint_for_job(&job, &bytes)?;
         anyhow::ensure!(
-            metadata.trainer_id == job.spec.trainer_id
-                && metadata.trainer_revision == job.spec.trainer_revision
-                && metadata.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
-                && metadata.role == job.spec.role
-                && metadata.seed == job.spec.seed
-                && metadata.max_epochs == job.spec.max_epochs
-                && metadata.train_instances == train_instances
-                && metadata.learning_rate_bits == learning_rate.to_bits()
-                && metadata.dataset_sha256 == job.spec.dataset_sha256
-                && metadata.train_split_sha256 == job.spec.train_split_sha256
-                && metadata.validation_split_sha256 == job.spec.validation_split_sha256
-                && metadata.test_split_sha256 == job.spec.test_split_sha256
-                && Some(metadata.completed_updates) == job.checkpoint_step
-                && metadata.completed_updates <= job.spec.max_updates,
+            Some(decoded.metadata.completed_updates) == job.checkpoint_step,
             "Noesis training checkpoint does not match the durable job"
         );
         Some(bytes)
@@ -1462,14 +1533,9 @@ async fn execute_training_job(
     )?;
     let checkpoint_root = cfg.home.join("training-checkpoints");
     let running = if job.state == TrainingJobState::Interrupted || resume_checkpoint.is_some() {
-        store.resume_training_job_with_runner(
-            id,
-            expected_revision,
-            &runner.sha256,
-            &checkpoint_root,
-        )?
+        store.resume_training_job_with_runner(id, job.revision, &runner.sha256, &checkpoint_root)?
     } else {
-        store.start_training_job_with_runner(id, expected_revision, &runner.sha256)?
+        store.start_training_job_with_runner(id, job.revision, &runner.sha256)?
     };
     let run_lease = run_lease.ok_or_else(|| anyhow!("Training run lease was not acquired"))?;
     run_lease.inherit_by(&mut command);
@@ -4777,5 +4843,134 @@ mod training_preparation_tests {
             180,
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod noesis_orphan_recovery_tests {
+    use super::recover_orphaned_noesis_training_job;
+    use cogfabric::{
+        config::Config,
+        store::{
+            training_jobs::{
+                TrainingJobConfig, TrainingJobSpec, NOESIS_ROLE_ARCHITECTURE_ID,
+                NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
+            },
+            Store,
+        },
+    };
+    use cogfabric_jev_model::training_checkpoint::{
+        encode_noesis_training_checkpoint, NoesisTrainingCheckpointMetadata,
+        CHECKPOINT_FORMAT_VERSION,
+    };
+    use std::{fs, os::unix::fs::DirBuilderExt};
+
+    #[test]
+    fn orphan_recovery_adopts_a_newer_valid_runner_checkpoint() {
+        let home = std::env::temp_dir().join(format!("cgf-orphan-adopt-{}", uuid::Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
+        let cfg = Config::load(Some(home.clone()), None).unwrap();
+        let store = Store::in_memory().unwrap();
+        let runner_root = cfg.home.join("training-runners");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        let runner = store
+            .register_training_runner(
+                NOESIS_ROLE_TRAINER_ID,
+                NOESIS_ROLE_TRAINER_REVISION,
+                b"\x7fELF-reviewed-test-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let job = store
+            .create_training_job(TrainingJobSpec {
+                format_version: 2,
+                capability: "noesis.solver.checkpoint_smoke".into(),
+                role: "solver".into(),
+                architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+                architecture_revision: "2".into(),
+                trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+                trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+                trainer_config: Some(TrainingJobConfig::NoesisRoles {
+                    train_instances: 8,
+                    validation_instances: 4,
+                    test_instances: 4,
+                    learning_rate_micros: 1_000,
+                }),
+                dataset_sha256: "a".repeat(64),
+                train_split_sha256: "b".repeat(64),
+                validation_split_sha256: "c".repeat(64),
+                test_split_sha256: "d".repeat(64),
+                source: "authored-test".into(),
+                license: "CC0".into(),
+                seed: 7,
+                max_epochs: 2,
+                max_updates: 16,
+                max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
+                max_wall_seconds: 120,
+                max_cuda_vram_bytes: 0,
+            })
+            .unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+            .unwrap();
+        let run_root = cfg.home.join("training-runs");
+        fs::DirBuilder::new().mode(0o700).create(&run_root).unwrap();
+        let run_directory = run_root.join(&job.id);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&run_directory)
+            .unwrap();
+        let lease = cogfabric::training_supervisor::TrainingRunLease::acquire(
+            &run_directory.join("runner.lock"),
+            true,
+        )
+        .unwrap();
+        drop(lease);
+
+        let model_state = b"serialized model fixture";
+        let optimizer_state = b"serialized Adam fixture";
+        let metadata = NoesisTrainingCheckpointMetadata {
+            format_version: CHECKPOINT_FORMAT_VERSION,
+            trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+            trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            role: "solver".into(),
+            seed: 7,
+            max_epochs: 2,
+            train_instances: 8,
+            learning_rate_bits: 0.001f64.to_bits(),
+            dataset_sha256: "a".repeat(64),
+            train_split_sha256: "b".repeat(64),
+            validation_split_sha256: "c".repeat(64),
+            test_split_sha256: "d".repeat(64),
+            teacher_model_sha256: None,
+            completed_updates: 4,
+            planned_updates: 16,
+            model_state_sha256: cogfabric::store::sha256(model_state),
+            optimizer_state_sha256: cogfabric::store::sha256(optimizer_state),
+        };
+        let bytes =
+            encode_noesis_training_checkpoint(&metadata, model_state, optimizer_state).unwrap();
+        fs::write(run_directory.join("training-state.ckpt"), &bytes).unwrap();
+
+        let (recovered, lease) =
+            recover_orphaned_noesis_training_job(&store, &cfg, &running, running.revision).unwrap();
+        assert_eq!(
+            recovered.state,
+            cogfabric::store::training_jobs::TrainingJobState::Checkpointed
+        );
+        assert_eq!(recovered.checkpoint_step, Some(4));
+        assert_eq!(
+            store
+                .read_training_checkpoint(&recovered, &cfg.home.join("training-checkpoints"))
+                .unwrap(),
+            bytes
+        );
+        drop(lease);
+        fs::remove_dir_all(home).unwrap();
     }
 }
