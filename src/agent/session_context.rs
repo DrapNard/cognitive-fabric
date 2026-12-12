@@ -324,14 +324,17 @@ pub(super) fn capture_network_context(
     // The same opening transaction pins the immutable revision for continuation.
     if include_retrieval {
         if let Some(reference_name) = project_reference {
-            if let Some(stored) =
+            if let Some((stored, revoked_episode_ids)) =
                 crate::store::Store::latest_project_memory_from(db, reference_name)?
             {
                 let occupied = encoded_len(&reference)?;
                 let memory_limit = occupied + (MAX_REFERENCE_BYTES - occupied) / 2;
-                if let Some((_projection, pin)) =
-                    crate::project_memory::context::add(&mut reference, &stored, memory_limit)?
-                {
+                if let Some((_projection, pin)) = crate::project_memory::context::add(
+                    &mut reference,
+                    &stored,
+                    &revoked_episode_ids,
+                    memory_limit,
+                )? {
                     project_memory_pins.push(pin);
                 }
             }

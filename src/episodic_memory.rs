@@ -356,8 +356,19 @@ pub(crate) fn project_memory_episode_evidence_active(
     record: &crate::project_memory::ProjectMemoryRecord,
     profile_sha256: &str,
 ) -> Result<bool> {
+    Ok(project_memory_episode_revocations(db, record, profile_sha256)?.is_empty())
+}
+
+/// Validate every episodic evidence reference and return the revoked episode
+/// IDs so project-memory projection can exclude only claims that cite them.
+pub(crate) fn project_memory_episode_revocations(
+    db: &Connection,
+    record: &crate::project_memory::ProjectMemoryRecord,
+    profile_sha256: &str,
+) -> Result<std::collections::BTreeSet<String>> {
     use crate::project_memory::EvidenceKind;
 
+    let mut revoked_ids = std::collections::BTreeSet::new();
     for evidence in &record.evidence {
         if evidence.kind != EvidenceKind::EpisodicMemory {
             continue;
@@ -387,9 +398,6 @@ pub(crate) fn project_memory_episode_evidence_active(
             episode.record_sha256 == evidence.sha256,
             "Project memory episodic evidence checksum does not match"
         );
-        if episode.revoked {
-            return Ok(false);
-        }
 
         let mut statement = db.prepare(
             "SELECT CASE WHEN length(CAST(payload AS BLOB))<=16000 THEN payload END FROM events WHERE task_id=?1 AND kind='project_profile_snapshot' AND source='interface' ORDER BY id DESC LIMIT 65",
@@ -412,8 +420,11 @@ pub(crate) fn project_memory_episode_evidence_active(
                 "Episodic evidence belongs to a different project profile"
             );
         }
+        if episode.revoked {
+            revoked_ids.insert(episode.id);
+        }
     }
-    Ok(true)
+    Ok(revoked_ids)
 }
 
 fn evidence_digest(tx: &Transaction<'_>, task_id: &str) -> Result<String> {
@@ -642,6 +653,7 @@ mod tests {
         let profile = project(&store, "maze.project");
         let other_profile = project(&store, "other.project");
         let episode = project_episode(&store, &profile);
+        let unrelated_episode = project_episode(&store, &profile);
         let project_ref = format!("{}@{}", profile.id, profile.version);
 
         assert!(store
@@ -651,31 +663,92 @@ mod tests {
             ))
             .is_err());
 
-        let stored = store
-            .publish_project_memory(&lesson_record(project_ref.clone(), &episode))
-            .unwrap();
+        let mut memory = lesson_record(project_ref.clone(), &episode);
+        memory.facts.push(crate::project_memory::Fact {
+            id: "episode.unrelated.v1".into(),
+            subject: "maze.validation".into(),
+            predicate: "lesson".into(),
+            value: serde_json::json!("Check that each move is adjacent."),
+            evidence: vec![unrelated_episode.id.clone()],
+        });
+        memory.evidence.push(crate::project_memory::EvidenceRef {
+            id: unrelated_episode.id.clone(),
+            kind: crate::project_memory::EvidenceKind::EpisodicMemory,
+            sha256: unrelated_episode.record_sha256.clone(),
+        });
+        memory = crate::project_memory::ProjectMemoryRecord::new(
+            memory.project_ref,
+            memory.revision,
+            memory.facts,
+            memory.relations,
+            memory.constraints,
+            memory.evidence,
+        )
+        .unwrap();
+        store.publish_project_memory(&memory).unwrap();
         let mut context = serde_json::json!({"project_memories":[]});
-        assert!(
-            crate::project_memory::context::add(&mut context, &stored, 8_000)
-                .unwrap()
-                .is_some()
-        );
-        assert!(context.to_string().contains("visited-cell set"));
-        assert!(!context.to_string().contains("private objective text"));
-        assert!(
+        let (stored, revoked_episode_ids) =
             Store::latest_project_memory_from(&store.lock().unwrap(), &project_ref)
                 .unwrap()
-                .is_some()
-        );
+                .unwrap();
+        assert!(crate::project_memory::context::add(
+            &mut context,
+            &stored,
+            &revoked_episode_ids,
+            8_000,
+        )
+        .unwrap()
+        .is_some());
+        assert!(context.to_string().contains("visited-cell set"));
+        assert!(context
+            .to_string()
+            .contains("Check that each move is adjacent."));
+        assert!(!context.to_string().contains("private objective text"));
 
         store
             .revoke_episodic_memory(&episode.id, "operator withdrew lesson evidence")
             .unwrap();
-        assert!(
+        let (stored, revoked_episode_ids) =
             Store::latest_project_memory_from(&store.lock().unwrap(), &project_ref)
                 .unwrap()
-                .is_none()
+                .unwrap();
+        assert_eq!(
+            revoked_episode_ids,
+            std::collections::BTreeSet::from([episode.id.clone()])
         );
+        let mut partial_context = serde_json::json!({"project_memories":[]});
+        let (projection, _) = crate::project_memory::context::add(
+            &mut partial_context,
+            &stored,
+            &revoked_episode_ids,
+            8_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(partial_context
+            .to_string()
+            .contains("Check that each move is adjacent."));
+        assert!(!partial_context.to_string().contains("visited-cell set"));
+        assert_eq!(projection["partial"], true);
+        assert_eq!(projection["excluded_revoked_episode_claims"]["facts"], 1);
+
+        store
+            .revoke_episodic_memory(&unrelated_episode.id, "operator withdrew second lesson")
+            .unwrap();
+        let (stored, revoked_episode_ids) =
+            Store::latest_project_memory_from(&store.lock().unwrap(), &project_ref)
+                .unwrap()
+                .unwrap();
+        let mut empty_context = serde_json::json!({"project_memories":[]});
+        assert!(crate::project_memory::context::add(
+            &mut empty_context,
+            &stored,
+            &revoked_episode_ids,
+            8_000,
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(empty_context["project_memories"], serde_json::json!([]));
         assert!(store
             .publish_project_memory(&lesson_record(project_ref, &episode))
             .is_err());

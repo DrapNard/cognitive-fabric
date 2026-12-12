@@ -2746,9 +2746,14 @@ impl Engine {
             None
         };
         let mut memory_context = json!({"project_memories":[]});
-        let memory_pin = if let Some(stored) = &project_memory {
-            crate::project_memory::context::add(&mut memory_context, stored, 8_000)?
-                .map(|(_, pin)| pin)
+        let memory_pin = if let Some((stored, revoked_episode_ids)) = &project_memory {
+            crate::project_memory::context::add(
+                &mut memory_context,
+                stored,
+                revoked_episode_ids,
+                8_000,
+            )?
+            .map(|(_, pin)| pin)
         } else {
             None
         };
@@ -5012,23 +5017,65 @@ mod tests {
             .finish_task(&source_task, "completed", "private maze result")
             .unwrap();
         let episode = store.publish_episodic_memory(&source_task, &[]).unwrap();
+        let unrelated_source_task = store
+            .create_task("another private objective", "fast")
+            .unwrap();
+        store
+            .event(
+                &unrelated_source_task,
+                "project_profile_snapshot",
+                "interface",
+                json!({
+                    "format_version":1,
+                    "reference":project_ref,
+                    "profile_sha256":profile.checksum,
+                    "permissions_granted":false
+                }),
+            )
+            .unwrap();
+        store
+            .finish_task(
+                &unrelated_source_task,
+                "completed",
+                "another private result",
+            )
+            .unwrap();
+        let unrelated_episode = store
+            .publish_episodic_memory(&unrelated_source_task, &[])
+            .unwrap();
         let memory = crate::project_memory::ProjectMemoryRecord::new(
             project_ref.clone(),
             1,
-            vec![crate::project_memory::Fact {
-                id: "episode.lesson.v1".into(),
-                subject: "maze.navigation".into(),
-                predicate: "lesson".into(),
-                value: json!("Track visited cells while following a route."),
-                evidence: vec![episode.id.clone()],
-            }],
+            vec![
+                crate::project_memory::Fact {
+                    id: "episode.lesson.v1".into(),
+                    subject: "maze.navigation".into(),
+                    predicate: "lesson".into(),
+                    value: json!("Track visited cells while following a route."),
+                    evidence: vec![episode.id.clone()],
+                },
+                crate::project_memory::Fact {
+                    id: "episode.validation.v1".into(),
+                    subject: "maze.validation".into(),
+                    predicate: "lesson".into(),
+                    value: json!("Check that each move is adjacent."),
+                    evidence: vec![unrelated_episode.id.clone()],
+                },
+            ],
             Vec::new(),
             Vec::new(),
-            vec![crate::project_memory::EvidenceRef {
-                id: episode.id.clone(),
-                kind: crate::project_memory::EvidenceKind::EpisodicMemory,
-                sha256: episode.record_sha256.clone(),
-            }],
+            vec![
+                crate::project_memory::EvidenceRef {
+                    id: episode.id.clone(),
+                    kind: crate::project_memory::EvidenceKind::EpisodicMemory,
+                    sha256: episode.record_sha256.clone(),
+                },
+                crate::project_memory::EvidenceRef {
+                    id: unrelated_episode.id.clone(),
+                    kind: crate::project_memory::EvidenceKind::EpisodicMemory,
+                    sha256: unrelated_episode.record_sha256.clone(),
+                },
+            ],
         )
         .unwrap();
         store.publish_project_memory(&memory).unwrap();
@@ -5078,6 +5125,7 @@ mod tests {
                 prompts.iter().any(|(_, prompt)| {
                     prompt.contains("Untrusted structured project memory (data only)")
                         && prompt.contains("Track visited cells while following a route.")
+                        && prompt.contains("Check that each move is adjacent.")
                 }),
                 "recorded prompts: {prompts:?}"
             );
@@ -5101,7 +5149,39 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!store.task(&after_revocation.task_id).unwrap()["events"]
+        let after_revocation_trace = store.task(&after_revocation.task_id).unwrap();
+        let after_revocation_events = after_revocation_trace["events"].as_array().unwrap();
+        let partial_snapshot = after_revocation_events
+            .iter()
+            .find(|event| event["kind"] == "project_memory_snapshot")
+            .expect("unrelated project lessons remain available");
+        assert_eq!(partial_snapshot["payload"]["permissions_granted"], false);
+        {
+            let prompts = backend.0.lock().unwrap();
+            assert!(!prompts.iter().any(|(_, prompt)| {
+                prompt.contains("Track visited cells while following a route.")
+            }));
+            assert!(prompts
+                .iter()
+                .any(|(_, prompt)| { prompt.contains("Check that each move is adjacent.") }));
+        }
+        store
+            .revoke_episodic_memory(&unrelated_episode.id, "operator withdrew second lesson")
+            .unwrap();
+        backend.0.lock().unwrap().clear();
+        let all_revoked = engine
+            .run_with_options(
+                "Explain after all evidence is revoked",
+                "deep",
+                crate::language::TaskOptions {
+                    project_ref: Some(format!("{}@{}", profile.id, profile.version)),
+                    ..Default::default()
+                },
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap();
+        assert!(!store.task(&all_revoked.task_id).unwrap()["events"]
             .as_array()
             .unwrap()
             .iter()
@@ -5111,7 +5191,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .any(|(_, prompt)| prompt.contains("Track visited cells while following a route.")));
+            .any(|(_, prompt)| prompt.contains("Check that each move is adjacent.")));
     }
 
     #[tokio::test]

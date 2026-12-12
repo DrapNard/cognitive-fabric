@@ -11,11 +11,13 @@ snapshot. A lesson for one project cannot cite an episode from another project.
 The Engine retrieves the latest lesson only when a task explicitly selects that
 same immutable project profile. The existing bounded project-memory projection
 places the authored fact in context as untrusted structured data; the episode's
-objective, result and event payloads are never copied. Revoking a referenced
-episode makes the affected latest project-memory revision unavailable to future
-tasks until an operator publishes a new revision without that evidence. An
-already-running task keeps its opening snapshot. This is manual, project-scoped
-lesson reuse, not automatic lesson extraction or proof that the lesson is true.
+objective, result and event payloads are never copied. Revoking an episode
+excludes only facts, relations and constraints that cite that episode; unrelated
+claims in the same immutable revision remain available as a partial projection.
+If no claims survive, the revision contributes no context. All evidence records
+are still checked for integrity and exact project scope. An already-running task
+keeps its opening snapshot. This is manual, project-scoped lesson reuse, not
+automatic lesson extraction or proof that the lesson is true.
 
 ## Authenticated Engine task endpoint — 2026-12-12
 

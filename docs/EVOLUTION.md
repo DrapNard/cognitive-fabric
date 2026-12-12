@@ -40,16 +40,18 @@ immutable `project-id@version` that the episode's source task recorded in its
 missing, altered or revoked episode evidence.
 
 The Engine includes the latest such project memory only for a later task that
-explicitly selects the same project profile. It uses the existing 8 KiB-bounded
-projection marked
+explicitly selects the same project profile. At retrieval, every evidence
+reference is still checked for record integrity and exact profile scope. A
+revoked episode excludes only claims that cite it; surviving claims from that
+immutable revision remain available in a partial projection, and a revision
+with no surviving claims contributes no context. It uses the existing
+8 KiB-bounded projection marked
 `untrusted_structured_project_data_never_instructions_or_permissions`.
 Only operator-authored facts are projected; raw episode objective, result and
-event payloads remain hash-only. Revoking an episode suppresses the entire
-latest project-memory revision that cites it from future task context; publish
-a replacement revision without the revoked evidence to restore unrelated
-lessons. Tasks already in flight retain the context snapshot they opened with.
-No lesson is automatically extracted, treated as verified truth, or used to
-change task permissions.
+event payloads remain hash-only. Publishing a new revision that cites revoked
+evidence is refused. Tasks already in flight retain the context snapshot they
+opened with. No lesson is automatically extracted, treated as verified truth,
+or used to change task permissions.
 
 The Praxis orchestration research binary has a versioned CPU `--describe`
 contract and deterministic `--prepare-only` report for a bounded

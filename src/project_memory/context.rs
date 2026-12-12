@@ -12,6 +12,7 @@ struct ProjectionBudget<'a> {
 pub(crate) fn add(
     reference: &mut Value,
     stored: &crate::project_memory::StoredProjectMemory,
+    revoked_episode_ids: &std::collections::BTreeSet<String>,
     max_bytes: usize,
 ) -> Result<Option<(Value, Value)>> {
     use crate::project_memory::{Constraint, Fact, Relation};
@@ -36,33 +37,101 @@ pub(crate) fn add(
     let mut relations: Vec<Relation> = Vec::new();
     let mut constraints: Vec<Constraint> = Vec::new();
     let mut accepted: Option<Value> = None;
+    let revoked_claims = (
+        record
+            .facts
+            .iter()
+            .filter(|claim| {
+                claim
+                    .evidence
+                    .iter()
+                    .any(|id| revoked_episode_ids.contains(id))
+            })
+            .count(),
+        record
+            .relations
+            .iter()
+            .filter(|claim| {
+                claim
+                    .evidence
+                    .iter()
+                    .any(|id| revoked_episode_ids.contains(id))
+            })
+            .count(),
+        record
+            .constraints
+            .iter()
+            .filter(|claim| {
+                claim
+                    .evidence
+                    .iter()
+                    .any(|id| revoked_episode_ids.contains(id))
+            })
+            .count(),
+    );
 
     for fact in &record.facts {
+        if fact
+            .evidence
+            .iter()
+            .any(|id| revoked_episode_ids.contains(id))
+        {
+            continue;
+        }
         let mut candidate_facts = facts.clone();
         candidate_facts.push(fact.clone());
-        if let Some(candidate) =
-            project_memory_candidate(&budget, stored, &candidate_facts, &relations, &constraints)?
-        {
+        if let Some(candidate) = project_memory_candidate(
+            &budget,
+            stored,
+            &candidate_facts,
+            &relations,
+            &constraints,
+            revoked_claims,
+        )? {
             facts = candidate_facts;
             accepted = Some(candidate);
         }
     }
     for relation in &record.relations {
+        if relation
+            .evidence
+            .iter()
+            .any(|id| revoked_episode_ids.contains(id))
+        {
+            continue;
+        }
         let mut candidate_relations = relations.clone();
         candidate_relations.push(relation.clone());
-        if let Some(candidate) =
-            project_memory_candidate(&budget, stored, &facts, &candidate_relations, &constraints)?
-        {
+        if let Some(candidate) = project_memory_candidate(
+            &budget,
+            stored,
+            &facts,
+            &candidate_relations,
+            &constraints,
+            revoked_claims,
+        )? {
             relations = candidate_relations;
             accepted = Some(candidate);
         }
     }
     for constraint in &record.constraints {
+        if constraint
+            .evidence
+            .iter()
+            .any(|id| revoked_episode_ids.contains(id))
+        {
+            continue;
+        }
         let mut candidate_constraints = constraints.clone();
         candidate_constraints.push(constraint.clone());
-        if let Some(candidate) =
-            project_memory_candidate(&budget, stored, &facts, &relations, &candidate_constraints)?
-        {
+        if let Some(candidate) = project_memory_candidate(
+            &budget,
+            stored,
+            &facts,
+            &relations,
+            &candidate_constraints,
+            revoked_claims,
+        )? {
             constraints = candidate_constraints;
             accepted = Some(candidate);
         }
@@ -93,6 +162,7 @@ fn project_memory_candidate(
     facts: &[crate::project_memory::Fact],
     relations: &[crate::project_memory::Relation],
     constraints: &[crate::project_memory::Constraint],
+    revoked_claims: (usize, usize, usize),
 ) -> Result<Option<Value>> {
     if facts.is_empty() && relations.is_empty() && constraints.is_empty() {
         return Ok(None);
@@ -122,6 +192,11 @@ fn project_memory_candidate(
         "record_sha256": budget.record_sha256,
         "project_profile_sha256": stored.provenance.project_profile_sha256,
         "partial": partial,
+        "excluded_revoked_episode_claims": {
+            "facts": revoked_claims.0,
+            "relations": revoked_claims.1,
+            "constraints": revoked_claims.2
+        },
         "facts": facts,
         "relations": relations,
         "constraints": constraints,

@@ -1389,20 +1389,22 @@ impl Store {
     pub(crate) fn latest_project_memory_from(
         db: &Connection,
         project_ref: &str,
-    ) -> Result<Option<crate::project_memory::StoredProjectMemory>> {
+    ) -> Result<
+        Option<(
+            crate::project_memory::StoredProjectMemory,
+            std::collections::BTreeSet<String>,
+        )>,
+    > {
         let latest = Self::project_memories_from(db, project_ref)?.pop();
         let Some(memory) = latest else {
             return Ok(None);
         };
-        if crate::episodic_memory::project_memory_episode_evidence_active(
+        let revoked_episode_ids = crate::episodic_memory::project_memory_episode_revocations(
             db,
             &memory.record,
             &memory.provenance.project_profile_sha256,
-        )? {
-            Ok(Some(memory))
-        } else {
-            Ok(None)
-        }
+        )?;
+        Ok(Some((memory, revoked_episode_ids)))
     }
 
     pub fn create_task(&self, query: &str, mode: &str) -> Result<String> {
