@@ -10,10 +10,11 @@ revisions, split identities, configuration, parameter floor, update budget and
 CPU-only device. Completed Noesis Solver bundles can be registered in a
 separate immutable native model registry and subsequently loaded into an
 explicitly approved Engine or server process. Completed Praxis job artifacts
-can also be validated and registered as immutable inactive candidates, but
-the selection and Engine loading paths still accept Noesis only. Registered
-candidates remain inactive, their same-runner evaluation is not independent,
-and model selection is pinned by the operator at server startup. A
+can also be validated, registered as inactive candidates, pinned by an operator
+and loaded at server startup. Praxis exposes one bounded structured inference
+step through the loopback server; it is not integrated into the broader task
+orchestrator. Registered candidates remain inactive, their same-runner
+evaluation is not independent, and model selection changes require a restart. A
 separate-process native Solver evaluator scores a hash-pinned input-only Maze
 snapshot, but its report is not stored with the candidate and does not claim
 semantic independence. Praxis runtime selection, neural activation/promotion
@@ -29,9 +30,8 @@ outcome-actor-critic profile. `training-job create-prepared` accepts the report;
 an operator can register the reviewed runner and execute the job through the
 bounded Rust supervisor. A real 16-episode CPU run completed, reloaded the
 Praxis checkpoint and stored an artifact with a same-runner test report. Its
-test success was 0%. Completed Praxis artifacts can register as inactive native
-candidates, but the registry selection and Engine loading paths remain
-Noesis-only; no Praxis candidate can yet be selected for task execution.
+test success was 0%. Praxis startup loading and `/v1/jev/praxis-step` return
+unverified proposals with candidate identity and no tool permissions.
 
 ## Native training-job ledger and runner registry (schema 13)
 

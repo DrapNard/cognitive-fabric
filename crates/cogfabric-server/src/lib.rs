@@ -73,6 +73,7 @@ impl Server {
             .route("/v1/chat/completions", post(chat))
             .route("/v1/jev/graph-step", post(jev_graph_step))
             .route("/v1/jev/noesis-step", post(jev_noesis_step))
+            .route("/v1/jev/praxis-step", post(jev_praxis_step))
             .fallback(|| async { error(StatusCode::NOT_FOUND, "Unknown API route") })
             .layer(DefaultBodyLimit::max(512 * 1024))
             .layer(middleware::from_fn_with_state(self.clone(), authorize))
@@ -113,6 +114,15 @@ struct ModularNoesisStepRequest {
     halt_threshold: f32,
     #[serde(default)]
     stream: bool,
+}
+
+/// One bounded structured-input Praxis decision using the operator-pinned
+/// native candidate. The request accepts no tools or external action payloads.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PraxisStepRequest {
+    schema_version: u16,
+    features: Vec<f32>,
 }
 pub fn validate_bind(addr: SocketAddr) -> anyhow::Result<()> {
     if !addr.ip().is_loopback() {
@@ -408,6 +418,58 @@ async fn jev_noesis_step(
     Sse::new(events)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+async fn jev_praxis_step(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 64 * 1024)
+        .and_then(|value| Ok(serde_json::from_value::<PraxisStepRequest>(value)?))
+    {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => return error(StatusCode::BAD_REQUEST, "Invalid Praxis step request"),
+    };
+    if request.features.is_empty()
+        || request.features.len() > 512
+        || request
+            .features
+            .iter()
+            .any(|value| !value.is_finite() || value.abs() > 16.0)
+    {
+        return error(StatusCode::BAD_REQUEST, "Invalid Praxis feature vector");
+    }
+    let _permit = match server.admission.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server request capacity exhausted",
+            )
+        }
+    };
+    match server
+        .engine
+        .infer_experimental_jev_vector(cogfabric::jev::Role::Praxis, request.features)
+        .await
+    {
+        Ok(result) => Json(json!({"schema_version":1,"result":result})).into_response(),
+        Err(_) => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Native Praxis inference failed",
+        ),
+    }
 }
 
 async fn run_jev_noesis_step(

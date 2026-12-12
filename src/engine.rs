@@ -17,6 +17,7 @@ use std::{sync::Arc, time::Instant};
 struct ExperimentalJevModel {
     model: Arc<cogfabric_jev_model::LoadedJevArtifact>,
     artifact_sha256: String,
+    native_candidate: Option<(String, u32)>,
 }
 
 #[derive(Clone)]
@@ -38,6 +39,7 @@ pub struct ExperimentalJevOutcome {
     pub model_training_steps: u64,
     pub model_parameters: usize,
     pub artifact_sha256: String,
+    pub native_candidate: Option<(String, u32)>,
     pub cognition: cogfabric_jev_model::CognitiveOutput,
     pub status: String,
     pub verified: bool,
@@ -240,7 +242,11 @@ impl Engine {
         if artifact_paths.is_empty() || artifact_paths.len() > 2 {
             bail!("Experimental Jev requires one or two explicit role artifacts")
         }
-        let mut models = std::collections::BTreeMap::new();
+        let mut models = self
+            .experimental_jev_models
+            .take()
+            .map(|models| (*models).clone())
+            .unwrap_or_default();
         for (role, path) in artifact_paths {
             let manifest_bytes = crate::security::read_regular_bytes(&path, 16 * 1024)
                 .with_context(|| format!("read experimental {:?} manifest", role))?;
@@ -271,15 +277,74 @@ impl Engine {
                 artifact_sha256,
                 crate::store::sha256(&checkpoint_bytes)
             );
-            models.insert(
-                role,
-                ExperimentalJevModel {
-                    model: Arc::new(model),
-                    artifact_sha256,
-                },
-            );
+            if models
+                .insert(
+                    role,
+                    ExperimentalJevModel {
+                        model: Arc::new(model),
+                        artifact_sha256,
+                        native_candidate: None,
+                    },
+                )
+                .is_some()
+            {
+                bail!("A {:?} artifact is already pinned to this Engine", role)
+            }
         }
         self.experimental_jev_models = Some(Arc::new(models));
+        Ok(self)
+    }
+
+    /// Load one operator-selected inactive Praxis candidate from the native
+    /// registry. The artifact stays pinned for this Engine lifetime.
+    pub fn with_registered_praxis_candidate(
+        mut self,
+        candidate: crate::store::native_candidates::NativeModelCandidate,
+        bundle: Vec<u8>,
+        human_approve: bool,
+    ) -> Result<Self> {
+        use cogfabric_jev_model::{CognitiveRole, LoadedJevArtifact};
+
+        crate::security::authorize("human-cli", "model.select")?;
+        if !human_approve {
+            bail!("Registered native Praxis candidates require explicit operator approval")
+        }
+        if candidate.state != "inactive"
+            || candidate.role != "praxis"
+            || candidate.version == 0
+            || candidate.artifact_bytes != bundle.len() as u64
+            || candidate.artifact_sha256 != crate::store::sha256(&bundle)
+        {
+            bail!("Registered native Praxis candidate identity does not match its artifact")
+        }
+        let (manifest_bytes, checkpoint_bytes) =
+            cogfabric_jev_model::decode_jev_artifact_bundle(&bundle)?;
+        let model = LoadedJevArtifact::load_bytes(
+            &manifest_bytes,
+            &checkpoint_bytes,
+            CognitiveRole::Praxis,
+            cogfabric_jev_model::cpu_device(),
+        )?;
+        if model.manifest.architecture_id != candidate.architecture_id
+            || model.manifest.training_steps == 0
+        {
+            bail!("Registered native Praxis candidate manifest identity changed")
+        }
+        let models = self
+            .experimental_jev_models
+            .get_or_insert_with(Default::default);
+        let models = Arc::make_mut(models);
+        if models.contains_key(&crate::jev::Role::Praxis) {
+            bail!("A Praxis artifact is already pinned to this Engine")
+        }
+        models.insert(
+            crate::jev::Role::Praxis,
+            ExperimentalJevModel {
+                model: Arc::new(model),
+                artifact_sha256: candidate.artifact_sha256.clone(),
+                native_candidate: Some((candidate.id, candidate.version)),
+            },
+        );
         Ok(self)
     }
 
@@ -692,9 +757,44 @@ impl Engine {
         role: crate::jev::Role,
         state: crate::jev::CognitiveState,
     ) -> Result<ExperimentalJevOutcome> {
-        self.cfg.validate()?;
         state.validate()?;
-        if state.remaining_steps == 0 || self.cfg.max_calls == 0 || self.cfg.max_cycles == 0 {
+        if state.remaining_steps == 0 {
+            bail!("Experimental Jev inference has no remaining step budget")
+        }
+        let input_bytes = serde_json::to_vec(&state)?;
+        self.infer_experimental_jev_input(role, state.features.to_vec(), state.memory, input_bytes)
+            .await
+    }
+
+    /// Run one bounded native inference against an explicit feature vector.
+    /// The vector must match the pinned artifact's declared input width.
+    pub async fn infer_experimental_jev_vector(
+        &self,
+        role: crate::jev::Role,
+        features: Vec<f32>,
+    ) -> Result<ExperimentalJevOutcome> {
+        if features.is_empty()
+            || features.len() > 512
+            || features
+                .iter()
+                .any(|value| !value.is_finite() || value.abs() > 16.0)
+        {
+            bail!("Invalid or out-of-bounds Jev feature vector")
+        }
+        let input_bytes = serde_json::to_vec(&features)?;
+        self.infer_experimental_jev_input(role, features, Vec::new(), input_bytes)
+            .await
+    }
+
+    async fn infer_experimental_jev_input(
+        &self,
+        role: crate::jev::Role,
+        features: Vec<f32>,
+        memory: Vec<f32>,
+        input_bytes: Vec<u8>,
+    ) -> Result<ExperimentalJevOutcome> {
+        self.cfg.validate()?;
+        if self.cfg.max_calls == 0 || self.cfg.max_cycles == 0 {
             bail!("Experimental Jev inference has no remaining call or step budget")
         }
         let models = self
@@ -705,6 +805,14 @@ impl Engine {
             .get(&role)
             .with_context(|| format!("No approved experimental {:?} artifact is loaded", role))?
             .clone();
+        if features.len() != pinned.model.manifest.observation_width
+            || memory.len() > 2048
+            || memory
+                .iter()
+                .any(|value| !value.is_finite() || value.abs() > 1.0)
+        {
+            bail!("Jev inference vectors do not match the checkpoint contract")
+        }
         let queue_timeout =
             std::time::Duration::from_secs(self.cfg.timeout_seconds.min(self.cfg.max_wall_seconds));
         let _slot = tokio::time::timeout(
@@ -741,7 +849,6 @@ impl Engine {
             policy.snapshot(),
         )?;
         policy.authorize(&task, role.canonical_name(), "cognitive.infer")?;
-        let input_bytes = serde_json::to_vec(&state)?;
         let input_sha256 = crate::store::sha256(&input_bytes);
         let parameters = pinned.model.parameter_count();
         let estimated_model_bytes = parameters
@@ -790,6 +897,8 @@ impl Engine {
                 "training_steps":pinned.model.manifest.training_steps,
                 "parameters":parameters,
                 "artifact_sha256":pinned.artifact_sha256,
+                "native_candidate_id":pinned.native_candidate.as_ref().map(|candidate| candidate.0.as_str()),
+                "native_candidate_version":pinned.native_candidate.as_ref().map(|candidate| candidate.1),
                 "input_sha256":input_sha256,
                 "provider_dispatch":false,
                 "external_effect":false
@@ -797,18 +906,18 @@ impl Engine {
         )?;
         let started = Instant::now();
         let hidden_width = pinned.model.manifest.hidden_width;
-        if !state.memory.is_empty() && state.memory.len() != hidden_width {
+        if !memory.is_empty() && memory.len() != hidden_width {
             bail!("Persistent Jev state does not match the loaded model's latent width")
         }
         let mut recurrent_state = vec![0.0; hidden_width];
-        recurrent_state[..state.memory.len()].copy_from_slice(&state.memory);
+        recurrent_state[..memory.len()].copy_from_slice(&memory);
         let peer_message = vec![0.0; pinned.model.manifest.message_width];
         if let Some(lease) = native_lease.as_ref() {
             lease.dispatch()?;
         }
         let inference = pinned
             .model
-            .infer_step(&state.features, &recurrent_state, &peer_message);
+            .infer_step(&features, &recurrent_state, &peer_message);
         if let Some(lease) = native_lease {
             lease.release()?;
         }
@@ -849,6 +958,7 @@ impl Engine {
             model_training_steps: pinned.model.manifest.training_steps,
             model_parameters: parameters,
             artifact_sha256: pinned.artifact_sha256,
+            native_candidate: pinned.native_candidate,
             cognition,
             status: "unverified".into(),
             verified: false,

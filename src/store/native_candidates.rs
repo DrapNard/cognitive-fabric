@@ -382,11 +382,6 @@ impl Store {
                 && candidate.artifact_sha256 == artifact_sha256,
             "Native candidate does not match the requested capability, role, version and artifact"
         );
-        ensure!(
-            candidate.role != "praxis",
-            "Praxis candidates cannot be selected until the Engine supports registered Praxis artifacts"
-        );
-
         let created = now();
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -465,11 +460,6 @@ impl Store {
                 && candidate.artifact_sha256 == target.artifact_sha256,
             "Rollback target candidate no longer matches its pinned artifact"
         );
-        ensure!(
-            candidate.role != "praxis",
-            "Praxis candidates cannot be selected until the Engine supports registered Praxis artifacts"
-        );
-
         let created = now();
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1096,8 +1086,8 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn completed_praxis_job_registers_inactive_and_selection_stays_denied() {
+    #[tokio::test]
+    async fn completed_praxis_job_registers_pins_and_executes_through_engine() {
         let store = Store::in_memory().unwrap();
         let root = std::env::temp_dir().join(format!("native-praxis-candidate-{}", Uuid::new_v4()));
         let runner_root = root.join("runners");
@@ -1219,7 +1209,7 @@ mod tests {
             loaded.manifest.parameter_count,
             PRAXIS_ORCHESTRATION_PARAMETER_COUNT as usize
         );
-        assert!(store
+        let selection = store
             .select_native_candidate(
                 &candidate.id,
                 &candidate.capability,
@@ -1230,11 +1220,61 @@ mod tests {
                 true,
                 &artifact_root,
             )
-            .is_err());
-        assert!(store
-            .native_candidate_selection_current(&candidate.capability, &candidate.role)
-            .unwrap()
-            .is_none());
+            .unwrap();
+        assert_eq!(selection.candidate_id, candidate.id);
+        assert_eq!(selection.candidate_version, candidate.version);
+        assert_eq!(selection.role, "praxis");
+        let next_selection = store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                1,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        let rollback = store
+            .rollback_native_candidate_selection(
+                &candidate.capability,
+                &candidate.role,
+                &selection.id,
+                next_selection.revision,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(rollback.action, "rollback");
+        assert_eq!(
+            rollback.rollback_target_selection_id.as_deref(),
+            Some(selection.id.as_str())
+        );
+        assert_eq!(
+            store
+                .native_candidate_selection_current(&candidate.capability, &candidate.role)
+                .unwrap()
+                .unwrap()
+                .id,
+            rollback.id
+        );
+        let engine = crate::engine::Engine::new(
+            crate::config::Config::default(),
+            std::sync::Arc::new(store),
+        )
+        .with_registered_praxis_candidate(candidate.clone(), registered_bundle, true)
+        .unwrap();
+        let result = engine
+            .infer_experimental_jev_vector(crate::jev::Role::Praxis, vec![0.2; 33])
+            .await
+            .unwrap();
+        assert_eq!(
+            result.native_candidate,
+            Some((candidate.id.clone(), candidate.version))
+        );
+        assert_eq!(result.status, "unverified");
+        assert!(!result.verified);
         std::fs::remove_dir_all(root).unwrap();
     }
 

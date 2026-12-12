@@ -557,6 +557,32 @@ async fn native_jev_graph_step_is_authenticated_structured_and_persistent() {
             .status(),
         reqwest::StatusCode::UNAUTHORIZED
     );
+    let praxis_response = client
+        .post(format!("{base}/v1/jev/praxis-step"))
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"features":[0.1,0.2,0.3]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(praxis_response.status(), reqwest::StatusCode::OK);
+    let praxis_output: Value = praxis_response.json().await.unwrap();
+    assert_eq!(praxis_output["schema_version"], 1);
+    assert_eq!(praxis_output["result"]["role"], "praxis");
+    assert_eq!(praxis_output["result"]["status"], "unverified");
+    assert_eq!(praxis_output["result"]["verified"], false);
+    assert_eq!(praxis_output["result"]["native_candidate"], Value::Null);
+
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/jev/praxis-step"))
+            .bearer_auth(KEY)
+            .json(&json!({"schema_version":1,"features":[0.1]}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
     let mut invalid = jev_body(state.clone(), false);
     invalid["unexpected"] = json!(true);
     assert_eq!(

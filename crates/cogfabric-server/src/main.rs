@@ -40,8 +40,17 @@ struct Args {
     /// Explicitly approve loading pinned native Noesis candidates into this process.
     #[arg(long)]
     approve_native_noesis_candidates: bool,
+    /// Pin one immutable native Praxis candidate by ID@VERSION for this server process.
+    #[arg(long, requires = "approve_native_praxis_candidates", conflicts_with_all = ["native_praxis_current_selection", "experimental_jev_artifact"])]
+    native_praxis_candidate: Option<String>,
+    /// Load the persisted current Praxis pin for CAPABILITY@praxis into this server process.
+    #[arg(long, requires = "approve_native_praxis_candidates", conflicts_with_all = ["native_praxis_candidate", "experimental_jev_artifact"])]
+    native_praxis_current_selection: Option<String>,
+    /// Explicitly approve loading the pinned native Praxis candidate into this process.
+    #[arg(long)]
+    approve_native_praxis_candidates: bool,
     /// Load an experimental shared Jev artifact as ROLE=MANIFEST (Praxis or Noesis).
-    #[arg(long = "experimental-jev-artifact", value_name = "ROLE=MANIFEST", action = clap::ArgAction::Append, requires = "approve_experimental_jev_artifacts")]
+    #[arg(long = "experimental-jev-artifact", value_name = "ROLE=MANIFEST", action = clap::ArgAction::Append, requires = "approve_experimental_jev_artifacts", conflicts_with_all = ["native_praxis_candidate", "native_praxis_current_selection"])]
     experimental_jev_artifact: Vec<String>,
     /// Explicitly approve the experimental Praxis/Noesis artifact pair for this process.
     #[arg(long, requires = "experimental_jev_artifact")]
@@ -106,6 +115,9 @@ async fn main() -> Result<()> {
             || !args.native_noesis_candidate.is_empty()
             || !args.native_noesis_current_selection.is_empty()
             || args.approve_native_noesis_candidates
+            || args.native_praxis_candidate.is_some()
+            || args.native_praxis_current_selection.is_some()
+            || args.approve_native_praxis_candidates
             || !args.experimental_jev_artifact.is_empty()
             || args.approve_experimental_jev_artifacts
             || args.typed_module_worker
@@ -159,6 +171,11 @@ async fn main() -> Result<()> {
         || !args.native_noesis_current_selection.is_empty();
     if has_native_noesis_selection != args.approve_native_noesis_candidates {
         anyhow::bail!("Native Noesis loading requires a pinned candidate set and explicit approval")
+    }
+    let has_native_praxis_selection =
+        args.native_praxis_candidate.is_some() || args.native_praxis_current_selection.is_some();
+    if has_native_praxis_selection != args.approve_native_praxis_candidates {
+        anyhow::bail!("Native Praxis loading requires a pinned candidate and explicit approval")
     }
     if args.experimental_jev_artifact.is_empty() == args.approve_experimental_jev_artifacts {
         anyhow::bail!("Experimental Jev artifact loading requires explicit operator approval")
@@ -255,6 +272,24 @@ async fn main() -> Result<()> {
             args.approve_native_noesis_candidates,
         )?
     };
+    let engine = if !has_native_praxis_selection {
+        engine
+    } else {
+        let candidate = if let Some(selection) = args.native_praxis_candidate.as_deref() {
+            load_native_praxis_candidate(&store, selection, &native_candidate_root)?
+        } else {
+            load_current_native_praxis_selection(
+                &store,
+                args.native_praxis_current_selection.as_deref().unwrap(),
+                &native_candidate_root,
+            )?
+        };
+        engine.with_registered_praxis_candidate(
+            candidate.0,
+            candidate.1,
+            args.approve_native_praxis_candidates,
+        )?
+    };
     let engine = if args.experimental_jev_artifact.is_empty() {
         engine
     } else {
@@ -293,6 +328,59 @@ async fn main() -> Result<()> {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await
+}
+
+fn load_native_praxis_candidate(
+    store: &Store,
+    selection: &str,
+    artifact_root: &std::path::Path,
+) -> Result<(
+    cogfabric::store::native_candidates::NativeModelCandidate,
+    Vec<u8>,
+)> {
+    let (id, version) = selection
+        .split_once('@')
+        .ok_or_else(|| anyhow::anyhow!("Native Praxis candidate must use ID@VERSION"))?;
+    let version: u32 = version.parse()?;
+    anyhow::ensure!(
+        !id.is_empty() && version > 0,
+        "Invalid native Praxis candidate pin"
+    );
+    let (candidate, bundle) = store.native_candidate_bundle(id, artifact_root)?;
+    anyhow::ensure!(
+        candidate.role == "praxis" && candidate.version == version,
+        "Native Praxis candidate version or role changed"
+    );
+    Ok((candidate, bundle))
+}
+
+fn load_current_native_praxis_selection(
+    store: &Store,
+    selection: &str,
+    artifact_root: &std::path::Path,
+) -> Result<(
+    cogfabric::store::native_candidates::NativeModelCandidate,
+    Vec<u8>,
+)> {
+    let (capability, role) = selection
+        .split_once('@')
+        .ok_or_else(|| anyhow::anyhow!("Native Praxis selection must use CAPABILITY@ROLE"))?;
+    anyhow::ensure!(
+        role == "praxis",
+        "Native Praxis selection role must be praxis"
+    );
+    let pin = store
+        .native_candidate_selection_current(capability, role)?
+        .ok_or_else(|| anyhow::anyhow!("No current native Praxis pin for {selection}"))?;
+    let (candidate, bundle) = store.native_candidate_bundle(&pin.candidate_id, artifact_root)?;
+    anyhow::ensure!(
+        candidate.capability == pin.capability
+            && candidate.role == pin.role
+            && candidate.version == pin.candidate_version
+            && candidate.artifact_sha256 == pin.artifact_sha256,
+        "Current native Praxis selection no longer matches its candidate"
+    );
+    Ok((candidate, bundle))
 }
 
 fn load_native_noesis_candidates(

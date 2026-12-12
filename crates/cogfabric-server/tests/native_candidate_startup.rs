@@ -26,6 +26,24 @@ fn native_candidate_startup_requires_pinned_selection_and_explicit_approval() {
     assert!(!missing_selection.status.success());
     assert!(String::from_utf8_lossy(&missing_selection.stderr)
         .contains("Native Noesis loading requires"));
+
+    let praxis_candidate = run(&["--native-praxis-candidate", candidate]);
+    assert!(!praxis_candidate.status.success());
+    assert!(String::from_utf8_lossy(&praxis_candidate.stderr)
+        .contains("approve-native-praxis-candidates"));
+
+    let praxis_current = run(&[
+        "--native-praxis-current-selection",
+        "praxis.orchestration@praxis",
+    ]);
+    assert!(!praxis_current.status.success());
+    assert!(String::from_utf8_lossy(&praxis_current.stderr)
+        .contains("approve-native-praxis-candidates"));
+
+    let missing_praxis_selection = run(&["--approve-native-praxis-candidates"]);
+    assert!(!missing_praxis_selection.status.success());
+    assert!(String::from_utf8_lossy(&missing_praxis_selection.stderr)
+        .contains("Native Praxis loading requires"));
 }
 
 #[test]

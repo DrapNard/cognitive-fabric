@@ -19,14 +19,15 @@ one-epoch job with 16 updates and 0% test greedy success on eight episodes.
 Praxis job can be registered only after Rust checks its same-runner evaluation,
 job lineage, and generic manifest/checkpoint bundle on CPU. The candidate is
 immutable and inactive. A regression test verifies registration and bundle
-reload and confirms that selection is refused while the Engine lacks registered
-Praxis loading.
+reload, durable operator pinning and native Engine inference with the selected
+candidate identity returned in the unverified outcome. The loopback server can
+load that pin at startup and exposes `/v1/jev/praxis-step` for one structured
+decision; it does not grant tool permissions.
 
-**Remaining lifecycle gap:** native candidate selection, rollback and Engine
-consumption still support Noesis only. Praxis candidates cannot yet be selected,
-dynamically replaced, or consumed by a durable task session. Generated split
-identities are not independent data provenance, and same-runner evaluation is
-not independent.
+**Remaining lifecycle gap:** Praxis is not yet incorporated into broader task
+orchestration or durable sessions. Candidate changes require process restart;
+dynamic replacement/unloading is absent. Generated split identities are not
+independent data provenance, and same-runner evaluation is not independent.
 
 **Checks:** root `cargo fmt --all -- --check`, `cargo check --all-targets`,
 `cargo test --all-targets` (935 library tests passed, one ignored, plus all
@@ -9256,8 +9257,9 @@ SQLite, a model report or user-supplied payload is signaled.
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
 | Persist exact native candidate selection history | Partial | Schema 17 `native_model_selections` is append-only and bounded; operator `select` pins candidate ID/version/artifact SHA under capability+role with compare-and-swap revision; `current-selection`/`selection-history` inspection and startup loading resolve the current pin | Pins are per Store rather than a transactional engine routing state; model remains marked inactive; dynamic load/unload, task-level selection migration and production approval are absent |
-| Roll back to an earlier native selection | Partial | `native-candidate rollback` appends a new revision referencing an earlier exact selection; Store revalidates the candidate bundle and rejects stale revisions, mismatched capability/role, wrong artifact, and non-earlier targets | Five Noesis roles can be produced by the durable trainer; no Praxis/general expert registry route; rollback is an experimental startup pin, not candidate activation or neural safety approval |
-| Guard selected-candidate startup loading | Implemented | Server requires `--approve-native-noesis-candidates`, resolves the current `CAPABILITY@ROLE` pin, rechecks candidate version/hash and full artifact bundle, and feeds the existing explicit Engine loader; responses remain unverified | One startup-bound set only; runtime changes require restart; no general API, asynchronous unloading or live task migration |
+| Roll back to an earlier native selection | Partial | `native-candidate rollback` appends a new revision referencing an earlier exact selection; Store revalidates the candidate bundle and rejects stale revisions, mismatched capability/role, wrong artifact, and non-earlier targets for Noesis and Praxis | Rollback is an experimental startup pin, not candidate promotion or neural safety approval |
+| Guard selected-candidate startup loading | Implemented | Server requires explicit approval, resolves exact current Noesis and Praxis pins, rechecks candidate version/hash and full artifact bundle, and loads candidates into Engine; responses remain unverified | One startup-bound set only; runtime changes require restart; no asynchronous unloading or live task migration |
+| Execute registered Praxis candidate over HTTP | Partial | `crates/cogfabric-server/src/lib.rs` exposes authenticated bounded `/v1/jev/praxis-step`; Engine checks finite feature bounds and exact artifact observation width, dispatches the pinned candidate and records candidate identity; tests cover endpoint auth/schema/dimension denial and registered candidate inference | Single structured step only; no integration with broader task orchestration, tools, durable cognitive sessions or independent verification |
 
 Schema 17 selection history is a reversible operator deployment choice. It does
 not mutate the immutable candidate record or declare the artifact safe.

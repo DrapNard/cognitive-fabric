@@ -15,15 +15,25 @@ epoch, 16 updates). It completed and stored the artifact; test greedy success
 was 0% on eight episodes. This verifies training mechanics, not model quality
 or independent evaluation. A completed Praxis job can now be registered as an
 immutable inactive native candidate after Rust reloads its bundle and checks
-same-runner evaluation provenance. Native selection and Engine loading still
-accept Noesis only, so Praxis candidates remain inactive and cannot yet be
-selected or executed through the registry.
+same-runner evaluation provenance. Native selection and Engine loading accept
+operator-approved Praxis pins for a server process. The loopback server exposes
+`/v1/jev/praxis-step` for one bounded feature vector matching the loaded
+artifact's observation width; dispatch and response identify the pinned
+candidate and remain unverified. Praxis output
+does not yet enter the broader task orchestrator, and selection changes require
+a server restart.
 
 The runner is constrained by fixed profile bounds, an operator-approved
 executable, the existing child time/address-space limits and CPU-only device.
 Those process limits are not a same-user sandbox or VRAM enforcement. Split
 hashes identify generated environments and do not establish independently
 sourced data. See `docs/JEV_RESEARCH.md` and `docs/EVOLUTION.md`.
+
+Praxis registry startup accepts `--native-praxis-candidate ID@VERSION` or
+`--native-praxis-current-selection CAPABILITY@praxis`, with
+`--approve-native-praxis-candidates`. Store rechecks the full inactive candidate
+bundle before Engine loading. Selection and rollback remain pins; they do not
+change the immutable candidate state or prove model safety.
 
 ## Candidate-conditioned Noesis evaluation — 2026-12-10
 

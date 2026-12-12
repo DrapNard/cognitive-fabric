@@ -42,10 +42,13 @@ completed 16 updates. The 21,849-parameter checkpoint reloaded successfully;
 test greedy success was 0/8. This confirms pipeline and artifact compatibility,
 not useful learned behavior or independent evaluation. Praxis artifacts can
 register as immutable inactive native candidates after bundle and job-lineage
-validation. The Engine's registered-candidate selection/loading path remains
-Noesis-only, so Praxis candidates cannot yet be selected or executed through
-the registry. The procedural split hashes are not external dataset provenance,
-and same-user process limits are not a complete sandbox.
+validation. An operator can pin a candidate with the native selection history
+and load the current pin at server startup. `/v1/jev/praxis-step` executes one
+bounded structured step and returns the candidate identity as an unverified
+proposal. This does not yet connect Praxis output to the broader task
+orchestrator, durable sessions, tools or independent verification; a new pin
+requires a server restart. The procedural split hashes are not external dataset
+provenance, and same-user process limits are not a complete sandbox.
 
 ## Corrected Praxis policy gradient and Noesis maze supervision — 11 December 2026
 
