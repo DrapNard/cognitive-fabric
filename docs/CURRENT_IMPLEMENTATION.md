@@ -169,15 +169,17 @@ fresh CLI adopted orphan step 8 and completed the same job. The latter's
 held-out metrics matched an uninterrupted 400-update run (including validation
 loss 4.3521 and test candidate success 0.22); serialized checkpoint hashes
 differed, so byte-for-byte model equivalence is not claimed. This profile covers
-single-role and Solver→Critic pair jobs now use the durable format-2 supervisor.
+Single-role and Solver→Critic pair jobs now use the durable format-2 supervisor.
 The pair job pins its dataset identity, pair run identity, Solver teacher hash,
 update budget and combined parameter count. The supervisor validates paired
 checkpoints and stores both role artifacts plus the pair contract in one
 bounded, inactive job artifact. A real CPU end-to-end pair job completed and
 stored its report and pair bundle. A standalone SIGTERM smoke stopped at update
-8/64 and a fresh trainer process resumed it; a supervisor-owned pair interruption
-and adoption/resume smoke remains outstanding. Independent evaluation and
-learned competence remain open.
+8/64 and a fresh trainer process resumed it. A supervisor-owned SIGINT after
+pair checkpoint step 8 left the job `checkpointed`; a fresh CLI resumed it to
+`completed` and stored a 315,573-byte pair bundle. The same-runner test metric
+was 0.25 over four examples. Independent evaluation and learned competence
+remain open.
 
 The modular Noesis differentiable training output exposes Arche's projected
 peer message. The lab now supports a joint Solver→Critic training mode with

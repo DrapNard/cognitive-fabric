@@ -93,8 +93,10 @@ the pair-run identity, which binds the deterministic teacher, configuration,
 splits and candidate pools. The supervisor validates that metadata and stores
 both role artifacts with their pair contract. A CPU pair job completed through
 the durable CLI and persisted its bundle; a standalone SIGTERM smoke also
-resumed update 8/64. A supervisor-owned paired interruption/relaunch smoke is
-still outstanding. A separate single-role process-death smoke adopted orphan
+resumed update 8/64. In a separate supervisor-owned smoke, SIGINT after pair
+checkpoint step 8 left the job `checkpointed`; a fresh CLI resumed it to
+`completed` and stored a 315,573-byte pair bundle. Its same-runner test metric
+was 0.25 over four examples. A single-role process-death smoke adopted orphan
 step 8 and matched every held-out metric from an uninterrupted 400-update run.
 The same-runner metric is not an independent evaluator. The supervisor polls the
 durable job revision while its runner is live and kills/reaps its owned child
