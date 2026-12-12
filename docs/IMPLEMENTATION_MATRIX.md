@@ -12,28 +12,30 @@ native inference call and at most three cycles, records candidate/artifact/input
 pins, and independently checks the proposed route with the maze verifier. A
 failed proposal stays rejected; there is no deterministic fallback. Parser,
 checker, grant, candidate-denial, pin and execution tests pass. A fresh CPU
-training smoke (seed 827, 12/4/4 generated examples, one epoch) emitted a
+training job (seed 827, 12/4/4 generated examples, one epoch) emitted a
 9,912-parameter artifact with the expected task schema and 25% greedy
-trajectory success on four same-runner test examples. An Engine smoke can load
-that actual artifact via `CGF_MAZE_SOLVER_MANIFEST`; its candidate identity is
-test-injected, so this is not yet a complete persisted train-register-select-
-execute lifecycle for this task contract. The task surface is fixed to reachable
-4×4 mazes, and the tiny same-runner metric is not evidence of general reasoning
-competence. Other task families and normal Noesis multi-role composition remain
-unrouted.
+trajectory success on four same-runner test examples. The Rust supervisor
+created the prepared job, executed the pinned trainer, registered the candidate
+as inactive, and selected its revision-1 pin. An opt-in Engine smoke loaded that
+exact candidate from the temporary SQLite registry and artifact store, routed
+an ordinary Engine task, and checked its candidate/version/artifact pins,
+one-call limit and independent verifier event. The task surface remains fixed
+to reachable 4×4 mazes, and the tiny same-runner metric is not evidence of
+general reasoning competence. Other task families and normal Noesis multi-role
+composition remain unrouted.
 
-**Status:** Experimental; candidate registry and task execution are connected
-for this one versioned capability only. Broader native model routing, real
-operator-selected candidate end-to-end execution, HTTP task workflow coverage,
-and independent skill evaluation remain open.
+**Status:** Experimental; prepared training, registration, operator selection,
+Engine loading and task routing are connected for this one versioned capability
+only. Broader native model routing, HTTP task workflow coverage, and independent
+skill evaluation remain open.
 
 **Checks:** format, all-target check, all-target tests, and all-target Clippy
 pass on the final rerun; the `noesis_roles` trainer's 17 unit tests pass, and
-the seed-827 artifact passes the Engine task-route regression. An earlier
-full-suite run intermittently failed two existing Noesis pair HTTP fixtures
-with checkpoint digest mismatches; both passed in a concurrent focused rerun
-and in the subsequent full suite. Treat that fixture behavior as an observed
-test flake until its cause is established.
+the seed-827 registered candidate passes the opt-in persistent Engine task
+smoke. An earlier full-suite run intermittently failed two existing Noesis
+pair HTTP fixtures with checkpoint digest mismatches; both passed in a
+concurrent focused rerun and in the subsequent full suite. Treat that fixture
+behavior as an observed test flake until its cause is established.
 
 ## Durable contract-bound Solver→Critic sessions — 2026-12-12
 

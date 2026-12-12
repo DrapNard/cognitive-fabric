@@ -16,12 +16,15 @@ registration constraint and Engine permission/pinning regressions pass.
 A fresh seed-827 CPU training run used 12/4/4 generated train/validation/test
 examples and one epoch, producing a 9,912-parameter artifact with the expected
 schema and 25% greedy trajectory success on four same-runner test examples. The
-Engine task-route smoke can load this actual artifact through
-`CGF_MAZE_SOLVER_MANIFEST`; its candidate identity is injected by the test, so
-the task-specific persisted train-register-select-execute loop is not yet
-validated end to end. This is a fixed, reachable 4×4 maze contract, not general
-pathfinding or evidence of learned reasoning quality. Other candidate task
-schemas still do not enter ordinary task routing.
+Rust supervisor created and executed a format-2 `maze.solve` job from the
+trainer's pinned preparation report, registered the resulting immutable
+candidate, and selected it at revision 1. An opt-in Engine smoke loaded that
+exact candidate from the temporary SQLite registry and artifact store, routed a
+normal Engine task, and verified the trace's candidate/version/artifact pins,
+one-call bound and independent checker event. This validates the task-specific
+persisted train-register-select-execute loop. It remains a fixed, reachable 4×4
+maze contract, not general pathfinding or evidence of learned reasoning
+quality. Other candidate task schemas still do not enter ordinary task routing.
 
 ## Server-owned Noesis sessions — 2026-12-12
 

@@ -5454,6 +5454,67 @@ mod execution_settings_tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires a trained, registered, and selected maze.solve candidate in CGF_MAZE_CANDIDATE_HOME"]
+    async fn maze_registered_candidate_loads_from_persistent_selection_and_routes_task() {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let home = std::path::PathBuf::from(
+            std::env::var_os("CGF_MAZE_CANDIDATE_HOME")
+                .expect("set CGF_MAZE_CANDIDATE_HOME to an initialized state directory"),
+        );
+        let store = Arc::new(Store::open(&home.join("fabric.sqlite3")).unwrap());
+        store::bootstrap(&store).unwrap();
+        let selection = store
+            .native_candidate_selection_current("maze.solve", "solver")
+            .unwrap()
+            .expect("selected maze Solver candidate");
+        let artifact_root = home.join("training-artifacts");
+        let (candidate, bundle) = store
+            .native_candidate_bundle(&selection.candidate_id, &artifact_root)
+            .unwrap();
+        assert_eq!(candidate.capability, "maze.solve");
+        assert_eq!(candidate.role, "solver");
+        assert_eq!(candidate.version, selection.candidate_version);
+        assert_eq!(candidate.artifact_sha256, selection.artifact_sha256);
+        let engine = Engine::new(
+            Config {
+                max_cycles: 3,
+                ..Config::default()
+            },
+            store.clone(),
+        )
+        .with_registered_modular_noesis_candidates(
+            [(NoesisMechanism::Solver, (candidate.clone(), bundle))].into(),
+            true,
+        )
+        .unwrap();
+        let outcome = engine
+            .run(r#"maze4x4:{"walls":[],"start":0,"goal":1}"#, "fast")
+            .await
+            .unwrap();
+        assert!(matches!(outcome.status.as_str(), "completed" | "rejected"));
+        assert_eq!(outcome.calls, 1);
+        assert!((1..=3).contains(&outcome.cycles));
+        let trace = store.task(&outcome.task_id).unwrap();
+        let events = trace["events"].as_array().unwrap();
+        let pin = events
+            .iter()
+            .find(|event| event["kind"] == "native_solver_task_pin")
+            .unwrap();
+        assert_eq!(pin["payload"]["native_candidate_id"], candidate.id);
+        assert_eq!(
+            pin["payload"]["native_candidate_version"],
+            candidate.version
+        );
+        assert_eq!(pin["payload"]["artifact_sha256"], candidate.artifact_sha256);
+        assert!(events.iter().any(|event| {
+            event["kind"] == "verification"
+                && event["payload"]["checker"] == "maze4x4/v1"
+                && event["payload"]["candidate_task_id"].is_string()
+        }));
+    }
+
+    #[tokio::test]
     async fn modular_noesis_pair_checks_contract_and_forwards_solver_message_to_critic() {
         use cogfabric_jev_model::modular_noesis::{
             encode_artifact_bundle, ModularNoesisInput, ModularNoesisManifest, ModularNoesisModel,
