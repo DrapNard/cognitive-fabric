@@ -789,6 +789,130 @@ pub struct ModularNoesisManifest {
     pub checkpoint_sha256: String,
 }
 
+/// A versioned contract for a single trained Noesis message direction. Role
+/// artifacts remain independently loadable; this record binds a specific
+/// sender and receiver before their latent vectors are composed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModularNoesisPairContract {
+    pub format_version: u16,
+    pub schema_id: String,
+    pub direction: NoesisMessageDirection,
+    pub sender_model_id: String,
+    pub sender_artifact_sha256: String,
+    pub receiver_model_id: String,
+    pub receiver_artifact_sha256: String,
+    pub message_width: usize,
+    /// Hash of the paired run configuration, data, and split identities.
+    pub pair_training_run_sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoesisMessageDirection {
+    SolverToCritic,
+}
+
+pub const MODULAR_NOESIS_PAIR_CONTRACT_VERSION: u16 = 1;
+pub const MODULAR_NOESIS_PAIR_SCHEMA_ID: &str = "jev.noesis.solver-critic-message/v1";
+pub const MAX_MODULAR_NOESIS_PAIR_CONTRACT_BYTES: usize = 4096;
+
+impl ModularNoesisPairContract {
+    pub fn solver_to_critic(
+        sender: &ModularNoesisManifest,
+        receiver: &ModularNoesisManifest,
+        pair_training_run_sha256: &str,
+    ) -> Result<Self> {
+        sender.validate_metadata()?;
+        receiver.validate_metadata()?;
+        ensure!(
+            sender.mechanism == NoesisMechanism::Solver
+                && receiver.mechanism == NoesisMechanism::Critic
+                && sender.message_width == receiver.message_width
+                && is_sha256(pair_training_run_sha256),
+            "Solver-to-Critic pair roles or message dimensions are incompatible"
+        );
+        Ok(Self {
+            format_version: MODULAR_NOESIS_PAIR_CONTRACT_VERSION,
+            schema_id: MODULAR_NOESIS_PAIR_SCHEMA_ID.into(),
+            direction: NoesisMessageDirection::SolverToCritic,
+            sender_model_id: sender.model_id.clone(),
+            sender_artifact_sha256: sender.checkpoint_sha256.clone(),
+            receiver_model_id: receiver.model_id.clone(),
+            receiver_artifact_sha256: receiver.checkpoint_sha256.clone(),
+            message_width: sender.message_width,
+            pair_training_run_sha256: pair_training_run_sha256.into(),
+        })
+    }
+
+    pub fn validate(
+        &self,
+        sender: &ModularNoesisManifest,
+        receiver: &ModularNoesisManifest,
+    ) -> Result<()> {
+        let expected = Self::solver_to_critic(sender, receiver, &self.pair_training_run_sha256)?;
+        ensure!(
+            self == &expected,
+            "Noesis pair contract does not match the pinned role artifacts"
+        );
+        Ok(())
+    }
+
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        self.validate_metadata()?;
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(
+            bytes.len() <= MAX_MODULAR_NOESIS_PAIR_CONTRACT_BYTES,
+            "Noesis pair contract exceeds its byte limit"
+        );
+        Ok(bytes)
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() <= MAX_MODULAR_NOESIS_PAIR_CONTRACT_BYTES,
+            "Noesis pair contract exceeds its byte limit"
+        );
+        let contract: Self = serde_json::from_slice(bytes)?;
+        contract.validate_metadata()?;
+        Ok(contract)
+    }
+
+    pub fn contract_sha256(&self) -> Result<String> {
+        Ok(format!("{:x}", Sha256::digest(self.to_json_bytes()?)))
+    }
+
+    fn validate_metadata(&self) -> Result<()> {
+        let valid_model_id = |model_id: &str| {
+            !model_id.is_empty()
+                && model_id.len() <= 128
+                && model_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        };
+        ensure!(
+            self.format_version == MODULAR_NOESIS_PAIR_CONTRACT_VERSION
+                && self.schema_id == MODULAR_NOESIS_PAIR_SCHEMA_ID
+                && self.direction == NoesisMessageDirection::SolverToCritic
+                && (1..=MAX_REASONING_PEER_WIDTH).contains(&self.message_width)
+                && valid_model_id(&self.sender_model_id)
+                && valid_model_id(&self.receiver_model_id)
+                && is_sha256(&self.sender_artifact_sha256)
+                && is_sha256(&self.receiver_artifact_sha256)
+                && is_sha256(&self.pair_training_run_sha256),
+            "invalid Noesis pair contract metadata"
+        );
+        Ok(())
+    }
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 impl ModularNoesisManifest {
     pub fn for_model(
         model_id: impl Into<String>,
@@ -1015,6 +1139,74 @@ mod tests {
             &checkpoint,
         );
         (model, manifest, checkpoint, device)
+    }
+
+    fn role_manifest(
+        mechanism: NoesisMechanism,
+        model_id: &str,
+        device: &Device,
+    ) -> ModularNoesisManifest {
+        let model = ModularNoesisModel::new(mechanism, 3, 2, 16, 4, 3, device).unwrap();
+        let checkpoint = checkpoint_bytes(&model).unwrap();
+        ModularNoesisManifest::for_model(model_id, mechanism, &model, 1, &checkpoint)
+    }
+
+    #[test]
+    fn solver_critic_pair_contract_binds_direction_artifacts_and_message_width() {
+        let device = Device::flex();
+        let sender = role_manifest(NoesisMechanism::Solver, "solver-a", &device);
+        let receiver = role_manifest(NoesisMechanism::Critic, "critic-a", &device);
+        let run_sha256 = "e".repeat(64);
+        let contract =
+            ModularNoesisPairContract::solver_to_critic(&sender, &receiver, &run_sha256).unwrap();
+        contract.validate(&sender, &receiver).unwrap();
+        assert_eq!(contract.schema_id, MODULAR_NOESIS_PAIR_SCHEMA_ID);
+        assert_eq!(contract.message_width, 4);
+        assert_eq!(contract.contract_sha256().unwrap().len(), 64);
+        let contract_bytes = contract.to_json_bytes().unwrap();
+        assert_eq!(
+            ModularNoesisPairContract::from_json_bytes(&contract_bytes).unwrap(),
+            contract
+        );
+        assert!(ModularNoesisPairContract::from_json_bytes(
+            br#"{"format_version":1,"format_version":1}"#
+        )
+        .is_err());
+        assert!(ModularNoesisPairContract::from_json_bytes(&vec![
+            b' ';
+            MAX_MODULAR_NOESIS_PAIR_CONTRACT_BYTES
+                + 1
+        ])
+        .is_err());
+
+        let other_sender = role_manifest(NoesisMechanism::Solver, "solver-b", &device);
+        assert!(contract.validate(&other_sender, &receiver).is_err());
+        let mut wrong_width = receiver.clone();
+        wrong_width.message_width += 1;
+        assert!(
+            ModularNoesisPairContract::solver_to_critic(&sender, &wrong_width, &run_sha256)
+                .is_err()
+        );
+        let mut wrong_role = sender.clone();
+        wrong_role.mechanism = NoesisMechanism::Critic;
+        assert!(
+            ModularNoesisPairContract::solver_to_critic(&wrong_role, &receiver, &run_sha256)
+                .is_err()
+        );
+        assert!(
+            ModularNoesisPairContract::solver_to_critic(&sender, &receiver, "not-a-hash").is_err()
+        );
+
+        let mut mismatched_width = contract.clone();
+        mismatched_width.message_width += 1;
+        assert!(mismatched_width.validate(&sender, &receiver).is_err());
+
+        let mut unknown = serde_json::to_value(&contract).unwrap();
+        unknown["allow_unverified"] = serde_json::Value::Bool(true);
+        assert!(serde_json::from_value::<ModularNoesisPairContract>(unknown).is_err());
+        let mut wrong_direction = serde_json::to_value(&contract).unwrap();
+        wrong_direction["direction"] = serde_json::Value::String("critic_to_solver".into());
+        assert!(serde_json::from_value::<ModularNoesisPairContract>(wrong_direction).is_err());
     }
 
     fn input(candidate: f32) -> ModularNoesisInput {

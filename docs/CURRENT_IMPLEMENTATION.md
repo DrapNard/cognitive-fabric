@@ -82,13 +82,35 @@ descriptors, and new Praxis artifact manifests must agree on both schema IDs.
 This contract describes the two-task synthetic simulator; it is not an adapter
 for ordinary CGF task inventories or permissions.
 
-The modular Noesis differentiable training output now exposes Arche's projected
-peer message. A lab regression connects a Solver sender to a Critic receiver
-and confirms receiver loss updates the sender artifact through that projection.
-This verifies the autograd path, but the normal per-role trainer still supplies
-zero peer messages; no paired artifacts are trained, evaluated, bound by a pair
-contract, or executed as a learned Solver-to-Critic workflow. Bidirectional
-learned Noesis communication remains incomplete.
+The modular Noesis differentiable training output exposes Arche's projected
+peer message. The lab now supports a joint Solver→Critic training mode with
+receiver loss flowing through the sender projection. Solver message inputs
+contain maze observations only; candidate labels/features remain on the Critic
+side. A versioned pair contract binds both role identities and checkpoint
+hashes, direction, width, schema, and run-identity hash. The default independent
+role trainer continues to use zero peer messages.
+
+Engine now also has an experimental Solver→Critic entry point that checks a
+versioned pair contract against the loaded role manifests, rejects candidate
+features at the Solver input, and forwards the Solver's emitted message to the
+Critic. Random-weight regressions cover composition and contract mismatch
+denial. An ignored Engine smoke test was also run with actual paired artifacts
+from the lab pilot and successfully executed the full Solver→Critic path. This
+proves artifact compatibility and execution only; it is not evidence that a
+trained pair communicates usefully.
+
+A CPU pair pilot (seed 620, 8 train/4 validation/4 test mazes, one epoch) used
+eight Solver warm-start updates followed by eight joint Solver/Critic steps
+(24 total model-weight updates) and reduced pair loss from 2.6875 to 2.3875.
+On the same held-out test pools, learned, zero, and rotated-shuffled messages
+each selected a successful candidate in 1/4 cases. Mean success scores were
+0.2209, 0.2204, and 0.2209. Validation selected success was 4/4 for every
+condition. These small oracle-inclusive pools are low-signal and show no useful
+message gain.
+Artifacts and the report remain in `/tmp/jev-noesis-pair-620-v3-artifacts` and
+`/tmp/jev-noesis-pair-620-v3-report.json`; they are not registered or promoted.
+Only Solver→Critic has this training path; Critic→Solver and communication
+among the other roles remain incomplete.
 
 A separate Praxis–Noesis task-DAG communication pilot trained a pair of
 14,351-parameter artifacts on CPU with 64 generated episodes, one epoch and

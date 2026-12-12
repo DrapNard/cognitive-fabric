@@ -115,6 +115,18 @@ pub struct ModularNoesisOutcome {
     pub elapsed_ms: f64,
 }
 
+/// Sequential native Solver-to-Critic execution under one artifact-pair
+/// contract. Both outcomes remain unverified and carry no action authority.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModularNoesisPairOutcome {
+    pub format_version: u16,
+    pub pair_contract_sha256: String,
+    pub solver: ModularNoesisOutcome,
+    pub critic: ModularNoesisOutcome,
+    pub status: String,
+    pub verified: bool,
+}
+
 fn ensure_observation(
     model: &cogfabric_jev_model::LoadedJevArtifact,
     observation: &[f32],
@@ -604,6 +616,90 @@ impl Engine {
             status: "unverified".into(),
             verified: false,
             elapsed_ms: elapsed.as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Run one contract-bound native Solver→Critic step. The Solver receives
+    /// maze observations only; its learned peer vector is forwarded to the
+    /// Critic alongside the caller's separate typed candidate. The contract
+    /// binds model identities and message width, but is not a safety or quality
+    /// attestation.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn infer_modular_noesis_solver_critic<F>(
+        &self,
+        contract: &cogfabric_jev_model::modular_noesis::ModularNoesisPairContract,
+        solver_input: cogfabric_jev_model::modular_noesis::ModularNoesisInput,
+        critic_input: cogfabric_jev_model::modular_noesis::ModularNoesisInput,
+        attention_mask: Vec<u8>,
+        solver_state: cogfabric_jev_model::modular_noesis::ModularNoesisState,
+        critic_state: cogfabric_jev_model::modular_noesis::ModularNoesisState,
+        max_steps: usize,
+        halt_threshold: f32,
+        cancel: F,
+    ) -> Result<ModularNoesisPairOutcome>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        solver_input.validate(NoesisMechanism::Solver)?;
+        anyhow::ensure!(
+            solver_input.candidate_hypothesis.is_none()
+                && solver_input
+                    .candidate_features
+                    .iter()
+                    .all(|value| *value == 0.0),
+            "Solver pair input cannot contain candidate-conditioned labels"
+        );
+        {
+            let models = self
+                .modular_noesis_models
+                .as_ref()
+                .context("Modular Noesis artifacts are not enabled on this Engine")?;
+            let models = models
+                .read()
+                .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
+            let sender = models
+                .get(&NoesisMechanism::Solver)
+                .context("No approved Solver artifact is loaded")?;
+            let receiver = models
+                .get(&NoesisMechanism::Critic)
+                .context("No approved Critic artifact is loaded")?;
+            contract.validate(&sender.model.manifest, &receiver.model.manifest)?;
+        }
+
+        tokio::pin!(cancel);
+        let solver = self
+            .infer_modular_noesis(
+                NoesisMechanism::Solver,
+                solver_input,
+                attention_mask.clone(),
+                vec![0.0; contract.message_width],
+                solver_state,
+                max_steps,
+                halt_threshold,
+                &mut cancel,
+            )
+            .await?;
+        let critic = self
+            .infer_modular_noesis(
+                NoesisMechanism::Critic,
+                critic_input,
+                attention_mask,
+                solver.next_peer_message.clone(),
+                critic_state,
+                max_steps,
+                halt_threshold,
+                &mut cancel,
+            )
+            .await?;
+        Ok(ModularNoesisPairOutcome {
+            format_version: 1,
+            pair_contract_sha256: contract.contract_sha256()?,
+            solver,
+            critic,
+            status: "unverified".into(),
+            verified: false,
         })
     }
 
@@ -4967,6 +5063,154 @@ mod execution_settings_tests {
             .await
             .is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn modular_noesis_pair_checks_contract_and_forwards_solver_message_to_critic() {
+        use cogfabric_jev_model::modular_noesis::{
+            encode_artifact_bundle, ModularNoesisInput, ModularNoesisManifest, ModularNoesisModel,
+            ModularNoesisPairContract, NoesisMechanism, StructuredValue, TypedHypothesis,
+        };
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        store::bootstrap(&store).unwrap();
+        let device = cogfabric_jev_model::cpu_device();
+        let mut artifacts = std::collections::BTreeMap::new();
+        let mut manifests = std::collections::BTreeMap::new();
+        for (mechanism, model_id) in [
+            (NoesisMechanism::Solver, "solver.pair-test.v1"),
+            (NoesisMechanism::Critic, "critic.pair-test.v1"),
+        ] {
+            let model = ModularNoesisModel::new(mechanism, 3, 2, 12, 4, 5, &device).unwrap();
+            let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+            let manifest =
+                ModularNoesisManifest::for_model(model_id, mechanism, &model, 1, &checkpoint);
+            let manifest_bytes = manifest.to_json_bytes().unwrap();
+            artifacts.insert(
+                mechanism,
+                encode_artifact_bundle(&manifest_bytes, &checkpoint).unwrap(),
+            );
+            manifests.insert(mechanism, manifest);
+        }
+        let contract = ModularNoesisPairContract::solver_to_critic(
+            manifests.get(&NoesisMechanism::Solver).unwrap(),
+            manifests.get(&NoesisMechanism::Critic).unwrap(),
+            &"a".repeat(64),
+        )
+        .unwrap();
+        let engine = Engine::new(
+            Config {
+                max_cycles: 4,
+                ..Config::default()
+            },
+            store.clone(),
+        )
+        .with_modular_noesis_bundles(artifacts, true)
+        .unwrap();
+        let ids = vec!["cell-a".to_owned(), "cell-b".to_owned()];
+        let solver_state = engine
+            .initialize_modular_noesis_state(NoesisMechanism::Solver, ids.clone())
+            .unwrap();
+        let critic_state = engine
+            .initialize_modular_noesis_state(NoesisMechanism::Critic, ids)
+            .unwrap();
+        let output = engine
+            .infer_modular_noesis_solver_critic(
+                &contract,
+                ModularNoesisInput::new(vec![0.1; 6], vec![0.0; 4]),
+                ModularNoesisInput::new(vec![0.1; 6], vec![0.2; 4]).with_candidate(
+                    TypedHypothesis {
+                        id: "candidate.1".into(),
+                        values: vec![StructuredValue::IntegerVector(vec![0, 1])],
+                        confidence: 0.5,
+                        origin: NoesisMechanism::Solver,
+                    },
+                ),
+                vec![1, 1, 1, 1],
+                solver_state,
+                critic_state,
+                1,
+                1.0,
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.solver.mechanism, NoesisMechanism::Solver);
+        assert_eq!(output.critic.mechanism, NoesisMechanism::Critic);
+        assert_eq!(
+            output.solver.next_peer_message.len(),
+            contract.message_width
+        );
+        assert_eq!(
+            output.pair_contract_sha256,
+            contract.contract_sha256().unwrap()
+        );
+        assert_eq!(output.status, "unverified");
+        assert!(!output.verified);
+        assert_ne!(output.solver.task_id, output.critic.task_id);
+        let solver_trace = store.task(&output.solver.task_id).unwrap();
+        let critic_trace = store.task(&output.critic.task_id).unwrap();
+        assert!(solver_trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "jev_modular_result"));
+        assert!(critic_trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "jev_modular_dispatch"));
+
+        let mut wrong_sender = manifests.get(&NoesisMechanism::Solver).unwrap().clone();
+        wrong_sender.model_id = "other.solver.v1".into();
+        let wrong_contract = ModularNoesisPairContract::solver_to_critic(
+            &wrong_sender,
+            manifests.get(&NoesisMechanism::Critic).unwrap(),
+            &"b".repeat(64),
+        )
+        .unwrap();
+        let before: i64 = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert!(engine
+            .infer_modular_noesis_solver_critic(
+                &wrong_contract,
+                ModularNoesisInput::new(vec![0.1; 6], vec![0.0; 4]),
+                ModularNoesisInput::new(vec![0.1; 6], vec![0.2; 4]).with_candidate(
+                    TypedHypothesis {
+                        id: "candidate.2".into(),
+                        values: vec![StructuredValue::IntegerVector(vec![1, 0])],
+                        confidence: 0.5,
+                        origin: NoesisMechanism::Solver,
+                    },
+                ),
+                vec![1, 1, 1, 1],
+                engine
+                    .initialize_modular_noesis_state(
+                        NoesisMechanism::Solver,
+                        vec!["cell-a".into(), "cell-b".into()],
+                    )
+                    .unwrap(),
+                engine
+                    .initialize_modular_noesis_state(
+                        NoesisMechanism::Critic,
+                        vec!["cell-a".into(), "cell-b".into()],
+                    )
+                    .unwrap(),
+                1,
+                1.0,
+                std::future::pending::<()>(),
+            )
+            .await
+            .is_err());
+        let after: i64 = store
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after, before);
     }
 
     #[tokio::test]

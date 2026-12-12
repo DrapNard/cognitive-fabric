@@ -16,8 +16,9 @@ use cogfabric_jev_model::{
     checkpoint_bytes,
     modular_noesis::{
         LoadedModularNoesis, ModularNoesisInput, ModularNoesisManifest, ModularNoesisModel,
-        ModularNoesisTrainInput, NoesisMechanism, MODULAR_NOESIS_ARCHITECTURE_ID,
-        MODULAR_NOESIS_ARTIFACT_VERSION,
+        ModularNoesisPairContract, ModularNoesisTrainInput, NoesisMechanism,
+        MODULAR_NOESIS_ARCHITECTURE_ID, MODULAR_NOESIS_ARTIFACT_VERSION,
+        MODULAR_NOESIS_PAIR_SCHEMA_ID,
     },
 };
 use rand_chacha::ChaCha8Rng;
@@ -80,8 +81,8 @@ struct Args {
     expected_validation_split_sha256: Option<String>,
     #[arg(long)]
     expected_test_split_sha256: Option<String>,
-    /// Train one role only, or all five roles for the comparative experiment.
-    #[arg(long, default_value = "all", value_parser = ["all", "solver", "critic", "explorer", "planner", "reflector"])]
+    /// Train one role, all five roles, or the experimental Solver→Critic pair.
+    #[arg(long, default_value = "all", value_parser = ["all", "solver", "critic", "explorer", "planner", "reflector", "solver_critic_pair"])]
     role: String,
 }
 
@@ -115,6 +116,69 @@ struct Candidate {
 struct Episode {
     maze: Maze,
     candidates: Vec<Candidate>,
+}
+
+#[derive(Module, Debug)]
+struct SolverCriticPair {
+    solver: ModularNoesisModel,
+    critic: ModularNoesisModel,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PairAblationMetrics {
+    condition: String,
+    cases: usize,
+    candidates: usize,
+    selected_success_rate: f64,
+    mean_success_score: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PairCommunicationSummary {
+    format_version: u16,
+    seed: u64,
+    direction: &'static str,
+    message_schema_id: &'static str,
+    message_width: usize,
+    pair_training_run_sha256: String,
+    train_candidate_pool_sha256: String,
+    validation_candidate_pool_sha256: String,
+    test_candidate_pool_sha256: String,
+    solver_warm_start_loss_start: f64,
+    solver_warm_start_loss_end: f64,
+    solver_warm_start_seconds: f64,
+    solver_warm_start_updates: usize,
+    train_loss_start: f64,
+    train_loss_end: f64,
+    joint_optimizer_steps: usize,
+    paired_model_optimizer_updates: usize,
+    total_model_optimizer_updates: usize,
+    training_seconds: f64,
+    validation: Vec<PairAblationMetrics>,
+    test: Vec<PairAblationMetrics>,
+    contract_path: String,
+    contract_sha256: String,
+    contract_id: String,
+}
+
+#[derive(Serialize)]
+struct PairTrainingRunIdentity<'a> {
+    format_version: u16,
+    trainer_revision: &'static str,
+    direction: &'static str,
+    message_schema_id: &'static str,
+    message_width: usize,
+    ablation_protocol: &'static str,
+    seed: u64,
+    epochs: usize,
+    learning_rate: f64,
+    initial_solver_checkpoint_sha256: &'a str,
+    train_split_sha256: &'a str,
+    validation_split_sha256: &'a str,
+    test_split_sha256: &'a str,
+    train_candidate_pool_sha256: &'a str,
+    validation_candidate_pool_sha256: &'a str,
+    test_candidate_pool_sha256: &'a str,
 }
 
 #[derive(Serialize)]
@@ -172,6 +236,7 @@ struct Report {
     learning_rate: f64,
     dataset_identities: Vec<RoleDatasetIdentity>,
     roles: Vec<RoleResult>,
+    pair_communication: Vec<PairCommunicationSummary>,
     controls: &'static str,
     limitations: Vec<&'static str>,
 }
@@ -278,6 +343,9 @@ fn planned_optimizer_updates(args: &Args) -> Result<usize> {
     let models_per_seed = match args.role.as_str() {
         "solver" => 1,
         "critic" | "explorer" | "planner" | "reflector" => 2,
+        // The pair mode first trains a Solver teacher, then each joint update
+        // changes both Solver and Critic parameter sets.
+        "solver_critic_pair" => 3,
         "all" => 5,
         _ => bail!("Unsupported Noesis role selection"),
     };
@@ -348,6 +416,11 @@ fn main() -> Result<()> {
         !args.prepare_only || args.role != "all",
         "dataset preparation requires one selected role"
     );
+    ensure!(
+        args.role != "solver_critic_pair"
+            || (!args.prepare_only && expected_hashes.iter().all(|hash| hash.is_none())),
+        "paired communication runs do not support prepare-only mode or standalone role pins"
+    );
     if expected_hashes.iter().any(|hash| hash.is_some()) {
         ensure!(
             args.seeds.len() == 1 && args.role != "all",
@@ -370,6 +443,7 @@ fn main() -> Result<()> {
     fs::create_dir_all(&args.output_dir)?;
     let device = Device::flex();
     let mut role_results = Vec::new();
+    let mut pair_communication = Vec::new();
     let mut dataset_identities = Vec::new();
 
     for seed in args.seeds.iter().copied() {
@@ -402,6 +476,142 @@ fn main() -> Result<()> {
         let validation_episodes =
             make_episodes(&validation_mazes, &solver, seed ^ 0x0056_414c_4944);
         let test_episodes = make_episodes(&test_mazes, &solver, seed ^ 0x5445_5354);
+        let teacher_model_sha256 = format!("{:x}", Sha256::digest(checkpoint_bytes(&solver)?));
+        let role_dataset_splits = dataset_identity(
+            seed,
+            "role_episodes",
+            &train_episodes,
+            &validation_episodes,
+            &test_episodes,
+            Some(teacher_model_sha256.clone()),
+        )?;
+
+        if args.role == "solver_critic_pair" {
+            let pair_dataset_identity = dataset_identity_from_hashes(
+                seed,
+                "solver_critic_pair",
+                role_dataset_splits.train_split_sha256.clone(),
+                role_dataset_splits.validation_split_sha256.clone(),
+                role_dataset_splits.test_split_sha256.clone(),
+                Some(teacher_model_sha256.clone()),
+            )?;
+            dataset_identities.push(pair_dataset_identity);
+            let train_pool_sha256 = serialized_sha256(&train_episodes)?;
+            let validation_pool_sha256 = serialized_sha256(&validation_episodes)?;
+            let test_pool_sha256 = serialized_sha256(&test_episodes)?;
+            let run_identity = PairTrainingRunIdentity {
+                format_version: 1,
+                trainer_revision: env!("CARGO_PKG_VERSION"),
+                direction: "solver_to_critic",
+                message_schema_id: MODULAR_NOESIS_PAIR_SCHEMA_ID,
+                message_width: MESSAGE_WIDTH,
+                ablation_protocol: "learned_zero_next_case_shuffled_over_identical_ordered_pools",
+                seed,
+                epochs: args.epochs,
+                learning_rate: args.learning_rate,
+                initial_solver_checkpoint_sha256: &teacher_model_sha256,
+                train_split_sha256: &role_dataset_splits.train_split_sha256,
+                validation_split_sha256: &role_dataset_splits.validation_split_sha256,
+                test_split_sha256: &role_dataset_splits.test_split_sha256,
+                train_candidate_pool_sha256: &train_pool_sha256,
+                validation_candidate_pool_sha256: &validation_pool_sha256,
+                test_candidate_pool_sha256: &test_pool_sha256,
+            };
+            let pair_training_run_sha256 = serialized_sha256(&run_identity)?;
+            let (pair, training) =
+                train_solver_critic_pair(&args, seed, solver.clone(), &train_episodes, &device)?;
+            let validation_ablation =
+                evaluate_pair_ablations(&pair.solver, &pair.critic, &validation_episodes, &device)?;
+            let test_ablation =
+                evaluate_pair_ablations(&pair.solver, &pair.critic, &test_episodes, &device)?;
+            let solver_validation_loss = mean_loss(
+                &pair.solver,
+                NoesisMechanism::Solver,
+                &validation_episodes,
+                &device,
+            )?;
+            let mut solver_result = evaluate_role(
+                &args,
+                seed,
+                NoesisMechanism::Solver,
+                pair.solver,
+                training,
+                solver_validation_loss,
+                &test_episodes,
+                &device,
+                Some(majority_solver_action(&train_mazes)),
+            )?;
+            let critic_validation_loss = mean_loss(
+                &pair.critic,
+                NoesisMechanism::Critic,
+                &validation_episodes,
+                &device,
+            )?;
+            let critic_result = evaluate_role(
+                &args,
+                seed,
+                NoesisMechanism::Critic,
+                pair.critic,
+                training,
+                critic_validation_loss,
+                &test_episodes,
+                &device,
+                None,
+            )?;
+            solver_result.optimizer_updates = solver_result
+                .optimizer_updates
+                .saturating_add(args.epochs * args.train_instances);
+            let solver_manifest: ModularNoesisManifest =
+                serde_json::from_slice(&fs::read(&solver_result.manifest_path)?)?;
+            let critic_manifest: ModularNoesisManifest =
+                serde_json::from_slice(&fs::read(&critic_result.manifest_path)?)?;
+            let contract = ModularNoesisPairContract::solver_to_critic(
+                &solver_manifest,
+                &critic_manifest,
+                &pair_training_run_sha256,
+            )?;
+            contract.validate(&solver_manifest, &critic_manifest)?;
+            let contract_sha256 = contract.contract_sha256()?;
+            let contract_path = args
+                .output_dir
+                .join(format!("seed-{seed}"))
+                .join("solver-critic.pair.json");
+            ensure!(
+                !contract_path.exists(),
+                "refusing to overwrite paired Noesis contract for seed {seed}"
+            );
+            fs::write(&contract_path, contract.to_json_bytes()?)?;
+            role_results.push(solver_result);
+            role_results.push(critic_result);
+            pair_communication.push(PairCommunicationSummary {
+                format_version: 1,
+                seed,
+                direction: "solver_to_critic",
+                message_schema_id: MODULAR_NOESIS_PAIR_SCHEMA_ID,
+                message_width: MESSAGE_WIDTH,
+                pair_training_run_sha256,
+                train_candidate_pool_sha256: train_pool_sha256,
+                validation_candidate_pool_sha256: validation_pool_sha256,
+                test_candidate_pool_sha256: test_pool_sha256,
+                solver_warm_start_loss_start: solver_training.0,
+                solver_warm_start_loss_end: solver_training.1,
+                solver_warm_start_seconds: solver_training.2,
+                solver_warm_start_updates: args.epochs * args.train_instances,
+                train_loss_start: training.0,
+                train_loss_end: training.1,
+                joint_optimizer_steps: args.epochs * args.train_instances,
+                paired_model_optimizer_updates: 2 * args.epochs * args.train_instances,
+                total_model_optimizer_updates: 3 * args.epochs * args.train_instances,
+                training_seconds: training.2,
+                validation: validation_ablation,
+                test: test_ablation,
+                contract_path: contract_path.display().to_string(),
+                contract_sha256: contract_sha256.clone(),
+                contract_id: contract_sha256,
+            });
+            continue;
+        }
+
         let solver_validation_loss = mean_loss(
             &solver,
             NoesisMechanism::Solver,
@@ -421,15 +631,6 @@ fn main() -> Result<()> {
         )?;
         let teacher_model_sha256 = solver_result.checkpoint_sha256.clone();
         role_results.push(solver_result);
-
-        let role_dataset_splits = dataset_identity(
-            seed,
-            "role_episodes",
-            &train_episodes,
-            &validation_episodes,
-            &test_episodes,
-            Some(teacher_model_sha256.clone()),
-        )?;
 
         for mechanism in [
             NoesisMechanism::Critic,
@@ -494,9 +695,32 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let mut limitations = vec![
+        "one fixed-size procedural maze family; no external dataset",
+        "short routes and exact search-generated supervision; no claim of general reasoning",
+        "each held-out pool contains a BFS solution; the 100% pass@k is a generator ceiling, not Solver performance",
+        "success candidates include the goal in their route features; high Critic ranking can use this visible cue and does not establish general reflection",
+        "validation instances are generated and measured but not used for early stopping in this pilot",
+        "CPU-first Flex backend; no GPU memory or latency claim",
+    ];
+    if args.role == "solver_critic_pair" {
+        limitations.extend([
+            "Solver messages contain only the maze observation; labels and candidate features are supplied only to the separate Critic loss",
+            "paired held-out ablations use the same fixed pools, which include a BFS oracle candidate and therefore cap useful success-selection evidence",
+            "the message protocol is versioned and hash-bound, but the paired trainer report is not an independent evaluator or a capability promotion gate",
+        ]);
+    }
     let report = Report {
-        experiment: "jev_modular_noesis_roles_v1",
-        task: "4x4 procedural maze navigation with randomized start/goal, all-reachable-state shortest-action targets, and candidate outcome feedback",
+        experiment: if args.role == "solver_critic_pair" {
+            "jev_modular_noesis_solver_critic_pair_v1"
+        } else {
+            "jev_modular_noesis_roles_v1"
+        },
+        task: if args.role == "solver_critic_pair" {
+            "Solver-to-Critic communication on fixed 4x4 maze candidate pools"
+        } else {
+            "4x4 procedural maze navigation with randomized start/goal, all-reachable-state shortest-action targets, and candidate outcome feedback"
+        },
         seeds: args.seeds,
         train_instances_per_seed: args.train_instances,
         validation_instances_per_seed: args.validation_instances,
@@ -507,15 +731,13 @@ fn main() -> Result<()> {
         selected_role: args.role.clone(),
         dataset_identities,
         roles: role_results,
-        controls: "random/majority control baselines and fixed-pool random, Solver-confidence, shortest-complete-route, learned Critic, and oracle selection",
-        limitations: vec![
-            "one fixed-size procedural maze family; no external dataset",
-            "short routes and exact search-generated supervision; no claim of general reasoning",
-            "each held-out pool contains a BFS solution; the 100% pass@k is a generator ceiling, not Solver performance",
-            "success candidates include the goal in their route features; high Critic ranking can use this visible cue and does not establish general reflection",
-            "validation instances are generated and measured but not used for early stopping in this pilot",
-            "CPU-first Flex backend; no GPU memory or latency claim",
-        ],
+        pair_communication,
+        controls: if args.role == "solver_critic_pair" {
+            "learned, zero, and deterministically next-case-permuted messages are compared over identical ordered candidate pools"
+        } else {
+            "random/majority control baselines and fixed-pool random, Solver-confidence, shortest-complete-route, learned Critic, and oracle selection"
+        },
+        limitations,
     };
     write_report(&args.report, &report)
 }
@@ -681,6 +903,232 @@ fn train_model(
     Ok((start_loss, final_loss, started.elapsed().as_secs_f64()))
 }
 
+fn train_solver_critic_pair(
+    args: &Args,
+    seed: u64,
+    initial_solver: ModularNoesisModel,
+    episodes: &[Episode],
+    device: &Device,
+) -> Result<(SolverCriticPair, (f64, f64, f64))> {
+    let train_device = device.clone().autodiff();
+    train_device.seed(seed ^ 0x5041_4952);
+    let mut pair = SolverCriticPair {
+        solver: initial_solver.fork(&train_device),
+        critic: new_model(NoesisMechanism::Critic, &train_device)?,
+    };
+    let ce = CrossEntropyLossConfig::new().init(&train_device);
+    let bce = BinaryCrossEntropyLossConfig::new()
+        .with_logits(true)
+        .init(&train_device);
+    let mut optimizer = AdamConfig::new().init();
+    let start_loss = pair_mean_loss(&pair, episodes, &ce, &bce, &train_device)?;
+    let started = Instant::now();
+    for _ in 0..args.epochs {
+        for episode in episodes {
+            let loss = pair_episode_loss(&pair, episode, &ce, &bce, &train_device)?;
+            ensure!(
+                loss.clone().into_scalar::<f32>().is_finite(),
+                "non-finite Solver-Critic pair loss"
+            );
+            let gradients = GradientsParams::from_grads(loss.backward(), &pair);
+            pair = optimizer.step(args.learning_rate, pair, gradients);
+        }
+    }
+    let final_loss = pair_mean_loss(&pair, episodes, &ce, &bce, &train_device)?;
+    Ok((
+        pair.valid(),
+        (start_loss, final_loss, started.elapsed().as_secs_f64()),
+    ))
+}
+
+fn pair_episode_loss(
+    pair: &SolverCriticPair,
+    episode: &Episode,
+    ce: &burn::nn::loss::CrossEntropyLoss,
+    bce: &burn::nn::loss::BinaryCrossEntropyLoss,
+    device: &Device,
+) -> Result<Tensor<1>> {
+    let first = episode
+        .candidates
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("empty Solver-Critic candidate pool"))?;
+    let sender = pair.solver.forward_training(ModularNoesisTrainInput {
+        observation: tensor2(episode.maze.observation.clone(), [CELLS, OBS_WIDTH], device),
+        candidate_features: Tensor::zeros([CELLS, CANDIDATE_WIDTH], device),
+        attention_mask: tensor2(episode.maze.mask.clone(), [CELLS, CELLS], device),
+        peer_message: Tensor::zeros([CELLS, MESSAGE_WIDTH], device),
+        latent: Tensor::zeros([CELLS, HIDDEN], device),
+        memory: Tensor::zeros([1, HIDDEN], device),
+        steps: REASON_STEPS,
+    })?;
+    let received_message = sender.peer_message.repeat_dim(0, CELLS);
+    let solver_loss = candidate_loss(
+        &pair.solver,
+        &episode.maze,
+        first,
+        NoesisMechanism::Solver,
+        ce,
+        None,
+        device,
+    )?;
+    let mut critic_loss: Option<Tensor<1>> = None;
+    for candidate in &episode.candidates {
+        let loss = candidate_loss_with_peer(
+            &pair.critic,
+            &episode.maze,
+            candidate,
+            NoesisMechanism::Critic,
+            ce,
+            Some(bce),
+            received_message.clone(),
+            device,
+        )?;
+        critic_loss = Some(match critic_loss {
+            Some(total) => total + loss,
+            None => loss,
+        });
+    }
+    Ok(
+        critic_loss.ok_or_else(|| anyhow::anyhow!("empty Solver-Critic candidate pool"))?
+            / episode.candidates.len() as f32
+            + solver_loss * 0.25,
+    )
+}
+
+fn pair_mean_loss(
+    pair: &SolverCriticPair,
+    episodes: &[Episode],
+    ce: &burn::nn::loss::CrossEntropyLoss,
+    bce: &burn::nn::loss::BinaryCrossEntropyLoss,
+    device: &Device,
+) -> Result<f64> {
+    ensure!(!episodes.is_empty(), "empty Solver-Critic episode set");
+    let losses = episodes
+        .iter()
+        .map(|episode| pair_episode_loss(pair, episode, ce, bce, device))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(losses
+        .iter()
+        .map(|loss| loss.clone().into_scalar::<f32>() as f64)
+        .sum::<f64>()
+        / losses.len() as f64)
+}
+
+fn pair_message_for_maze(
+    solver: &ModularNoesisModel,
+    maze: &Maze,
+    device: &Device,
+) -> Result<Vec<f32>> {
+    let output = solver.forward_training(ModularNoesisTrainInput {
+        observation: tensor2(maze.observation.clone(), [CELLS, OBS_WIDTH], device),
+        candidate_features: Tensor::zeros([CELLS, CANDIDATE_WIDTH], device),
+        attention_mask: tensor2(maze.mask.clone(), [CELLS, CELLS], device),
+        peer_message: Tensor::zeros([CELLS, MESSAGE_WIDTH], device),
+        latent: Tensor::zeros([CELLS, HIDDEN], device),
+        memory: Tensor::zeros([1, HIDDEN], device),
+        steps: REASON_STEPS,
+    })?;
+    let message = output.peer_message.into_data().try_to_vec::<f32>()?;
+    ensure!(
+        message.len() == MESSAGE_WIDTH && message.iter().all(|value| value.is_finite()),
+        "Solver produced an invalid paired message"
+    );
+    Ok(message)
+}
+
+fn pair_messages(
+    solver: &ModularNoesisModel,
+    episodes: &[Episode],
+    device: &Device,
+) -> Result<Vec<Vec<f32>>> {
+    episodes
+        .iter()
+        .map(|episode| pair_message_for_maze(solver, &episode.maze, device))
+        .collect()
+}
+
+fn evaluate_pair_messages(
+    critic: &ModularNoesisModel,
+    episodes: &[Episode],
+    messages: &[Vec<f32>],
+    condition: &str,
+    device: &Device,
+) -> Result<PairAblationMetrics> {
+    ensure!(
+        !episodes.is_empty() && episodes.len() == messages.len(),
+        "paired message count does not match evaluation cases"
+    );
+    let mut selected_success = 0usize;
+    let mut candidate_count = 0usize;
+    let mut total_score = 0.0f64;
+    for (episode, message) in episodes.iter().zip(messages) {
+        ensure!(
+            message.len() == MESSAGE_WIDTH && message.iter().all(|value| value.is_finite()),
+            "paired evaluation message has the wrong width or a non-finite value"
+        );
+        ensure!(
+            !episode.candidates.is_empty(),
+            "empty held-out candidate pool"
+        );
+        let peer = tensor2(message.clone(), [1, MESSAGE_WIDTH], device).repeat_dim(0, CELLS);
+        let mut scores = Vec::with_capacity(episode.candidates.len());
+        for candidate in &episode.candidates {
+            let output = critic.forward_training(ModularNoesisTrainInput {
+                observation: tensor2(episode.maze.observation.clone(), [CELLS, OBS_WIDTH], device),
+                candidate_features: tensor2(
+                    candidate.features.clone(),
+                    [CELLS, CANDIDATE_WIDTH],
+                    device,
+                ),
+                attention_mask: tensor2(episode.maze.mask.clone(), [CELLS, CELLS], device),
+                peer_message: peer.clone(),
+                latent: Tensor::zeros([CELLS, HIDDEN], device),
+                memory: Tensor::zeros([1, HIDDEN], device),
+                steps: REASON_STEPS,
+            })?;
+            let control_logits = output.control_logits.into_data().try_to_vec::<f32>()?;
+            let score = softmax_at(&control_logits, 4) as f64;
+            total_score += score;
+            candidate_count += 1;
+            scores.push((score, candidate.success));
+        }
+        let selected = scores
+            .iter()
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .ok_or_else(|| anyhow::anyhow!("empty held-out candidate pool"))?;
+        selected_success += usize::from(selected.1);
+    }
+    Ok(PairAblationMetrics {
+        condition: condition.to_owned(),
+        cases: episodes.len(),
+        candidates: candidate_count,
+        selected_success_rate: selected_success as f64 / episodes.len() as f64,
+        mean_success_score: total_score / candidate_count.max(1) as f64,
+    })
+}
+
+fn evaluate_pair_ablations(
+    solver: &ModularNoesisModel,
+    critic: &ModularNoesisModel,
+    episodes: &[Episode],
+    device: &Device,
+) -> Result<Vec<PairAblationMetrics>> {
+    let learned = pair_messages(solver, episodes, device)?;
+    let zero = vec![vec![0.0; MESSAGE_WIDTH]; episodes.len()];
+    let shuffled = if learned.len() > 1 {
+        (0..learned.len())
+            .map(|index| learned[(index + 1) % learned.len()].clone())
+            .collect()
+    } else {
+        learned.clone()
+    };
+    Ok(vec![
+        evaluate_pair_messages(critic, episodes, &learned, "learned", device)?,
+        evaluate_pair_messages(critic, episodes, &zero, "zero", device)?,
+        evaluate_pair_messages(critic, episodes, &shuffled, "shuffled_next_case", device)?,
+    ])
+}
+
 fn episode_loss(
     model: &ModularNoesisModel,
     episode: &Episode,
@@ -714,6 +1162,29 @@ fn candidate_loss(
     bce: Option<&burn::nn::loss::BinaryCrossEntropyLoss>,
     device: &Device,
 ) -> Result<Tensor<1>> {
+    candidate_loss_with_peer(
+        model,
+        maze,
+        candidate,
+        mechanism,
+        ce,
+        bce,
+        Tensor::zeros([CELLS, MESSAGE_WIDTH], device),
+        device,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn candidate_loss_with_peer(
+    model: &ModularNoesisModel,
+    maze: &Maze,
+    candidate: &Candidate,
+    mechanism: NoesisMechanism,
+    ce: &burn::nn::loss::CrossEntropyLoss,
+    bce: Option<&burn::nn::loss::BinaryCrossEntropyLoss>,
+    peer_message: Tensor<2>,
+    device: &Device,
+) -> Result<Tensor<1>> {
     let candidate_features = if mechanism == NoesisMechanism::Solver {
         vec![0.0; CELLS * CANDIDATE_WIDTH]
     } else {
@@ -723,7 +1194,7 @@ fn candidate_loss(
         observation: tensor2(maze.observation.clone(), [CELLS, OBS_WIDTH], device),
         candidate_features: tensor2(candidate_features, [CELLS, CANDIDATE_WIDTH], device),
         attention_mask: tensor2(maze.mask.clone(), [CELLS, CELLS], device),
-        peer_message: Tensor::zeros([CELLS, MESSAGE_WIDTH], device),
+        peer_message,
         latent: Tensor::zeros([CELLS, HIDDEN], device),
         memory: Tensor::zeros([1, HIDDEN], device),
         steps: REASON_STEPS,
@@ -1844,6 +2315,10 @@ mod tests {
             planned_optimizer_updates(&args("all", 1, 8, 2)).unwrap(),
             80
         );
+        assert_eq!(
+            planned_optimizer_updates(&args("solver_critic_pair", 1, 8, 2)).unwrap(),
+            48
+        );
         assert!(planned_optimizer_updates(&args("all", 8, 10_000, 1000)).is_err());
     }
 
@@ -2021,6 +2496,84 @@ mod tests {
         let gradients = GradientsParams::from_grads(loss.backward(), &sender);
         let updated = AdamConfig::new().init().step(0.001, sender, gradients);
         assert_ne!(before, checkpoint_bytes(&updated).unwrap());
+    }
+
+    #[test]
+    fn paired_ablation_uses_identical_pools_and_sender_message_ignores_labels() {
+        let device = Device::flex();
+        let solver = new_model(NoesisMechanism::Solver, &device).unwrap();
+        let critic = new_model(NoesisMechanism::Critic, &device).unwrap();
+        let mazes = make_mazes(4, 619);
+        let episodes = make_episodes(&mazes, &solver, 620);
+        let pool_sha256 = serialized_sha256(&episodes).unwrap();
+        let messages = pair_messages(&solver, &episodes, &device).unwrap();
+        let metrics = evaluate_pair_ablations(&solver, &critic, &episodes, &device).unwrap();
+        assert_eq!(metrics.len(), 3);
+        assert!(metrics.iter().all(|metric| metric.cases == episodes.len()));
+        assert!(metrics.iter().all(|metric| metric.candidates
+            == episodes.iter().map(|e| e.candidates.len()).sum::<usize>()));
+        assert_eq!(
+            metrics
+                .iter()
+                .map(|m| m.condition.as_str())
+                .collect::<Vec<_>>(),
+            ["learned", "zero", "shuffled_next_case"]
+        );
+
+        let mut changed_labels = episodes.clone();
+        for episode in &mut changed_labels {
+            for candidate in &mut episode.candidates {
+                candidate.success = !candidate.success;
+                candidate.control_target = (candidate.control_target + 1) % CONTROL_CLASSES as i32;
+            }
+        }
+        assert_eq!(
+            messages,
+            pair_messages(&solver, &changed_labels, &device).unwrap(),
+            "sender input must be independent of candidate outcome labels"
+        );
+        assert_eq!(pool_sha256, serialized_sha256(&episodes).unwrap());
+    }
+
+    #[test]
+    fn paired_training_step_updates_solver_and_critic_artifacts() {
+        let device = Device::flex().autodiff();
+        device.seed(621);
+        let maze = open_maze();
+        let episode = Episode {
+            candidates: vec![
+                candidate_from_path(
+                    &maze,
+                    maze.shortest.clone(),
+                    "search_bfs",
+                    &maze.shortest,
+                    0.0,
+                ),
+                candidate_from_path(
+                    &maze,
+                    random_walk(&maze, &mut ChaCha8Rng::seed_from_u64(622), 8),
+                    "search_random_walk",
+                    &maze.shortest,
+                    0.0,
+                ),
+            ],
+            maze,
+        };
+        let pair = SolverCriticPair {
+            solver: new_model(NoesisMechanism::Solver, &device).unwrap(),
+            critic: new_model(NoesisMechanism::Critic, &device).unwrap(),
+        };
+        let sender_before = checkpoint_bytes(&pair.solver).unwrap();
+        let receiver_before = checkpoint_bytes(&pair.critic).unwrap();
+        let ce = CrossEntropyLossConfig::new().init(&device);
+        let bce = BinaryCrossEntropyLossConfig::new()
+            .with_logits(true)
+            .init(&device);
+        let loss = pair_episode_loss(&pair, &episode, &ce, &bce, &device).unwrap();
+        let gradients = GradientsParams::from_grads(loss.backward(), &pair);
+        let updated = AdamConfig::new().init().step(0.001, pair, gradients);
+        assert_ne!(sender_before, checkpoint_bytes(&updated.solver).unwrap());
+        assert_ne!(receiver_before, checkpoint_bytes(&updated.critic).unwrap());
     }
 
     #[test]
