@@ -1984,6 +1984,46 @@ mod tests {
     }
 
     #[test]
+    fn receiver_loss_updates_the_senders_communication_projection() {
+        let device = Device::flex().autodiff();
+        device.seed(79);
+        let sender = new_model(NoesisMechanism::Solver, &device).unwrap();
+        let receiver = new_model(NoesisMechanism::Critic, &device).unwrap();
+        let before = checkpoint_bytes(&sender).unwrap();
+        let zeros = || Tensor::zeros([CELLS, MESSAGE_WIDTH], &device);
+        let sender_output = sender
+            .forward_training(ModularNoesisTrainInput {
+                observation: Tensor::zeros([CELLS, OBS_WIDTH], &device),
+                candidate_features: Tensor::zeros([CELLS, CANDIDATE_WIDTH], &device),
+                attention_mask: Tensor::eye(CELLS, &device),
+                peer_message: zeros(),
+                latent: Tensor::zeros([CELLS, HIDDEN], &device),
+                memory: Tensor::zeros([1, HIDDEN], &device),
+                steps: 1,
+            })
+            .unwrap();
+        assert_eq!(sender_output.peer_message.dims(), [1, MESSAGE_WIDTH]);
+        let receiver_output = receiver
+            .forward_training(ModularNoesisTrainInput {
+                observation: Tensor::zeros([CELLS, OBS_WIDTH], &device),
+                candidate_features: Tensor::zeros([CELLS, CANDIDATE_WIDTH], &device),
+                attention_mask: Tensor::eye(CELLS, &device),
+                peer_message: sender_output.peer_message.repeat_dim(0, CELLS),
+                latent: Tensor::zeros([CELLS, HIDDEN], &device),
+                memory: Tensor::zeros([1, HIDDEN], &device),
+                steps: 1,
+            })
+            .unwrap();
+        let targets = Tensor::<1, Int>::zeros([CELLS], &device);
+        let loss = CrossEntropyLossConfig::new()
+            .init(&device)
+            .forward(receiver_output.candidate_logits, targets);
+        let gradients = GradientsParams::from_grads(loss.backward(), &sender);
+        let updated = AdamConfig::new().init().step(0.001, sender, gradients);
+        assert_ne!(before, checkpoint_bytes(&updated).unwrap());
+    }
+
+    #[test]
     fn randomized_endpoint_splits_are_disjoint_and_include_longer_routes() {
         let (train, validation, test) = make_distinct_maze_splits(48, 24, 24, 101).unwrap();
         let key = |maze: &Maze| (maze.start, maze.goal, maze.walls.clone());

@@ -82,6 +82,14 @@ descriptors, and new Praxis artifact manifests must agree on both schema IDs.
 This contract describes the two-task synthetic simulator; it is not an adapter
 for ordinary CGF task inventories or permissions.
 
+The modular Noesis differentiable training output now exposes Arche's projected
+peer message. A lab regression connects a Solver sender to a Critic receiver
+and confirms receiver loss updates the sender artifact through that projection.
+This verifies the autograd path, but the normal per-role trainer still supplies
+zero peer messages; no paired artifacts are trained, evaluated, bound by a pair
+contract, or executed as a learned Solver-to-Critic workflow. Bidirectional
+learned Noesis communication remains incomplete.
+
 A separate Praxis–Noesis task-DAG communication pilot trained a pair of
 14,351-parameter artifacts on CPU with 64 generated episodes, one epoch and
 two updates. The authenticated server loaded those artifacts through the

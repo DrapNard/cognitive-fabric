@@ -364,6 +364,10 @@ pub struct ModularNoesisOutput {
 pub struct ModularNoesisTensorOutput {
     pub latent: Tensor<2>,
     pub memory: Tensor<2>,
+    /// Differentiable message projected from the pooled latent state. Pair
+    /// trainers can feed this tensor directly to a receiver without detaching
+    /// the sender's communication projection from the loss graph.
+    pub peer_message: Tensor<2>,
     pub candidate_logits: Tensor<2>,
     pub diagnosis_logits: Tensor<2>,
     pub control_logits: Tensor<2>,
@@ -513,6 +517,7 @@ impl ModularNoesisModel {
             halt_probability = Some(activation::sigmoid(self.halt_head.forward(memory.clone())));
         }
         Ok(ModularNoesisTensorOutput {
+            peer_message: self.core.communicate(latent.clone().mean_dim(0))?,
             latent,
             memory,
             candidate_logits: candidate_logits.expect("validated nonzero reasoning steps"),

@@ -103,6 +103,8 @@ bounded refinement and learned halting. Critic inference requires an exact
 typed candidate and consumes its separate candidate feature tensor. The
 artifacts are independently hash-pinned and replaceable. `research/jev-lab/src/bin/noesis_roles.rs` now trains all five roles as separate artifacts on procedural 4×4 maze trajectories. Three held-out seeds produced 0% Solver pass@1. Search pass@k and Critic selection were both 100% only because each fixed pool includes a BFS solution and exposes goal membership; treat these as a trivial ceiling, not a reflection result. The trained artifacts were loaded through `LoadedModularNoesis` and executed in the ignored Engine smoke test. They remain research artifacts and have not been promoted. A canonical typed-candidate feature encoder is still outstanding.
 
+`ModularNoesisTensorOutput` also exposes the differentiable Arche peer projection. `research/jev-lab/src/bin/noesis_roles.rs` has a Solver-to-Critic autograd regression showing receiver loss changes the sender checkpoint. This validates gradient reachability only: standard role training still passes zero peer messages, and no paired artifact contract, held-out communication ablation, or learned pair execution exists. Learned role communication remains Partial.
+
 **Engine loading and bounded inference: Implemented experimentally.**
 `Engine::with_modular_noesis_artifacts` loads per-mechanism JSON manifests and
 Burn checkpoints under operator approval, validates role/hash/dimensions, and
