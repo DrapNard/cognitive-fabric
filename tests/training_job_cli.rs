@@ -79,6 +79,27 @@ fn native_candidate_cli_lists_registry_and_refuses_unknown_jobs() {
 }
 
 #[test]
+fn native_candidate_evaluation_cli_requires_the_evaluator_binary() {
+    let home = std::env::temp_dir().join(format!("cgf-evaluation-binary-cli-{}", Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+    let report = home.join("report.json");
+    fs::write(&report, b"{}").unwrap();
+    let output = run(
+        &home,
+        &[
+            "native-candidate",
+            "record-evaluation",
+            "00000000-0000-4000-8000-000000000000",
+            report.to_str().unwrap(),
+            "--approve",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--evaluator-binary"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn cli_runs_durable_training_job_checkpoint_and_artifact_handoff() {
     let home = std::env::temp_dir().join(format!("cgf-training-job-cli-{}", Uuid::new_v4()));
     fs::create_dir(&home).unwrap();

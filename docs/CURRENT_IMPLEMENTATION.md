@@ -5622,8 +5622,10 @@ The separate Solver evaluator exists as a research executable. Schema 16 adds an
 append-only operator-recorded report ledger bound to the candidate version and
 artifact hash. It stores exact bounded report bytes in SQLite, exposes
 hash-verified show/list/export commands, and enforces `independent_evaluation=false`.
-The evaluator hash is report-declared provenance, not executable attestation;
-semantic independence and neural safety evaluation are not established.
+The report digest must match the operator-supplied bounded evaluator binary at
+CLI ingestion. This is hash evidence only; it has no signature or trusted-build
+attestation. Semantic independence and neural safety evaluation are not
+established.
 Noesis model/Adam recovery is implemented experimentally for single roles and
 the Solver→Critic pair (trainer revision 0.1.5 for the pair job profile);
 Praxis model/Adam recovery is implemented experimentally for its bounded
@@ -5758,7 +5760,9 @@ the snapshot, artifact and evaluator executable hashes. The report correctly
 sets `independent_evaluation:false`: semantic or external-source independence
 and neural safety have not been established. Schema 16 records its bounded
 report bytes against an inactive candidate as operator-reviewed provenance;
-the copied evaluator SHA is not executable attestation.
+CLI ingestion checks the reported evaluator SHA against the bounded regular
+file supplied with `--evaluator-binary`. This does not establish a trusted
+build or signature.
 
 A real CPU lifecycle smoke used seed 991, 8/4/8 train/validation/test mazes,
 one epoch, 8 optimizer updates and 9,912 trainable parameters. The supervised
@@ -5774,7 +5778,7 @@ are not a controlled comparison or evidence of useful general reasoning.
 ## Inactive candidate evaluator-report ledger — 2026-12-12
 
 Schema 16 adds append-only candidate evaluation rows and an append-only event
-ledger. `native-candidate record-evaluation CANDIDATE_ID REPORT.json --approve`
+ledger. `native-candidate record-evaluation CANDIDATE_ID REPORT.json --evaluator-binary EVALUATOR --approve`
 strictly parses a bounded standalone Solver evaluator report, requires the
 fixed evaluator/snapshot contract, `independent_evaluation=false`, consistent
 case counts and success ratio, and a matching still-inactive candidate
@@ -5782,8 +5786,10 @@ artifact/version. Exact report bytes are stored as a bounded SQLite BLOB under
 per-report, aggregate-byte and row quotas. The show/list commands recheck the
 stored report digest; export writes the exact report bytes after the same check.
 
-This records operator-reviewed provenance only. Evaluator executable SHA is
-copied from the report and is not attested; this ledger does not prove
+Before recording, CLI ingestion hashes the supplied bounded regular evaluator
+binary and requires equality with the report's evaluator SHA. This records
+operator-reviewed provenance only: the binary is operator-supplied and has no
+signature or trusted-build attestation. The ledger does not prove
 independence, model quality, neural safety, candidate approval, activation or
 promotion. Candidate loading and activation behavior are unchanged.
 

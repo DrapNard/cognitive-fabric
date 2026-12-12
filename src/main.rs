@@ -13,6 +13,46 @@ use std::{
     fs, os::unix::fs::DirBuilderExt, path::PathBuf, process::Stdio, sync::Arc, time::Duration,
 };
 
+fn validate_evaluator_binary_report_binding(
+    report_bytes: &[u8],
+    binary_bytes: &[u8],
+) -> Result<()> {
+    let report = cogfabric::strict_json::value(
+        report_bytes,
+        cogfabric::store::native_candidates::MAX_NATIVE_EVALUATION_REPORT_BYTES,
+    )?;
+    let declared = report
+        .get("evaluator_sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Evaluation report is missing evaluator_sha256"))?;
+    let actual = format!("{:x}", Sha256::digest(binary_bytes));
+    if declared != actual {
+        bail!("Evaluation report evaluator_sha256 does not match the supplied evaluator binary")
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod evaluator_binary_binding_tests {
+    use super::validate_evaluator_binary_report_binding;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn report_must_bind_the_supplied_evaluator_binary() {
+        let binary = b"reviewed evaluator fixture";
+        let report = serde_json::json!({
+            "evaluator_sha256": format!("{:x}", Sha256::digest(binary))
+        });
+        let report = serde_json::to_vec(&report).unwrap();
+        assert!(validate_evaluator_binary_report_binding(&report, binary).is_ok());
+        assert!(validate_evaluator_binary_report_binding(&report, b"different binary").is_err());
+        assert!(validate_evaluator_binary_report_binding(b"{}", binary).is_err());
+        assert!(
+            validate_evaluator_binary_report_binding(b"{\"evaluator_sha256\":", binary).is_err()
+        );
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "cogfabric",
@@ -830,6 +870,9 @@ enum NativeCandidateAction {
     RecordEvaluation {
         candidate_id: String,
         report: PathBuf,
+        /// Evaluator executable whose digest is recorded by the report.
+        #[arg(long, required = true)]
+        evaluator_binary: PathBuf,
         #[arg(long, required = true)]
         approve: bool,
     },
@@ -3393,6 +3436,7 @@ async fn run_cli() -> Result<()> {
             NativeCandidateAction::RecordEvaluation {
                 candidate_id,
                 report,
+                evaluator_binary,
                 approve,
             } => {
                 if !approve {
@@ -3402,6 +3446,9 @@ async fn run_cli() -> Result<()> {
                     report,
                     cogfabric::store::native_candidates::MAX_NATIVE_EVALUATION_REPORT_BYTES,
                 )?;
+                let evaluator_bytes =
+                    security::read_regular_bytes(evaluator_binary, 256 * 1024 * 1024)?;
+                validate_evaluator_binary_report_binding(&bytes, &evaluator_bytes)?;
                 serde_json::to_value(
                     store.record_native_candidate_evaluation(candidate_id, &bytes)?,
                 )?
