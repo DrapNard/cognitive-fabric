@@ -1887,8 +1887,9 @@ device, 9,912 parameters and caps of 20,000 optimizer updates and 10,000
 instances. Rust's operator registration path runs that descriptor with a
 10-second wall deadline, 5-second CPU limit, 4 GiB address-space ceiling and
 4 KiB output limit. It rejects any contract that differs from the fixed
-allowlisted trainer. Registration pins the executable hash in schema 13; this
-does not sandbox same-user code or launch a training job.
+allowlisted trainer. The format-2 supervisor passes expected dataset/split hashes
+and the runner compares them before training the selected role. Registration
+pins the executable hash in schema 13; this does not sandbox same-user code.
 
 A fresh one-role smoke with seed 991, 8 training mazes, 4 validation mazes, 4
 test mazes, one epoch and Solver only completed 8 updates on Flex CPU. The model
@@ -1897,4 +1898,18 @@ generated test mazes. The report bound train, validation and test split hashes
 and the artifact checkpoint hash. This confirms small-run training and artifact
 reload mechanics only; the tiny procedural sample is not independent evaluation
 or evidence of general reasoning capability. The persistent job CLI still does
-not supervise this runner or register its output as a candidate.
+not provide an independent evaluator, optimizer/RNG recovery, or candidate
+registration.
+
+A supervised v2 Solver job using the same seed and 8/4/4 split completed through
+`training-job execute` under a 120-second wall limit, 120-second CPU limit and
+4 GiB address-space ceiling. The parent verified the runner pin, generated
+split hashes, 8 total updates, 9,912 parameters, report counts and loaded
+manifest/checkpoint bundle before persisting completion. The bundled artifact
+was 45,492 bytes. Its same-runner test candidate success metric was 0.28; it is
+not independent evidence and is not promoted or registered as an active model.
+Ctrl-C kills/reaps and marks the job interrupted, but compatible training-state
+resume and cancellation from a separate CLI process remain unimplemented. The
+durable format-2 supervisor currently accepts Solver jobs only: non-Solver
+episodes are conditioned on a trained Solver and therefore their exact data
+hashes cannot yet be declared before a one-shot job starts.

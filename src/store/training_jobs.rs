@@ -24,7 +24,7 @@ pub const MAX_TRAINER_BINARY_BYTES: usize = 512_000_000;
 pub const MAX_TRAINER_REGISTRY_BYTES: u64 = 1_000_000_000;
 pub const MAX_TRAINER_REGISTRY_ENTRIES: u64 = 64;
 pub const NOESIS_ROLE_TRAINER_ID: &str = "jev_lab.noesis_roles";
-pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.0";
+pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.1";
 pub const NOESIS_ROLE_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
 pub const NOESIS_ROLE_PARAMETER_COUNT: u32 = 9_912;
 
@@ -150,11 +150,8 @@ impl TrainingJobSpec {
                         && self.trainer_revision == NOESIS_ROLE_TRAINER_REVISION
                         && self.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
                         && self.architecture_revision == "2"
-                        && matches!(
-                            self.role.as_str(),
-                            "solver" | "critic" | "explorer" | "planner" | "reflector"
-                        ),
-                    "Training runner does not support this trainer, architecture, or role"
+                        && self.role == "solver",
+                    "Durable Noesis jobs currently support only the Solver role"
                 );
                 ensure!(
                     *train_instances >= 8
@@ -169,11 +166,9 @@ impl TrainingJobSpec {
                         && self.max_trainable_parameters >= NOESIS_ROLE_PARAMETER_COUNT,
                     "This Noesis trainer requires CPU mode and sufficient parameter capacity"
                 );
-                let trained_models_per_seed = if self.role == "solver" { 1_u32 } else { 2_u32 };
                 let updates = self
                     .max_epochs
                     .checked_mul(*train_instances)
-                    .and_then(|value| value.checked_mul(trained_models_per_seed))
                     .ok_or_else(|| anyhow::anyhow!("Noesis optimizer update estimate overflow"))?;
                 ensure!(
                     updates <= self.max_updates,
@@ -791,6 +786,134 @@ impl Store {
         self.transition_with_result(id, expected_revision, raw)
     }
 
+    /// Complete a supervised format-2 run whose runner identity was pinned at launch.
+    /// These one-shot runs do not claim resumable optimizer/RNG checkpoints.
+    pub fn finish_executed_training_job(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        result: TrainingResult,
+        artifact_bytes: &[u8],
+        evaluation_bytes: &[u8],
+        artifact_root: &Path,
+    ) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        result.validate()?;
+        ensure!(
+            !artifact_bytes.is_empty()
+                && artifact_bytes.len() <= MAX_CHECKPOINT_BYTES
+                && artifact_bytes.len() as u64 == result.artifact_bytes
+                && sha256(artifact_bytes) == result.artifact_sha256,
+            "Executed training artifact bytes do not match the declared content hash"
+        );
+        ensure!(
+            !evaluation_bytes.is_empty()
+                && evaluation_bytes.len() <= MAX_JOB_RESULT_BYTES
+                && evaluation_bytes.len() as u64 == result.evaluation_bytes
+                && sha256(evaluation_bytes) == result.evaluation_sha256,
+            "Executed evaluation report bytes do not match the declared content hash"
+        );
+        let evaluation = crate::strict_json::value(evaluation_bytes, MAX_JOB_RESULT_BYTES)?;
+        ensure!(
+            evaluation
+                .get("evaluator_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(result.evaluator_id.as_str())
+                && evaluation
+                    .get("held_out_examples")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(result.held_out_examples))
+                && evaluation
+                    .get("metric_name")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(result.metric_name.as_str())
+                && evaluation
+                    .get("metric_value")
+                    .and_then(serde_json::Value::as_f64)
+                    == Some(result.metric_value),
+            "Executed evaluation report does not match the recorded result fields"
+        );
+        let current = self.training_job(id)?;
+        ensure!(
+            current.revision == expected_revision
+                && current.state == TrainingJobState::Running
+                && current.spec.format_version == 2
+                && current.trainer_sha256.is_some(),
+            "Only a running, runner-pinned format-2 job can use executed completion"
+        );
+        let (train_instances, test_instances) = match current.spec.trainer_config.as_ref() {
+            Some(TrainingJobConfig::NoesisRoles {
+                train_instances,
+                test_instances,
+                ..
+            }) => (*train_instances, *test_instances),
+            None => bail!("Executed job has no supported trainer configuration"),
+        };
+        let expected_updates = u64::from(current.spec.max_epochs)
+            .checked_mul(u64::from(train_instances))
+            .and_then(|updates| {
+                updates.checked_mul(if current.spec.role == "solver" { 1 } else { 2 })
+            })
+            .ok_or_else(|| anyhow::anyhow!("Executed update count overflow"))?;
+        let identity = evaluation.get("dataset_identity");
+        ensure!(
+            evaluation
+                .get("evaluator_independent")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+                && evaluation
+                    .get("trainer_sha256")
+                    .and_then(serde_json::Value::as_str)
+                    == current.trainer_sha256.as_deref()
+                && evaluation
+                    .get("optimizer_updates")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(expected_updates)
+                && result.held_out_examples == test_instances
+                && identity
+                    .and_then(|value| value.get("role"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(current.spec.role.as_str())
+                && identity
+                    .and_then(|value| value.get("seed"))
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(current.spec.seed)
+                && identity
+                    .and_then(|value| value.get("dataset_sha256"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(current.spec.dataset_sha256.as_str())
+                && identity
+                    .and_then(|value| value.get("train_split_sha256"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(current.spec.train_split_sha256.as_str())
+                && identity
+                    .and_then(|value| value.get("validation_split_sha256"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(current.spec.validation_split_sha256.as_str())
+                && identity
+                    .and_then(|value| value.get("test_split_sha256"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(current.spec.test_split_sha256.as_str()),
+            "Executed evaluation does not bind the runner, budget, or dataset pins"
+        );
+        publish_blob(
+            artifact_root,
+            id,
+            &result.artifact_sha256,
+            "artifact",
+            artifact_bytes,
+        )?;
+        publish_blob(
+            artifact_root,
+            id,
+            &result.evaluation_sha256,
+            "evaluation",
+            evaluation_bytes,
+        )?;
+        let raw = serde_json::to_string(&result)?;
+        self.transition_with_result(id, expected_revision, raw)
+    }
+
     pub fn cancel_training_job(&self, id: &str, expected_revision: u32) -> Result<TrainingJob> {
         crate::security::authorize("human-cli", "training.job.manage")?;
         let current = self.training_job(id)?;
@@ -1357,7 +1480,7 @@ mod tests {
             architecture_id: "arche.graph_recurrent".into(),
             architecture_revision: "0.1.0".into(),
             trainer_id: "jev_lab.noesis_roles".into(),
-            trainer_revision: "0.1.0".into(),
+            trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
             trainer_config: None,
             dataset_sha256: sha256(b"dataset"),
             train_split_sha256: sha256(b"train"),
@@ -1469,7 +1592,7 @@ mod tests {
     fn noesis_job_format_pins_runner_configuration_and_optimizer_budget() {
         let valid = TrainingJobSpec {
             format_version: 2,
-            role: "critic".into(),
+            role: "solver".into(),
             architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
             architecture_revision: "2".into(),
             trainer_config: Some(TrainingJobConfig::NoesisRoles {
@@ -1486,7 +1609,7 @@ mod tests {
         };
         valid.validate().unwrap();
         assert!(TrainingJobSpec {
-            max_updates: 31,
+            max_updates: 15,
             ..valid.clone()
         }
         .validate()
@@ -1498,7 +1621,7 @@ mod tests {
         .validate()
         .is_err());
         assert!(TrainingJobSpec {
-            role: "verifier".into(),
+            role: "critic".into(),
             ..valid.clone()
         }
         .validate()
@@ -1507,6 +1630,98 @@ mod tests {
         let mut unknown: serde_json::Value = serde_json::to_value(valid).unwrap();
         unknown["trainer_config"]["unexpected"] = serde_json::json!(true);
         assert!(serde_json::from_value::<TrainingJobSpec>(unknown).is_err());
+    }
+
+    #[test]
+    fn executed_completion_requires_a_pinned_runner_and_does_not_fake_resume_state() {
+        let store = Store::in_memory().unwrap();
+        let runner_root =
+            std::env::temp_dir().join(format!("training-finish-runner-{}", uuid::Uuid::new_v4()));
+        let artifact_root = std::env::temp_dir().join(format!(
+            "training-finish-artifacts-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let runner = store
+            .register_training_runner(
+                NOESIS_ROLE_TRAINER_ID,
+                NOESIS_ROLE_TRAINER_REVISION,
+                b"\x7fELF-reviewed-fixture",
+                &runner_root,
+            )
+            .unwrap();
+        let job_spec = TrainingJobSpec {
+            format_version: 2,
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_config: Some(TrainingJobConfig::NoesisRoles {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+            }),
+            max_epochs: 1,
+            max_updates: 8,
+            max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
+            max_cuda_vram_bytes: 0,
+            ..spec()
+        };
+        let queued = store.create_training_job(job_spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&queued.id, queued.revision, &runner.sha256)
+            .unwrap();
+        let artifact = b"validated noesis artifact bundle";
+        let evaluation = serde_json::to_vec(&serde_json::json!({
+            "evaluator_id":"noesis_roles.same_runner_test_split.v1",
+            "held_out_examples":4,
+            "metric_name":"test_candidate_success_rate",
+            "metric_value":0.5,
+            "evaluator_independent":false,
+            "trainer_sha256":runner.sha256,
+            "optimizer_updates":8,
+            "dataset_identity":{
+                "role":queued.spec.role,
+                "seed":queued.spec.seed,
+                "dataset_sha256":queued.spec.dataset_sha256,
+                "train_split_sha256":queued.spec.train_split_sha256,
+                "validation_split_sha256":queued.spec.validation_split_sha256,
+                "test_split_sha256":queued.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        let result = TrainingResult {
+            artifact_sha256: sha256(artifact),
+            artifact_bytes: artifact.len() as u64,
+            evaluation_sha256: sha256(&evaluation),
+            evaluation_bytes: evaluation.len() as u64,
+            evaluator_id: "noesis_roles.same_runner_test_split.v1".into(),
+            held_out_examples: 4,
+            metric_name: "test_candidate_success_rate".into(),
+            metric_value: 0.5,
+        };
+        let completed = store
+            .finish_executed_training_job(
+                &running.id,
+                running.revision,
+                result,
+                artifact,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(completed.state, TrainingJobState::Completed);
+        assert_eq!(
+            completed.trainer_sha256.as_deref(),
+            Some(runner.sha256.as_str())
+        );
+        assert_eq!(completed.checkpoint_sha256, None);
+        assert_eq!(
+            store
+                .read_training_job_blob(&completed, "artifact", &artifact_root)
+                .unwrap(),
+            artifact
+        );
+        fs::remove_dir_all(runner_root).unwrap();
+        fs::remove_dir_all(artifact_root).unwrap();
     }
 
     #[test]
@@ -1524,12 +1739,21 @@ mod tests {
             )
             .is_err());
         let runner = store
-            .register_training_runner(NOESIS_ROLE_TRAINER_ID, "0.1.0", runner_bytes, &runner_root)
+            .register_training_runner(
+                NOESIS_ROLE_TRAINER_ID,
+                NOESIS_ROLE_TRAINER_REVISION,
+                runner_bytes,
+                &runner_root,
+            )
             .unwrap();
         assert_eq!(runner.sha256, sha256(runner_bytes));
         assert_eq!(
             store
-                .training_runner(NOESIS_ROLE_TRAINER_ID, "0.1.0", &runner_root)
+                .training_runner(
+                    NOESIS_ROLE_TRAINER_ID,
+                    NOESIS_ROLE_TRAINER_REVISION,
+                    &runner_root
+                )
                 .unwrap()
                 .executable,
             runner.executable
@@ -1537,7 +1761,7 @@ mod tests {
         assert!(store
             .register_training_runner(
                 NOESIS_ROLE_TRAINER_ID,
-                "0.1.0",
+                NOESIS_ROLE_TRAINER_REVISION,
                 b"\x7fELF-replacement",
                 &runner_root,
             )

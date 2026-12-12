@@ -276,7 +276,26 @@ instructions explicitly place them beyond proven v1.0 functionality.
 | Evolution A: reusable memory (§8) | `src/memory.rs`, `src/gaps.rs`; publication/revocation, bounded retrieval and provenance tests | Implemented explicit verified memory publication and gap evidence. Independent transfer of learned strategies remains unproven. |
 | Evolution B: RAG candidates (§8) | `src/evolution.rs`, `src/evaluation.rs`, `src/rag_archive.rs`; quarantine, deduplication, held-out, promotion and rollback tests | Implemented operator-selected candidate pipeline. Reviewed local source normalization, deduplication and split preparation now exist in `src/evolution/preparation.rs` with `tests/source_preparation.rs`. Bounded local inventory drafts now exist in `src/evolution/discovery.rs` with `tests/source_discovery.rs`, and `src/evolution/prepared.rs` atomically binds validated preparation provenance to inactive candidates with `tests/prepared_candidate.rs`; Operator-selected HTTPS acquisition is implemented in `src/evolution/acquisition.rs`; remote discovery and independently established dataset quality/poisoning resistance remain Partial. |
 | Evolution C: offline LoRA (§8) | `training/train_lora.py`, inactive candidate import, deterministic neural-promotion denial | Experimental, as allowed by owner instructions. Actual isolated training, base-model provenance, independent neural evaluation and validated adapter promotion are not proven. |
-| Durable native training-job management (§8, §9) | `src/store/training_jobs.rs`, schema-13 migration, `training-job` CLI; `research/jev-lab/src/bin/noesis_roles.rs` descriptor; store and CLI migration, resume, registry, tamper, transition and audit rollback tests | Partial: typed format-2 Noesis specs enforce CPU-only mode, role/parameter/update/data bounds; immutable runner bytes are hash-pinned after explicit operator approval. No runner process is launched yet; wall/GPU/update ceilings are not enforced during execution, optimizer/RNG compatibility is not loaded, evaluation is not independent, and outputs are not registered as inactive model candidates. |
+| Durable native training-job management (§8, §9) | `src/store/training_jobs.rs`, schema-13 migration, supervised `training-job execute`; `research/jev-lab/src/bin/noesis_roles.rs`; migration, descriptor, hash-pin, output-bundle, transition and audit tests | Partial: one fixed CPU trainer runs under pinned hashes, job limits and report/artifact checks. It has no compatible optimizer/RNG recovery or separate-process cancel; same-runner held-out metrics are not independent; outputs remain inactive and unregistered. |
+
+## Supervised Noesis Solver job validation — 2026-12-12
+
+Schema-12 to schema-13 migration tests preserve existing format-1 jobs with no
+runner pin. Root `cargo check --all-targets`, `cargo test --all-targets` (921
+library tests plus integration targets), `cargo fmt --all -- --check`, and strict
+`cargo clippy --all-targets -- -D warnings` pass. The isolated research lab also
+passes all-target tests, formatting and strict Clippy. Three trained-artifact
+Engine tests and three installed OpenCode tests remain environment-dependent
+and ignored.
+
+A real format-2 Solver job registered runner revision 0.1.1, checked the exact
+generated data hashes before training, completed 8 updates under 120-second
+wall/CPU and 4 GiB address-space ceilings, reloaded a 9,912-parameter model,
+and persisted a 45,492-byte bundle. Its 0.28 same-runner test candidate success
+metric on four generated mazes is only a pipeline smoke. A deliberately wrong
+dataset digest failed and produced a terminal failed audit record before model
+training. Durable execution is Solver-only; compatible optimizer/RNG resume,
+independent evaluation, candidate registration and activation remain open.
 | Evolution D/new trained Jev networks (§5, §8, §14) | No trained Jev network or self-rebuilding active weights are claimed | Not implemented: explicit future neural research. RAG tests must not be used to promote neural weights. |
 | Independent Security Kernel (§10) | `src/security.rs`, task grants, protocol validation, worker cleanup, candidate gates, `src/security_evaluation/corpus.rs`; denial/tampering/cancellation tests | Implemented deny-default supported capabilities and local boundaries. Same-image processes and trusted Rust callbacks are not a hardened untrusted-code sandbox. |
 

@@ -2,14 +2,14 @@
 
 Level A uses persistent task traces and operator-ingested documentation.
 Level B supports RAG candidates with source, license, content hash and version.
-Level C has a durable operator-managed native training-job ledger and an
-immutable, content-addressed native trainer registry. The fixed Noesis role
-trainer exposes a machine-readable descriptor, and format-2 job specs pin its
-role, data split identities, configuration, parameter floor, update budget and
-CPU-only device. Trainer execution, independent evaluation and checkpoint
-recovery are still unintegrated. Offline LoRA training remains a separate
-optional Python experiment; neural promotion is disabled. Level D architecture
-reconstruction remains future research.
+Level C has a durable operator-managed native training-job ledger, an
+immutable, content-addressed native trainer registry, and supervised one-shot
+execution for the fixed Noesis role trainer. Format-2 job specs pin its role,
+data split identities, configuration, parameter floor, update budget and
+CPU-only device. Independent evaluation, compatible optimizer/RNG recovery,
+candidate registration and activation remain unintegrated. Offline LoRA
+training remains a separate optional Python experiment; neural promotion is
+disabled. Level D architecture reconstruction remains future research.
 
 ## Native training-job ledger and runner registry (schema 13)
 
@@ -27,8 +27,28 @@ During registration the CLI runs `--describe` with a 10-second wall limit, a
 5-second CPU limit, 4 GiB address-space ceiling and 4 KiB output cap, then checks
 the fixed identity, architecture, role set, parameter count and trainer limits.
 The runner registry uses owner-only files and immutable SQLite identities, but
-does not sandbox code running as the same owner. The CLI currently does not
-launch a registered runner.
+does not sandbox code running as the same owner.
+
+`training-job execute ID REVISION --approve` runs a queued format-2 job with the
+pinned trainer; durable execution currently supports the Solver role only.
+The role runner itself still offers other roles to direct research experiments,
+but their Solver-generated datasets cannot yet be predeclared as stable job
+inputs. Rust rechecks the binary hash and descriptor, passes fixed
+arguments without a shell or inherited environment, enforces a 4 GiB virtual
+address-space limit, the job's wall deadline and a CPU-time ceiling, and kills
+and reaps the child on timeout or Ctrl-C. The runner checks the job's exact
+dataset and split hashes before training the selected role; Rust independently
+checks the report identities, update totals, parameter count and test counts,
+then reloads the role manifest/checkpoint through the Flex model loader. The
+artifact is stored as a versioned, bounded manifest/checkpoint bundle.
+
+Execution currently has no compatible optimizer/RNG checkpoint, so it is a
+one-shot lifecycle. A process interrupted by Ctrl-C is marked interrupted but
+cannot resume; a wall timeout or invalid output fails the job. A separate CLI
+cancel does not signal a live child. The test metric is emitted by the same
+trainer on its held-out split and is not an independent evaluator; completion
+does not create or activate a model candidate. Process limits are not a complete
+same-user sandbox or process-tree boundary.
 
 The operator-managed lifecycle can still record run state and artifacts:
 `training-job start ID REVISION` records a start declaration, `checkpoint` copies

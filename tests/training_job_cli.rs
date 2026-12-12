@@ -31,7 +31,7 @@ fn cli_requires_approval_and_rejects_a_runner_with_an_invalid_descriptor() {
         "training-job",
         "register-runner",
         "jev_lab.noesis_roles",
-        "0.1.0",
+        "0.1.1",
         binary.to_str().unwrap(),
     ];
     let denied = run(&home, &args);
@@ -42,7 +42,7 @@ fn cli_requires_approval_and_rejects_a_runner_with_an_invalid_descriptor() {
             "training-job",
             "register-runner",
             "unreviewed.trainer",
-            "0.1.0",
+            "0.1.1",
             binary.to_str().unwrap(),
             "--approve",
         ],

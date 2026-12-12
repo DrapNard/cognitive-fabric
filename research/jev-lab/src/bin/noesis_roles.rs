@@ -64,6 +64,15 @@ struct Args {
     epochs: usize,
     #[arg(long, default_value_t = 0.001)]
     learning_rate: f64,
+    /// Optional dataset identity pins supplied by the durable job supervisor.
+    #[arg(long)]
+    expected_dataset_sha256: Option<String>,
+    #[arg(long)]
+    expected_train_split_sha256: Option<String>,
+    #[arg(long)]
+    expected_validation_split_sha256: Option<String>,
+    #[arg(long)]
+    expected_test_split_sha256: Option<String>,
     /// Train one role only, or all five roles for the comparative experiment.
     #[arg(long, default_value = "all", value_parser = ["all", "solver", "critic", "explorer", "planner", "reflector"])]
     role: String,
@@ -299,6 +308,32 @@ fn main() -> Result<()> {
             && args.learning_rate > 0.0,
         "invalid seed/training configuration"
     );
+    let expected_hashes = [
+        &args.expected_dataset_sha256,
+        &args.expected_train_split_sha256,
+        &args.expected_validation_split_sha256,
+        &args.expected_test_split_sha256,
+    ];
+    ensure!(
+        expected_hashes.iter().all(|hash| hash.is_some())
+            || expected_hashes.iter().all(|hash| hash.is_none()),
+        "expected dataset pins must be supplied together"
+    );
+    if expected_hashes.iter().any(|hash| hash.is_some()) {
+        ensure!(
+            args.seeds.len() == 1 && args.role != "all",
+            "dataset pins require one seed and one selected role"
+        );
+        for hash in expected_hashes.iter().filter_map(|hash| hash.as_ref()) {
+            ensure!(
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "expected dataset pins must be lowercase SHA-256 values"
+            );
+        }
+    }
     let optimizer_updates = planned_optimizer_updates(&args)?;
     if args.report.exists() {
         bail!("refusing to overwrite report {}", args.report.display());
@@ -317,14 +352,18 @@ fn main() -> Result<()> {
             seed,
         )?;
 
-        dataset_identities.push(dataset_identity(
+        let solver_dataset_identity = dataset_identity(
             seed,
             NoesisMechanism::Solver.canonical_name(),
             &train_mazes,
             &validation_mazes,
             &test_mazes,
             None,
-        )?);
+        )?;
+        if args.role == "solver" {
+            verify_expected_dataset_identity(&args, &solver_dataset_identity)?;
+        }
+        dataset_identities.push(solver_dataset_identity);
 
         let (solver, solver_training) = train_solver(&args, seed, &train_mazes, &device)?;
         let train_episodes = make_episodes(&train_mazes, &solver, seed ^ 0x534f_4c56);
@@ -369,14 +408,18 @@ fn main() -> Result<()> {
             if !role_selected(&args.role, mechanism) {
                 continue;
             }
-            dataset_identities.push(dataset_identity_from_hashes(
+            let role_dataset_identity = dataset_identity_from_hashes(
                 seed,
                 mechanism.canonical_name(),
                 role_dataset_splits.train_split_sha256.clone(),
                 role_dataset_splits.validation_split_sha256.clone(),
                 role_dataset_splits.test_split_sha256.clone(),
                 Some(teacher_model_sha256.clone()),
-            )?);
+            )?;
+            if args.role == mechanism.canonical_name() {
+                verify_expected_dataset_identity(&args, &role_dataset_identity)?;
+            }
+            dataset_identities.push(role_dataset_identity);
             let result = train_and_evaluate_role(
                 &args,
                 seed,
@@ -419,6 +462,40 @@ fn main() -> Result<()> {
     }
     fs::write(&args.report, bytes)?;
     println!("wrote {}", args.report.display());
+    Ok(())
+}
+
+fn verify_expected_dataset_identity(args: &Args, identity: &RoleDatasetIdentity) -> Result<()> {
+    if let Some(expected) = &args.expected_dataset_sha256 {
+        ensure!(
+            identity.dataset_sha256 == *expected,
+            "dataset SHA-256 does not match the job pin"
+        );
+        ensure!(
+            identity.train_split_sha256
+                == args
+                    .expected_train_split_sha256
+                    .as_deref()
+                    .unwrap_or_default(),
+            "train split SHA-256 does not match the job pin"
+        );
+        ensure!(
+            identity.validation_split_sha256
+                == args
+                    .expected_validation_split_sha256
+                    .as_deref()
+                    .unwrap_or_default(),
+            "validation split SHA-256 does not match the job pin"
+        );
+        ensure!(
+            identity.test_split_sha256
+                == args
+                    .expected_test_split_sha256
+                    .as_deref()
+                    .unwrap_or_default(),
+            "test split SHA-256 does not match the job pin"
+        );
+    }
     Ok(())
 }
 
@@ -1679,6 +1756,10 @@ mod tests {
             test_instances: 4,
             epochs,
             learning_rate: 0.001,
+            expected_dataset_sha256: None,
+            expected_train_split_sha256: None,
+            expected_validation_split_sha256: None,
+            expected_test_split_sha256: None,
             role: role.to_owned(),
         };
         assert_eq!(
@@ -1694,6 +1775,39 @@ mod tests {
             80
         );
         assert!(planned_optimizer_updates(&args("all", 8, 10_000, 1000)).is_err());
+    }
+
+    #[test]
+    fn job_dataset_pins_are_checked_before_the_selected_role_training_step() {
+        let identity = RoleDatasetIdentity {
+            seed: 991,
+            role: "solver".into(),
+            train_split_sha256: "b".repeat(64),
+            validation_split_sha256: "c".repeat(64),
+            test_split_sha256: "d".repeat(64),
+            dataset_sha256: "a".repeat(64),
+            teacher_model_sha256: None,
+        };
+        let args = Args {
+            describe: false,
+            output_dir: PathBuf::from("/tmp/noesis-role-budget-artifacts"),
+            report: PathBuf::from("/tmp/noesis-role-budget-report.json"),
+            seeds: vec![991],
+            train_instances: 8,
+            validation_instances: 4,
+            test_instances: 4,
+            epochs: 1,
+            learning_rate: 0.001,
+            expected_dataset_sha256: Some("a".repeat(64)),
+            expected_train_split_sha256: Some("b".repeat(64)),
+            expected_validation_split_sha256: Some("c".repeat(64)),
+            expected_test_split_sha256: Some("d".repeat(64)),
+            role: "solver".into(),
+        };
+        verify_expected_dataset_identity(&args, &identity).unwrap();
+        let mut mismatched = identity;
+        mismatched.test_split_sha256 = "e".repeat(64);
+        assert!(verify_expected_dataset_identity(&args, &mismatched).is_err());
     }
 
     #[test]
@@ -1778,6 +1892,10 @@ mod tests {
             test_instances: 4,
             epochs: 80,
             learning_rate: 0.003,
+            expected_dataset_sha256: None,
+            expected_train_split_sha256: None,
+            expected_validation_split_sha256: None,
+            expected_test_split_sha256: None,
             role: "all".to_owned(),
         };
         let device = Device::flex();

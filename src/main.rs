@@ -9,7 +9,9 @@ use cogfabric::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    fs, os::unix::fs::DirBuilderExt, path::PathBuf, process::Stdio, sync::Arc, time::Duration,
+};
 
 #[derive(Parser)]
 #[command(
@@ -801,6 +803,14 @@ enum TrainingJobAction {
         approve: bool,
     },
     Runners,
+    /// Execute a pinned native trainer for a queued format-2 job.
+    Execute {
+        id: String,
+        revision: u32,
+        /// Confirm that this job may run the reviewed trainer under the user account.
+        #[arg(long, required = true)]
+        approve: bool,
+    },
     List {
         #[arg(long, default_value_t = 64)]
         limit: u32,
@@ -1041,6 +1051,301 @@ async fn validate_noesis_runner_descriptor(binary: &std::path::Path) -> Result<(
         "Training runner descriptor does not match the reviewed Noesis contract"
     );
     Ok(())
+}
+
+async fn execute_training_job(
+    store: &Store,
+    cfg: &Config,
+    id: &str,
+    expected_revision: u32,
+) -> Result<cogfabric::store::training_jobs::TrainingJob> {
+    use cogfabric::store::training_jobs::{
+        RegisteredTrainingRunner, TrainingJob, TrainingJobConfig, TrainingJobState, TrainingResult,
+        MAX_CHECKPOINT_BYTES, MAX_JOB_RESULT_BYTES, NOESIS_ROLE_ARCHITECTURE_ID,
+    };
+
+    let job = store.training_job(id)?;
+    anyhow::ensure!(
+        job.revision == expected_revision
+            && job.state == TrainingJobState::Queued
+            && job.spec.format_version == 2,
+        "Only the expected queued format-2 job can execute"
+    );
+    let (train_instances, validation_instances, test_instances, learning_rate_micros) =
+        match job.spec.trainer_config.as_ref() {
+            Some(TrainingJobConfig::NoesisRoles {
+                train_instances,
+                validation_instances,
+                test_instances,
+                learning_rate_micros,
+            }) => (
+                *train_instances,
+                *validation_instances,
+                *test_instances,
+                *learning_rate_micros,
+            ),
+            None => bail!("The queued job has no executable trainer configuration"),
+        };
+    let runner_root = cfg.home.join("training-runners");
+    let runner: RegisteredTrainingRunner = store.training_runner(
+        &job.spec.trainer_id,
+        &job.spec.trainer_revision,
+        &runner_root,
+    )?;
+    validate_noesis_runner_descriptor(&runner.executable).await?;
+
+    let run_root = cfg.home.join("training-runs");
+    if !run_root.exists() {
+        fs::DirBuilder::new().mode(0o700).create(&run_root)?;
+    }
+    let root_metadata = fs::symlink_metadata(&run_root)?;
+    anyhow::ensure!(
+        root_metadata.is_dir() && !root_metadata.file_type().is_symlink(),
+        "Training run root must be a real directory"
+    );
+    let run_directory = run_root.join(id);
+    fs::DirBuilder::new().mode(0o700).create(&run_directory)?;
+    let output_directory = run_directory.join("artifacts");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&output_directory)?;
+    let report_path = run_directory.join("report.json");
+
+    let seed = job.spec.seed.to_string();
+    let train = train_instances.to_string();
+    let validation = validation_instances.to_string();
+    let test = test_instances.to_string();
+    let epochs = job.spec.max_epochs.to_string();
+    let learning_rate = format!(
+        "{}.{:06}",
+        learning_rate_micros / 1_000_000,
+        learning_rate_micros % 1_000_000
+    );
+    let expected_hashes = [
+        "--expected-dataset-sha256",
+        &job.spec.dataset_sha256,
+        "--expected-train-split-sha256",
+        &job.spec.train_split_sha256,
+        "--expected-validation-split-sha256",
+        &job.spec.validation_split_sha256,
+        "--expected-test-split-sha256",
+        &job.spec.test_split_sha256,
+    ];
+    let mut command = tokio::process::Command::new(&runner.executable);
+    command
+        .args([
+            "--output-dir",
+            output_directory
+                .to_str()
+                .ok_or_else(|| anyhow!("Invalid training output path"))?,
+            "--report",
+            report_path
+                .to_str()
+                .ok_or_else(|| anyhow!("Invalid training report path"))?,
+            "--seeds",
+            &seed,
+            "--train-instances",
+            &train,
+            "--validation-instances",
+            &validation,
+            "--test-instances",
+            &test,
+            "--epochs",
+            &epochs,
+            "--learning-rate",
+            &learning_rate,
+            "--role",
+            &job.spec.role,
+        ])
+        .args(expected_hashes)
+        .current_dir(&run_directory)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    cogfabric::process_limits::apply(
+        &mut command,
+        Some(cogfabric::process_limits::Limits {
+            address_space_bytes: 4 * 1024 * 1024 * 1024,
+            cpu_seconds: u64::from(job.spec.max_wall_seconds.min(3600)),
+        }),
+    )?;
+    let running = store.start_training_job_with_runner(id, expected_revision, &runner.sha256)?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = store.fail_training_job(id, running.revision, "runner_spawn_failed");
+            return Err(error.into());
+        }
+    };
+    let run_outcome = tokio::select! {
+        wait = tokio::time::timeout(Duration::from_secs(u64::from(job.spec.max_wall_seconds)), child.wait()) => {
+            match wait {
+                Ok(Ok(status)) if status.success() => Ok(()),
+                Ok(Ok(_)) => Err(anyhow!("Training runner exited unsuccessfully")),
+                Ok(Err(error)) => Err(error.into()),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    Err(anyhow!("Training runner exceeded its wall-time budget"))
+                }
+            }
+        }
+        signal = tokio::signal::ctrl_c() => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            store.interrupt_training_job(id, running.revision)?;
+            signal?;
+            bail!("Training job was interrupted and reaped")
+        }
+    };
+    if let Err(error) = run_outcome {
+        let _ = store.fail_training_job(id, running.revision, "runner_execution_failed");
+        return Err(error);
+    }
+
+    let completion = (|| -> Result<TrainingJob> {
+        let report_bytes = security::read_regular_bytes(&report_path, MAX_JOB_RESULT_BYTES)?;
+        let report = cogfabric::strict_json::value(&report_bytes, MAX_JOB_RESULT_BYTES)?;
+        let number = |value: &Value, field: &str| -> Result<u64> {
+            value
+                .get(field)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| anyhow!("Training report is missing integer field {field}"))
+        };
+        anyhow::ensure!(
+            report.get("experiment").and_then(Value::as_str) == Some("jev_modular_noesis_roles_v1")
+                && report.get("selected_role").and_then(Value::as_str)
+                    == Some(job.spec.role.as_str())
+                && number(&report, "epochs")? == u64::from(job.spec.max_epochs)
+                && number(&report, "train_instances_per_seed")? == u64::from(train_instances)
+                && number(&report, "validation_instances_per_seed")?
+                    == u64::from(validation_instances)
+                && number(&report, "test_instances_per_seed")? == u64::from(test_instances)
+                && report
+                    .get("seeds")
+                    .and_then(Value::as_array)
+                    .is_some_and(
+                        |seeds| seeds.len() == 1 && seeds[0].as_u64() == Some(job.spec.seed)
+                    ),
+            "Training report does not match the pinned job configuration"
+        );
+        let updates_per_model = u64::from(job.spec.max_epochs) * u64::from(train_instances);
+        let expected_updates = updates_per_model * if job.spec.role == "solver" { 1 } else { 2 };
+        anyhow::ensure!(
+            number(&report, "optimizer_updates")? == expected_updates
+                && expected_updates <= u64::from(job.spec.max_updates),
+            "Training runner exceeded the pinned optimizer update budget"
+        );
+        let identities = report
+            .get("dataset_identities")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("Training report has no dataset identities"))?;
+        let identity = identities
+            .iter()
+            .find(|identity| {
+                identity.get("role").and_then(Value::as_str) == Some(job.spec.role.as_str())
+                    && identity.get("seed").and_then(Value::as_u64) == Some(job.spec.seed)
+            })
+            .ok_or_else(|| anyhow!("Training report lacks the pinned role dataset identity"))?;
+        for (field, expected) in [
+            ("dataset_sha256", job.spec.dataset_sha256.as_str()),
+            ("train_split_sha256", job.spec.train_split_sha256.as_str()),
+            (
+                "validation_split_sha256",
+                job.spec.validation_split_sha256.as_str(),
+            ),
+            ("test_split_sha256", job.spec.test_split_sha256.as_str()),
+        ] {
+            anyhow::ensure!(
+                identity.get(field).and_then(Value::as_str) == Some(expected),
+                "Training report {field} does not match the job pin"
+            );
+        }
+        let role_result = report
+            .get("roles")
+            .and_then(Value::as_array)
+            .and_then(|roles| {
+                roles.iter().find(|role| {
+                    role.get("role").and_then(Value::as_str) == Some(job.spec.role.as_str())
+                })
+            })
+            .ok_or_else(|| anyhow!("Training report has no selected role result"))?;
+        anyhow::ensure!(
+            number(role_result, "optimizer_updates")? == updates_per_model
+                && number(role_result, "parameters")?
+                    <= u64::from(job.spec.max_trainable_parameters)
+                && number(role_result, "test_instances")? == u64::from(test_instances),
+            "Selected role result exceeds a pinned count or parameter limit"
+        );
+        let metric_value = role_result
+            .get("test_candidate_success_rate")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+            .ok_or_else(|| anyhow!("Training report has an invalid held-out metric"))?;
+        let seed_directory = output_directory.join(format!("seed-{}", job.spec.seed));
+        let manifest_path = seed_directory.join(format!("{}.manifest.json", job.spec.role));
+        let checkpoint_path = seed_directory.join(format!("{}.manifest.bpk", job.spec.role));
+        let manifest_bytes = security::read_regular_bytes(&manifest_path, 16 * 1024)?;
+        let checkpoint_bytes =
+            security::read_regular_bytes(&checkpoint_path, MAX_CHECKPOINT_BYTES)?;
+        let loaded = cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes_flex(
+            &manifest_bytes,
+            &checkpoint_bytes,
+        )?;
+        anyhow::ensure!(
+            loaded.manifest.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                && loaded.manifest.mechanism.canonical_name() == job.spec.role
+                && loaded.manifest.parameter_count <= job.spec.max_trainable_parameters as usize
+                && role_result.get("checkpoint_sha256").and_then(Value::as_str)
+                    == Some(loaded.manifest.checkpoint_sha256.as_str()),
+            "Native Noesis artifact does not match the pinned role or report"
+        );
+        let artifact_bytes = cogfabric_jev_model::modular_noesis::encode_artifact_bundle(
+            &manifest_bytes,
+            &checkpoint_bytes,
+        )?;
+        anyhow::ensure!(
+            artifact_bytes.len() <= MAX_CHECKPOINT_BYTES,
+            "Bundled Noesis artifact exceeds the job artifact byte limit"
+        );
+        let evaluation_bytes = serde_json::to_vec(&json!({
+            "evaluator_id":"noesis_roles.same_runner_test_split.v1",
+            "evaluator_independent":false,
+            "held_out_examples":test_instances,
+            "metric_name":"test_candidate_success_rate",
+            "metric_value":metric_value,
+            "dataset_identity":identity,
+            "optimizer_updates":expected_updates,
+            "trainer_sha256":runner.sha256,
+        }))?;
+        let result = TrainingResult {
+            artifact_sha256: format!("{:x}", Sha256::digest(&artifact_bytes)),
+            artifact_bytes: artifact_bytes.len() as u64,
+            evaluation_sha256: format!("{:x}", Sha256::digest(&evaluation_bytes)),
+            evaluation_bytes: evaluation_bytes.len() as u64,
+            evaluator_id: "noesis_roles.same_runner_test_split.v1".into(),
+            held_out_examples: test_instances,
+            metric_name: "test_candidate_success_rate".into(),
+            metric_value,
+        };
+        store.finish_executed_training_job(
+            id,
+            running.revision,
+            result,
+            &artifact_bytes,
+            &evaluation_bytes,
+            &cfg.home.join("training-artifacts"),
+        )
+    })();
+    match completion {
+        Ok(job) => Ok(job),
+        Err(error) => {
+            let _ = store.fail_training_job(id, running.revision, "output_validation_failed");
+            Err(error)
+        }
+    }
 }
 
 fn valid_skill_id(id: &str) -> bool {
@@ -1479,6 +1784,14 @@ async fn run_cli() -> Result<()> {
             }
             TrainingJobAction::Runners => {
                 serde_json::to_value(store.training_runners(&runner_root)?)?
+            }
+            TrainingJobAction::Execute {
+                id,
+                revision,
+                approve: true,
+            } => serde_json::to_value(execute_training_job(&store, &cfg, id, *revision).await?)?,
+            TrainingJobAction::Execute { .. } => {
+                bail!("Executing a native trainer requires --approve")
             }
             TrainingJobAction::List { limit } => {
                 serde_json::to_value(store.training_jobs(*limit)?)?

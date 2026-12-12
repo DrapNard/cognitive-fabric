@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub const MODULAR_NOESIS_ARTIFACT_VERSION: u16 = 2;
+const MODULAR_NOESIS_BUNDLE_MAGIC: &[u8] = b"CGF-NOESIS-BUNDLE\0\x01";
 pub const MODULAR_NOESIS_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
 pub const MODULAR_NOESIS_STATE_VERSION: u16 = 1;
 pub const MAX_REASONING_ENTITIES: usize = 256;
@@ -849,6 +850,11 @@ pub struct LoadedModularNoesis {
 }
 
 impl LoadedModularNoesis {
+    /// Load and validate an artifact on the portable Flex CPU backend.
+    pub fn load_bytes_flex(manifest_bytes: &[u8], checkpoint: &[u8]) -> Result<Self> {
+        Self::load_bytes(manifest_bytes, checkpoint, Device::flex())
+    }
+
     pub fn load_bytes(manifest_bytes: &[u8], checkpoint: &[u8], device: Device) -> Result<Self> {
         ensure!(
             manifest_bytes.len() <= 16 * 1024 && checkpoint.len() <= MAX_ARTIFACT_BYTES,
@@ -928,6 +934,61 @@ impl LoadedModularNoesis {
     }
 }
 
+/// Encode a validated manifest/checkpoint pair as one bounded, versioned blob.
+pub fn encode_artifact_bundle(manifest_bytes: &[u8], checkpoint: &[u8]) -> Result<Vec<u8>> {
+    LoadedModularNoesis::load_bytes_flex(manifest_bytes, checkpoint)?;
+    ensure!(
+        manifest_bytes.len() <= u32::MAX as usize,
+        "modular Noesis manifest exceeds bundle bounds"
+    );
+    let checkpoint_len = u64::try_from(checkpoint.len())?;
+    let mut bundle = Vec::with_capacity(
+        MODULAR_NOESIS_BUNDLE_MAGIC.len() + 4 + manifest_bytes.len() + 8 + checkpoint.len(),
+    );
+    bundle.extend_from_slice(MODULAR_NOESIS_BUNDLE_MAGIC);
+    bundle.extend_from_slice(&(manifest_bytes.len() as u32).to_be_bytes());
+    bundle.extend_from_slice(manifest_bytes);
+    bundle.extend_from_slice(&checkpoint_len.to_be_bytes());
+    bundle.extend_from_slice(checkpoint);
+    Ok(bundle)
+}
+
+/// Decode and validate a versioned Noesis artifact bundle before model loading.
+pub fn decode_artifact_bundle(bundle: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let header = MODULAR_NOESIS_BUNDLE_MAGIC.len() + 4;
+    ensure!(
+        bundle.len() >= header + 8 && bundle.starts_with(MODULAR_NOESIS_BUNDLE_MAGIC),
+        "invalid modular Noesis artifact bundle header"
+    );
+    let manifest_len =
+        u32::from_be_bytes(bundle[MODULAR_NOESIS_BUNDLE_MAGIC.len()..header].try_into()?) as usize;
+    ensure!(
+        manifest_len <= 16 * 1024,
+        "Noesis bundle manifest exceeds byte limit"
+    );
+    let checkpoint_len_offset = header
+        .checked_add(manifest_len)
+        .ok_or_else(|| anyhow::anyhow!("Noesis bundle length overflow"))?;
+    let checkpoint_offset = checkpoint_len_offset
+        .checked_add(8)
+        .ok_or_else(|| anyhow::anyhow!("Noesis bundle length overflow"))?;
+    ensure!(
+        checkpoint_offset <= bundle.len(),
+        "truncated modular Noesis artifact bundle"
+    );
+    let checkpoint_len =
+        u64::from_be_bytes(bundle[checkpoint_len_offset..checkpoint_offset].try_into()?);
+    ensure!(
+        checkpoint_len <= MAX_ARTIFACT_BYTES as u64
+            && checkpoint_offset as u64 + checkpoint_len == bundle.len() as u64,
+        "invalid modular Noesis bundle checkpoint length"
+    );
+    let manifest = bundle[header..checkpoint_len_offset].to_vec();
+    let checkpoint = bundle[checkpoint_offset..].to_vec();
+    LoadedModularNoesis::load_bytes_flex(&manifest, &checkpoint)?;
+    Ok((manifest, checkpoint))
+}
+
 fn tensor2(values: Vec<f32>, shape: [usize; 2], device: &Device) -> Tensor<2> {
     Tensor::from_data(TensorData::new(values, shape), device)
 }
@@ -962,6 +1023,20 @@ mod tests {
             confidence: 0.5,
             origin: NoesisMechanism::Solver,
         })
+    }
+
+    #[test]
+    fn artifact_bundle_is_bounded_versioned_and_roundtrips_through_the_flex_loader() {
+        let (_, manifest, checkpoint, _) = fixture();
+        let manifest_bytes = manifest.to_json_bytes().unwrap();
+        let bundle = encode_artifact_bundle(&manifest_bytes, &checkpoint).unwrap();
+        let (decoded_manifest, decoded_checkpoint) = decode_artifact_bundle(&bundle).unwrap();
+        assert_eq!(decoded_manifest, manifest_bytes);
+        assert_eq!(decoded_checkpoint, checkpoint);
+        assert!(decode_artifact_bundle(&bundle[..bundle.len() - 1]).is_err());
+        let mut trailing = bundle;
+        trailing.push(0);
+        assert!(decode_artifact_bundle(&trailing).is_err());
     }
 
     #[test]
