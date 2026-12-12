@@ -5316,20 +5316,25 @@ Focused verification for this addition passes: 38 scheduler, 3 GPU-history,
 continuation tests. Formatting, default/all-feature all-target compilation and
 strict all-feature Clippy pass. Full all-target/reflection tests and live GPU
 benchmarks were not run; exact commands and limits are in the latest matrix entry.
-## Persistent native training-job ledger — 2026-12-12
+## Native training lifecycle update — 2026-12-12
 
-Schema 12 adds bounded immutable native training-job specifications, revisioned
-operator-managed states, append-only transition events, and an immutable blob
-inventory. `training-job create/list/show/events/start/checkpoint/complete/cancel/
-interrupt/fail` expose the local ledger. Hash-addressed checkpoints, model output
-and evaluation report files are stored outside SQLite in private job directories;
-per-file and total inventory bounds apply, and checkpoint continuation verifies
-the referenced file before recording an explicit resume. Focused migration,
-reopen, tamper, transition, rollback and CLI workflow tests pass.
+Schema 13 adds typed format-2 Noesis Solver jobs and an immutable hash-pinned
+trainer registry. `training-job register-runner ... --approve` runs a bounded
+descriptor check and records the reviewed Noesis trainer bytes. `training-job
+execute ID REVISION --approve` launches that fixed runner without a shell or
+inherited environment, enforces 4 GiB virtual address space plus job CPU/wall
+limits, compares generated dataset hashes with the job before Solver training,
+validates reports and parameters, reloads the manifest/checkpoint through the
+Flex loader, and stores a versioned artifact bundle under the completed job.
+Human CLI authority, per-file/storage quotas, no-follow reads and audit events
+remain in force.
 
-This is not a trainer integration. The start/complete commands record operator
-declarations and supplied artifacts; they do not train a Jev model, evaluate it
-independently, stop an external process, enforce runtime budgets, load optimizer
-state, or register an inactive model candidate. Neural promotion and model
-activation remain separate and unsupported by this path. See `docs/EVOLUTION.md`
-and the latest `docs/IMPLEMENTATION_MATRIX.md` entry.
+The supervised path is one-shot: it does not persist compatible optimizer/RNG
+state, resume interrupted training, or let a separate process cancel a live run.
+The same trainer supplies the held-out metric, so it is not independent
+evaluation. Durable format-2 execution currently supports Solver jobs only;
+Critic/Explorer/Planner/Reflector remain direct experimental runner modes because
+their datasets depend on a trained Solver output. Completed artifacts remain
+inactive and are not yet registered in a native model registry or selectable by
+Engine configuration. Neural activation/promotion is still gated. See
+`docs/EVOLUTION.md` and the latest implementation-matrix entries.

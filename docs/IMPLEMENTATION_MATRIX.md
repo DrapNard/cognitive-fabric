@@ -9081,10 +9081,9 @@ also passes; it now guarantees a changed digest even when the original begins wi
 `cargo clippy --workspace --all-targets -- -D warnings` pass. Artifact-dependent
 Engine smokes and installed OpenCode tests remain intentionally ignored.
 
-The next milestone is a fixed trusted native trainer supervisor that consumes these
-pinned descriptors, enforces wall/resource limits, writes compatible optimizer/RNG
-checkpoints, executes the held-out evaluator, and registers output only as an
-inactive candidate.
+The next milestone is a compatible optimizer/RNG checkpoint format, independent
+held-out evaluation, and an inactive native artifact registry. Job output remains
+outside the active Engine model set.
 
 ## Content-bound Noesis training data — 2026-12-12
 
@@ -9097,5 +9096,16 @@ Verification: research-lab `cargo test --all-targets` passes, including all ten
 Clippy pass. CPU smoke runs with seed 991 and 8/4/4 maze instances at one epoch
 verified both all-role mode (five artifacts/identities) and `--role critic`
 (Solver teacher plus Critic only). These runs only verified trainer/report
-integration; the tiny held-out sample is not a capability result. The
-persistent job ledger still does not launch or supervise this trainer.
+integration; the tiny held-out sample is not a capability result. The durable
+format-2 job supervisor currently executes Solver jobs only; other role datasets
+depend on trained Solver outputs and cannot yet be pinned before execution.
+
+## Solver metric and artifact consistency — 2026-12-12
+
+The supervised completion path now records `solver_trajectory_success_rate` as
+the Solver's primary held-out metric; candidate-set success remains a trainer
+diagnostic and is not substituted for end-to-end route success. The parent also
+requires the report parameter count to equal the parameter count in the
+reloaded native manifest, in addition to enforcing the configured maximum.
+`cargo test --bin cogfabric training_metric_tests` covers metric selection;
+artifact/report validation remains part of the end-to-end training-job tests.

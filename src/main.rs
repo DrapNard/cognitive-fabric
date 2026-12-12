@@ -1279,8 +1279,9 @@ async fn execute_training_job(
                 && number(role_result, "test_instances")? == u64::from(test_instances),
             "Selected role result exceeds a pinned count or parameter limit"
         );
+        let metric_name = noesis_training_metric_name(&job.spec.role);
         let metric_value = role_result
-            .get("test_candidate_success_rate")
+            .get(metric_name)
             .and_then(Value::as_f64)
             .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
             .ok_or_else(|| anyhow!("Training report has an invalid held-out metric"))?;
@@ -1298,6 +1299,8 @@ async fn execute_training_job(
             loaded.manifest.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
                 && loaded.manifest.mechanism.canonical_name() == job.spec.role
                 && loaded.manifest.parameter_count <= job.spec.max_trainable_parameters as usize
+                && role_result.get("parameters").and_then(Value::as_u64)
+                    == Some(loaded.manifest.parameter_count as u64)
                 && role_result.get("checkpoint_sha256").and_then(Value::as_str)
                     == Some(loaded.manifest.checkpoint_sha256.as_str()),
             "Native Noesis artifact does not match the pinned role or report"
@@ -1314,7 +1317,7 @@ async fn execute_training_job(
             "evaluator_id":"noesis_roles.same_runner_test_split.v1",
             "evaluator_independent":false,
             "held_out_examples":test_instances,
-            "metric_name":"test_candidate_success_rate",
+            "metric_name":metric_name,
             "metric_value":metric_value,
             "dataset_identity":identity,
             "optimizer_updates":expected_updates,
@@ -1327,7 +1330,7 @@ async fn execute_training_job(
             evaluation_bytes: evaluation_bytes.len() as u64,
             evaluator_id: "noesis_roles.same_runner_test_split.v1".into(),
             held_out_examples: test_instances,
-            metric_name: "test_candidate_success_rate".into(),
+            metric_name: metric_name.into(),
             metric_value,
         };
         store.finish_executed_training_job(
@@ -1345,6 +1348,14 @@ async fn execute_training_job(
             let _ = store.fail_training_job(id, running.revision, "output_validation_failed");
             Err(error)
         }
+    }
+}
+
+fn noesis_training_metric_name(role: &str) -> &'static str {
+    if role == "solver" {
+        "solver_trajectory_success_rate"
+    } else {
+        "test_candidate_success_rate"
     }
 }
 
@@ -3490,4 +3501,21 @@ async fn run_cli() -> Result<()> {
         },
     };
     output(response, cli.json)
+}
+
+#[cfg(test)]
+mod training_metric_tests {
+    use super::noesis_training_metric_name;
+
+    #[test]
+    fn solver_uses_navigation_success_as_its_primary_metric() {
+        assert_eq!(
+            noesis_training_metric_name("solver"),
+            "solver_trajectory_success_rate"
+        );
+        assert_eq!(
+            noesis_training_metric_name("critic"),
+            "test_candidate_success_rate"
+        );
+    }
 }

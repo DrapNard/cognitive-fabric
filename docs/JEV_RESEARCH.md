@@ -1906,7 +1906,9 @@ A supervised v2 Solver job using the same seed and 8/4/4 split completed through
 4 GiB address-space ceiling. The parent verified the runner pin, generated
 split hashes, 8 total updates, 9,912 parameters, report counts and loaded
 manifest/checkpoint bundle before persisting completion. The bundled artifact
-was 45,492 bytes. Its same-runner test candidate success metric was 0.28; it is
+was 45,492 bytes. Its same-runner test candidate success metric was 0.28, while
+the primary Solver trajectory success metric was 0.5 over four held-out mazes.
+The supervisor records the trajectory metric as Solver's primary result; it is
 not independent evidence and is not promoted or registered as an active model.
 Ctrl-C kills/reaps and marks the job interrupted, but compatible training-state
 resume and cancellation from a separate CLI process remain unimplemented. The
