@@ -5807,9 +5807,9 @@ selection inspection.
 candidate's job provenance and content-addressed bundle before loading. This is
 an operator-managed experimental startup choice: candidate rows remain
 `inactive`, task outputs remain unverified, and pins do not establish quality,
-neural safety, promotion or physical memory reclamation after unload. Durable
-production supports the five Noesis roles; a general Praxis or expert artifact
-registry path is not yet implemented.
+neural safety, promotion or physical memory reclamation after unload. The
+candidate registry supports the five Noesis roles and one bounded Praxis
+profile; a general Expert artifact registry remains unimplemented.
 
 ## Durable Solver→Critic pair sessions — 2026-12-12
 
