@@ -62,6 +62,9 @@ selection. Pair-specific startup loading is implemented experimentally through
 `--native-noesis-pair-current-selection --approve-native-noesis-candidates`.
 The server revalidates the selected job and complete bundle, loads Solver and
 Critic together, and enforces the registered contract digest for pair sessions.
+`crates/cogfabric-server/tests/registered_pair_startup.rs` covers the registry
+selection through authenticated durable-session step with compact fixture
+artifacts; it does not measure learned quality.
 Outputs remain unverified; live pair replacement, ordinary-task routing through
 the pair, independent quality evidence, and useful cognitive competence remain
 unimplemented.

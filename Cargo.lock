@@ -1366,6 +1366,7 @@ dependencies = [
  "axum",
  "clap",
  "cogfabric",
+ "cogfabric-jev-model",
  "futures-util",
  "libc",
  "reqwest",

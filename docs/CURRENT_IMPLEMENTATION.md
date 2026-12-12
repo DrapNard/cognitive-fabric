@@ -196,8 +196,11 @@ pin. `cogfabric-server --native-noesis-pair-current-selection
 --approve-native-noesis-candidates` revalidates the selected job and complete
 pair bundle, loads both roles together, and restricts pair-session contracts to
 the selected contract digest. Loading is process-scoped and requires explicit
-startup approval. Pair outputs remain unverified; the same-runner metric does
-not establish independent quality or competence.
+startup approval. `registered_pair_startup.rs` exercises registration, selection,
+server startup and one authenticated durable pair-session step using compact
+integration-fixture artifacts; this checks lifecycle wiring, not training
+quality. Pair outputs remain unverified; the same-runner metric does not
+establish independent quality or competence.
 
 The modular Noesis differentiable training output exposes Arche's projected
 peer message. The lab now supports a joint Solver→Critic training mode with

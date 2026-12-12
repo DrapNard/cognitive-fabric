@@ -1,0 +1,378 @@
+use cogfabric::{
+    engine::Engine,
+    store::{
+        training_jobs::{
+            TrainingJobConfig, TrainingJobSpec, TrainingResult, NOESIS_PAIR_PARAMETER_COUNT,
+            NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
+        },
+        Store,
+    },
+};
+use cogfabric_jev_model::{
+    checkpoint_bytes, cpu_device,
+    modular_noesis::{
+        encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel,
+        ModularNoesisPairContract, NoesisMechanism,
+    },
+};
+use serde_json::{json, Value};
+use std::{
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const API_KEY: &str = "0123456789abcdef0123456789abcdef";
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn unique_home() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "cgf-registered-pair-startup-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
+fn prepare_selected_pair(home: &Path) -> (String, Value) {
+    std::fs::create_dir_all(home).unwrap();
+    let store = Store::open(&home.join("fabric.sqlite3")).unwrap();
+    let artifact_root = home.join("training-artifacts");
+    let runner_root = home.join("training-runners");
+    let runner = store
+        .register_training_runner(
+            NOESIS_ROLE_TRAINER_ID,
+            NOESIS_ROLE_TRAINER_REVISION,
+            b"\x7fELF-pair-startup-fixture-runner",
+            &runner_root,
+        )
+        .unwrap();
+    let pair_run_sha256 = cogfabric::store::sha256(b"registered-pair-startup-run");
+    let teacher_model_sha256 = cogfabric::store::sha256(b"registered-pair-startup-teacher");
+    let spec = TrainingJobSpec {
+        format_version: 2,
+        capability: "noesis.solver_critic_pair.maze4x4.v1".into(),
+        role: "solver_critic_pair".into(),
+        architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+        architecture_revision: "2".into(),
+        trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+        trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+        trainer_config: Some(TrainingJobConfig::NoesisSolverCriticPair {
+            train_instances: 8,
+            validation_instances: 4,
+            test_instances: 4,
+            learning_rate_micros: 1_000,
+            pair_run_sha256: pair_run_sha256.clone(),
+            teacher_model_sha256: teacher_model_sha256.clone(),
+        }),
+        dataset_sha256: cogfabric::store::sha256(b"registered-pair-dataset"),
+        train_split_sha256: cogfabric::store::sha256(b"registered-pair-train"),
+        validation_split_sha256: cogfabric::store::sha256(b"registered-pair-validation"),
+        test_split_sha256: cogfabric::store::sha256(b"registered-pair-test"),
+        source: "integration fixture".into(),
+        license: "CC0-1.0".into(),
+        seed: 7,
+        max_epochs: 1,
+        max_updates: 24,
+        max_trainable_parameters: NOESIS_PAIR_PARAMETER_COUNT,
+        max_wall_seconds: 30,
+        max_cuda_vram_bytes: 0,
+    };
+    let job = store.create_training_job(spec.clone()).unwrap();
+    let running = store
+        .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+        .unwrap();
+
+    let device = cpu_device();
+    let solver = ModularNoesisModel::new(NoesisMechanism::Solver, 3, 2, 12, 4, 5, &device).unwrap();
+    let critic = ModularNoesisModel::new(NoesisMechanism::Critic, 3, 2, 12, 4, 5, &device).unwrap();
+    let solver_checkpoint = checkpoint_bytes(&solver).unwrap();
+    let critic_checkpoint = checkpoint_bytes(&critic).unwrap();
+    let solver_manifest = ModularNoesisManifest::for_model(
+        "registered-pair.solver.v1",
+        NoesisMechanism::Solver,
+        &solver,
+        1,
+        &solver_checkpoint,
+    );
+    let critic_manifest = ModularNoesisManifest::for_model(
+        "registered-pair.critic.v1",
+        NoesisMechanism::Critic,
+        &critic,
+        1,
+        &critic_checkpoint,
+    );
+    let pair_contract = ModularNoesisPairContract::solver_to_critic(
+        &solver_manifest,
+        &critic_manifest,
+        &pair_run_sha256,
+    )
+    .unwrap();
+    let contract_json = pair_contract.to_json_bytes().unwrap();
+    let pair_artifact = serde_json::to_vec(&json!({
+        "format_version": 1,
+        "pair_run_sha256": pair_run_sha256,
+        "solver_artifact_bundle": encode_artifact_bundle(
+            &solver_manifest.to_json_bytes().unwrap(),
+            &solver_checkpoint,
+        ).unwrap(),
+        "critic_artifact_bundle": encode_artifact_bundle(
+            &critic_manifest.to_json_bytes().unwrap(),
+            &critic_checkpoint,
+        ).unwrap(),
+        "pair_contract_json": contract_json,
+        "pair_contract_sha256": pair_contract.contract_sha256().unwrap(),
+    }))
+    .unwrap();
+    let evaluation = serde_json::to_vec(&json!({
+        "evaluator_id":"noesis_roles.paired_test_ablation.v1",
+        "held_out_examples":4,
+        "metric_name":"learned_message_selected_success_rate",
+        "metric_value":0.25,
+        "experiment":"jev_modular_noesis_solver_critic_pair_v1",
+        "selected_role":"solver_critic_pair",
+        "pair_run_sha256":pair_run_sha256,
+        "evaluator_independent":false,
+        "trainer_sha256":runner.sha256,
+        "optimizer_updates":24,
+        "dataset_identity":{
+            "role":"solver_critic_pair",
+            "seed":7,
+            "dataset_sha256":spec.dataset_sha256,
+            "train_split_sha256":spec.train_split_sha256,
+            "validation_split_sha256":spec.validation_split_sha256,
+            "test_split_sha256":spec.test_split_sha256,
+            "teacher_model_sha256":teacher_model_sha256
+        }
+    }))
+    .unwrap();
+    let result = TrainingResult {
+        artifact_sha256: cogfabric::store::sha256(&pair_artifact),
+        artifact_bytes: pair_artifact.len() as u64,
+        evaluation_sha256: cogfabric::store::sha256(&evaluation),
+        evaluation_bytes: evaluation.len() as u64,
+        evaluator_id: "noesis_roles.paired_test_ablation.v1".into(),
+        held_out_examples: 4,
+        metric_name: "learned_message_selected_success_rate".into(),
+        metric_value: 0.25,
+    };
+    store
+        .finish_executed_training_job(
+            &job.id,
+            running.revision,
+            result,
+            &pair_artifact,
+            &evaluation,
+            &artifact_root,
+        )
+        .unwrap();
+    let candidate = store
+        .register_noesis_pair_candidate(&job.id, &artifact_root)
+        .unwrap();
+    store
+        .select_noesis_pair_candidate(
+            &candidate.id,
+            candidate.version,
+            &candidate.artifact_sha256,
+            0,
+            true,
+            &artifact_root,
+        )
+        .unwrap();
+    (
+        home.to_string_lossy().into_owned(),
+        serde_json::from_slice(&contract_json).unwrap(),
+    )
+}
+
+async fn wait_until_ready(child: &mut ChildGuard, base: &str) -> bool {
+    let client = reqwest::Client::new();
+    for _ in 0..120 {
+        if child.0.try_wait().unwrap().is_some() {
+            return false;
+        }
+        if client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(API_KEY)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
+    let home = unique_home();
+    let (home_string, contract) = prepare_selected_pair(&home);
+    let store = Store::open(&home.join("fabric.sqlite3")).unwrap();
+    let selection = store
+        .current_noesis_pair_candidate_selection()
+        .unwrap()
+        .unwrap();
+    let pair_artifacts = store
+        .noesis_pair_candidate_artifacts(
+            &selection.candidate_id,
+            selection.candidate_version,
+            &selection.artifact_sha256,
+            &home.join("training-artifacts"),
+        )
+        .unwrap();
+    let engine = Engine::new(
+        cogfabric::config::Config::default(),
+        std::sync::Arc::new(store),
+    )
+    .with_registered_modular_noesis_pair_candidate(
+        &pair_artifacts.candidate,
+        pair_artifacts.artifact_bundle,
+        true,
+    )
+    .unwrap();
+    let pair_contract =
+        ModularNoesisPairContract::from_json_bytes(&serde_json::to_vec(&contract).unwrap())
+            .unwrap();
+    let entity_ids = vec!["entity-a".into(), "entity-b".into()];
+    let solver_state = engine
+        .initialize_modular_noesis_state(NoesisMechanism::Solver, entity_ids.clone())
+        .unwrap();
+    let critic_state = engine
+        .initialize_modular_noesis_state(NoesisMechanism::Critic, entity_ids)
+        .unwrap();
+    let solver_input = cogfabric_jev_model::modular_noesis::ModularNoesisInput::new(
+        vec![0.1, 0.2, 0.3, -0.1, -0.2, -0.3],
+        vec![0.0, 0.0, 0.0, 0.0],
+    );
+    let critic_input = cogfabric_jev_model::modular_noesis::ModularNoesisInput::new(
+        vec![0.1, 0.2, 0.3, -0.1, -0.2, -0.3],
+        vec![0.0, 1.0, 1.0, 0.0],
+    )
+    .with_candidate(cogfabric_jev_model::modular_noesis::TypedHypothesis {
+        id: "candidate.registered.pair".into(),
+        values: vec![
+            cogfabric_jev_model::modular_noesis::StructuredValue::IntegerVector(vec![0, 1]),
+        ],
+        confidence: 0.5,
+        origin: NoesisMechanism::Solver,
+    });
+    let direct = engine
+        .infer_modular_noesis_solver_critic(
+            &pair_contract,
+            solver_input,
+            critic_input,
+            vec![1, 1, 1, 1],
+            solver_state,
+            critic_state,
+            2,
+            1.0,
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap();
+    assert!(!direct.verified);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_cogfabric-server"))
+            .env("COGFABRIC_SERVER_API_KEY", API_KEY)
+            .arg("--home")
+            .arg(&home_string)
+            .arg("--bind")
+            .arg(address.to_string())
+            .arg("--native-noesis-pair-current-selection")
+            .arg("--approve-native-noesis-candidates")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let base = format!("http://{address}");
+    assert!(wait_until_ready(&mut child, &base).await);
+    let client = reqwest::Client::new();
+    let created = client
+        .post(format!("{base}/v1/jev/noesis-pair-sessions"))
+        .bearer_auth(API_KEY)
+        .json(&json!({
+            "schema_version":1,
+            "contract":contract,
+            "entity_ids":["entity-a","entity-b"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+    let created: Value = created.json().await.unwrap();
+    let session_id = created["session"]["id"].as_str().unwrap();
+    let step = client
+        .post(format!(
+            "{base}/v1/jev/noesis-pair-sessions/{session_id}/step"
+        ))
+        .bearer_auth(API_KEY)
+        .json(&json!({
+            "schema_version":1,
+            "contract":contract,
+            "solver_input":{
+                "schema_version":2,
+                "observation_features":[0.1,0.2,0.3,-0.1,-0.2,-0.3],
+                "candidate_features":[0.0,0.0,0.0,0.0],
+                "candidate_hypothesis":null
+            },
+            "critic_input":{
+                "schema_version":2,
+                "observation_features":[0.1,0.2,0.3,-0.1,-0.2,-0.3],
+                "candidate_features":[0.0,1.0,1.0,0.0],
+                "candidate_hypothesis":{
+                    "id":"candidate.registered.pair",
+                    "values":[{"type":"integer_vector","value":[0,1]}],
+                    "confidence":0.5,
+                    "origin":"solver"
+                }
+            },
+            "attention_mask":[1,1,1,1],
+            "max_steps":2,
+            "halt_threshold":1.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = step.status();
+    let body = step.text().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let step: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(step["result"]["verified"], false);
+    assert_eq!(step["result"]["status"], "unverified");
+    assert_eq!(step["session"]["steps"], 1);
+    assert_eq!(
+        step["session"]["solver_state"]["cycle"],
+        step["session"]["critic_state"]["cycle"]
+    );
+    let closed = client
+        .post(format!(
+            "{base}/v1/jev/noesis-pair-sessions/{session_id}/close"
+        ))
+        .bearer_auth(API_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), reqwest::StatusCode::OK);
+
+    drop(child);
+    let _ = std::fs::remove_dir_all(home);
+}
