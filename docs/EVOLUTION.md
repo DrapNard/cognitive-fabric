@@ -6,10 +6,14 @@ Level C has a durable operator-managed native training-job ledger, an
 immutable, content-addressed native trainer registry, and supervised one-shot
 execution for the fixed Noesis role trainer. Format-2 job specs pin its role,
 data split identities, configuration, parameter floor, update budget and
-CPU-only device. Independent evaluation, compatible optimizer/RNG recovery,
-candidate registration and activation remain unintegrated. Offline LoRA
-training remains a separate optional Python experiment; neural promotion is
-disabled. Level D architecture reconstruction remains future research.
+CPU-only device. Completed Noesis Solver bundles can be registered in a
+separate immutable native model registry and subsequently loaded into an
+explicitly approved Engine instance. These candidates remain inactive, their
+same-runner evaluation is not independent, and there is no activation or
+automatic dispatch path. Independent evaluation and compatible optimizer/RNG
+recovery remain unintegrated. Offline LoRA training remains a separate optional
+Python experiment; neural promotion is disabled. Level D architecture
+reconstruction remains future research.
 
 ## Native training-job ledger and runner registry (schema 13)
 
@@ -46,8 +50,8 @@ Execution currently has no compatible optimizer/RNG checkpoint, so it is a
 one-shot lifecycle. A process interrupted by Ctrl-C is marked interrupted but
 cannot resume; a wall timeout or invalid output fails the job. A separate CLI
 cancel does not signal a live child. The test metric is emitted by the same
-trainer on its held-out split and is not an independent evaluator; completion
-does not create or activate a model candidate. Process limits are not a complete
+trainer on its held-out split and is not an independent evaluator. Completion
+does not activate a model candidate. Process limits are not a complete
 same-user sandbox or process-tree boundary.
 
 The operator-managed lifecycle can still record run state and artifacts:
@@ -69,12 +73,31 @@ artifact file; it never creates a successful job record. The inventory is owner
 local consistency evidence, not protection against the same owner modifying the
 database or files.
 
-This foundation does not yet execute/recover a live training process, persist
-optimizer/RNG state compatibility metadata, independently run held-out evaluation,
-automatically register the output as an inactive model candidate, or connect a
-new expert into Praxis/Noesis. The Jev research runners remain experimental
-programs. Do not treat this ledger or registry as proof that a model was trained
-or acquired a useful capability.
+## Inactive native candidate registry (schema 14)
+
+`native-candidate register JOB_ID` accepts only a completed supervised v2 job
+with a pinned trainer. Rust re-reads the content-addressed artifact, decodes and
+loads its manifest/checkpoint on Flex CPU, and checks its role, architecture,
+parameter cap, artifact digest and job provenance before transactionally writing
+an immutable version row plus append-only audit event. `native-candidate list`
+shows candidates. The record state is constrained to `inactive`; there is no
+activation, promotion or weight mutation command. Same-runner evaluation hashes
+are provenance and are explicitly not independent approval.
+
+`Store::native_candidate_bundle` revalidates the completed job, candidate row,
+bundle digest and model manifest before returning bytes. An operator can then
+pass the bundle to `Engine::with_modular_noesis_bundles(..., true)`, which
+requires `model.select` authority and explicit approval, pins the bundle hash
+inside that Engine instance, and does not change global configuration. The
+inference result remains `unverified`; a separate independently implemented
+evaluator and task-level verification remain required.
+
+Schema migration, atomic rollback, duplicate registration, immutable inactive
+state, artifact reload and real native Engine inference have focused tests.
+Optimizer/RNG recovery, independent evaluation, service/CLI selection of these
+candidate IDs, dynamic unload/replacement, and a production-safe activation gate
+remain incomplete. The Jev research runners remain experimental programs. Do not
+treat registry provenance as proof of model quality or useful capability.
 
 ## Offline training experiment validation
 

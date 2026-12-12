@@ -9109,3 +9109,14 @@ requires the report parameter count to equal the parameter count in the
 reloaded native manifest, in addition to enforcing the configured maximum.
 `cargo test --bin cogfabric training_metric_tests` covers metric selection;
 artifact/report validation remains part of the end-to-end training-job tests.
+
+## Inactive native artifact registry and Engine bundle loading — 2026-12-12
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Versioned native Noesis artifact registration | Partial | Schema-14 `native_model_candidates`, `Store::register_native_candidate`, `native-candidate register/list`; validates completed runner-pinned v2 job, result hashes, bundle, Flex-loaded role/architecture/parameter cap; immutable inactive rows and append-only audit | Same-runner evaluation is non-independent; only format-2 Noesis artifacts are accepted; no activation, independent evaluator, or candidate-ID-based service dispatch |
+| Execution of a registered bundle | Partial | `Store::native_candidate_bundle` revalidates provenance/content; `Engine::with_modular_noesis_bundles` requires `model.select` and explicit approval; regression runs a registered Solver artifact through native inference and asserts `unverified` | Per-instance load only; no dynamic unload/replacement, durable selection policy, independent result verification, or active registry state |
+| Schema migration and registry integrity | Implemented | v13→14 migration, atomic conflict rollback, duplicate job rejection, immutable/inactive-state triggers, artifact tamper checks and role/architecture validation | Same-user DB/file modification remains detectable integrity failure, not hostile-owner isolation |
+
+Focused verification: `cargo test --lib store::native_candidates::tests` and
+`cargo test --lib execution_settings_tests::modular_noesis_critic_loads_independently_and_carries_state` pass. The small Solver integration uses a synthetic untrained initialization serialized as an artifact fixture; it verifies loading and inference plumbing only, not a trained candidate or useful competence.

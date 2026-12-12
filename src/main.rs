@@ -786,6 +786,17 @@ enum Command {
         #[command(subcommand)]
         action: TrainingJobAction,
     },
+    /// Inspect or register immutable native model artifacts; registration never activates them.
+    NativeCandidate {
+        #[command(subcommand)]
+        action: NativeCandidateAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum NativeCandidateAction {
+    Register { job_id: String },
+    List,
 }
 
 #[derive(Subcommand)]
@@ -1739,6 +1750,18 @@ async fn run_cli() -> Result<()> {
         cogfabric::projects::Selection::parse(reference)?;
     }
     let cfg = Config::load(cli.home, cli.backend)?;
+    if let Command::NativeCandidate { action } = &cli.command {
+        security::authorize("human-cli", "model.register")?;
+        cfg.prepare()?;
+        let store = Store::open_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+        let value = match action {
+            NativeCandidateAction::Register { job_id } => serde_json::to_value(
+                store.register_native_candidate(job_id, &cfg.home.join("training-artifacts"))?,
+            )?,
+            NativeCandidateAction::List => serde_json::to_value(store.native_model_candidates()?)?,
+        };
+        return output(value, cli.json);
+    }
     if let Command::TrainingJob { action } = &cli.command {
         let prepared_spec = if let TrainingJobAction::Create { spec } = action {
             let bytes = security::read_regular_bytes(
@@ -2522,6 +2545,9 @@ async fn run_cli() -> Result<()> {
         }
         Command::TrainingJob { .. } => {
             bail!("Training job management must run before runtime initialization")
+        }
+        Command::NativeCandidate { .. } => {
+            bail!("Native candidate management must run before runtime initialization")
         }
         Command::ModuleWorker { .. }
         | Command::AgentWorker { .. }

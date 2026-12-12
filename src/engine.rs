@@ -575,6 +575,46 @@ impl Engine {
         Ok(self)
     }
 
+    /// Load hash-pinned, already validated native Noesis bundles into this
+    /// Engine instance after explicit operator approval. This changes only the
+    /// returned Engine instance; it does not activate or persist any model.
+    pub fn with_modular_noesis_bundles(
+        mut self,
+        artifacts: std::collections::BTreeMap<
+            cogfabric_jev_model::modular_noesis::NoesisMechanism,
+            Vec<u8>,
+        >,
+        human_approve: bool,
+    ) -> Result<Self> {
+        use cogfabric_jev_model::modular_noesis::{decode_artifact_bundle, LoadedModularNoesis};
+
+        crate::security::authorize("human-cli", "model.select")?;
+        if !human_approve {
+            bail!("Modular Noesis bundles require explicit operator approval")
+        }
+        if artifacts.is_empty() || artifacts.len() > 5 {
+            bail!("Modular Noesis requires one to five explicit mechanism bundles")
+        }
+        let mut models = std::collections::BTreeMap::new();
+        for (mechanism, bundle) in artifacts {
+            let (manifest_bytes, checkpoint_bytes) = decode_artifact_bundle(&bundle)?;
+            let model = LoadedModularNoesis::load_bytes_flex(&manifest_bytes, &checkpoint_bytes)?;
+            if model.manifest.mechanism != mechanism || model.manifest.training_steps == 0 {
+                bail!("Noesis bundle mechanism identity or training metadata mismatch")
+            }
+            let artifact_sha256 = crate::store::sha256(&bundle);
+            models.insert(
+                mechanism,
+                LoadedNoesisMechanism {
+                    model: Arc::new(model),
+                    artifact_sha256,
+                },
+            );
+        }
+        self.modular_noesis_models = Some(Arc::new(models));
+        Ok(self)
+    }
+
     /// Initialize a state snapshot bound to the currently loaded role artifact.
     /// The caller can persist this snapshot and resume only against the same
     /// mechanism manifest and checkpoint hash.
@@ -4249,8 +4289,8 @@ mod execution_settings_tests {
     #[tokio::test]
     async fn modular_noesis_critic_loads_independently_and_carries_state() {
         use cogfabric_jev_model::modular_noesis::{
-            LoadedModularNoesis, ModularNoesisInput, ModularNoesisManifest, ModularNoesisModel,
-            NoesisMechanism,
+            encode_artifact_bundle, LoadedModularNoesis, ModularNoesisInput, ModularNoesisManifest,
+            ModularNoesisModel, NoesisMechanism,
         };
 
         let store = Arc::new(Store::in_memory().unwrap());
@@ -4270,15 +4310,13 @@ mod execution_settings_tests {
             &checkpoint,
         );
         let manifest_bytes = manifest.to_json_bytes().unwrap();
-        let manifest_path = root.join("critic.manifest.json");
-        std::fs::write(&manifest_path, &manifest_bytes).unwrap();
-        std::fs::write(manifest_path.with_extension("bpk"), &checkpoint).unwrap();
+        let bundle = encode_artifact_bundle(&manifest_bytes, &checkpoint).unwrap();
         let loaded = LoadedModularNoesis::load_bytes(&manifest_bytes, &checkpoint, device).unwrap();
         let state = loaded
             .initialize_state(vec!["entity-a".into(), "entity-b".into()])
             .unwrap();
         let mut artifacts = std::collections::BTreeMap::new();
-        artifacts.insert(NoesisMechanism::Critic, manifest_path);
+        artifacts.insert(NoesisMechanism::Critic, bundle);
         let engine = Engine::new(
             Config {
                 max_cycles: 4,
@@ -4286,7 +4324,7 @@ mod execution_settings_tests {
             },
             store.clone(),
         )
-        .with_modular_noesis_artifacts(artifacts, true)
+        .with_modular_noesis_bundles(artifacts, true)
         .unwrap();
         let input = ModularNoesisInput::new(
             vec![0.1, 0.2, 0.3, -0.1, -0.2, -0.3],

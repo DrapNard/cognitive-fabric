@@ -59,6 +59,26 @@ fn cli_requires_approval_and_rejects_a_runner_with_an_invalid_descriptor() {
 }
 
 #[test]
+fn native_candidate_cli_lists_registry_and_refuses_unknown_jobs() {
+    let home = std::env::temp_dir().join(format!("cgf-native-candidate-cli-{}", Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+    let listed = require_success(run(&home, &["native-candidate", "list"]));
+    assert_eq!(listed.as_array().unwrap().len(), 0);
+    let unknown = run(
+        &home,
+        &[
+            "native-candidate",
+            "register",
+            "00000000-0000-4000-8000-000000000000",
+        ],
+    );
+    assert!(!unknown.status.success());
+    let listed = require_success(run(&home, &["native-candidate", "list"]));
+    assert_eq!(listed.as_array().unwrap().len(), 0);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn cli_runs_durable_training_job_checkpoint_and_artifact_handoff() {
     let home = std::env::temp_dir().join(format!("cgf-training-job-cli-{}", Uuid::new_v4()));
     fs::create_dir(&home).unwrap();

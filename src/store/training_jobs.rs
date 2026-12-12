@@ -1864,7 +1864,7 @@ mod tests {
         migration
             .lock()
             .unwrap()
-            .execute_batch("DROP TABLE training_runners; DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs; PRAGMA user_version=11;")
+            .execute_batch("DROP TABLE native_model_candidate_events; DROP TABLE native_model_candidates; DROP TABLE training_runners; DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs; PRAGMA user_version=11;")
             .unwrap();
         drop(migration);
         let migrated = Store::open(&database).unwrap();
@@ -1977,7 +1977,7 @@ mod tests {
         connection
             .execute_batch(
                 "DROP TRIGGER training_jobs_runner_pin;
-                 DROP TABLE training_runners;
+                 DROP TABLE native_model_candidate_events; DROP TABLE native_model_candidates; DROP TABLE training_runners;
                  ALTER TABLE training_jobs DROP COLUMN trainer_sha256;
                  PRAGMA user_version=12;",
             )

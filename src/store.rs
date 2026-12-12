@@ -13,6 +13,7 @@ use uuid::Uuid;
 #[cfg(test)]
 #[path = "store/agent_sessions_migration_tests.rs"]
 mod agent_sessions_migration_tests;
+pub mod native_candidates;
 #[cfg(test)]
 mod skill_inventory_tests;
 pub mod training_jobs;
@@ -55,7 +56,57 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 13;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 14;
+
+const NATIVE_CANDIDATES_SCHEMA_V14: &str = r#"
+CREATE TABLE native_model_candidates (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ capability TEXT NOT NULL CHECK(length(CAST(capability AS BLOB)) BETWEEN 1 AND 96),
+ role TEXT NOT NULL CHECK(length(CAST(role AS BLOB)) BETWEEN 1 AND 32),
+ version INTEGER NOT NULL CHECK(version BETWEEN 1 AND 1000000),
+ job_id TEXT NOT NULL UNIQUE REFERENCES training_jobs(id) ON DELETE RESTRICT,
+ spec_sha256 TEXT NOT NULL CHECK(length(spec_sha256)=64 AND spec_sha256 NOT GLOB '*[^0-9a-f]*'),
+ trainer_sha256 TEXT NOT NULL CHECK(length(trainer_sha256)=64 AND trainer_sha256 NOT GLOB '*[^0-9a-f]*'),
+ architecture_id TEXT NOT NULL CHECK(length(CAST(architecture_id AS BLOB)) BETWEEN 1 AND 96),
+ architecture_revision TEXT NOT NULL CHECK(length(CAST(architecture_revision AS BLOB)) BETWEEN 1 AND 64),
+ artifact_kind TEXT NOT NULL DEFAULT 'artifact' CHECK(artifact_kind='artifact'),
+ artifact_sha256 TEXT NOT NULL CHECK(length(artifact_sha256)=64 AND artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ artifact_bytes INTEGER NOT NULL CHECK(artifact_bytes BETWEEN 1 AND 64000000),
+ evaluation_sha256 TEXT NOT NULL CHECK(length(evaluation_sha256)=64 AND evaluation_sha256 NOT GLOB '*[^0-9a-f]*'),
+ state TEXT NOT NULL CHECK(state='inactive'),
+ created REAL NOT NULL,
+ UNIQUE(capability,role,version),
+ FOREIGN KEY(job_id,artifact_kind,artifact_sha256)
+   REFERENCES training_job_blobs(job_id,kind,sha256) ON DELETE RESTRICT
+);
+CREATE INDEX native_model_candidates_role_version
+ ON native_model_candidates(capability,role,version DESC);
+CREATE TRIGGER native_model_candidates_quota BEFORE INSERT ON native_model_candidates
+WHEN (SELECT count(*) FROM native_model_candidates)>=1024
+BEGIN SELECT RAISE(ABORT,'native model candidate registry capacity exhausted'); END;
+CREATE TRIGGER native_model_candidates_no_update BEFORE UPDATE ON native_model_candidates BEGIN
+ SELECT RAISE(ABORT,'native model candidates are immutable');
+END;
+CREATE TRIGGER native_model_candidates_no_delete BEFORE DELETE ON native_model_candidates BEGIN
+ SELECT RAISE(ABORT,'native model candidates are retained');
+END;
+CREATE TABLE native_model_candidate_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ candidate_id TEXT NOT NULL REFERENCES native_model_candidates(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind='registered_inactive'),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE INDEX native_model_candidate_events_candidate
+ ON native_model_candidate_events(candidate_id,id);
+CREATE TRIGGER native_model_candidate_events_no_update BEFORE UPDATE ON native_model_candidate_events BEGIN
+ SELECT RAISE(ABORT,'native candidate events are append-only');
+END;
+CREATE TRIGGER native_model_candidate_events_no_delete BEFORE DELETE ON native_model_candidate_events BEGIN
+ SELECT RAISE(ABORT,'native candidate events are append-only');
+END;
+PRAGMA user_version=14;
+"#;
 
 const MANAGED_RESIDENCY_SCHEMA: &str = r#"
 CREATE TABLE managed_residency_receipts (
@@ -748,6 +799,9 @@ impl Store {
         }
         if version < 13 {
             tx.execute_batch(TRAINING_RUNNERS_SCHEMA_V13)?;
+        }
+        if version < 14 {
+            tx.execute_batch(NATIVE_CANDIDATES_SCHEMA_V14)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -2125,7 +2179,7 @@ mod tests {
         {
             let db = store.lock().unwrap();
             db.execute_batch(
-                "DROP TABLE training_runners; DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs;
+                "DROP TABLE native_model_candidate_events; DROP TABLE native_model_candidates; DROP TABLE training_runners; DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs;
                  DROP TABLE agent_session_calls; DROP TABLE agent_sessions;
                  DROP TRIGGER project_memory_records_no_update; DROP TRIGGER project_memory_records_no_delete; DROP INDEX project_memory_project_revision; DROP TABLE project_memory_records;
                  DROP TRIGGER project_profiles_no_update; DROP TRIGGER project_profiles_no_delete; DROP INDEX project_profiles_inventory; DROP TABLE project_profiles;
