@@ -6,10 +6,65 @@
 
 use crate::store::{training_jobs::TrainingJobState, Store};
 use anyhow::{anyhow, ensure, Context, Result};
-use std::process::ExitStatus;
+use std::{
+    fs,
+    os::fd::AsRawFd,
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
+    path::Path,
+    process::ExitStatus,
+};
 use tokio::{process::Child, time::Duration};
 
 const STATE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// A per-job OS lock held by both the supervisor and its runner child. If the
+/// supervisor exits unexpectedly, the child keeps the lease until it exits.
+pub struct TrainingRunLease {
+    file: fs::File,
+}
+
+impl TrainingRunLease {
+    pub fn acquire(path: &Path, create: bool) -> Result<Self> {
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW);
+        if create {
+            options.create(true).mode(0o600);
+        } else {
+            let metadata = fs::symlink_metadata(path)?;
+            ensure!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "Training run lease must be a regular file"
+            );
+        }
+        let file = options.open(path)?;
+        ensure!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "Training run lease is held by an active supervisor or runner"
+        );
+        Ok(Self { file })
+    }
+
+    /// Keep the lock descriptor open in the exec'd runner, so a supervisor
+    /// crash cannot make a live child look orphaned and safe to restart.
+    pub fn inherit_by(&self, command: &mut tokio::process::Command) {
+        let descriptor = self.file.as_raw_fd();
+        unsafe {
+            command.as_std_mut().pre_exec(move || {
+                let flags = libc::fcntl(descriptor, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum SupervisedRunnerOutcome {
@@ -112,4 +167,32 @@ pub async fn supervise_training_runner(
 /// successful training completion.
 pub fn state_change_error(state: &TrainingJobState) -> anyhow::Error {
     anyhow!("Training runner stopped and reaped after job state changed to {state:?}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TrainingRunLease;
+    use std::{fs, path::PathBuf};
+    use tokio::process::Command;
+
+    fn lease_path() -> PathBuf {
+        std::env::temp_dir().join(format!("training-run-lease-{}.lock", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn runner_inherits_lease_until_it_exits() {
+        let path = lease_path();
+        let lease = TrainingRunLease::acquire(&path, true).unwrap();
+        let mut command = Command::new("sleep");
+        command.arg("0.25");
+        lease.inherit_by(&mut command);
+        let mut child = command.spawn().unwrap();
+        drop(lease);
+
+        assert!(TrainingRunLease::acquire(&path, false).is_err());
+        assert!(child.wait().await.unwrap().success());
+        let recovered = TrainingRunLease::acquire(&path, false).unwrap();
+        drop(recovered);
+        fs::remove_file(path).unwrap();
+    }
 }

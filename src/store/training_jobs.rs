@@ -680,10 +680,15 @@ impl Store {
                     TrainingJobState::Checkpointed | TrainingJobState::Interrupted
                 )
                 && current.spec.format_version == 2
-                && current.trainer_sha256.as_deref() == Some(runner_sha256),
-            "Only a pinned, checkpointed format-2 job can resume"
+                && current.trainer_sha256.as_deref() == Some(runner_sha256)
+                && (current.state == TrainingJobState::Interrupted
+                    || current.checkpoint_sha256.is_some()),
+            "Only a pinned, recoverable format-2 job can resume"
         );
-        self.read_training_checkpoint(&current, checkpoint_root)?;
+        let has_checkpoint = current.checkpoint_sha256.is_some();
+        if has_checkpoint {
+            self.read_training_checkpoint(&current, checkpoint_root)?;
+        }
         let db = self.lock()?;
         let expected: Option<String> = db
             .query_row(
@@ -703,7 +708,8 @@ impl Store {
             TrainingJobState::Running,
             "resumed",
             serde_json::json!({
-                "resume": true,
+                "resume": has_checkpoint,
+                "restart_from_scratch": !has_checkpoint,
                 "runner_sha256": runner_sha256,
                 "checkpoint_sha256": current.checkpoint_sha256,
                 "step": current.checkpoint_step,
@@ -1056,6 +1062,31 @@ impl Store {
             TrainingJobState::Interrupted,
             "interrupted",
             serde_json::json!({"recovery_required":true}),
+        )
+    }
+
+    /// Record that a format-2 run has no live lease holder. Callers must acquire
+    /// the job's exclusive OS lease before using this recovery transition.
+    pub fn recover_orphaned_training_job(
+        &self,
+        id: &str,
+        expected_revision: u32,
+    ) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        let current = self.training_job(id)?;
+        ensure!(
+            current.revision == expected_revision
+                && current.state == TrainingJobState::Running
+                && current.spec.format_version == 2
+                && current.trainer_sha256.is_some(),
+            "Only a running, pinned format-2 job can be recovered as orphaned"
+        );
+        self.transition(
+            id,
+            expected_revision,
+            TrainingJobState::Interrupted,
+            "interrupted",
+            serde_json::json!({"orphan_recovered":true,"lease":"released","recovery_required":true}),
         )
     }
 
@@ -2005,6 +2036,11 @@ mod tests {
             resumed.trainer_sha256.as_deref(),
             Some(runner.sha256.as_str())
         );
+        let recovered = store
+            .recover_orphaned_training_job(&resumed.id, resumed.revision)
+            .unwrap();
+        assert_eq!(recovered.state, TrainingJobState::Interrupted);
+        assert_eq!(recovered.checkpoint_step, Some(1));
         fs::remove_dir_all(checkpoint_root).unwrap();
         assert!(crate::security::authorize("noesis", "training.job.manage").is_err());
         fs::remove_dir_all(runner_root).unwrap();

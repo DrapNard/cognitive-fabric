@@ -5533,9 +5533,10 @@ artifact hash. It stores exact bounded report bytes in SQLite, exposes
 hash-verified show/list/export commands, and enforces `independent_evaluation=false`.
 The evaluator hash is report-declared provenance, not executable attestation;
 semantic independence and neural safety evaluation are not established.
-Optimizer/RNG recovery, dynamic unload/replacement, and activation remain
-incomplete. Neural promotion is still gated. See `docs/EVOLUTION.md` and the
-latest implementation-matrix entries.
+Noesis model/Adam recovery is implemented experimentally in trainer revision
+0.1.4; Praxis optimizer recovery remains incomplete. Dynamic unload/replacement
+and activation also remain incomplete. Neural promotion is still gated. See
+`docs/EVOLUTION.md` and the latest implementation-matrix entries.
 
 ## Durable multi-role Noesis training smoke — 2026-12-12
 
@@ -5564,6 +5565,17 @@ authenticated server process, and advanced one durable session per role. This
 confirms lifecycle plumbing for every role; the tiny same-runner held-out
 metrics remain diagnostics only, not competence evidence or independent
 evaluation.
+
+Trainer revision 0.1.4 adds a bounded, content-hashed Noesis checkpoint for
+model parameters and Adam state. Its metadata pins the trainer and architecture,
+role, seed, update budget, learning rate, teacher lineage and exact data splits.
+The supervised runner validates those pins before restoring and records the
+last complete update on Ctrl-C interruption. An inherited per-job OS lease lets
+an operator retry recover a `running` job only after the supervisor and child
+have released it. If no checkpoint exists, the interrupted job starts from
+scratch. The trainer equivalence tests exercise deterministic synthetic data;
+hard machine crashes, detached descendants, Praxis recovery and broad training
+competence remain unverified.
 
 ## All-role Noesis training and durable serving smoke — 2026-12-12
 

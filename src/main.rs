@@ -1228,17 +1228,46 @@ async fn execute_training_job(
         MAX_CHECKPOINT_BYTES, MAX_JOB_RESULT_BYTES, NOESIS_ROLE_ARCHITECTURE_ID,
     };
 
-    let job = store.training_job(id)?;
+    let mut job = store.training_job(id)?;
     anyhow::ensure!(
-        job.revision == expected_revision
-            && matches!(
-                job.state,
-                TrainingJobState::Queued
-                    | TrainingJobState::Checkpointed
-                    | TrainingJobState::Interrupted
-            )
-            && job.spec.format_version == 2,
-        "Only the expected queued or resumable format-2 job can execute"
+        job.revision == expected_revision && job.spec.format_version == 2,
+        "Only the expected format-2 job can execute"
+    );
+    let mut run_lease = None;
+    if job.state == TrainingJobState::Running {
+        anyhow::ensure!(
+            !matches!(
+                job.spec.trainer_config.as_ref(),
+                Some(TrainingJobConfig::PraxisOrchestration { .. })
+            ),
+            "Praxis orchestration run recovery is not available"
+        );
+        let run_root = cfg.home.join("training-runs");
+        let run_root_metadata = fs::symlink_metadata(&run_root)?;
+        anyhow::ensure!(
+            run_root_metadata.is_dir() && !run_root_metadata.file_type().is_symlink(),
+            "Orphaned training run root must be a real directory"
+        );
+        let run_directory = run_root.join(id);
+        let run_metadata = fs::symlink_metadata(&run_directory)?;
+        anyhow::ensure!(
+            run_metadata.is_dir() && !run_metadata.file_type().is_symlink(),
+            "Orphaned training run directory must be a real directory"
+        );
+        run_lease = Some(cogfabric::training_supervisor::TrainingRunLease::acquire(
+            &run_directory.join("runner.lock"),
+            false,
+        )?);
+        job = store.recover_orphaned_training_job(id, expected_revision)?;
+    }
+    anyhow::ensure!(
+        matches!(
+            job.state,
+            TrainingJobState::Queued
+                | TrainingJobState::Checkpointed
+                | TrainingJobState::Interrupted
+        ),
+        "Only a queued or safely recoverable format-2 job can execute"
     );
     if matches!(
         job.spec.trainer_config.as_ref(),
@@ -1276,10 +1305,9 @@ async fn execute_training_job(
     )?;
     validate_training_runner_descriptor(&runner.executable).await?;
 
-    let resume_checkpoint = if matches!(
-        job.state,
-        TrainingJobState::Checkpointed | TrainingJobState::Interrupted
-    ) {
+    let resume_checkpoint = if job.state == TrainingJobState::Checkpointed
+        || (job.state == TrainingJobState::Interrupted && job.checkpoint_sha256.is_some())
+    {
         let checkpoint_root = cfg.home.join("training-checkpoints");
         let bytes = store.read_training_checkpoint(&job, &checkpoint_root)?;
         let decoded =
@@ -1344,6 +1372,12 @@ async fn execute_training_job(
     );
     let report_path = run_directory.join("report.json");
     let checkpoint_path = run_directory.join("training-state.ckpt");
+    if run_lease.is_none() {
+        run_lease = Some(cogfabric::training_supervisor::TrainingRunLease::acquire(
+            &run_directory.join("runner.lock"),
+            true,
+        )?);
+    }
     let mut resume_state_path = None;
     if let Some(bytes) = &resume_checkpoint {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
@@ -1427,7 +1461,7 @@ async fn execute_training_job(
         }),
     )?;
     let checkpoint_root = cfg.home.join("training-checkpoints");
-    let running = if resume_checkpoint.is_some() {
+    let running = if job.state == TrainingJobState::Interrupted || resume_checkpoint.is_some() {
         store.resume_training_job_with_runner(
             id,
             expected_revision,
@@ -1437,6 +1471,8 @@ async fn execute_training_job(
     } else {
         store.start_training_job_with_runner(id, expected_revision, &runner.sha256)?
     };
+    let run_lease = run_lease.ok_or_else(|| anyhow!("Training run lease was not acquired"))?;
+    run_lease.inherit_by(&mut command);
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
