@@ -1536,6 +1536,53 @@ mod tests {
         );
         assert_eq!(result.status, "unverified");
         assert!(!result.verified);
+        let active_session = store
+            .create_praxis_session(
+                &replacement_identity.model_id,
+                &replacement_identity.artifact_sha256,
+                replacement_identity.native_candidate.clone(),
+                replacement_identity.hidden_width,
+            )
+            .unwrap();
+        assert!(
+            engine
+                .unload_current_native_praxis_candidate(
+                    &candidate.capability,
+                    replacement_selection.revision,
+                    true,
+                )
+                .is_err(),
+            "active durable Praxis sessions must block role unload"
+        );
+        store.close_praxis_session(&active_session.id).unwrap();
+        let unloaded = engine
+            .unload_current_native_praxis_candidate(
+                &candidate.capability,
+                replacement_selection.revision,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            unloaded.native_candidate,
+            Some((candidate.id.clone(), candidate.version))
+        );
+        assert!(
+            engine
+                .unload_current_native_praxis_candidate(
+                    &candidate.capability,
+                    replacement_selection.revision,
+                    true,
+                )
+                .is_err(),
+            "a second unload must fail after the role has been removed"
+        );
+        assert!(
+            engine
+                .infer_experimental_jev_vector(crate::jev::Role::Praxis, vec![0.2; 33], Vec::new())
+                .await
+                .is_err(),
+            "inference must fail while the native role is unloaded"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

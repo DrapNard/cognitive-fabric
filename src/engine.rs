@@ -1356,6 +1356,91 @@ impl Engine {
         })
     }
 
+    /// Remove one operator-selected native Praxis model from the Engine map.
+    /// New inference fails until the role is explicitly loaded again. In-flight
+    /// calls retain their own `Arc` snapshot and may finish after this returns.
+    pub fn unload_current_native_praxis_candidate(
+        &self,
+        capability: &str,
+        expected_revision: u32,
+        human_approve: bool,
+    ) -> Result<ExperimentalJevIdentity> {
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Native Praxis unload requires explicit approval"
+        );
+        anyhow::ensure!(
+            crate::registry::identifier(capability),
+            "Invalid native Praxis capability"
+        );
+        let selection = self
+            .store
+            .native_candidate_selection_current(capability, "praxis")?
+            .context("No current native Praxis selection exists")?;
+        anyhow::ensure!(
+            selection.revision == expected_revision,
+            "Native Praxis selection revision changed"
+        );
+        let registry = self
+            .experimental_jev_models
+            .as_ref()
+            .context("Native Praxis artifacts are not enabled on this Engine")?;
+        let mut models = registry
+            .write()
+            .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?;
+        let current = models
+            .get(&crate::jev::Role::Praxis)
+            .context("Praxis role is not loaded in this Engine")?;
+        anyhow::ensure!(
+            current.native_candidate.as_ref()
+                == Some(&(selection.candidate_id.clone(), selection.candidate_version))
+                && current.artifact_sha256 == selection.artifact_sha256,
+            "Loaded Praxis role does not match the current native selection"
+        );
+
+        let mut db = self.store.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_selection: (String, u32, String, u32) = tx.query_row(
+            "SELECT candidate_id,candidate_version,artifact_sha256,revision FROM native_model_selections WHERE capability=?1 AND role='praxis' ORDER BY revision DESC LIMIT 1",
+            [capability],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        anyhow::ensure!(
+            current_selection
+                == (
+                    selection.candidate_id.clone(),
+                    selection.candidate_version,
+                    selection.artifact_sha256.clone(),
+                    expected_revision,
+                ),
+            "Native Praxis selection changed while the role was unloading"
+        );
+        let active_sessions: u32 = tx.query_row(
+            "SELECT count(*) FROM praxis_sessions WHERE status IN ('active','running')",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            active_sessions == 0,
+            "Close active Praxis sessions before unloading this role"
+        );
+        let loaded = models
+            .remove(&crate::jev::Role::Praxis)
+            .expect("loaded Praxis role was checked");
+        if let Err(error) = tx.commit() {
+            models.insert(crate::jev::Role::Praxis, loaded);
+            return Err(error.into());
+        }
+        Ok(ExperimentalJevIdentity {
+            model_id: loaded.model.manifest.model_id.clone(),
+            artifact_sha256: loaded.artifact_sha256.clone(),
+            native_candidate: loaded.native_candidate.clone(),
+            observation_width: loaded.model.manifest.observation_width,
+            hidden_width: loaded.model.manifest.hidden_width,
+        })
+    }
+
     async fn infer_experimental_jev_input(
         &self,
         role: crate::jev::Role,

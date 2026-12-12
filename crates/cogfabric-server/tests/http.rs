@@ -514,6 +514,14 @@ async fn modular_noesis_http_loads_critic_and_resumes_hash_bound_state() {
         .unwrap();
     assert_eq!(disabled_reload.status(), reqwest::StatusCode::FORBIDDEN);
     let disabled_unload = client
+        .post(format!("{base}/v1/jev/praxis/unload"))
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"capability":"research.praxis.s1","expected_selection_revision":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_unload.status(), reqwest::StatusCode::FORBIDDEN);
+    let disabled_unload = client
         .post(format!("{base}/v1/jev/noesis/unload"))
         .bearer_auth(KEY)
         .json(&json!({"schema_version":1,"capability":"research.critic.s1","mechanism":"critic","expected_selection_revision":1}))
@@ -1644,6 +1652,46 @@ async fn native_jev_graph_step_is_authenticated_structured_and_persistent() {
         reqwest::StatusCode::BAD_REQUEST
     );
     stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn praxis_unload_route_requires_an_exact_selected_candidate() {
+    let cfg = Config::default();
+    let store = Arc::new(Store::in_memory().unwrap());
+    let fixture = Arc::new(Fixture {
+        calls: AtomicUsize::new(0),
+        efforts: std::sync::Mutex::new(Vec::new()),
+        pending: false,
+        entered: tokio::sync::Notify::new(),
+        exited: AtomicUsize::new(0),
+    });
+    let runtime = AgentRuntime::with_backend(cfg.clone(), store.clone(), fixture).unwrap();
+    let engine = Engine::new(cfg, store);
+    let server = Server::new(runtime, engine, KEY)
+        .unwrap()
+        .with_native_praxis_reload(true, true)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(serve_until(server, listener, async {
+        let _ = stopped.await;
+    }));
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{base}/v1/jev/praxis/unload"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "schema_version":1,
+            "capability":"research.praxis.s1",
+            "expected_selection_revision":1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let _ = stop.send(());
     handle.await.unwrap().unwrap();
 }
 

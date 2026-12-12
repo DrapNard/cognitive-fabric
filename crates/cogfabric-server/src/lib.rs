@@ -204,6 +204,7 @@ impl Server {
             .route("/v1/jev/noesis/unload", post(unload_noesis_candidate))
             .route("/v1/jev/praxis-step", post(jev_praxis_step))
             .route("/v1/jev/praxis/reload", post(reload_praxis_candidate))
+            .route("/v1/jev/praxis/unload", post(unload_praxis_candidate))
             .route("/v1/jev/praxis-sessions", post(create_praxis_session))
             .route(
                 "/v1/jev/praxis-sessions/{id}/step",
@@ -1196,6 +1197,56 @@ async fn reload_praxis_candidate(
         _ => error(
             StatusCode::CONFLICT,
             "Praxis candidate could not be reloaded for the requested selection",
+        ),
+    }
+}
+
+async fn unload_praxis_candidate(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !server.allow_native_praxis_reload {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Native Praxis lifecycle changes are disabled for this server process",
+        );
+    }
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 16 * 1024)
+        .and_then(|value| Ok(serde_json::from_value::<PraxisReloadRequest>(value)?))
+    {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => return error(StatusCode::BAD_REQUEST, "Invalid Praxis unload request"),
+    };
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    let engine = server.engine.clone();
+    let capability = request.capability;
+    let revision = request.expected_selection_revision;
+    match tokio::task::spawn_blocking(move || {
+        engine.unload_current_native_praxis_candidate(&capability, revision, true)
+    })
+    .await
+    {
+        Ok(Ok(identity)) => Json(json!({
+            "schema_version": 1,
+            "selection_revision": revision,
+            "identity": identity,
+            "status": "unloaded"
+        }))
+        .into_response(),
+        _ => error(
+            StatusCode::CONFLICT,
+            "Praxis candidate could not be unloaded for the requested selection",
         ),
     }
 }

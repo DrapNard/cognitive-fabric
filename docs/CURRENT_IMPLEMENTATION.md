@@ -94,12 +94,14 @@ With `--allow-native-praxis-reload` and an explicitly approved current Praxis
 selection, the authenticated `/v1/jev/praxis/reload` route loads the exact
 selected candidate at the requested revision. Rust validates the bundle,
 architecture, observation/action schema IDs and dimensions before an atomic
-registry swap. Active or running durable Praxis sessions block replacement;
+registry swap. The same opt-in gate exposes `/v1/jev/praxis/unload`, which
+removes only the currently selected native candidate at its exact revision.
+Active or running durable Praxis sessions block replacement and unload;
 completed sessions can be closed through the authenticated close route.
 In-flight calls keep their cloned artifact, and stateless recurrent calls check
-the observed identity atomically with the artifact snapshot. This does not
-integrate Praxis into ordinary task routing or enforce aggregate CPU/GPU model
-residency limits.
+the observed identity atomically with the artifact snapshot. Unload therefore
+does not attest physical memory release. This does not integrate Praxis into
+ordinary task routing or enforce aggregate CPU/GPU model residency limits.
 
 ## Praxis durable training lifecycle — 2026-12-12
 
