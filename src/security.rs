@@ -65,6 +65,15 @@ impl TaskPolicy {
         Self::scoped(task, &[("noesis", "maze.solve")])
     }
 
+    /// Task-local authority for one registered Solver→Critic pair inference on
+    /// the fixed 4x4 maze schema. It does not grant tools or external effects.
+    pub(crate) fn native_maze_pair_solver(task: &str) -> Result<Self> {
+        Self::scoped(
+            task,
+            &[("noesis", "maze.solve.pair"), ("noesis", "cognitive.infer")],
+        )
+    }
+
     fn reasoning_scoped(task: &str, finite_search: bool) -> Result<Self> {
         let mut grants = vec![
             ("interface", "llm.generate"),
@@ -152,7 +161,11 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
         "interface" => matches!(capability, "llm.generate"),
         "noesis" => matches!(
             capability,
-            "knowledge.search" | "math.evaluate" | "cognitive.infer" | "maze.solve"
+            "knowledge.search"
+                | "math.evaluate"
+                | "cognitive.infer"
+                | "maze.solve"
+                | "maze.solve.pair"
         ),
         "praxis" => matches!(
             capability,

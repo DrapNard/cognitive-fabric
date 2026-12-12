@@ -250,6 +250,8 @@ pub struct Engine {
         >,
     >,
     modular_noesis_pair_contract_sha256: Option<String>,
+    modular_noesis_pair_contract:
+        Option<cogfabric_jev_model::modular_noesis::ModularNoesisPairContract>,
     experimental_jev_slots: Arc<tokio::sync::Semaphore>,
 }
 impl Engine {
@@ -826,6 +828,7 @@ impl Engine {
         }
         self.modular_noesis_models = Some(Arc::new(std::sync::RwLock::new(models)));
         self.modular_noesis_pair_contract_sha256 = None;
+        self.modular_noesis_pair_contract = None;
         Ok(self)
     }
 
@@ -882,6 +885,7 @@ impl Engine {
         drop(models);
         let mut engine = engine;
         engine.modular_noesis_pair_contract_sha256 = Some(pair_contract_sha256);
+        engine.modular_noesis_pair_contract = Some(pair_contract);
         Ok(engine)
     }
 
@@ -2350,6 +2354,7 @@ impl Engine {
             experimental_jev_models: None,
             modular_noesis_models: None,
             modular_noesis_pair_contract_sha256: None,
+            modular_noesis_pair_contract: None,
             experimental_jev_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -3083,6 +3088,274 @@ impl Engine {
                 use cogfabric_jev_model::modular_noesis::NoesisMechanism;
                 let identity = self.modular_noesis_identity(NoesisMechanism::Solver)?;
                 let manifest = self.modular_noesis_manifest(NoesisMechanism::Solver)?;
+                if identity.native_capability.as_deref()
+                    == Some(crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY)
+                {
+                    let critic_identity = self.modular_noesis_identity(NoesisMechanism::Critic)?;
+                    let critic_manifest = self.modular_noesis_manifest(NoesisMechanism::Critic)?;
+                    let pair_contract = self
+                        .modular_noesis_pair_contract
+                        .as_ref()
+                        .context("Selected Solver→Critic pair contract is unavailable")?;
+                    anyhow::ensure!(
+                        identity.native_candidate.is_some()
+                            && identity.native_candidate == critic_identity.native_candidate
+                            && critic_identity.native_capability.as_deref()
+                                == Some(
+                                    crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY,
+                                )
+                            && manifest.observation_width
+                                == crate::verification::maze4x4::OBSERVATION_WIDTH
+                            && manifest.task_schema_id.as_deref()
+                                == Some(
+                                    cogfabric_jev_model::modular_noesis::
+                                        MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+                                )
+                            && critic_manifest.observation_width
+                                == crate::verification::maze4x4::OBSERVATION_WIDTH
+                            && critic_manifest.candidate_width
+                                == crate::verification::maze4x4::CANDIDATE_WIDTH
+                            && critic_manifest.output_width
+                                == crate::verification::maze4x4::OUTPUT_WIDTH,
+                        "Loaded Noesis roles are not the exact registered maze4x4 Solver→Critic pair"
+                    );
+                    let pair_contract_sha256 =
+                        self.validate_modular_noesis_pair_contract(pair_contract)?;
+                    let task_call_limit =
+                        u32::try_from(self.cfg.max_calls).context("Task call limit exceeds u32")?;
+                    anyhow::ensure!(
+                        self.cfg.max_calls >= 2
+                            && self.cfg.max_cycles >= 2
+                            && session.resources.calls.saturating_add(2) <= task_call_limit,
+                        "Selected Noesis pair exceeds this task's call or cycle budget"
+                    );
+                    let task_policy = crate::security::TaskPolicy::native_maze_pair_solver(&id)?;
+                    task_policy.authorize(&id, "noesis", "maze.solve.pair")?;
+                    task_policy.authorize(&id, "noesis", "cognitive.infer")?;
+                    self.store.event(
+                        &id,
+                        "native_task_capability_grant",
+                        "security-kernel",
+                        task_policy.snapshot(),
+                    )?;
+                    let (observation_features, attention_mask) = maze.model_inputs();
+                    let zero_candidate_features = vec![
+                        0.0;
+                        crate::verification::maze4x4::CELLS
+                            * crate::verification::maze4x4::CANDIDATE_WIDTH
+                    ];
+                    let solver_input = cogfabric_jev_model::modular_noesis::ModularNoesisInput::new(
+                        observation_features.clone(),
+                        zero_candidate_features,
+                    );
+                    let input_sha256 = store::sha256(&serde_json::to_vec(&(
+                        &solver_input,
+                        &attention_mask,
+                        &identity,
+                        &critic_identity,
+                        pair_contract_sha256.as_str(),
+                    ))?);
+                    self.store.event(
+                        &id,
+                        "native_pair_task_pin",
+                        "praxis",
+                        json!({
+                            "format_version":1,
+                            "capability":"maze.solve.pair",
+                            "task_schema_id":manifest.task_schema_id,
+                            "native_candidate_id":identity.native_candidate.as_ref().map(|candidate|&candidate.0),
+                            "native_candidate_version":identity.native_candidate.as_ref().map(|candidate|candidate.1),
+                            "solver_model_id":identity.model_id,
+                            "solver_artifact_sha256":identity.artifact_sha256,
+                            "critic_model_id":critic_identity.model_id,
+                            "critic_artifact_sha256":critic_identity.artifact_sha256,
+                            "pair_contract_sha256":pair_contract_sha256,
+                            "input_sha256":input_sha256,
+                            "max_pair_invocations":1,
+                            "max_total_role_cycles":self.cfg.max_cycles.min(6),
+                            "verified":false
+                        }),
+                    )?;
+                    let entity_ids: Vec<String> = (0..crate::verification::maze4x4::CELLS)
+                        .map(|cell| format!("cell-{cell}"))
+                        .collect();
+                    let solver_state = self.initialize_modular_noesis_state(
+                        NoesisMechanism::Solver,
+                        entity_ids.clone(),
+                    )?;
+                    let critic_state =
+                        self.initialize_modular_noesis_state(NoesisMechanism::Critic, entity_ids)?;
+                    let max_steps = (self.cfg.max_cycles / 2).clamp(1, 3);
+                    let mut solver_cancel = native_cancel_rx.clone();
+                    let solver_cancel_signal = async move {
+                        while !*solver_cancel.borrow() {
+                            if solver_cancel.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let solver = self
+                        .infer_modular_noesis(
+                            NoesisMechanism::Solver,
+                            solver_input,
+                            attention_mask.clone(),
+                            vec![0.0; manifest.message_width],
+                            solver_state,
+                            max_steps,
+                            1.0,
+                            solver_cancel_signal,
+                        )
+                        .await?;
+                    session.resources.calls = session.resources.calls.saturating_add(1);
+                    session.resources.cycles =
+                        session.resources.cycles.saturating_add(solver.steps as u32);
+                    session.resources.inference_ms += solver.elapsed_ms;
+                    let (proposal, solver_route_reached_goal) =
+                        maze.decode_candidate_actions(&solver.candidate_logits)?;
+                    let candidate_features = maze.candidate_features(&proposal)?;
+                    let candidate_confidence =
+                        maze.candidate_confidence(&solver.candidate_logits, &proposal)?;
+                    let critic_input =
+                        cogfabric_jev_model::modular_noesis::ModularNoesisInput::new(
+                            observation_features,
+                            candidate_features,
+                        )
+                        .with_candidate(
+                            cogfabric_jev_model::modular_noesis::TypedHypothesis {
+                                id: "maze4x4.solver-proposal.v1".into(),
+                                values: vec![
+                                cogfabric_jev_model::modular_noesis::StructuredValue::IntegerVector(
+                                    proposal.iter().map(|cell| *cell as i64).collect(),
+                                ),
+                            ],
+                                confidence: candidate_confidence,
+                                origin: NoesisMechanism::Solver,
+                            },
+                        );
+                    let mut critic_cancel = native_cancel_rx.clone();
+                    let critic_cancel_signal = async move {
+                        while !*critic_cancel.borrow() {
+                            if critic_cancel.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    let critic = self
+                        .infer_modular_noesis(
+                            NoesisMechanism::Critic,
+                            critic_input,
+                            attention_mask,
+                            solver.next_peer_message.clone(),
+                            critic_state,
+                            max_steps,
+                            1.0,
+                            critic_cancel_signal,
+                        )
+                        .await?;
+                    session.resources.calls = session.resources.calls.saturating_add(1);
+                    session.resources.cycles =
+                        session.resources.cycles.saturating_add(critic.steps as u32);
+                    session.resources.inference_ms += critic.elapsed_ms;
+                    anyhow::ensure!(
+                        critic.control_logits.len()
+                            == cogfabric_jev_model::modular_noesis::ModularNoesisModel::CONTROL_ACTIONS
+                            && critic.control_logits.iter().all(|value| value.is_finite()),
+                        "Native Critic returned an invalid maze decision"
+                    );
+                    let critic_decision = critic
+                        .control_logits
+                        .iter()
+                        .enumerate()
+                        .max_by(|left, right| left.1.total_cmp(right.1))
+                        .map(|(index, _)| index)
+                        .context("Native Critic returned no maze decision")?;
+                    self.store.event(
+                        &id,
+                        "native_pair_proposal",
+                        "noesis",
+                        json!({
+                            "format_version":1,
+                            "candidate_task_ids":[solver.task_id.clone(),critic.task_id.clone()],
+                            "candidate_id":"maze4x4.solver-proposal.v1",
+                            "candidate_sha256":store::sha256(&serde_json::to_vec(&proposal)?),
+                            "solver_route_reached_goal":solver_route_reached_goal,
+                            "solver_peer_message_sha256":store::sha256(&serde_json::to_vec(&solver.next_peer_message)?),
+                            "critic_control_class":critic_decision,
+                            "critic_accepted":critic_decision == 4,
+                            "verified":false
+                        }),
+                    )?;
+                    session.verification_attempted = true;
+                    if critic_decision != 4 {
+                        self.store.event(
+                            &id,
+                            "verification",
+                            "verifier-r",
+                            json!({
+                                "checker":"maze4x4/v1",
+                                "candidate_task_id":critic.task_id,
+                                "native_candidate_id":identity.native_candidate.as_ref().map(|candidate|&candidate.0),
+                                "pair_contract_sha256":pair_contract_sha256,
+                                "verified":false,
+                                "reason":"Critic did not select the trained terminate class"
+                            }),
+                        )?;
+                        session.has_solution = true;
+                        session.stop_reason = "native_maze_pair_critic_rejected".into();
+                        return Ok((
+                            "The native Critic did not accept the Solver proposal.".into(),
+                            "rejected".into(),
+                        ));
+                    }
+                    if let Err(error) = maze.check(&proposal) {
+                        self.store.event(
+                            &id,
+                            "verification",
+                            "verifier-r",
+                            json!({
+                                "checker":"maze4x4/v1",
+                                "candidate_task_id":critic.task_id,
+                                "native_candidate_id":identity.native_candidate.as_ref().map(|candidate|&candidate.0),
+                                "pair_contract_sha256":pair_contract_sha256,
+                                "verified":false,
+                                "reason":error.to_string().chars().take(200).collect::<String>()
+                            }),
+                        )?;
+                        session.has_solution = true;
+                        session.stop_reason = "native_maze_pair_proposal_rejected".into();
+                        return Ok((
+                            "The native Solver→Critic proposal failed independent maze verification."
+                                .into(),
+                            "rejected".into(),
+                        ));
+                    }
+                    session.has_solution = true;
+                    session.verified = true;
+                    session.verified_criterion = Some("maze4x4/v1");
+                    session.stop_reason = "verified".into();
+                    let answer = serde_json::to_string(&proposal)?;
+                    evidence.push(format!(
+                        "verified:maze4x4/v1:{}",
+                        store::sha256(answer.as_bytes())
+                    ));
+                    self.store.event(
+                        &id,
+                        "verification",
+                        "verifier-r",
+                        json!({
+                            "checker":"maze4x4/v1",
+                            "candidate_task_id":critic.task_id,
+                            "native_candidate_id":identity.native_candidate.as_ref().map(|candidate|&candidate.0),
+                            "native_candidate_version":identity.native_candidate.as_ref().map(|candidate|candidate.1),
+                            "solver_artifact_sha256":identity.artifact_sha256,
+                            "critic_artifact_sha256":critic_identity.artifact_sha256,
+                            "pair_contract_sha256":pair_contract_sha256,
+                            "verified":true,
+                            "permissions_granted":false
+                        }),
+                    )?;
+                    return Ok((answer, "completed".into()));
+                }
                 anyhow::ensure!(
                     identity.native_candidate.is_some()
                         && identity.native_capability.as_deref() == Some("maze.solve")

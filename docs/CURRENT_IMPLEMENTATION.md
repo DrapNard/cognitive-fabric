@@ -65,6 +65,21 @@ persisted train-register-select-execute loop. It remains a fixed, reachable 4×4
 maze contract, not general pathfinding or evidence of learned reasoning
 quality. Other candidate task schemas still do not enter ordinary task routing.
 
+## Registered Solver→Critic maze task routing — 2026-12-12
+
+When startup explicitly selects a registered Solver→Critic pair, the fixed
+`maze4x4` task route makes one bounded call to each role. The Solver receives
+the fixed observation without candidate features; its longest legal route
+prefix is encoded with the Critic trainer's candidate features and accompanied
+by the Solver's peer message. The Critic must select its trained terminate
+class before the independent maze checker can accept a complete shortest
+route. Pair, model, artifact, task-input and candidate pins are traced, and
+rejected proposals have no fallback. The registered-pair startup integration
+test exercises this route with fixture artifacts. It establishes composition
+and verification plumbing only; learned pair quality is not established.
+Routing remains limited to this fixed maze contract and one Solver→Critic
+invocation.
+
 ## Server-owned Noesis sessions — 2026-12-12
 
 SQLite schema 19 adds bounded, durable sessions for the separately loaded

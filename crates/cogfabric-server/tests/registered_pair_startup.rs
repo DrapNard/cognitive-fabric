@@ -381,6 +381,66 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
         .unwrap();
     assert_eq!(closed.status(), reqwest::StatusCode::OK);
 
+    let task = client
+        .post(format!("{base}/v1/tasks/maze4x4/solve"))
+        .bearer_auth(API_KEY)
+        .json(&json!({"schema_version":1,"walls":[],"start":0,"goal":1}))
+        .send()
+        .await
+        .unwrap();
+    let task_status = task.status();
+    let task_body = task.text().await.unwrap();
+    assert_eq!(task_status, reqwest::StatusCode::OK, "{task_body}");
+    let task: Value = serde_json::from_str(&task_body).unwrap();
+    assert!(matches!(
+        task["status"].as_str(),
+        Some("completed" | "rejected")
+    ));
+    assert_eq!(task["verified"], task["status"] == "completed");
+    let task_id = task["task_id"].as_str().unwrap();
+    let store = Store::open(&home.join("fabric.sqlite3")).unwrap();
+    let trace = store.task(task_id).unwrap();
+    let events = trace["events"].as_array().unwrap();
+    let pin = events
+        .iter()
+        .find(|event| event["kind"] == "native_pair_task_pin")
+        .expect("ordinary task uses the selected registered pair");
+    assert_eq!(pin["payload"]["capability"], "maze.solve.pair");
+    assert_eq!(
+        pin["payload"]["pair_contract_sha256"],
+        pair_contract.contract_sha256().unwrap()
+    );
+    assert_eq!(
+        pin["payload"]["native_candidate_id"],
+        selection.candidate_id
+    );
+    assert_eq!(
+        pin["payload"]["native_candidate_version"],
+        selection.candidate_version
+    );
+    assert!(events.iter().any(|event| {
+        event["kind"] == "native_task_capability_grant"
+            && event["payload"]["grants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|grant| grant["capability"] == "maze.solve.pair")
+    }));
+    let proposal = events
+        .iter()
+        .find(|event| event["kind"] == "native_pair_proposal")
+        .expect("the selected Solver and Critic execute as one maze task");
+    assert_eq!(
+        proposal["payload"]["candidate_task_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(events.iter().any(|event| {
+        event["kind"] == "verification" && event["payload"]["checker"] == "maze4x4/v1"
+    }));
+
     drop(child);
     let _ = std::fs::remove_dir_all(home);
 }

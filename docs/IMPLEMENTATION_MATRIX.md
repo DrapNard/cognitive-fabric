@@ -61,12 +61,17 @@ and rollback; exact candidate bytes and provenance are revalidated before each
 selection. Pair-specific startup loading is implemented experimentally through
 `--native-noesis-pair-current-selection --approve-native-noesis-candidates`.
 The server revalidates the selected job and complete bundle, loads Solver and
-Critic together, and enforces the registered contract digest for pair sessions.
+Critic together, and enforces the registered contract digest for pair sessions
+and the fixed maze task route. For `maze4x4` tasks, it runs one bounded Solver
+call and one Critic call; only the Critic terminate class proceeds to the
+independent maze checker. The route and artifact/contract pins are recorded,
+and failed proposals are rejected without fallback. This path is experimental
+and does not establish pair quality.
 `crates/cogfabric-server/tests/registered_pair_startup.rs` covers the registry
-selection through authenticated durable-session step with compact fixture
-artifacts; it does not measure learned quality.
-Outputs remain unverified; live pair replacement, ordinary-task routing through
-the pair, independent quality evidence, and useful cognitive competence remain
+selection through authenticated durable-session step and the bounded maze task
+route with compact fixture artifacts; it does not measure learned quality.
+Live pair replacement, general task routing through all Noesis roles,
+independent pair quality evidence, and useful cognitive competence remain
 unimplemented.
 
 **Pair task-contract validation: Implemented experimentally.** Registration and
@@ -76,8 +81,10 @@ roles (observation 6, candidate 2, hidden 24, message 12, output 5). A pair
 with the correct role names and message contract but an unrelated task schema
 is rejected before an inactive candidate row is written. This prevents a
 mislabelled or dimensionally incompatible artifact from being selected under
-the fixed maze-pair capability. It does not route ordinary maze tasks through
-the pair or establish useful learned communication.
+the fixed maze-pair capability. The selected pair now routes the bounded
+`maze4x4` task through one Solver→Critic sequence and the independent checker;
+this experimental execution path does not establish useful learned
+communication.
 A real CPU pair job completed end to end through the CLI; standalone SIGTERM
 resume at update 8/64 and deterministic resumed/uninterrupted loss tests pass.
 A supervisor-owned SIGINT after checkpoint step 8 persisted the job as
@@ -145,6 +152,22 @@ smoke. An earlier full-suite run intermittently failed two existing Noesis
 pair HTTP fixtures with checkpoint digest mismatches; both passed in a
 concurrent focused rerun and in the subsequent full suite. Treat that fixture
 behavior as an observed test flake until its cause is established.
+
+**Registered Solver→Critic maze route: Implemented experimentally.** When
+startup explicitly selects the registered pair, a `maze4x4` task executes one
+bounded Solver call followed by one Critic call. The longest legal Solver
+prefix is mapped to the Critic's typed candidate features and is accompanied
+by the Solver peer message. Only the Critic terminate class proceeds to the
+independent shortest-route checker. The Engine pins candidate, role artifacts,
+task input and pair contract, and rejects failed proposals without fallback.
+The registered-pair startup integration test covers the API path with fixture
+artifacts. This connects pair execution to one fixed task contract; it does not
+demonstrate useful learned communication or general multi-role reasoning.
+Validation for this slice passed `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets` (959 library tests and
+all enabled integration targets), `cargo clippy --all-targets -- -D warnings`,
+and `git diff --check`. Artifact-dependent training smokes and installed
+OpenCode client tests remain opt-in/ignored in the all-target run.
 
 ## Durable contract-bound Solver→Critic sessions — 2026-12-12
 
