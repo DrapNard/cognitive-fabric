@@ -6,9 +6,12 @@
 STANDARD, DEEP or RESEARCH modes to the ordinary Rust Engine. It requires the
 server bearer token, rejects unknown or duplicate JSON members, caps goal size
 and request admission, and uses the Engine's original deadlines, task policy,
-resource budgets, verifier and cancellation on server shutdown. It returns the
-Engine outcome and audit task ID. A deterministic arithmetic HTTP regression
-verifies the checked result and confirms that no language-model call was made.
+resource budgets, verifier and cancellation on server shutdown. If the client
+disconnects while language-interface inference is pending, the handler future
+drops and releases the Engine call; a pending-backend HTTP regression verifies
+this behavior. It returns the Engine outcome and audit task ID. A deterministic
+arithmetic HTTP regression verifies the checked result and confirms that no
+language-model call was made.
 Language interpretation remains an Engine concern and any cognitive work and
 permissions continue through the existing Rust routes and Security Kernel.
 

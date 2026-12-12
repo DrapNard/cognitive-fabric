@@ -42,15 +42,17 @@ Praxis trainer resume and cross-process equivalence validation remain open.
 duplicate fields, and dispatches to `Engine::run_until` under the server's
 bounded admission. The Engine retains mode limits, per-task permissions,
 resource accounting, deadlines, cancellation on server shutdown, and
-verification. A deterministic arithmetic regression checks auth, malformed
-schema denial, verified result and zero LLM calls. The endpoint exposes the
-general Engine lifecycle; it does not prove broad language quality or native
-Jev competence.
+verification. A pending Language Interface regression disconnects its HTTP
+client and confirms that the handler drops the pending Engine/backend future;
+a subsequent arithmetic task still succeeds. Deterministic API coverage checks
+auth, malformed schema denial, verified result and zero LLM calls. The endpoint
+exposes the general Engine lifecycle; it does not prove broad language quality
+or native Jev competence.
 
 **Status:** Implemented experimentally; ordinary Engine tasks are now reachable
-over the authenticated server API. Client disconnect cancellation, streamed
-progress, and broad end-to-end language-to-native cognitive quality remain
-open.
+over the authenticated server API, including cancellation of pending work when
+the client disconnects. Streamed progress and broad end-to-end language-to-
+native cognitive quality remain open.
 
 ## Native Noesis task routing for a bounded maze contract — 2026-12-12
 

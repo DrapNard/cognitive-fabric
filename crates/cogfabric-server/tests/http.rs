@@ -1,5 +1,6 @@
 use cogfabric::{
     agent::{AgentRuntime, ChatBackend, Completion, FunctionCall, ToolCall, Turn},
+    backend::{Generation, InferenceBackend},
     config::Config,
     engine::Engine,
     store::Store,
@@ -69,6 +70,32 @@ impl ChatBackend for Fixture {
                 finish_reason: if tools { "tool_calls" } else { "stop" }.into(),
                 input_tokens: Some(30),
                 output_tokens: Some(10),
+            })
+        })
+    }
+}
+impl InferenceBackend for Fixture {
+    fn generate<'a>(
+        &'a self,
+        _role: &'a str,
+        _prompt: &'a str,
+        _max_tokens: usize,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Generation>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        Box::pin(async move {
+            let _active = Active(&self.exited);
+            if self.pending {
+                std::future::pending::<()>().await;
+            }
+            Ok(Generation {
+                text: "Fixture answer".into(),
+                model: "fixture/v1".into(),
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+                elapsed_ms: 0.0,
+                queue_wait_ms: None,
+                provider_metrics: None,
             })
         })
     }
@@ -1442,6 +1469,76 @@ async fn authenticated_task_endpoint_runs_the_bounded_engine_without_llm_cogniti
         .any(|event| event["kind"] == "verification"));
     let _ = stop.send(());
     handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn task_endpoint_disconnect_cancels_pending_language_interface_work() {
+    let cfg = Config::default()
+        .language_network_noesis_only("language-fixture/v1".into(), 1, 1)
+        .unwrap();
+    let store = Arc::new(Store::in_memory().unwrap());
+    let fixture = Arc::new(Fixture {
+        calls: AtomicUsize::new(0),
+        efforts: std::sync::Mutex::new(Vec::new()),
+        pending: true,
+        entered: tokio::sync::Notify::new(),
+        exited: AtomicUsize::new(0),
+    });
+    let runtime = AgentRuntime::with_backend(cfg.clone(), store.clone(), fixture.clone()).unwrap();
+    let engine = Engine::with_backend(cfg, store.clone(), fixture.clone());
+    let server = Server::new(runtime, engine, KEY).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stop_rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(serve_until(server, listener, async {
+        let _ = stop_rx.await;
+    }));
+
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let task_url = format!("{base}/v1/tasks");
+    let pending = tokio::spawn(async move {
+        client
+            .post(task_url)
+            .bearer_auth(KEY)
+            .json(&json!({
+                "schema_version":1,
+                "goal":"Please answer a general question",
+                "mode":"fast"
+            }))
+            .send()
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), fixture.entered.notified())
+        .await
+        .unwrap();
+    pending.abort();
+    let _ = pending.await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while fixture.exited.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("disconnect must drop the pending Engine language-interface call");
+
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1/tasks"))
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"goal":"calc:1+1","mode":"fast"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    let _ = stop.send(());
+    tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
