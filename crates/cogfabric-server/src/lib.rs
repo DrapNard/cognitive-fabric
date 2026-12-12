@@ -76,6 +76,36 @@ impl Drop for NoesisPairSessionClaimGuard<'_> {
     }
 }
 
+struct NoesisSessionClaimGuard<'a> {
+    store: &'a cogfabric::store::Store,
+    id: String,
+    revision: u32,
+    armed: bool,
+}
+
+impl<'a> NoesisSessionClaimGuard<'a> {
+    fn new(store: &'a cogfabric::store::Store, id: &str, revision: u32) -> Self {
+        Self {
+            store,
+            id: id.to_owned(),
+            revision,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for NoesisSessionClaimGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.store.interrupt_noesis_session(&self.id, self.revision);
+        }
+    }
+}
+
 impl Server {
     pub fn new(agent: AgentRuntime, engine: Engine, token: &str) -> anyhow::Result<Self> {
         let agent = if engine.uses_native_lifecycle() {
@@ -1293,6 +1323,8 @@ async fn step_noesis_session(
             )
         }
     };
+    let mut claim_guard =
+        NoesisSessionClaimGuard::new(&server.engine.store, &claimed.id, claimed.revision);
     drop(lifecycle);
     match server
         .engine
@@ -1313,25 +1345,22 @@ async fn step_noesis_session(
             .store
             .finish_noesis_session_step(&claimed, result.state.clone())
         {
-            Ok(session) => Json(
-                json!({"schema_version":1,"result":jev_noesis_response(result),"session":session}),
-            )
-            .into_response(),
+            Ok(session) => {
+                claim_guard.disarm();
+                Json(
+                    json!({"schema_version":1,"result":jev_noesis_response(result),"session":session}),
+                )
+                .into_response()
+            }
             Err(_) => error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Noesis session persistence failed",
             ),
         },
-        Err(_) => {
-            let _ = server
-                .engine
-                .store
-                .interrupt_noesis_session(&id, claimed.revision);
-            error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Native Noesis inference failed; session was interrupted",
-            )
-        }
+        Err(_) => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Native Noesis inference failed; session was interrupted",
+        ),
     }
 }
 

@@ -139,11 +139,11 @@ stores bounded per-mechanism Noesis state, exact loaded model/artifact identity,
 optional native-candidate pin, revision, step count, and fail-closed status.
 Authenticated loopback routes create sessions and advance a claimed session
 without caller-managed latent state. Claims are single-writer, inference
-failure/interruption prevents replay, and each session is capped at 64 steps.
-Tests cover identity drift, concurrent/replayed claims, persistence progression,
-and the authenticated HTTP path. Outputs remain unverified and cannot grant
-tools. Role composition and integration into ordinary task execution remain
-incomplete.
+failure/interruption or a dropped HTTP handler prevents replay, and each session
+is capped at 64 steps. Tests cover identity drift, concurrent/replayed claims,
+persistence progression, client-disconnect interruption and the authenticated
+HTTP path. Outputs remain unverified and cannot grant tools. Role composition
+and integration into ordinary task execution remain incomplete.
 
 **Guarded Noesis replacement: Implemented experimentally.** An opt-in
 authenticated loopback route loads one already-selected Noesis role at its

@@ -211,6 +211,19 @@ async fn setup_jev() -> (
 async fn setup_modular_jev() -> (
     String,
     Arc<Fixture>,
+    Arc<Store>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    setup_modular_jev_with_store(Arc::new(Store::in_memory().unwrap())).await
+}
+
+async fn setup_modular_jev_with_store(
+    store: Arc<Store>,
+) -> (
+    String,
+    Arc<Fixture>,
+    Arc<Store>,
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
@@ -218,10 +231,9 @@ async fn setup_modular_jev() -> (
         ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
     };
     let cfg = Config {
-        max_cycles: 4,
+        max_cycles: 16,
         ..Config::default()
     };
-    let store = Arc::new(Store::in_memory().unwrap());
     let fixture = Arc::new(Fixture {
         calls: AtomicUsize::new(0),
         efforts: std::sync::Mutex::new(Vec::new()),
@@ -254,7 +266,7 @@ async fn setup_modular_jev() -> (
     std::fs::write(path.with_extension("bpk"), checkpoint).unwrap();
     let mut artifacts = std::collections::BTreeMap::new();
     artifacts.insert(NoesisMechanism::Critic, path);
-    let engine = Engine::new(cfg, store)
+    let engine = Engine::new(cfg, store.clone())
         .with_modular_noesis_artifacts(artifacts, true)
         .unwrap();
     std::fs::remove_dir_all(root).unwrap();
@@ -265,7 +277,7 @@ async fn setup_modular_jev() -> (
     let handle = tokio::spawn(serve_until(server, listener, async {
         let _ = rx.await;
     }));
-    (base, fixture, tx, handle)
+    (base, fixture, store, tx, handle)
 }
 
 async fn setup_modular_jev_pair() -> (
@@ -384,7 +396,7 @@ fn modular_noesis_body(state: Option<Value>) -> Value {
 
 #[tokio::test]
 async fn modular_noesis_http_loads_critic_and_resumes_hash_bound_state() {
-    let (base, fixture, stop, handle) = setup_modular_jev().await;
+    let (base, fixture, _store, stop, handle) = setup_modular_jev().await;
     let client = reqwest::Client::new();
     let url = format!("{base}/v1/jev/noesis-step");
     let unauthorized = client
@@ -512,6 +524,124 @@ async fn modular_noesis_http_loads_critic_and_resumes_hash_bound_state() {
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     let _ = stop.send(());
     handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn noesis_session_client_disconnect_interrupts_the_claimed_session() {
+    use cogfabric::store::noesis_sessions::NoesisSession;
+
+    let root = std::env::temp_dir().join(format!(
+        "noesis-disconnect-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let database = root.join("fabric.sqlite3");
+    let store = Arc::new(Store::open(&database).unwrap());
+    let (base, _fixture, store, stop, handle) = setup_modular_jev_with_store(store).await;
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let entity_ids: Vec<String> = (0..64).map(|index| format!("entity-{index}")).collect();
+    let created = client
+        .post(format!("{base}/v1/jev/noesis-sessions"))
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"mechanism":"critic","entity_ids":entity_ids}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+    let created: Value = created.json().await.unwrap();
+    let session: NoesisSession = serde_json::from_value(created["session"].clone()).unwrap();
+    let step_url = format!("{base}/v1/jev/noesis-sessions/{}/step", session.id);
+    let step_body = json!({
+        "schema_version":1,
+        "mechanism":"critic",
+        "input":{
+            "schema_version":2,
+            "observation_features":vec![0.1f32;64 * 3],
+            "candidate_features":vec![0.5f32;64 * 2],
+            "candidate_hypothesis":{
+                "id":"candidate.http.noesis.disconnect",
+                "values":[{"type":"integer_vector","value":[0,1]}],
+                "confidence":0.5,
+                "origin":"solver"
+            }
+        },
+        "attention_mask":vec![1u8;64 * 64],
+        "peer_message":vec![0.0f32;4],
+        "max_steps":16,
+        "halt_threshold":1.0
+    });
+    let pending = tokio::spawn(async move {
+        client
+            .post(step_url)
+            .bearer_auth(KEY)
+            .json(&step_body)
+            .send()
+            .await
+    });
+    let status_connection = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let claimed_status = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status: String = status_connection
+                .query_row(
+                    "SELECT status FROM noesis_sessions WHERE id=?1",
+                    [&session.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if status != "active" {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("HTTP request must claim the Noesis session before disconnect");
+    assert_eq!(claimed_status, "running");
+    assert!(!pending.is_finished());
+    pending.abort();
+    let _ = pending.await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status: String = status_connection
+                .query_row(
+                    "SELECT status FROM noesis_sessions WHERE id=?1",
+                    [&session.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if status == "interrupted" {
+                break;
+            }
+            assert_eq!(
+                status, "running",
+                "disconnected session was not interrupted"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("dropped handler must interrupt the Noesis session");
+
+    let mut stale_state = session.state.clone();
+    stale_state.cycle = 1;
+    assert!(store
+        .finish_noesis_session_step(&session, stale_state)
+        .is_err());
+    let _ = stop.send(());
+    handle.await.unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

@@ -50,10 +50,12 @@ SQLite schema 19 adds bounded, durable sessions for the separately loaded
 Noesis mechanisms. The authenticated loopback API creates a session pinned to
 the mechanism, model, artifact hash, and current native candidate; each step
 claims one writer, persists recurrent state, and enforces a 64-step limit.
-Interrupted or failed inference marks the session non-replayable. Proposals
-remain unverified and carry no tool permissions. This supports continuation
-of one loaded role artifact; it does not yet compose Noesis roles into normal
-task execution. Guarded live replacement of loaded Noesis and Praxis roles is
+Interrupted or failed inference, including a dropped HTTP handler after claim,
+marks the session non-replayable. A 64-entity client-disconnect regression
+confirms stale state cannot commit after cancellation. Proposals remain
+unverified and carry no tool permissions. This supports continuation of one
+loaded role artifact; it does not yet compose Noesis roles into normal task
+execution. Guarded live replacement of loaded Noesis and Praxis roles is
 described below; aggregate resident-model budgeting remains open.
 
 A real seed-101 Critic job exercised the supervised CPU path with 8 train, 4
