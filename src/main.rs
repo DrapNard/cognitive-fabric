@@ -1084,6 +1084,8 @@ struct NoesisRunnerDescriptor {
     max_optimizer_updates: usize,
     max_train_instances: usize,
     max_evaluation_instances: usize,
+    #[serde(default)]
+    pair_parameter_count: usize,
 }
 
 #[derive(serde::Deserialize)]
@@ -1158,28 +1160,7 @@ async fn validate_training_runner_descriptor(binary: &std::path::Path) -> Result
     let value = cogfabric::strict_json::value(&bytes, 4096)?;
     match value.get("trainer_id").and_then(Value::as_str) {
         Some(cogfabric::store::training_jobs::NOESIS_ROLE_TRAINER_ID) => {
-            let descriptor: NoesisRunnerDescriptor = serde_json::from_value(value)?;
-            let mut roles = descriptor.roles;
-            roles.sort();
-            anyhow::ensure!(
-                descriptor.format_version == 1
-                    && descriptor.trainer_id
-                        == cogfabric::store::training_jobs::NOESIS_ROLE_TRAINER_ID
-                    && descriptor.trainer_revision
-                        == cogfabric::store::training_jobs::NOESIS_ROLE_TRAINER_REVISION
-                    && descriptor.architecture_id
-                        == cogfabric::store::training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
-                    && descriptor.architecture_revision == "2"
-                    && roles == ["critic", "explorer", "planner", "reflector", "solver"]
-                    && descriptor.device == "flex-cpu"
-                    && descriptor.parameter_count
-                        == cogfabric::store::training_jobs::NOESIS_ROLE_PARAMETER_COUNT as usize
-                    && descriptor.max_optimizer_updates == 20_000
-                    && descriptor.max_train_instances == 10_000
-                    && descriptor.max_evaluation_instances == 10_000,
-                "Training runner descriptor does not match the reviewed Noesis contract"
-            );
-            Ok(())
+            validate_noesis_runner_descriptor(value)
         }
         Some(cogfabric::store::training_jobs::PRAXIS_ORCHESTRATION_TRAINER_ID) => {
             let descriptor: PraxisRunnerDescriptor = serde_json::from_value(value)?;
@@ -1217,6 +1198,54 @@ async fn validate_training_runner_descriptor(binary: &std::path::Path) -> Result
     }
 }
 
+fn validate_noesis_runner_descriptor(value: Value) -> Result<()> {
+    use cogfabric::store::training_jobs::{
+        NOESIS_LEGACY_TRAINER_REVISION, NOESIS_PAIR_PARAMETER_COUNT, NOESIS_ROLE_ARCHITECTURE_ID,
+        NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
+    };
+
+    let descriptor: NoesisRunnerDescriptor = serde_json::from_value(value)?;
+    let mut roles = descriptor.roles;
+    roles.sort();
+    let (expected_revision, expected_roles, expected_pair_parameter_count): (&str, &[&str], usize) =
+        match descriptor.trainer_revision.as_str() {
+            NOESIS_LEGACY_TRAINER_REVISION => (
+                NOESIS_LEGACY_TRAINER_REVISION,
+                &["critic", "explorer", "planner", "reflector", "solver"],
+                0,
+            ),
+            NOESIS_ROLE_TRAINER_REVISION => (
+                NOESIS_ROLE_TRAINER_REVISION,
+                &[
+                    "critic",
+                    "explorer",
+                    "planner",
+                    "reflector",
+                    "solver",
+                    "solver_critic_pair",
+                ],
+                NOESIS_PAIR_PARAMETER_COUNT as usize,
+            ),
+            _ => bail!("Noesis trainer revision is not in the reviewed set"),
+        };
+    anyhow::ensure!(
+        descriptor.format_version == 1
+            && descriptor.trainer_id == NOESIS_ROLE_TRAINER_ID
+            && descriptor.trainer_revision == expected_revision
+            && descriptor.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+            && descriptor.architecture_revision == "2"
+            && roles == expected_roles
+            && descriptor.device == "flex-cpu"
+            && descriptor.parameter_count == NOESIS_ROLE_PARAMETER_COUNT as usize
+            && descriptor.pair_parameter_count == expected_pair_parameter_count
+            && descriptor.max_optimizer_updates == 20_000
+            && descriptor.max_train_instances == 10_000
+            && descriptor.max_evaluation_instances == 10_000,
+        "Training runner descriptor does not match the reviewed Noesis contract"
+    );
+    Ok(())
+}
+
 fn validate_noesis_checkpoint_for_job(
     job: &cogfabric::store::training_jobs::TrainingJob,
     bytes: &[u8],
@@ -1231,6 +1260,11 @@ fn validate_noesis_checkpoint_for_job(
     );
     let (train_instances, learning_rate_micros) = match job.spec.trainer_config.as_ref() {
         Some(TrainingJobConfig::NoesisRoles {
+            train_instances,
+            learning_rate_micros,
+            ..
+        }) => (*train_instances, *learning_rate_micros),
+        Some(TrainingJobConfig::NoesisSolverCriticPair {
             train_instances,
             learning_rate_micros,
             ..
@@ -1255,6 +1289,22 @@ fn validate_noesis_checkpoint_for_job(
             && metadata.train_split_sha256 == job.spec.train_split_sha256
             && metadata.validation_split_sha256 == job.spec.validation_split_sha256
             && metadata.test_split_sha256 == job.spec.test_split_sha256
+            && match job.spec.trainer_config.as_ref() {
+                Some(TrainingJobConfig::NoesisSolverCriticPair {
+                    pair_run_sha256,
+                    teacher_model_sha256,
+                    ..
+                }) => {
+                    metadata.role == "solver_critic_pair"
+                        && metadata.pair_run_sha256.as_deref() == Some(pair_run_sha256.as_str())
+                        && metadata.teacher_model_sha256.as_deref()
+                            == Some(teacher_model_sha256.as_str())
+                }
+                Some(TrainingJobConfig::NoesisRoles { .. }) => {
+                    metadata.pair_run_sha256.is_none()
+                }
+                _ => false,
+            }
             && job
                 .checkpoint_step
                 .is_none_or(|step| metadata.completed_updates >= step)
@@ -1423,6 +1473,383 @@ fn recover_orphaned_noesis_training_job(
     Ok((recovered, lease))
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DurableNoesisPairArtifactBundle {
+    format_version: u16,
+    pair_run_sha256: String,
+    solver_artifact_bundle: Vec<u8>,
+    critic_artifact_bundle: Vec<u8>,
+    pair_contract_json: Vec<u8>,
+    pair_contract_sha256: String,
+}
+
+#[cfg(test)]
+mod noesis_pair_bundle_tests {
+    use super::{validate_durable_noesis_pair_artifact_bundle, DurableNoesisPairArtifactBundle};
+
+    #[test]
+    fn durable_pair_bundle_rejects_wrong_run_pin_and_malformed_role_bundles() {
+        let bundle = DurableNoesisPairArtifactBundle {
+            format_version: 1,
+            pair_run_sha256: "a".repeat(64),
+            solver_artifact_bundle: Vec::new(),
+            critic_artifact_bundle: Vec::new(),
+            pair_contract_json: Vec::new(),
+            pair_contract_sha256: "b".repeat(64),
+        };
+        let bytes = serde_json::to_vec(&bundle).unwrap();
+        assert!(validate_durable_noesis_pair_artifact_bundle(&bytes, &"c".repeat(64)).is_err());
+        assert!(validate_durable_noesis_pair_artifact_bundle(&bytes, &"a".repeat(64)).is_err());
+        assert!(validate_durable_noesis_pair_artifact_bundle(b"{}", &"a".repeat(64)).is_err());
+    }
+}
+
+fn validate_durable_noesis_pair_artifact_bundle(
+    bytes: &[u8],
+    expected_pair_run_sha256: &str,
+) -> Result<DurableNoesisPairArtifactBundle> {
+    use cogfabric_jev_model::modular_noesis::{
+        decode_artifact_bundle, LoadedModularNoesis, ModularNoesisPairContract, NoesisMechanism,
+    };
+
+    anyhow::ensure!(bytes.len() <= cogfabric::store::training_jobs::MAX_CHECKPOINT_BYTES);
+    let bundle: DurableNoesisPairArtifactBundle =
+        serde_json::from_slice(bytes).context("Invalid durable Noesis pair artifact bundle")?;
+    anyhow::ensure!(
+        bundle.format_version == 1 && bundle.pair_run_sha256 == expected_pair_run_sha256,
+        "Durable pair bundle does not match the pinned pair run"
+    );
+    let (solver_manifest_bytes, solver_checkpoint_bytes) =
+        decode_artifact_bundle(&bundle.solver_artifact_bundle)?;
+    let (critic_manifest_bytes, critic_checkpoint_bytes) =
+        decode_artifact_bundle(&bundle.critic_artifact_bundle)?;
+    let solver =
+        LoadedModularNoesis::load_bytes_flex(&solver_manifest_bytes, &solver_checkpoint_bytes)?;
+    let critic =
+        LoadedModularNoesis::load_bytes_flex(&critic_manifest_bytes, &critic_checkpoint_bytes)?;
+    anyhow::ensure!(
+        solver.manifest.mechanism == NoesisMechanism::Solver
+            && critic.manifest.mechanism == NoesisMechanism::Critic,
+        "Durable pair bundle contains the wrong Noesis roles"
+    );
+    let contract = ModularNoesisPairContract::from_json_bytes(&bundle.pair_contract_json)?;
+    contract.validate(&solver.manifest, &critic.manifest)?;
+    anyhow::ensure!(
+        contract.pair_training_run_sha256 == expected_pair_run_sha256
+            && contract.contract_sha256()? == bundle.pair_contract_sha256,
+        "Durable pair contract identity does not match the bundle"
+    );
+    Ok(bundle)
+}
+
+fn encode_durable_noesis_pair_artifact_bundle(
+    solver_manifest_bytes: &[u8],
+    solver_checkpoint_bytes: &[u8],
+    critic_manifest_bytes: &[u8],
+    critic_checkpoint_bytes: &[u8],
+    pair_contract_json: &[u8],
+    expected_pair_run_sha256: &str,
+) -> Result<Vec<u8>> {
+    use cogfabric_jev_model::modular_noesis::{
+        encode_artifact_bundle, LoadedModularNoesis, ModularNoesisPairContract, NoesisMechanism,
+    };
+
+    let solver =
+        LoadedModularNoesis::load_bytes_flex(solver_manifest_bytes, solver_checkpoint_bytes)?;
+    let critic =
+        LoadedModularNoesis::load_bytes_flex(critic_manifest_bytes, critic_checkpoint_bytes)?;
+    anyhow::ensure!(
+        solver.manifest.mechanism == NoesisMechanism::Solver
+            && critic.manifest.mechanism == NoesisMechanism::Critic,
+        "Pair artifacts must contain Solver and Critic roles"
+    );
+    let contract = ModularNoesisPairContract::from_json_bytes(pair_contract_json)?;
+    contract.validate(&solver.manifest, &critic.manifest)?;
+    anyhow::ensure!(
+        contract.pair_training_run_sha256 == expected_pair_run_sha256,
+        "Pair contract has a different training-run identity"
+    );
+    let bundle = DurableNoesisPairArtifactBundle {
+        format_version: 1,
+        pair_run_sha256: expected_pair_run_sha256.to_owned(),
+        solver_artifact_bundle: encode_artifact_bundle(
+            solver_manifest_bytes,
+            solver_checkpoint_bytes,
+        )?,
+        critic_artifact_bundle: encode_artifact_bundle(
+            critic_manifest_bytes,
+            critic_checkpoint_bytes,
+        )?,
+        pair_contract_sha256: contract.contract_sha256()?,
+        pair_contract_json: pair_contract_json.to_vec(),
+    };
+    let bytes = serde_json::to_vec(&bundle)?;
+    anyhow::ensure!(
+        bytes.len() <= cogfabric::store::training_jobs::MAX_CHECKPOINT_BYTES,
+        "Durable Noesis pair bundle exceeds the artifact byte limit"
+    );
+    validate_durable_noesis_pair_artifact_bundle(&bytes, expected_pair_run_sha256)?;
+    Ok(bytes)
+}
+
+fn finish_durable_noesis_pair_job(
+    store: &Store,
+    cfg: &Config,
+    job: &cogfabric::store::training_jobs::TrainingJob,
+    running: &cogfabric::store::training_jobs::TrainingJob,
+    runner_sha256: &str,
+    output_directory: &std::path::Path,
+    report: &Value,
+) -> Result<cogfabric::store::training_jobs::TrainingJob> {
+    use cogfabric::store::training_jobs::{
+        TrainingJobConfig, TrainingResult, MAX_CHECKPOINT_BYTES, MAX_JOB_RESULT_BYTES,
+        NOESIS_ROLE_PARAMETER_COUNT,
+    };
+
+    let (train_instances, test_instances, pair_run_sha256, teacher_model_sha256) =
+        match job.spec.trainer_config.as_ref() {
+            Some(TrainingJobConfig::NoesisSolverCriticPair {
+                train_instances,
+                test_instances,
+                pair_run_sha256,
+                teacher_model_sha256,
+                ..
+            }) => (
+                *train_instances,
+                *test_instances,
+                pair_run_sha256.as_str(),
+                teacher_model_sha256.as_str(),
+            ),
+            _ => bail!("Pair completion requires a pinned Solver→Critic job"),
+        };
+    let number = |value: &Value, field: &str| -> Result<u64> {
+        value
+            .get(field)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("Training report is missing integer field {field}"))
+    };
+    let expected_updates = u64::from(job.spec.max_epochs)
+        .checked_mul(u64::from(train_instances))
+        .and_then(|updates| updates.checked_mul(3))
+        .ok_or_else(|| anyhow!("Pair update count overflow"))?;
+    anyhow::ensure!(
+        report.get("experiment").and_then(Value::as_str)
+            == Some("jev_modular_noesis_solver_critic_pair_v1")
+            && report.get("selected_role").and_then(Value::as_str) == Some("solver_critic_pair")
+            && report.get("pair_run_sha256").and_then(Value::as_str) == Some(pair_run_sha256)
+            && number(report, "epochs")? == u64::from(job.spec.max_epochs)
+            && number(report, "train_instances_per_seed")? == u64::from(train_instances)
+            && number(report, "test_instances_per_seed")? == u64::from(test_instances)
+            && number(report, "optimizer_updates")? == expected_updates
+            && expected_updates <= u64::from(job.spec.max_updates)
+            && report
+                .get("seeds")
+                .and_then(Value::as_array)
+                .is_some_and(|seeds| {
+                    seeds.len() == 1 && seeds[0].as_u64() == Some(job.spec.seed)
+                }),
+        "Pair report does not match the pinned job configuration or update budget"
+    );
+    let identities = report
+        .get("dataset_identities")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("Pair report has no dataset identities"))?;
+    let identity = identities
+        .iter()
+        .find(|identity| {
+            identity.get("role").and_then(Value::as_str) == Some("solver_critic_pair")
+                && identity.get("seed").and_then(Value::as_u64) == Some(job.spec.seed)
+        })
+        .ok_or_else(|| anyhow!("Pair report lacks its pinned dataset identity"))?;
+    for (field, expected) in [
+        ("dataset_sha256", job.spec.dataset_sha256.as_str()),
+        ("train_split_sha256", job.spec.train_split_sha256.as_str()),
+        (
+            "validation_split_sha256",
+            job.spec.validation_split_sha256.as_str(),
+        ),
+        ("test_split_sha256", job.spec.test_split_sha256.as_str()),
+        ("teacher_model_sha256", teacher_model_sha256),
+    ] {
+        anyhow::ensure!(
+            identity.get(field).and_then(Value::as_str) == Some(expected),
+            "Pair report {field} does not match the durable job pin"
+        );
+    }
+    let pair_runs = report
+        .get("pair_communication")
+        .and_then(Value::as_array)
+        .filter(|runs| runs.len() == 1)
+        .ok_or_else(|| anyhow!("Pair report must contain one pair communication summary"))?;
+    let pair_run = &pair_runs[0];
+    anyhow::ensure!(
+        pair_run
+            .get("pair_training_run_sha256")
+            .and_then(Value::as_str)
+            == Some(pair_run_sha256)
+            && pair_run.get("direction").and_then(Value::as_str) == Some("solver_to_critic")
+            && pair_run.get("message_schema_id").and_then(Value::as_str)
+                == Some(cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_PAIR_SCHEMA_ID)
+            && number(pair_run, "message_width")? == 12
+            && number(pair_run, "total_model_optimizer_updates")? == expected_updates,
+        "Pair communication summary does not match the durable run identity"
+    );
+    let ablations = pair_run
+        .get("test")
+        .and_then(Value::as_array)
+        .filter(|ablations| ablations.len() == 3)
+        .ok_or_else(|| anyhow!("Pair report must contain three test ablations"))?;
+    let mut learned_metric = None;
+    let mut conditions = std::collections::BTreeSet::new();
+    for ablation in ablations {
+        let condition = ablation
+            .get("condition")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Pair report contains an unnamed ablation"))?;
+        anyhow::ensure!(
+            conditions.insert(condition.to_owned()),
+            "Duplicate pair ablation"
+        );
+        anyhow::ensure!(
+            number(ablation, "cases")? == u64::from(test_instances)
+                && ablation
+                    .get("selected_success_rate")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|value| value.is_finite() && (0.0..=1.0).contains(&value)),
+            "Pair ablation has an invalid case count or success rate"
+        );
+        if condition == "learned" {
+            learned_metric = ablation
+                .get("selected_success_rate")
+                .and_then(Value::as_f64);
+        }
+    }
+    anyhow::ensure!(
+        conditions
+            == ["learned", "shuffled_next_case", "zero"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        "Pair report is missing a required message ablation"
+    );
+    let metric_value =
+        learned_metric.ok_or_else(|| anyhow!("Pair learned-message metric is missing"))?;
+    let roles = report
+        .get("roles")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("Pair report has no trained role results"))?;
+    let role_result = |name: &str| -> Result<&Value> {
+        let matches = roles
+            .iter()
+            .filter(|role| role.get("role").and_then(Value::as_str) == Some(name))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            matches.len() == 1,
+            "Pair report must contain one {name} result"
+        );
+        Ok(matches[0])
+    };
+    let solver_result = role_result("solver")?;
+    let critic_result = role_result("critic")?;
+    let updates_per_model = u64::from(job.spec.max_epochs) * u64::from(train_instances);
+    anyhow::ensure!(
+        number(solver_result, "optimizer_updates")? == 2 * updates_per_model
+            && number(critic_result, "optimizer_updates")? == updates_per_model
+            && number(solver_result, "parameters")? <= u64::from(NOESIS_ROLE_PARAMETER_COUNT)
+            && number(critic_result, "parameters")? <= u64::from(NOESIS_ROLE_PARAMETER_COUNT)
+            && number(solver_result, "test_instances")? == u64::from(test_instances)
+            && number(critic_result, "test_instances")? == u64::from(test_instances),
+        "Pair role results exceed their update, parameter, or test-case budgets"
+    );
+    let seed_directory = output_directory.join(format!("seed-{}", job.spec.seed));
+    let read_artifact = |role: &str, role_result: &Value| -> Result<(Vec<u8>, Vec<u8>)> {
+        let manifest_bytes = security::read_regular_bytes(
+            &seed_directory.join(format!("{role}.manifest.json")),
+            16 * 1024,
+        )?;
+        let checkpoint_bytes = security::read_regular_bytes(
+            &seed_directory.join(format!("{role}.manifest.bpk")),
+            MAX_CHECKPOINT_BYTES,
+        )?;
+        let loaded = cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes_flex(
+            &manifest_bytes,
+            &checkpoint_bytes,
+        )?;
+        anyhow::ensure!(
+            loaded.manifest.mechanism.canonical_name() == role
+                && loaded.manifest.parameter_count <= NOESIS_ROLE_PARAMETER_COUNT as usize
+                && number(role_result, "parameters")? == loaded.manifest.parameter_count as u64
+                && role_result.get("checkpoint_sha256").and_then(Value::as_str)
+                    == Some(loaded.manifest.checkpoint_sha256.as_str()),
+            "Pair role artifact does not match its report row"
+        );
+        Ok((manifest_bytes, checkpoint_bytes))
+    };
+    let (solver_manifest, solver_checkpoint) = read_artifact("solver", solver_result)?;
+    let (critic_manifest, critic_checkpoint) = read_artifact("critic", critic_result)?;
+    let contract_json =
+        security::read_regular_bytes(&seed_directory.join("solver-critic.pair.json"), 4 * 1024)?;
+    let contract = cogfabric_jev_model::modular_noesis::ModularNoesisPairContract::from_json_bytes(
+        &contract_json,
+    )?;
+    anyhow::ensure!(
+        contract.contract_sha256()?
+            == pair_run
+                .get("contract_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            && contract.contract_sha256()?
+                == pair_run
+                    .get("contract_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+        "Pair contract digest does not match the training report"
+    );
+    let artifact_bytes = encode_durable_noesis_pair_artifact_bundle(
+        &solver_manifest,
+        &solver_checkpoint,
+        &critic_manifest,
+        &critic_checkpoint,
+        &contract_json,
+        pair_run_sha256,
+    )?;
+    let evaluation_bytes = serde_json::to_vec(&json!({
+        "evaluator_id":"noesis_roles.paired_test_ablation.v1",
+        "evaluator_independent":false,
+        "held_out_examples":test_instances,
+        "metric_name":"learned_message_selected_success_rate",
+        "metric_value":metric_value,
+        "dataset_identity":identity,
+        "pair_run_sha256":pair_run_sha256,
+        "optimizer_updates":expected_updates,
+        "trainer_sha256":runner_sha256,
+        "message_ablations":ablations,
+    }))?;
+    anyhow::ensure!(
+        evaluation_bytes.len() <= MAX_JOB_RESULT_BYTES,
+        "Pair evaluation evidence exceeds the storage limit"
+    );
+    let result = TrainingResult {
+        artifact_sha256: format!("{:x}", Sha256::digest(&artifact_bytes)),
+        artifact_bytes: artifact_bytes.len() as u64,
+        evaluation_sha256: format!("{:x}", Sha256::digest(&evaluation_bytes)),
+        evaluation_bytes: evaluation_bytes.len() as u64,
+        evaluator_id: "noesis_roles.paired_test_ablation.v1".into(),
+        held_out_examples: test_instances,
+        metric_name: "learned_message_selected_success_rate".into(),
+        metric_value,
+    };
+    store.finish_executed_training_job(
+        &job.id,
+        running.revision,
+        result,
+        &artifact_bytes,
+        &evaluation_bytes,
+        &cfg.home.join("training-artifacts"),
+    )
+}
+
 async fn execute_training_job(
     store: &Store,
     cfg: &Config,
@@ -1474,6 +1901,18 @@ async fn execute_training_job(
                 validation_instances,
                 test_instances,
                 learning_rate_micros,
+            }) => (
+                *train_instances,
+                *validation_instances,
+                *test_instances,
+                *learning_rate_micros,
+            ),
+            Some(TrainingJobConfig::NoesisSolverCriticPair {
+                train_instances,
+                validation_instances,
+                test_instances,
+                learning_rate_micros,
+                ..
             }) => (
                 *train_instances,
                 *validation_instances,
@@ -1614,6 +2053,14 @@ async fn execute_training_job(
         .args(expected_hashes)
         .arg("--checkpoint-state")
         .arg(&checkpoint_path);
+    if let Some(TrainingJobConfig::NoesisSolverCriticPair {
+        pair_run_sha256, ..
+    }) = job.spec.trainer_config.as_ref()
+    {
+        command
+            .arg("--expected-pair-run-sha256")
+            .arg(pair_run_sha256);
+    }
     if let Some(path) = &resume_state_path {
         command.arg("--resume-state").arg(path);
     }
@@ -1682,30 +2129,7 @@ async fn execute_training_job(
             if current.state == TrainingJobState::Running && current.revision == running.revision {
                 match security::read_regular_bytes(&checkpoint_path, MAX_CHECKPOINT_BYTES) {
                     Ok(bytes) => {
-                        let checkpoint = cogfabric_jev_model::training_checkpoint::
-                            decode_noesis_training_checkpoint(&bytes)?;
-                        anyhow::ensure!(
-                            checkpoint.metadata.trainer_id == job.spec.trainer_id
-                                && checkpoint.metadata.trainer_revision
-                                    == job.spec.trainer_revision
-                                && checkpoint.metadata.architecture_id
-                                    == NOESIS_ROLE_ARCHITECTURE_ID
-                                && checkpoint.metadata.role == job.spec.role
-                                && checkpoint.metadata.seed == job.spec.seed
-                                && checkpoint.metadata.max_epochs == job.spec.max_epochs
-                                && checkpoint.metadata.train_instances == train_instances
-                                && checkpoint.metadata.learning_rate_bits
-                                    == (learning_rate_micros as f64 / 1_000_000.0).to_bits()
-                                && checkpoint.metadata.dataset_sha256 == job.spec.dataset_sha256
-                                && checkpoint.metadata.train_split_sha256
-                                    == job.spec.train_split_sha256
-                                && checkpoint.metadata.validation_split_sha256
-                                    == job.spec.validation_split_sha256
-                                && checkpoint.metadata.test_split_sha256
-                                    == job.spec.test_split_sha256
-                                && checkpoint.metadata.completed_updates <= job.spec.max_updates,
-                            "Interrupted Noesis checkpoint does not match the durable job"
-                        );
+                        let checkpoint = validate_noesis_checkpoint_for_job(&job, &bytes)?;
                         if checkpoint.metadata.completed_updates
                             > job.checkpoint_step.unwrap_or_default()
                         {
@@ -1732,6 +2156,17 @@ async fn execute_training_job(
     let completion = (|| -> Result<TrainingJob> {
         let report_bytes = security::read_regular_bytes(&report_path, MAX_JOB_RESULT_BYTES)?;
         let report = cogfabric::strict_json::value(&report_bytes, MAX_JOB_RESULT_BYTES)?;
+        if job.spec.role == "solver_critic_pair" {
+            return finish_durable_noesis_pair_job(
+                store,
+                cfg,
+                &job,
+                &running,
+                &runner.sha256,
+                &output_directory,
+                &report,
+            );
+        }
         let number = |value: &Value, field: &str| -> Result<u64> {
             value
                 .get(field)
@@ -2278,10 +2713,10 @@ async fn execute_praxis_training_job(
 }
 
 fn noesis_training_metric_name(role: &str) -> &'static str {
-    if role == "solver" {
-        "solver_trajectory_success_rate"
-    } else {
-        "test_candidate_success_rate"
+    match role {
+        "solver" => "solver_trajectory_success_rate",
+        "solver_critic_pair" => "learned_message_selected_success_rate",
+        _ => "test_candidate_success_rate",
     }
 }
 
@@ -2303,6 +2738,8 @@ struct NoesisDatasetPreparationReport {
     preparation_optimizer_updates: u32,
     learning_rate: f64,
     dataset_identities: Vec<NoesisRoleDatasetIdentity>,
+    #[serde(default)]
+    pair_run_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2439,20 +2876,27 @@ fn noesis_training_spec_from_preparation(
     max_wall_seconds: u32,
 ) -> Result<cogfabric::store::training_jobs::TrainingJobSpec> {
     use cogfabric::store::training_jobs::{
-        TrainingJobConfig, TrainingJobSpec, NOESIS_ROLE_ARCHITECTURE_ID,
-        NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
+        supports_noesis_single_role_revision, TrainingJobConfig, TrainingJobSpec,
+        NOESIS_PAIR_PARAMETER_COUNT, NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_PARAMETER_COUNT,
+        NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
     };
 
+    let is_pair = report.selected_role == "solver_critic_pair";
+    let supported_revision = if is_pair {
+        report.trainer_revision == NOESIS_ROLE_TRAINER_REVISION
+    } else {
+        supports_noesis_single_role_revision(&report.trainer_revision)
+    };
     anyhow::ensure!(
         report.format_version == 1
             && report.experiment == "jev_modular_noesis_dataset_preparation_v1"
             && report.trainer_id == NOESIS_ROLE_TRAINER_ID
-            && report.trainer_revision == NOESIS_ROLE_TRAINER_REVISION
+            && supported_revision
             && report.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
             && report.architecture_revision == "2"
             && matches!(
                 report.selected_role.as_str(),
-                "solver" | "critic" | "explorer" | "planner" | "reflector"
+                "solver" | "critic" | "explorer" | "planner" | "reflector" | "solver_critic_pair"
             )
             && report.seeds.len() == 1,
         "Dataset-preparation report does not match the pinned Noesis role contract"
@@ -2495,10 +2939,10 @@ fn noesis_training_spec_from_preparation(
         "Dataset-preparation learning rate cannot be represented by the durable job contract"
     );
     let learning_rate_micros = learning_rate_micros.round() as u32;
-    let update_multiplier = if report.selected_role == "solver" {
-        1
-    } else {
-        2
+    let update_multiplier = match report.selected_role.as_str() {
+        "solver" => 1,
+        "solver_critic_pair" => 3,
+        _ => 2,
     };
     let max_updates = report
         .epochs
@@ -2508,16 +2952,35 @@ fn noesis_training_spec_from_preparation(
     let spec = TrainingJobSpec {
         format_version: 2,
         capability,
-        role: report.selected_role,
+        role: report.selected_role.clone(),
         architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
         architecture_revision: "2".into(),
         trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
-        trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
-        trainer_config: Some(TrainingJobConfig::NoesisRoles {
-            train_instances: report.train_instances_per_seed,
-            validation_instances: report.validation_instances_per_seed,
-            test_instances: report.test_instances_per_seed,
-            learning_rate_micros,
+        trainer_revision: report.trainer_revision,
+        trainer_config: Some(if is_pair {
+            TrainingJobConfig::NoesisSolverCriticPair {
+                train_instances: report.train_instances_per_seed,
+                validation_instances: report.validation_instances_per_seed,
+                test_instances: report.test_instances_per_seed,
+                learning_rate_micros,
+                pair_run_sha256: report.pair_run_sha256.clone().ok_or_else(|| {
+                    anyhow!("Pair preparation report lacks its pair run identity")
+                })?,
+                teacher_model_sha256: identity.teacher_model_sha256.clone().ok_or_else(|| {
+                    anyhow!("Pair preparation report lacks its Solver teacher identity")
+                })?,
+            }
+        } else {
+            anyhow::ensure!(
+                report.pair_run_sha256.is_none(),
+                "Single-role preparation cannot contain a pair run identity"
+            );
+            TrainingJobConfig::NoesisRoles {
+                train_instances: report.train_instances_per_seed,
+                validation_instances: report.validation_instances_per_seed,
+                test_instances: report.test_instances_per_seed,
+                learning_rate_micros,
+            }
         }),
         dataset_sha256: identity.dataset_sha256,
         train_split_sha256: identity.train_split_sha256,
@@ -2528,7 +2991,11 @@ fn noesis_training_spec_from_preparation(
         seed,
         max_epochs: report.epochs,
         max_updates,
-        max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
+        max_trainable_parameters: if is_pair {
+            NOESIS_PAIR_PARAMETER_COUNT
+        } else {
+            NOESIS_ROLE_PARAMETER_COUNT
+        },
         max_wall_seconds,
         max_cuda_vram_bytes: 0,
     };
@@ -4860,6 +5327,55 @@ async fn run_cli() -> Result<()> {
 }
 
 #[cfg(test)]
+mod noesis_runner_descriptor_compatibility_tests {
+    use super::validate_noesis_runner_descriptor;
+    use cogfabric::store::training_jobs::{
+        NOESIS_LEGACY_TRAINER_REVISION, NOESIS_ROLE_TRAINER_REVISION,
+    };
+    use serde_json::json;
+
+    fn descriptor(revision: &str, include_pair: bool) -> serde_json::Value {
+        let mut roles = vec!["solver", "critic", "explorer", "planner", "reflector"];
+        if include_pair {
+            roles.push("solver_critic_pair");
+        }
+        let mut value = json!({
+            "format_version":1,
+            "trainer_id":"jev_lab.noesis_roles",
+            "trainer_revision":revision,
+            "architecture_id":"jev.arche.modular_noesis/v2",
+            "architecture_revision":"2",
+            "roles":roles,
+            "device":"flex-cpu",
+            "parameter_count":9912,
+            "max_optimizer_updates":20000,
+            "max_train_instances":10000,
+            "max_evaluation_instances":10000
+        });
+        if include_pair {
+            value["pair_parameter_count"] = json!(19824);
+        }
+        value
+    }
+
+    #[test]
+    fn legacy_five_role_descriptor_and_current_pair_descriptor_are_versioned() {
+        validate_noesis_runner_descriptor(descriptor(NOESIS_LEGACY_TRAINER_REVISION, false))
+            .unwrap();
+        validate_noesis_runner_descriptor(descriptor(NOESIS_ROLE_TRAINER_REVISION, true)).unwrap();
+        assert!(validate_noesis_runner_descriptor(descriptor(
+            NOESIS_LEGACY_TRAINER_REVISION,
+            true,
+        ))
+        .is_err());
+        assert!(validate_noesis_runner_descriptor(
+            descriptor(NOESIS_ROLE_TRAINER_REVISION, false,)
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
 mod training_metric_tests {
     use super::noesis_training_metric_name;
 
@@ -4890,7 +5406,7 @@ mod training_preparation_tests {
             "format_version":1,
             "experiment":"jev_modular_noesis_dataset_preparation_v1",
             "trainer_id":"jev_lab.noesis_roles",
-            "trainer_revision":"0.1.4",
+            "trainer_revision":"0.1.5",
             "architecture_id":"jev.arche.modular_noesis/v2",
             "architecture_revision":"2",
             "selected_role":"critic",
@@ -5069,6 +5585,162 @@ mod training_preparation_tests {
             180,
         )
         .is_err());
+    }
+
+    #[test]
+    fn pair_preparation_pins_dataset_teacher_and_three_times_update_budget() {
+        let mut report = critic_report();
+        report.selected_role = "solver_critic_pair".into();
+        report
+            .dataset_identities
+            .retain(|identity| identity.role == "critic");
+        report.dataset_identities[0].role = "solver_critic_pair".into();
+        report.pair_run_sha256 = Some("9".repeat(64));
+        let spec = noesis_training_spec_from_preparation(
+            report,
+            "noesis.solver_critic_pair.maze4x4.v1".into(),
+            "authored-fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .unwrap();
+        assert_eq!(spec.role, "solver_critic_pair");
+        assert_eq!(spec.max_updates, 24);
+        assert_eq!(
+            spec.max_trainable_parameters,
+            cogfabric::store::training_jobs::NOESIS_PAIR_PARAMETER_COUNT
+        );
+        assert!(matches!(
+            spec.trainer_config,
+            Some(TrainingJobConfig::NoesisSolverCriticPair {
+                pair_run_sha256,
+                teacher_model_sha256,
+                ..
+            }) if pair_run_sha256 == "9".repeat(64) && teacher_model_sha256 == "3".repeat(64)
+        ));
+
+        let mut missing_pin = critic_report();
+        missing_pin.selected_role = "solver_critic_pair".into();
+        missing_pin
+            .dataset_identities
+            .retain(|identity| identity.role == "critic");
+        missing_pin.dataset_identities[0].role = "solver_critic_pair".into();
+        assert!(noesis_training_spec_from_preparation(
+            missing_pin,
+            "noesis.solver_critic_pair.maze4x4.v1".into(),
+            "authored-fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod noesis_checkpoint_job_validation_tests {
+    use super::validate_noesis_checkpoint_for_job;
+    use cogfabric::store::training_jobs::{
+        TrainingJob, TrainingJobConfig, TrainingJobSpec, TrainingJobState,
+        NOESIS_PAIR_PARAMETER_COUNT, NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_TRAINER_ID,
+        NOESIS_ROLE_TRAINER_REVISION,
+    };
+    use cogfabric_jev_model::training_checkpoint::{
+        encode_noesis_training_checkpoint, NoesisTrainingCheckpointMetadata,
+        CHECKPOINT_FORMAT_VERSION,
+    };
+
+    fn pair_job() -> TrainingJob {
+        let spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "noesis.solver_critic_pair.maze4x4.v1".into(),
+            role: "solver_critic_pair".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+            trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisSolverCriticPair {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+                pair_run_sha256: "e".repeat(64),
+                teacher_model_sha256: "f".repeat(64),
+            }),
+            dataset_sha256: "a".repeat(64),
+            train_split_sha256: "b".repeat(64),
+            validation_split_sha256: "c".repeat(64),
+            test_split_sha256: "d".repeat(64),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed: 7,
+            max_epochs: 2,
+            max_updates: 48,
+            max_trainable_parameters: NOESIS_PAIR_PARAMETER_COUNT,
+            max_wall_seconds: 180,
+            max_cuda_vram_bytes: 0,
+        };
+        TrainingJob {
+            spec_sha256: cogfabric::store::sha256(&serde_json::to_vec(&spec).unwrap()),
+            spec,
+            id: "00000000-0000-4000-8000-000000000001".into(),
+            state: TrainingJobState::Running,
+            revision: 1,
+            checkpoint_sha256: None,
+            checkpoint_bytes: None,
+            checkpoint_step: None,
+            result_json: None,
+            trainer_sha256: Some("1".repeat(64)),
+            created: 0.0,
+            updated: 0.0,
+        }
+    }
+
+    fn checkpoint() -> Vec<u8> {
+        let model = b"pair-model-record";
+        let optimizer = b"pair-adam-record";
+        let metadata = NoesisTrainingCheckpointMetadata {
+            format_version: CHECKPOINT_FORMAT_VERSION,
+            trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+            trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            role: "solver_critic_pair".into(),
+            seed: 7,
+            max_epochs: 2,
+            train_instances: 8,
+            learning_rate_bits: 0.001f64.to_bits(),
+            dataset_sha256: "a".repeat(64),
+            train_split_sha256: "b".repeat(64),
+            validation_split_sha256: "c".repeat(64),
+            test_split_sha256: "d".repeat(64),
+            teacher_model_sha256: Some("f".repeat(64)),
+            pair_run_sha256: Some("e".repeat(64)),
+            completed_updates: 8,
+            planned_updates: 16,
+            model_state_sha256: cogfabric::store::sha256(model),
+            optimizer_state_sha256: cogfabric::store::sha256(optimizer),
+        };
+        encode_noesis_training_checkpoint(&metadata, model, optimizer).unwrap()
+    }
+
+    #[test]
+    fn pair_checkpoint_validation_binds_data_teacher_and_pair_run_separately() {
+        let job = pair_job();
+        let bytes = checkpoint();
+        assert!(validate_noesis_checkpoint_for_job(&job, &bytes).is_ok());
+
+        let mut changed_run = job.clone();
+        if let Some(TrainingJobConfig::NoesisSolverCriticPair {
+            pair_run_sha256, ..
+        }) = changed_run.spec.trainer_config.as_mut()
+        {
+            *pair_run_sha256 = "9".repeat(64);
+        }
+        assert!(validate_noesis_checkpoint_for_job(&changed_run, &bytes).is_err());
+
+        let mut changed_data = job;
+        changed_data.spec.dataset_sha256 = "8".repeat(64);
+        assert!(validate_noesis_checkpoint_for_job(&changed_data, &bytes).is_err());
     }
 }
 
@@ -5282,6 +5954,7 @@ mod noesis_orphan_recovery_tests {
             validation_split_sha256: "c".repeat(64),
             test_split_sha256: "d".repeat(64),
             teacher_model_sha256: None,
+            pair_run_sha256: None,
             completed_updates: 4,
             planned_updates: 16,
             model_state_sha256: cogfabric::store::sha256(model_state),

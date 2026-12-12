@@ -87,13 +87,16 @@ inputs, and durable execution repeats the teacher work.
 
 Noesis role jobs persist model-and-Adam state every eight optimizer updates and
 can resume or adopt a newer orphan checkpoint after the inherited run lease is
-released. This is integrated for one pinned role at a time. The standalone
-Solver→Critic lab trainer also persists both role models and Adam state: a CPU
-SIGTERM smoke resumed a pair checkpoint at update 8/64 in a fresh CLI process.
-Pair recovery is not integrated with the durable job supervisor. A separate
-single-role process-death smoke adopted orphan step 8 and completed with the
-same held-out metrics as an uninterrupted 400-update run. The same-runner
-metric is not an independent evaluator. The supervisor polls the
+released. This is integrated for single roles and the Solver→Critic pair.
+Paired durable jobs pin the content-derived dataset identity separately from
+the pair-run identity, which binds the deterministic teacher, configuration,
+splits and candidate pools. The supervisor validates that metadata and stores
+both role artifacts with their pair contract. A CPU pair job completed through
+the durable CLI and persisted its bundle; a standalone SIGTERM smoke also
+resumed update 8/64. A supervisor-owned paired interruption/relaunch smoke is
+still outstanding. A separate single-role process-death smoke adopted orphan
+step 8 and matched every held-out metric from an uninterrupted 400-update run.
+The same-runner metric is not an independent evaluator. The supervisor polls the
 durable job revision while its runner is live and kills/reaps its owned child
 when a separate operator CLI cancels or otherwise changes the running job
 state. It does not signal PIDs read from SQLite. Registration supports all five

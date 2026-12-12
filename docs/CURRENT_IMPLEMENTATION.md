@@ -169,13 +169,15 @@ fresh CLI adopted orphan step 8 and completed the same job. The latter's
 held-out metrics matched an uninterrupted 400-update run (including validation
 loss 4.3521 and test candidate success 0.22); serialized checkpoint hashes
 differed, so byte-for-byte model equivalence is not claimed. This profile covers
-one pinned role per durable job; other multi-role combinations, independent
-evaluation and learned competence remain open. The standalone lab trainer now
-also checkpoints paired Solver→Critic model and Adam state every eight updates.
-A CPU SIGTERM smoke stopped the pair run at update 8/64, then a fresh trainer
-process resumed the checkpoint and completed. Pair recovery is not yet wired
-through the durable format-2 job supervisor, and the recovered run has not been
-compared with an uninterrupted run across multiple seeds.
+single-role and Solver→Critic pair jobs now use the durable format-2 supervisor.
+The pair job pins its dataset identity, pair run identity, Solver teacher hash,
+update budget and combined parameter count. The supervisor validates paired
+checkpoints and stores both role artifacts plus the pair contract in one
+bounded, inactive job artifact. A real CPU end-to-end pair job completed and
+stored its report and pair bundle. A standalone SIGTERM smoke stopped at update
+8/64 and a fresh trainer process resumed it; a supervisor-owned pair interruption
+and adoption/resume smoke remains outstanding. Independent evaluation and
+learned competence remain open.
 
 The modular Noesis differentiable training output exposes Arche's projected
 peer message. The lab now supports a joint Solver→Critic training mode with
@@ -5620,9 +5622,10 @@ artifact hash. It stores exact bounded report bytes in SQLite, exposes
 hash-verified show/list/export commands, and enforces `independent_evaluation=false`.
 The evaluator hash is report-declared provenance, not executable attestation;
 semantic independence and neural safety evaluation are not established.
-Noesis model/Adam recovery is implemented experimentally in trainer revision
-0.1.4 for one pinned role per job; Praxis model/Adam recovery is implemented
-experimentally for its bounded outcome actor-critic profile. Other Praxis
+Noesis model/Adam recovery is implemented experimentally for single roles and
+the Solver→Critic pair (trainer revision 0.1.5 for the pair job profile);
+Praxis model/Adam recovery is implemented experimentally for its bounded
+outcome actor-critic profile. Other Praxis
 trainer profiles remain unsupported. Guarded load, replacement and unload now
 exist for selected native Praxis/Noesis candidates; baseline model unloading
 and aggregate memory accounting remain incomplete. Neural activation/promotion

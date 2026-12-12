@@ -30,6 +30,8 @@ pub struct NoesisTrainingCheckpointMetadata {
     pub validation_split_sha256: String,
     pub test_split_sha256: String,
     pub teacher_model_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_run_sha256: Option<String>,
     pub completed_updates: u32,
     pub planned_updates: u32,
     pub model_state_sha256: String,
@@ -94,6 +96,16 @@ impl NoesisTrainingCheckpointMetadata {
             ensure!(
                 is_sha256(hash),
                 "Noesis training checkpoint hash is invalid"
+            );
+        }
+        if let Some(pair_run_sha256) = &self.pair_run_sha256 {
+            ensure!(
+                is_sha256(pair_run_sha256),
+                "Invalid Noesis pair run identity"
+            );
+            ensure!(
+                self.role == "solver_critic_pair",
+                "Pair run identity is only valid for paired training"
             );
         }
         ensure!(
@@ -270,6 +282,7 @@ mod tests {
             validation_split_sha256: "c".repeat(64),
             test_split_sha256: "d".repeat(64),
             teacher_model_sha256: Some("e".repeat(64)),
+            pair_run_sha256: None,
             completed_updates: 3,
             planned_updates: 16,
             model_state_sha256: sha256(model),
@@ -287,6 +300,17 @@ mod tests {
         assert_eq!(decoded.metadata, expected);
         assert_eq!(decoded.model_state, model);
         assert_eq!(decoded.optimizer_state, optimizer);
+    }
+
+    #[test]
+    fn format_one_single_role_checkpoint_without_pair_field_still_decodes() {
+        let expected = metadata(b"model", b"optimizer");
+        let mut legacy = serde_json::to_value(expected).unwrap();
+        legacy.as_object_mut().unwrap().remove("pair_run_sha256");
+        let decoded: NoesisTrainingCheckpointMetadata = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.role, "critic");
+        assert_eq!(decoded.pair_run_sha256, None);
+        decoded.validate().unwrap();
     }
 
     #[test]

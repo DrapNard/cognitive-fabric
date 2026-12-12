@@ -93,6 +93,9 @@ struct Args {
     expected_validation_split_sha256: Option<String>,
     #[arg(long)]
     expected_test_split_sha256: Option<String>,
+    /// Full paired-run identity pin supplied by a durable pair job.
+    #[arg(long)]
+    expected_pair_run_sha256: Option<String>,
     /// Train one role, all five roles, or the experimental Solver→Critic pair.
     #[arg(long, default_value = "all", value_parser = ["all", "solver", "critic", "explorer", "planner", "reflector", "solver_critic_pair"])]
     role: String,
@@ -252,6 +255,8 @@ struct Report {
     optimizer_updates: usize,
     learning_rate: f64,
     dataset_identities: Vec<RoleDatasetIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pair_run_sha256: Option<String>,
     roles: Vec<RoleResult>,
     pair_communication: Vec<PairCommunicationSummary>,
     controls: &'static str,
@@ -275,6 +280,8 @@ struct DatasetPreparationReport {
     preparation_optimizer_updates: usize,
     learning_rate: f64,
     dataset_identities: Vec<RoleDatasetIdentity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pair_run_sha256: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -290,6 +297,7 @@ struct TrainerDescriptor {
     max_optimizer_updates: usize,
     max_train_instances: usize,
     max_evaluation_instances: usize,
+    pair_parameter_count: usize,
 }
 
 #[derive(Clone, Serialize)]
@@ -403,7 +411,9 @@ fn noesis_model_weight_sha256(model: &ModularNoesisModel) -> Result<String> {
         parameter_count: 0,
         error: None,
     };
-    visitor.hasher.update(MODULAR_NOESIS_ARCHITECTURE_ID.as_bytes());
+    visitor
+        .hasher
+        .update(MODULAR_NOESIS_ARCHITECTURE_ID.as_bytes());
     visitor
         .hasher
         .update(MODULAR_NOESIS_ARTIFACT_VERSION.to_le_bytes());
@@ -454,12 +464,20 @@ fn trainer_descriptor() -> Result<TrainerDescriptor> {
         trainer_revision: env!("CARGO_PKG_VERSION"),
         architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID,
         architecture_revision: MODULAR_NOESIS_ARTIFACT_VERSION.to_string(),
-        roles: vec!["solver", "critic", "explorer", "planner", "reflector"],
+        roles: vec![
+            "solver",
+            "critic",
+            "explorer",
+            "planner",
+            "reflector",
+            "solver_critic_pair",
+        ],
         device: "flex-cpu",
         parameter_count: model.parameter_count(),
         max_optimizer_updates: MAX_OPTIMIZER_UPDATES,
         max_train_instances: MAX_TRAIN_INSTANCES,
         max_evaluation_instances: MAX_EVALUATION_INSTANCES,
+        pair_parameter_count: model.parameter_count() * 2,
     })
 }
 
@@ -500,10 +518,22 @@ fn main() -> Result<()> {
         "dataset preparation requires one selected role"
     );
     ensure!(
-        args.role != "solver_critic_pair"
-            || (!args.prepare_only && expected_hashes.iter().all(|hash| hash.is_none())),
-        "paired communication runs do not support prepare-only mode or standalone role pins"
+        args.role == "solver_critic_pair" || args.expected_pair_run_sha256.is_none(),
+        "pair run identity pin is only valid for paired training"
     );
+    ensure!(
+        !args.prepare_only || args.role != "solver_critic_pair" || args.seeds.len() == 1,
+        "paired dataset preparation requires exactly one seed"
+    );
+    if let Some(hash) = &args.expected_pair_run_sha256 {
+        ensure!(
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "expected pair run pin must be a lowercase SHA-256 value"
+        );
+    }
     ensure!(
         args.resume_state.is_none() || args.checkpoint_state.is_some(),
         "resuming training requires an output checkpoint path"
@@ -513,12 +543,10 @@ fn main() -> Result<()> {
             !args.prepare_only
                 && args.seeds.len() == 1
                 && args.role != "all"
-                && (if args.role == "solver_critic_pair" {
-                    expected_hashes.iter().all(|hash| hash.is_none())
-                } else {
-                    expected_hashes.iter().all(|hash| hash.is_some())
-                }),
-            "Noesis checkpoints require one seed and either pinned single-role or internally identified pair execution"
+                && expected_hashes.iter().all(|hash| hash.is_some())
+                && (args.role != "solver_critic_pair"
+                    || args.expected_pair_run_sha256.is_some()),
+            "Noesis checkpoints require one seed and complete dataset pins; paired jobs also require a pair-run pin"
         );
     }
     if expected_hashes.iter().any(|hash| hash.is_some()) {
@@ -545,6 +573,7 @@ fn main() -> Result<()> {
     let mut role_results = Vec::new();
     let mut pair_communication = Vec::new();
     let mut dataset_identities = Vec::new();
+    let mut prepared_pair_run_sha256 = None;
 
     for seed in args.seeds.iter().copied() {
         device.clone().seed(seed);
@@ -631,6 +660,17 @@ fn main() -> Result<()> {
                 test_candidate_pool_sha256: &test_pool_sha256,
             };
             let pair_training_run_sha256 = serialized_sha256(&run_identity)?;
+            prepared_pair_run_sha256 = Some(pair_training_run_sha256.clone());
+            verify_expected_dataset_identity(&args, &pair_dataset_identity)?;
+            if let Some(expected) = &args.expected_pair_run_sha256 {
+                ensure!(
+                    *expected == pair_training_run_sha256,
+                    "pair run SHA-256 does not match the job pin"
+                );
+            }
+            if args.prepare_only {
+                continue;
+            }
             let pair_checkpoint_identity = PairCheckpointIdentity {
                 dataset: &pair_dataset_identity,
                 run_sha256: &pair_training_run_sha256,
@@ -817,6 +857,7 @@ fn main() -> Result<()> {
             },
             learning_rate: args.learning_rate,
             dataset_identities,
+            pair_run_sha256: prepared_pair_run_sha256,
         };
         write_report(&args.report, &preparation)?;
         return Ok(());
@@ -856,6 +897,7 @@ fn main() -> Result<()> {
         optimizer_updates,
         learning_rate: args.learning_rate,
         selected_role: args.role.clone(),
+        pair_run_sha256: prepared_pair_run_sha256,
         dataset_identities,
         roles: role_results,
         pair_communication,
@@ -1152,6 +1194,7 @@ fn write_training_checkpoint(
         validation_split_sha256: identity.validation_split_sha256.clone(),
         test_split_sha256: identity.test_split_sha256.clone(),
         teacher_model_sha256: identity.teacher_model_sha256.clone(),
+        pair_run_sha256: None,
         completed_updates: completed_updates as u32,
         planned_updates: planned_updates as u32,
         model_state_sha256: format!("{:x}", Sha256::digest(&model_state)),
@@ -1264,8 +1307,7 @@ fn train_solver_critic_pair(
     );
     let mut completed_updates = 0;
     if let Some(resume_path) = &args.resume_state {
-        let checkpoint =
-            decode_noesis_training_checkpoint(&read_checkpoint_state(resume_path)?)?;
+        let checkpoint = decode_noesis_training_checkpoint(&read_checkpoint_state(resume_path)?)?;
         validate_pair_checkpoint_identity(
             &checkpoint.metadata,
             args,
@@ -1334,7 +1376,8 @@ fn validate_pair_checkpoint_identity(
             && metadata.max_epochs == args.epochs as u32
             && metadata.train_instances == args.train_instances as u32
             && metadata.learning_rate_bits == args.learning_rate.to_bits()
-            && metadata.dataset_sha256 == identity.run_sha256
+            && metadata.dataset_sha256 == identity.dataset.dataset_sha256
+            && metadata.pair_run_sha256.as_deref() == Some(identity.run_sha256)
             && metadata.train_split_sha256 == identity.dataset.train_split_sha256
             && metadata.validation_split_sha256 == identity.dataset.validation_split_sha256
             && metadata.test_split_sha256 == identity.dataset.test_split_sha256
@@ -1376,11 +1419,12 @@ fn write_pair_training_checkpoint(
         max_epochs: args.epochs as u32,
         train_instances: args.train_instances as u32,
         learning_rate_bits: args.learning_rate.to_bits(),
-        dataset_sha256: identity.run_sha256.to_owned(),
+        dataset_sha256: identity.dataset.dataset_sha256.clone(),
         train_split_sha256: identity.dataset.train_split_sha256.clone(),
         validation_split_sha256: identity.dataset.validation_split_sha256.clone(),
         test_split_sha256: identity.dataset.test_split_sha256.clone(),
         teacher_model_sha256: identity.dataset.teacher_model_sha256.clone(),
+        pair_run_sha256: Some(identity.run_sha256.to_owned()),
         completed_updates: completed_updates as u32,
         planned_updates: planned_updates as u32,
         model_state_sha256: format!("{:x}", Sha256::digest(&model_state)),
@@ -2680,6 +2724,14 @@ fn tensor2(values: Vec<f32>, shape: [usize; 2], device: &Device) -> Tensor<2> {
 mod tests {
     use super::*;
 
+    static MODEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_model_tests() -> std::sync::MutexGuard<'static, ()> {
+        MODEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     const START: usize = 0;
     const GOAL: usize = CELLS - 1;
 
@@ -2763,6 +2815,7 @@ mod tests {
             expected_train_split_sha256: None,
             expected_validation_split_sha256: None,
             expected_test_split_sha256: None,
+            expected_pair_run_sha256: None,
             role: role.to_owned(),
         };
         assert_eq!(
@@ -2786,6 +2839,7 @@ mod tests {
 
     #[test]
     fn interrupted_role_training_restores_model_adam_and_exact_update_position() {
+        let _model_guard = lock_model_tests();
         let seed = 620;
         let (train, validation, test) = make_distinct_maze_splits(8, 4, 4, seed).unwrap();
         let identity = dataset_identity(seed, "solver", &train, &validation, &test, None).unwrap();
@@ -2826,6 +2880,7 @@ mod tests {
             expected_train_split_sha256: Some(identity.train_split_sha256.clone()),
             expected_validation_split_sha256: Some(identity.validation_split_sha256.clone()),
             expected_test_split_sha256: Some(identity.test_split_sha256.clone()),
+            expected_pair_run_sha256: None,
             role: "solver".into(),
         };
         let device = Device::flex().autodiff();
@@ -2926,9 +2981,11 @@ mod tests {
 
     #[test]
     fn interrupted_pair_training_restores_both_models_and_adam_state() {
+        let _model_guard = lock_model_tests();
         let seed = 620;
         let (train, validation, test) = make_distinct_maze_splits(8, 4, 4, seed).unwrap();
-        let root = std::env::temp_dir().join(format!("noesis-pair-resume-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("noesis-pair-resume-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let checkpoint_path = root.join("pair.state");
         let mut args = Args {
@@ -2948,6 +3005,7 @@ mod tests {
             expected_train_split_sha256: None,
             expected_validation_split_sha256: None,
             expected_test_split_sha256: None,
+            expected_pair_run_sha256: None,
             role: "solver_critic_pair".into(),
         };
         let warm_device = Device::flex();
@@ -3022,14 +3080,17 @@ mod tests {
             Some(8),
         )
         .unwrap();
-        let saved = decode_noesis_training_checkpoint(
-            &read_checkpoint_state(&checkpoint_path).unwrap(),
-        )
-        .unwrap();
+        let saved =
+            decode_noesis_training_checkpoint(&read_checkpoint_state(&checkpoint_path).unwrap())
+                .unwrap();
         assert_eq!(saved.metadata.role, "solver_critic_pair");
         assert_eq!(saved.metadata.completed_updates, 8);
         assert_eq!(saved.metadata.planned_updates, 16);
-        assert_eq!(saved.metadata.dataset_sha256, run_sha256);
+        assert_eq!(saved.metadata.dataset_sha256, pair_dataset.dataset_sha256);
+        assert_eq!(
+            saved.metadata.pair_run_sha256.as_deref(),
+            Some(run_sha256.as_str())
+        );
         assert_eq!(saved.metadata.teacher_model_sha256, Some(teacher_sha256));
 
         args.resume_state = Some(checkpoint_path.clone());
@@ -3142,6 +3203,7 @@ mod tests {
             expected_train_split_sha256: Some("b".repeat(64)),
             expected_validation_split_sha256: Some("c".repeat(64)),
             expected_test_split_sha256: Some("d".repeat(64)),
+            expected_pair_run_sha256: None,
             role: "solver".into(),
         };
         verify_expected_dataset_identity(&args, &identity).unwrap();
@@ -3160,7 +3222,8 @@ mod tests {
         assert_eq!(descriptor.device, "flex-cpu");
         assert_eq!(descriptor.parameter_count, 9_912);
         assert_eq!(descriptor.max_optimizer_updates, 20_000);
-        assert_eq!(descriptor.roles.len(), 5);
+        assert_eq!(descriptor.roles.len(), 6);
+        assert_eq!(descriptor.pair_parameter_count, 19_824);
     }
 
     #[test]
@@ -3209,6 +3272,7 @@ mod tests {
 
     #[test]
     fn solver_overfits_a_small_maze_and_executes_a_complete_route() {
+        let _model_guard = lock_model_tests();
         let maze = open_maze();
         let mut teacher = candidate_from_path(
             &maze,
@@ -3239,6 +3303,7 @@ mod tests {
             expected_train_split_sha256: None,
             expected_validation_split_sha256: None,
             expected_test_split_sha256: None,
+            expected_pair_run_sha256: None,
             role: "all".to_owned(),
         };
         let device = Device::flex();
@@ -3256,6 +3321,7 @@ mod tests {
 
     #[test]
     fn receiver_loss_updates_the_senders_communication_projection() {
+        let _model_guard = lock_model_tests();
         let device = Device::flex().autodiff();
         device.seed(79);
         let sender = new_model(NoesisMechanism::Solver, &device).unwrap();
@@ -3296,6 +3362,7 @@ mod tests {
 
     #[test]
     fn paired_ablation_uses_identical_pools_and_sender_message_ignores_labels() {
+        let _model_guard = lock_model_tests();
         let device = Device::flex();
         let solver = new_model(NoesisMechanism::Solver, &device).unwrap();
         let critic = new_model(NoesisMechanism::Critic, &device).unwrap();
@@ -3333,6 +3400,7 @@ mod tests {
 
     #[test]
     fn paired_training_step_updates_solver_and_critic_artifacts() {
+        let _model_guard = lock_model_tests();
         let device = Device::flex().autodiff();
         device.seed(621);
         let maze = open_maze();
@@ -3404,6 +3472,7 @@ mod tests {
 
     #[test]
     fn solver_validation_ignores_candidate_features_like_training_and_inference() {
+        let _model_guard = lock_model_tests();
         let device = Device::flex();
         let maze = open_maze();
         let mut candidate = candidate_from_path(
@@ -3450,6 +3519,7 @@ mod tests {
 
     #[test]
     fn candidate_loss_is_invariant_to_candidate_order_for_every_role() {
+        let _model_guard = lock_model_tests();
         let device = Device::flex();
         let maze = open_maze();
         let route_a = maze.shortest.clone();
@@ -3507,6 +3577,7 @@ mod tests {
 
     #[test]
     fn candidate_training_matches_pristine_engine_inference_for_every_role() {
+        let _model_guard = lock_model_tests();
         let device = Device::flex();
         let maze = open_maze();
         let route = maze.shortest.clone();
@@ -3597,6 +3668,7 @@ mod tests {
 
     #[test]
     fn learned_candidate_pool_contains_only_solver_sampled_paths() {
+        let _model_guard = lock_model_tests();
         let maze = open_maze();
         let device = Device::flex();
         let model = new_model(NoesisMechanism::Solver, &device).unwrap();

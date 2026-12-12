@@ -588,7 +588,9 @@ impl Store {
                         })
                 } else {
                     job.spec.trainer_id == training_jobs::NOESIS_ROLE_TRAINER_ID
-                        && job.spec.trainer_revision == training_jobs::NOESIS_ROLE_TRAINER_REVISION
+                        && training_jobs::supports_noesis_single_role_revision(
+                            &job.spec.trainer_revision,
+                        )
                         && matches!(
                             job.spec.role.as_str(),
                             "solver" | "critic" | "explorer" | "planner" | "reflector"
@@ -918,10 +920,11 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::training_jobs::{
-        TrainingJobConfig, TrainingJobSpec, TrainingResult, NOESIS_ROLE_ARCHITECTURE_ID,
-        NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
-        PRAXIS_ORCHESTRATION_ARCHITECTURE_ID, PRAXIS_ORCHESTRATION_PARAMETER_COUNT,
-        PRAXIS_ORCHESTRATION_TRAINER_ID, PRAXIS_ORCHESTRATION_TRAINER_REVISION,
+        TrainingJobConfig, TrainingJobSpec, TrainingResult, NOESIS_LEGACY_TRAINER_REVISION,
+        NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID,
+        NOESIS_ROLE_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+        PRAXIS_ORCHESTRATION_PARAMETER_COUNT, PRAXIS_ORCHESTRATION_TRAINER_ID,
+        PRAXIS_ORCHESTRATION_TRAINER_REVISION,
     };
     use cogfabric_jev_model::modular_noesis::{
         encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
@@ -948,7 +951,7 @@ mod tests {
         let runner = store
             .register_training_runner(
                 NOESIS_ROLE_TRAINER_ID,
-                NOESIS_ROLE_TRAINER_REVISION,
+                NOESIS_LEGACY_TRAINER_REVISION,
                 b"\x7fELF-reviewed-test-runner",
                 &runner_root,
             )
@@ -960,7 +963,7 @@ mod tests {
             architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
             architecture_revision: "2".into(),
             trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
-            trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+            trainer_revision: NOESIS_LEGACY_TRAINER_REVISION.into(),
             trainer_config: Some(TrainingJobConfig::NoesisRoles {
                 train_instances: 8,
                 validation_instances: 4,

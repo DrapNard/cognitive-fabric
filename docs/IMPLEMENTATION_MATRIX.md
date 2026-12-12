@@ -37,8 +37,8 @@ Praxis trainer resume and cross-process equivalence validation remain open.
 
 ## Durable Noesis optimizer checkpoint recovery — 2026-12-12
 
-**Noesis checkpoint recovery: Implemented experimentally for one pinned role
-per job.** Trainer revision 0.1.4 writes bounded model and Adam state every
+**Noesis checkpoint recovery: Implemented experimentally for single roles and
+the Solver→Critic pair.** Trainer revision 0.1.4 writes bounded model and Adam state every
 eight updates. The Rust supervisor validates role, trainer and architecture
 revisions, seed, learning rate, update budget, dataset and split hashes before
 resuming a checkpointed job or adopting a newer orphan checkpoint. CPU Solver
@@ -49,19 +49,17 @@ run, validation loss (4.3521), test candidate success (0.22), and the other
 held-out metrics matched an uninterrupted 400-update run; serialized artifact
 hashes differed, so byte-for-byte parameter equivalence is not claimed.
 
-**Status:** Implemented experimentally for the exact single-role trainer
-profile. Solver→Critic paired trainer recovery is implemented experimentally
-in the standalone lab trainer. It checkpoints both role models and Adam state
-every eight updates; the envelope binds trainer/architecture revision, seed,
-budget, learning rate, dataset and split hashes, deterministic Solver teacher
-weights, and pair run identity. A CPU SIGTERM smoke stopped at update 8/64 and
-a fresh CLI process restored the checkpoint and completed. A deterministic
-unit regression compares resumed and uninterrupted pair losses and rejects
-changed run identity and tampered state.
-
-Paired recovery is not integrated with the durable format-2 supervisor. Pair
-supervisor adoption/resume, independent evaluation, multi-seed recovery
-comparisons, and useful cognitive competence remain unestablished.
+**Pair job status:** Implemented experimentally through the durable format-2
+supervisor. Trainer revision 0.1.5 supports exact pair dataset and run pins,
+checkpoints both models and Adam every eight updates, and restores from a
+validated checkpoint. The pair job uses a 3× model-update budget and combined
+19,824 parameter ceiling; completion validates both artifact manifests and the
+contract, then stores a bounded bundle without registering or activating it.
+A real CPU pair job completed end to end through the CLI; standalone SIGTERM
+resume at update 8/64 and deterministic resumed/uninterrupted loss tests pass.
+A supervisor-owned interruption/adoption smoke, independent evaluation,
+multi-seed recovery comparisons, and useful cognitive competence remain
+unestablished.
 
 ## Authenticated Engine task API — 2026-12-12
 
@@ -9346,7 +9344,7 @@ remains open.
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
 | Role-scoped Noesis training and reproducible train/validation/test identities | Implemented experimentally | `research/jev-lab/src/bin/noesis_roles.rs`; `--role` trains one selected role plus the Solver teacher dependency; serialized split hashes bind consumed maze/episode values, with teacher checkpoint digest retained as separate lineage metadata; mutation and role-selection regressions | The current generator is synthetic and fixed-size. This records data identity but does not prove semantic independence, external provenance, or independent evaluation. |
-| Noesis optimizer checkpoint and exact-update recovery | Implemented experimentally | `crates/cogfabric-jev-model/src/training_checkpoint.rs`; format-1 bounded envelope pins trainer/architecture revision, role, seed, budget, learning rate, dataset/split/teacher identities, model/Adam hashes and completed update; revision 0.1.4 single-role trainer is resumed/adopted by the durable runner; paired Solver→Critic trainer checkpoints both models and Adam, pins deterministic teacher weights and pair run identity, and passed CPU SIGTERM recovery at update 8/64 plus deterministic resumed/uninterrupted loss regression | Supervisor-managed resume/adoption remains single-role only; pair recovery is standalone trainer functionality. Independent evaluation, multi-seed recovery comparisons and byte-for-byte artifact equivalence remain unestablished. Praxis optimizer recovery is implemented experimentally for its bounded outcome actor-critic profile; other Praxis trainers remain unsupported. |
+| Noesis optimizer checkpoint, pair jobs, and exact-update recovery | Implemented experimentally | `crates/cogfabric-jev-model/src/training_checkpoint.rs`, `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/src/bin/noesis_roles.rs`; format-1 checkpoint metadata preserves old single-role decode and adds a distinct pair-run identity; trainer revision 0.1.5 pair profile pins the content-derived dataset, teacher weights, pair run hash, split hashes, 3× update cap and combined 19,824 parameter budget; durable runner validates resume/adoption and report contents, then stores both role artifact bundles plus their pair contract as one inactive bundle. Pair preparation and format-2 create/execute completed in a real CPU CLI smoke; pair checkpoint validator, budget, descriptor, preparation, legacy-checkpoint and trainer-resume tests pass. | Supervisor-owned interruption/adoption/resume of a pair job still needs a real process smoke. Held-out evaluation is same-runner and not independent; no pair candidate registration or activation is implied; multi-seed recovery and learned competence remain unestablished. Praxis optimizer recovery remains experimental for its bounded outcome actor-critic profile; other Praxis trainers remain unsupported. |
 
 Verification: research-lab `cargo test --manifest-path research/jev-lab/Cargo.toml
 --bin noesis_roles` passes all 17 role-runner tests; research-lab format check

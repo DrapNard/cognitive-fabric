@@ -24,13 +24,22 @@ pub const MAX_TRAINER_BINARY_BYTES: usize = 512_000_000;
 pub const MAX_TRAINER_REGISTRY_BYTES: u64 = 1_000_000_000;
 pub const MAX_TRAINER_REGISTRY_ENTRIES: u64 = 64;
 pub const NOESIS_ROLE_TRAINER_ID: &str = "jev_lab.noesis_roles";
-pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.4";
+pub const NOESIS_LEGACY_TRAINER_REVISION: &str = "0.1.4";
+pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.5";
 pub const NOESIS_ROLE_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
 pub const NOESIS_ROLE_PARAMETER_COUNT: u32 = 9_912;
+pub const NOESIS_PAIR_PARAMETER_COUNT: u32 = NOESIS_ROLE_PARAMETER_COUNT * 2;
 pub const PRAXIS_ORCHESTRATION_TRAINER_ID: &str = "jev_lab.praxis_orchestration";
 pub const PRAXIS_ORCHESTRATION_TRAINER_REVISION: &str = "0.1.4";
 pub const PRAXIS_ORCHESTRATION_ARCHITECTURE_ID: &str = "jev_shared_recurrent_graph_v2";
 pub const PRAXIS_ORCHESTRATION_PARAMETER_COUNT: u32 = 21_849;
+
+pub fn supports_noesis_single_role_revision(revision: &str) -> bool {
+    matches!(
+        revision,
+        NOESIS_LEGACY_TRAINER_REVISION | NOESIS_ROLE_TRAINER_REVISION
+    )
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +75,14 @@ pub enum TrainingJobConfig {
         validation_instances: u32,
         test_instances: u32,
         learning_rate_micros: u32,
+    },
+    NoesisSolverCriticPair {
+        train_instances: u32,
+        validation_instances: u32,
+        test_instances: u32,
+        learning_rate_micros: u32,
+        pair_run_sha256: String,
+        teacher_model_sha256: String,
     },
     PraxisOrchestration {
         train_episodes: u32,
@@ -132,6 +149,7 @@ impl TrainingJobSpec {
                     | "critic"
                     | "verifier"
                     | "reflector"
+                    | "solver_critic_pair"
                     | "expert"
             ),
             "Unsupported native training role"
@@ -157,7 +175,7 @@ impl TrainingJobSpec {
             ) => {
                 ensure!(
                     self.trainer_id == NOESIS_ROLE_TRAINER_ID
-                        && self.trainer_revision == NOESIS_ROLE_TRAINER_REVISION
+                        && supports_noesis_single_role_revision(&self.trainer_revision)
                         && self.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
                         && self.architecture_revision == "2"
                         && matches!(
@@ -189,6 +207,50 @@ impl TrainingJobSpec {
                 ensure!(
                     updates <= self.max_updates,
                     "Noesis training configuration exceeds the pinned update budget"
+                );
+            }
+            (
+                2,
+                Some(TrainingJobConfig::NoesisSolverCriticPair {
+                    train_instances,
+                    validation_instances,
+                    test_instances,
+                    learning_rate_micros,
+                    pair_run_sha256,
+                    teacher_model_sha256,
+                }),
+            ) => {
+                ensure!(
+                    self.trainer_id == NOESIS_ROLE_TRAINER_ID
+                        && self.trainer_revision == NOESIS_ROLE_TRAINER_REVISION
+                        && self.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                        && self.architecture_revision == "2"
+                        && self.role == "solver_critic_pair"
+                        && is_sha256(pair_run_sha256)
+                        && is_sha256(teacher_model_sha256),
+                    "Durable Noesis pair jobs require the reviewed Solver→Critic contract"
+                );
+                ensure!(
+                    *train_instances >= 8
+                        && *train_instances <= 10_000
+                        && (4..=10_000).contains(validation_instances)
+                        && (4..=10_000).contains(test_instances)
+                        && (1..=20_000).contains(learning_rate_micros),
+                    "Noesis pair training configuration exceeds supported bounds"
+                );
+                ensure!(
+                    self.max_cuda_vram_bytes == 0
+                        && self.max_trainable_parameters >= NOESIS_PAIR_PARAMETER_COUNT,
+                    "This Noesis pair trainer requires CPU mode and combined parameter capacity"
+                );
+                let updates = self
+                    .max_epochs
+                    .checked_mul(*train_instances)
+                    .and_then(|updates| updates.checked_mul(3))
+                    .ok_or_else(|| anyhow::anyhow!("Noesis pair update estimate overflow"))?;
+                ensure!(
+                    updates <= 20_000 && updates <= self.max_updates,
+                    "Noesis pair training exceeds the pinned 3x update budget"
                 );
             }
             (
@@ -956,6 +1018,11 @@ impl Store {
                 test_instances,
                 ..
             }) => (*train_instances, *test_instances),
+            Some(TrainingJobConfig::NoesisSolverCriticPair {
+                train_instances,
+                test_instances,
+                ..
+            }) => (*train_instances, *test_instances),
             Some(TrainingJobConfig::PraxisOrchestration {
                 train_episodes,
                 test_episodes,
@@ -963,7 +1030,13 @@ impl Store {
             }) => (*train_episodes, *test_episodes),
             None => bail!("Executed job has no supported trainer configuration"),
         };
-        let update_multiplier = if current.spec.role == "solver" { 1 } else { 2 };
+        let update_multiplier = if current.spec.role == "solver" {
+            1
+        } else if current.spec.role == "solver_critic_pair" {
+            3
+        } else {
+            2
+        };
         let update_multiplier = if current.spec.role == "praxis" {
             1
         } else {
@@ -1441,7 +1514,8 @@ fn publish_blob(
 
 fn validate_runner_identity(trainer_id: &str, trainer_revision: &str) -> Result<()> {
     ensure!(
-        (trainer_id == NOESIS_ROLE_TRAINER_ID && trainer_revision == NOESIS_ROLE_TRAINER_REVISION)
+        (trainer_id == NOESIS_ROLE_TRAINER_ID
+            && supports_noesis_single_role_revision(trainer_revision))
             || (trainer_id == PRAXIS_ORCHESTRATION_TRAINER_ID
                 && trainer_revision == PRAXIS_ORCHESTRATION_TRAINER_REVISION),
         "Training runner identity is not in the reviewed native trainer set"
@@ -1640,6 +1714,87 @@ mod tests {
             max_wall_seconds: 3600,
             max_cuda_vram_bytes: MAX_CUDA_VRAM_BYTES,
         }
+    }
+
+    fn noesis_pair_spec() -> TrainingJobSpec {
+        TrainingJobSpec {
+            format_version: 2,
+            capability: "noesis.solver_critic_pair.maze4x4.v1".into(),
+            role: "solver_critic_pair".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+            trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisSolverCriticPair {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+                pair_run_sha256: "e".repeat(64),
+                teacher_model_sha256: "f".repeat(64),
+            }),
+            dataset_sha256: sha256(b"pair-dataset"),
+            train_split_sha256: sha256(b"pair-train"),
+            validation_split_sha256: sha256(b"pair-validation"),
+            test_split_sha256: sha256(b"pair-test"),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed: 7,
+            max_epochs: 2,
+            max_updates: 48,
+            max_trainable_parameters: NOESIS_PAIR_PARAMETER_COUNT,
+            max_wall_seconds: 3600,
+            max_cuda_vram_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn paired_noesis_job_pins_lineage_and_requires_combined_cpu_budgets() {
+        let pair = noesis_pair_spec();
+        pair.validate().unwrap();
+        let mut bad = pair.clone();
+        bad.max_updates = 47;
+        assert!(bad.validate().is_err());
+        let mut bad = pair.clone();
+        bad.max_trainable_parameters = NOESIS_ROLE_PARAMETER_COUNT;
+        assert!(bad.validate().is_err());
+        let mut bad = pair.clone();
+        if let Some(TrainingJobConfig::NoesisSolverCriticPair {
+            pair_run_sha256, ..
+        }) = bad.trainer_config.as_mut()
+        {
+            pair_run_sha256.pop();
+        }
+        assert!(bad.validate().is_err());
+        let mut bad = pair;
+        bad.max_cuda_vram_bytes = 1;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_noesis_format_two_single_role_jobs_remain_valid_but_pairs_require_current_revision() {
+        let mut legacy_single = noesis_pair_spec();
+        legacy_single.role = "critic".into();
+        legacy_single.trainer_revision = NOESIS_LEGACY_TRAINER_REVISION.into();
+        legacy_single.trainer_config = Some(TrainingJobConfig::NoesisRoles {
+            train_instances: 8,
+            validation_instances: 4,
+            test_instances: 4,
+            learning_rate_micros: 1_000,
+        });
+        legacy_single.max_updates = 32;
+        legacy_single.max_trainable_parameters = NOESIS_ROLE_PARAMETER_COUNT;
+        legacy_single.validate().unwrap();
+
+        let mut legacy_pair = noesis_pair_spec();
+        legacy_pair.trainer_revision = NOESIS_LEGACY_TRAINER_REVISION.into();
+        assert!(legacy_pair.validate().is_err());
+        assert!(supports_noesis_single_role_revision(
+            NOESIS_LEGACY_TRAINER_REVISION
+        ));
+        assert!(supports_noesis_single_role_revision(
+            NOESIS_ROLE_TRAINER_REVISION
+        ));
     }
 
     #[test]
