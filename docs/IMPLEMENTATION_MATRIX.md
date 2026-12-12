@@ -1,5 +1,24 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Durable contract-bound Solver→Critic sessions — 2026-12-12
+
+**Paired Noesis session persistence: Implemented experimentally.** SQLite schema
+20 stores the Solver and Critic recurrent states together under one pair-contract
+hash. Authenticated loopback create/step/close routes validate the contract
+against the loaded artifacts, serialize each pair step against native model
+replacement, and commit both states in one revision-checked update. A cancelled
+or failed inference interrupts the session so it cannot replay from stale state;
+the 64-step cap applies per paired session. Tests cover authentication, both
+role states advancing together, persistence, contract mismatch, single-writer
+claims and closed-session denial. Outputs remain unverified. This supports only
+the trained Solver→Critic edge; it does not create a multi-role Noesis cycle,
+normal task routing, independent quality evidence or model competence.
+
+**Checks:** focused Store persistence and authenticated HTTP session tests pass.
+`cargo fmt --all -- --check`, `cargo check --all-targets`,
+`cargo test --all-targets`, and `cargo clippy --all-targets -- -D warnings`
+pass on this revision. Existing ignored artifact smokes remain opt-in.
+
 ## Server-owned Noesis sessions and guarded replacement — 2026-12-12
 
 **Durable recurrent sessions: Implemented experimentally.** SQLite schema 19

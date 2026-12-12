@@ -563,6 +563,97 @@ async fn modular_noesis_pair_http_requires_auth_and_returns_unverified_composed_
 }
 
 #[tokio::test]
+async fn modular_noesis_pair_http_persists_both_role_states_and_closes_session() {
+    let (base, contract, stop, handle) = setup_modular_jev_pair().await;
+    let client = reqwest::Client::new();
+    let create_url = format!("{base}/v1/jev/noesis-pair-sessions");
+    let create_body = json!({
+        "schema_version": 1,
+        "contract": contract,
+        "entity_ids": ["entity-a", "entity-b"]
+    });
+    let unauthorized = client
+        .post(&create_url)
+        .json(&create_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let created = client
+        .post(&create_url)
+        .bearer_auth(KEY)
+        .json(&create_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+    let created: Value = created.json().await.unwrap();
+    let session_id = created["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["session"]["status"], "active");
+    assert_eq!(created["session"]["solver_state"]["mechanism"], "solver");
+    assert_eq!(created["session"]["critic_state"]["mechanism"], "critic");
+
+    let step_url = format!("{base}/v1/jev/noesis-pair-sessions/{session_id}/step");
+    let step_body = json!({
+        "schema_version": 1,
+        "contract": create_body["contract"],
+        "solver_input": {
+            "schema_version": 2,
+            "observation_features": [0.1,0.2,0.3,-0.1,-0.2,-0.3],
+            "candidate_features": [0.0,0.0,0.0,0.0],
+            "candidate_hypothesis": null
+        },
+        "critic_input": {
+            "schema_version": 2,
+            "observation_features": [0.1,0.2,0.3,-0.1,-0.2,-0.3],
+            "candidate_features": [0.0,1.0,1.0,0.0],
+            "candidate_hypothesis": {
+                "id": "candidate.http.pair.session",
+                "values": [{"type":"integer_vector","value":[0,1]}],
+                "confidence": 0.5,
+                "origin": "solver"
+            }
+        },
+        "attention_mask": [1,1,1,1],
+        "max_steps": 2,
+        "halt_threshold": 1.0
+    });
+    let stepped = client
+        .post(&step_url)
+        .bearer_auth(KEY)
+        .json(&step_body)
+        .send()
+        .await
+        .unwrap();
+    assert!(stepped.status().is_success());
+    let stepped: Value = stepped.json().await.unwrap();
+    assert_eq!(stepped["result"]["verified"], false);
+    assert_eq!(stepped["session"]["steps"], 1);
+    assert_eq!(
+        stepped["session"]["solver_state"]["cycle"],
+        stepped["session"]["critic_state"]["cycle"]
+    );
+    let close_url = format!("{base}/v1/jev/noesis-pair-sessions/{session_id}/close");
+    let closed = client
+        .post(&close_url)
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap();
+    assert!(closed.status().is_success());
+    let after_close = client
+        .post(&step_url)
+        .bearer_auth(KEY)
+        .json(&step_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_close.status(), reqwest::StatusCode::CONFLICT);
+    let _ = stop.send(());
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn modular_noesis_http_runs_and_closes_durable_sessions_for_all_roles() {
     use cogfabric::jev_model::modular_noesis::{
         ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,

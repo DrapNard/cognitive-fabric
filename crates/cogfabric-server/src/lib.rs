@@ -112,6 +112,18 @@ impl Server {
             .route("/v1/jev/graph-step", post(jev_graph_step))
             .route("/v1/jev/noesis-step", post(jev_noesis_step))
             .route("/v1/jev/noesis-pair-step", post(jev_noesis_pair_step))
+            .route(
+                "/v1/jev/noesis-pair-sessions",
+                post(create_noesis_pair_session),
+            )
+            .route(
+                "/v1/jev/noesis-pair-sessions/{id}/step",
+                post(step_noesis_pair_session),
+            )
+            .route(
+                "/v1/jev/noesis-pair-sessions/{id}/close",
+                post(close_noesis_pair_session),
+            )
             .route("/v1/jev/noesis-sessions", post(create_noesis_session))
             .route(
                 "/v1/jev/noesis-sessions/{id}/step",
@@ -191,6 +203,26 @@ struct ModularNoesisPairStepRequest {
     halt_threshold: f32,
     #[serde(default)]
     stream: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoesisPairSessionCreateRequest {
+    schema_version: u16,
+    contract: cogfabric::jev_model::modular_noesis::ModularNoesisPairContract,
+    entity_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoesisPairSessionStepRequest {
+    schema_version: u16,
+    contract: cogfabric::jev_model::modular_noesis::ModularNoesisPairContract,
+    solver_input: cogfabric::jev_model::modular_noesis::ModularNoesisInput,
+    critic_input: cogfabric::jev_model::modular_noesis::ModularNoesisInput,
+    attention_mask: Vec<u8>,
+    max_steps: usize,
+    halt_threshold: f32,
 }
 
 /// One bounded structured-input Praxis decision using the operator-pinned
@@ -1113,6 +1145,194 @@ async fn step_noesis_session(
                 "Native Noesis inference failed; session was interrupted",
             )
         }
+    }
+}
+
+async fn create_noesis_pair_session(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 64 * 1024).and_then(|value| {
+        Ok(serde_json::from_value::<NoesisPairSessionCreateRequest>(
+            value,
+        )?)
+    }) {
+        Ok(request)
+            if request.schema_version == 1
+                && !request.entity_ids.is_empty()
+                && request.entity_ids.len()
+                    <= cogfabric::jev_model::modular_noesis::MAX_REASONING_ENTITIES =>
+        {
+            request
+        }
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid Noesis pair session request",
+            )
+        }
+    };
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    let contract_sha256 = match server
+        .engine
+        .validate_modular_noesis_pair_contract(&request.contract)
+    {
+        Ok(hash) => hash,
+        Err(_) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Noesis pair contract is not loaded",
+            )
+        }
+    };
+    let solver_state = match server.engine.initialize_modular_noesis_state(
+        cogfabric::jev_model::modular_noesis::NoesisMechanism::Solver,
+        request.entity_ids.clone(),
+    ) {
+        Ok(state) => state,
+        Err(_) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "No approved Solver is enabled",
+            )
+        }
+    };
+    let critic_state = match server.engine.initialize_modular_noesis_state(
+        cogfabric::jev_model::modular_noesis::NoesisMechanism::Critic,
+        request.entity_ids,
+    ) {
+        Ok(state) => state,
+        Err(_) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "No approved Critic is enabled",
+            )
+        }
+    };
+    match server.engine.store.create_noesis_pair_session(
+        &contract_sha256,
+        solver_state,
+        critic_state,
+    ) {
+        Ok(session) => (
+            StatusCode::CREATED,
+            Json(json!({"schema_version":1,"session":session})),
+        )
+            .into_response(),
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Unable to create Noesis pair session",
+        ),
+    }
+}
+
+async fn step_noesis_pair_session(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 512 * 1024).and_then(|value| {
+        Ok(serde_json::from_value::<NoesisPairSessionStepRequest>(
+            value,
+        )?)
+    }) {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid Noesis pair session step request",
+            )
+        }
+    };
+    let _permit = match server.admission.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server request capacity exhausted",
+            )
+        }
+    };
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    let contract_sha256 = match server
+        .engine
+        .validate_modular_noesis_pair_contract(&request.contract)
+    {
+        Ok(hash) => hash,
+        Err(_) => return error(StatusCode::CONFLICT, "Noesis pair contract is not loaded"),
+    };
+    let claimed = match server
+        .engine
+        .store
+        .claim_noesis_pair_session(&id, &contract_sha256)
+    {
+        Ok(session) => session,
+        Err(_) => {
+            return error(
+                StatusCode::CONFLICT,
+                "Noesis pair session is unavailable or pinned to another contract",
+            )
+        }
+    };
+    match server.engine.infer_modular_noesis_solver_critic(
+        &request.contract,
+        request.solver_input,
+        request.critic_input,
+        request.attention_mask,
+        claimed.solver_state.clone(),
+        claimed.critic_state.clone(),
+        request.max_steps,
+        request.halt_threshold,
+        stop_signal(&server),
+    ).await {
+        Ok(result) => match server.engine.store.finish_noesis_pair_session_step(
+            &claimed,
+            result.solver.state.clone(),
+            result.critic.state.clone(),
+        ) {
+            Ok(session) => Json(json!({"schema_version":1,"result":jev_noesis_pair_response(result),"session":session})).into_response(),
+            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Noesis pair session persistence failed"),
+        },
+        Err(_) => {
+            let _ = server.engine.store.interrupt_noesis_pair_session(&id, claimed.revision);
+            error(StatusCode::UNPROCESSABLE_ENTITY, "Native Noesis pair inference failed; session was interrupted")
+        }
+    }
+}
+
+async fn close_noesis_pair_session(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+) -> Response {
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    match server.engine.store.close_noesis_pair_session(&id) {
+        Ok(()) => Json(json!({"schema_version":1,"id":id,"status":"closed"})).into_response(),
+        Err(_) => error(
+            StatusCode::CONFLICT,
+            "Noesis pair session cannot be closed in its current state",
+        ),
     }
 }
 

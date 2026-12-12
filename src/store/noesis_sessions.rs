@@ -41,7 +41,7 @@ fn now() -> Result<f64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs_f64())
 }
 
-fn validate_state(state: &ModularNoesisState) -> Result<()> {
+pub(crate) fn validate_state(state: &ModularNoesisState) -> Result<()> {
     if state.model_id.is_empty()
         || state.model_id.len() > 128
         || state.artifact_sha256.is_empty()

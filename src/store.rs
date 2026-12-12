@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[path = "store/agent_sessions_migration_tests.rs"]
 mod agent_sessions_migration_tests;
 pub mod native_candidates;
+pub mod noesis_pair_sessions;
 pub mod noesis_sessions;
 pub mod praxis_sessions;
 #[cfg(test)]
@@ -58,7 +59,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 19;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 20;
 
 const PRAXIS_SESSIONS_SCHEMA_V18: &str = r#"
 CREATE TABLE praxis_sessions (
@@ -103,6 +104,25 @@ CREATE TRIGGER noesis_sessions_quota BEFORE INSERT ON noesis_sessions
 WHEN (SELECT count(*) FROM noesis_sessions)>=4096
 BEGIN SELECT RAISE(ABORT,'Noesis session capacity exhausted'); END;
 PRAGMA user_version=19;
+"#;
+
+const NOESIS_PAIR_SESSIONS_SCHEMA_V20: &str = r#"
+CREATE TABLE IF NOT EXISTS noesis_pair_sessions (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ contract_sha256 TEXT NOT NULL CHECK(length(contract_sha256)=64 AND contract_sha256 NOT GLOB '*[^0-9a-f]*'),
+ solver_state_json TEXT NOT NULL CHECK(length(CAST(solver_state_json AS BLOB)) BETWEEN 2 AND 262144),
+ critic_state_json TEXT NOT NULL CHECK(length(CAST(critic_state_json AS BLOB)) BETWEEN 2 AND 262144),
+ cycle INTEGER NOT NULL CHECK(cycle BETWEEN 0 AND 4096),
+ revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 4096),
+ steps INTEGER NOT NULL CHECK(steps BETWEEN 0 AND 64),
+ status TEXT NOT NULL CHECK(status IN ('active','running','interrupted','closed')),
+ created REAL NOT NULL, updated REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS noesis_pair_sessions_status_updated ON noesis_pair_sessions(status,updated);
+CREATE TRIGGER IF NOT EXISTS noesis_pair_sessions_quota BEFORE INSERT ON noesis_pair_sessions
+WHEN (SELECT count(*) FROM noesis_pair_sessions)>=4096
+BEGIN SELECT RAISE(ABORT,'Noesis pair session capacity exhausted'); END;
+PRAGMA user_version=20;
 "#;
 
 const NATIVE_CANDIDATES_SCHEMA_V14: &str = r#"
@@ -953,6 +973,9 @@ impl Store {
         }
         if version < 19 {
             tx.execute_batch(NOESIS_SESSIONS_SCHEMA_V19)?;
+        }
+        if version < 20 {
+            tx.execute_batch(NOESIS_PAIR_SESSIONS_SCHEMA_V20)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -2336,7 +2359,7 @@ mod tests {
                     .unwrap(),
             )
         };
-        assert_eq!(version, 19);
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
         assert_eq!(count, 1);
         migrated
             .lock()

@@ -5724,3 +5724,20 @@ an operator-managed experimental startup choice: candidate rows remain
 neural safety, promotion or dynamic unloading. Durable production supports the
 five Noesis roles; a general Praxis or expert artifact registry path is not yet
 implemented.
+
+## Durable Solver→Critic pair sessions — 2026-12-12
+
+SQLite schema 20 adds bounded durable sessions for the existing versioned
+Solver→Critic pair contract. Each record stores both role states and the
+contract digest, and uses an atomic single-writer claim followed by one
+revision-checked update for both states. The authenticated loopback API exposes
+create, step and close routes under `/v1/jev/noesis-pair-sessions`. Each step
+revalidates the contract against the currently loaded role artifacts and keeps
+native model replacement serialized for the whole paired inference. Failed or
+cancelled calls mark the session interrupted and prevent replay; successful
+steps are capped at 64. A Store reopen test verifies persistence and the HTTP
+test verifies auth, joint state advancement and close behavior.
+
+This composes only the existing Solver→Critic link. It does not provide the
+Planner/Explorer/Reflector/Verifier cycle, ordinary task routing, independent
+verification or learned competence. Both role outputs remain unverified.

@@ -651,22 +651,7 @@ impl Engine {
                     .all(|value| *value == 0.0),
             "Solver pair input cannot contain candidate-conditioned labels"
         );
-        {
-            let models = self
-                .modular_noesis_models
-                .as_ref()
-                .context("Modular Noesis artifacts are not enabled on this Engine")?;
-            let models = models
-                .read()
-                .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
-            let sender = models
-                .get(&NoesisMechanism::Solver)
-                .context("No approved Solver artifact is loaded")?;
-            let receiver = models
-                .get(&NoesisMechanism::Critic)
-                .context("No approved Critic artifact is loaded")?;
-            contract.validate(&sender.model.manifest, &receiver.model.manifest)?;
-        }
+        self.validate_modular_noesis_pair_contract(contract)?;
 
         tokio::pin!(cancel);
         let solver = self
@@ -701,6 +686,28 @@ impl Engine {
             status: "unverified".into(),
             verified: false,
         })
+    }
+
+    pub fn validate_modular_noesis_pair_contract(
+        &self,
+        contract: &cogfabric_jev_model::modular_noesis::ModularNoesisPairContract,
+    ) -> Result<String> {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+        let models = self
+            .modular_noesis_models
+            .as_ref()
+            .context("Modular Noesis artifacts are not enabled on this Engine")?;
+        let models = models
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
+        let sender = models
+            .get(&NoesisMechanism::Solver)
+            .context("No approved Solver artifact is loaded")?;
+        let receiver = models
+            .get(&NoesisMechanism::Critic)
+            .context("No approved Critic artifact is loaded")?;
+        contract.validate(&sender.model.manifest, &receiver.model.manifest)?;
+        contract.contract_sha256()
     }
 
     /// Compatibility wrapper for callers using the earlier research API.

@@ -91,7 +91,7 @@ fn cli_backup_and_explicit_restore_preserve_settings_in_a_new_workspace() {
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["source_schema_version"], 5);
-    assert_eq!(report["schema_version"], 19);
+    assert_eq!(report["schema_version"], 20);
     let restored_db = rusqlite::Connection::open(migrated.join("fabric.sqlite3")).unwrap();
     let receipts: u32 = restored_db
         .query_row(
