@@ -15,12 +15,11 @@ and loaded at server startup. Praxis exposes bounded structured inference and
 durable recurrent sessions through authenticated loopback routes; it is not
 integrated into the broader task orchestrator. Registered candidates remain
 inactive and their same-runner evaluation is not independent. Already-loaded
-Praxis and Noesis roles have optional, expected-revision live replacement
-routes that refuse while durable sessions are open. An opt-in Noesis lifecycle
-route also removes the exact selected native role and permits explicit reload
-from the retained pin; in-flight snapshots may finish, so this is not physical
-memory attestation. Aggregate resident-memory/VRAM accounting and Praxis unload
-remain absent. A separate-process native Solver evaluator
+Praxis and Noesis roles have optional, expected-revision live replacement and
+unload routes that refuse while durable sessions are open. Both roles can be
+reloaded from the retained pin; in-flight snapshots may finish, so neither
+unload route attests physical memory release. Aggregate resident-memory/VRAM
+accounting remains absent. A separate-process native Solver evaluator
 scores a hash-pinned input-only Maze snapshot, but its report is not stored with
 the candidate and does not claim semantic independence. Praxis task-level
 runtime selection, neural activation/promotion and compatible optimizer/RNG

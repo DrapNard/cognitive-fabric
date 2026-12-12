@@ -165,13 +165,14 @@ unloaded through this route. Aggregate CPU/GPU residency budgets remain absent.
 authenticated loopback route loads one already-selected Praxis candidate at its
 expected immutable selection revision. The bundle, architecture, observation
 and action schema IDs, and dimensions are validated before an atomic registry
-swap. Open durable sessions block replacement until explicitly closed; a
-stateless continuation also checks its artifact identity against the same
-loaded snapshot used for inference. Regression coverage checks session refusal,
-closure, stale identity and execution under the selected candidate. A live CPU
-smoke switched between two separately trained 21,849-parameter candidates
-through the authenticated server. Praxis still does not select ordinary task
-routes, and aggregate residency accounting or dynamic unload remain incomplete.
+swap. Open durable sessions block replacement or unload until explicitly
+closed; a stateless continuation also checks its artifact identity against the
+same loaded snapshot used for inference. Regression coverage checks session
+refusal, explicit approval, revision checks, unload and inference denial after
+removal. A live CPU smoke switched between two separately trained
+21,849-parameter candidates through the authenticated server. Praxis still does
+not select ordinary task routes, and aggregate residency accounting remains
+incomplete.
 
 **Critic train-register-select-serve smoke: Implemented experimentally.** A
 real seed-101 supervised CPU job used 8/4/4 train/validation/test examples and
@@ -9468,7 +9469,7 @@ SQLite, a model report or user-supplied payload is signaled.
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Persist exact native candidate selection history | Partial | Schema 17 `native_model_selections` is append-only and bounded; operator `select` pins candidate ID/version/artifact SHA under capability+role with compare-and-swap revision; `current-selection`/`selection-history` inspection and startup loading resolve the current pin | Pins are per Store rather than a transactional engine routing state; model remains marked inactive; dynamic load/unload, task-level selection migration and production approval are absent |
+| Persist exact native candidate selection history | Partial | Schema 17 `native_model_selections` is append-only and bounded; operator `select` pins candidate ID/version/artifact SHA under capability+role with compare-and-swap revision; `current-selection`/`selection-history` inspection and startup loading resolve the current pin | Selection updates do not atomically change the in-process Engine map; candidates remain marked inactive; task-level selection migration and production approval are absent |
 | Roll back to an earlier native selection | Partial | `native-candidate rollback` appends a new revision referencing an earlier exact selection; Store revalidates the candidate bundle and rejects stale revisions, mismatched capability/role, wrong artifact, and non-earlier targets for Noesis and Praxis | Rollback is an experimental startup pin, not candidate promotion or neural safety approval |
 | Guard selected-candidate startup loading | Implemented | Server requires explicit approval, resolves exact current Noesis and Praxis pins, rechecks candidate version/hash and full artifact bundle, and loads candidates into Engine; authenticated expected-revision routes can atomically replace or unload loaded Praxis and Noesis roles after active durable sessions close; responses remain unverified | In-flight `Arc` snapshots may finish after unload, so physical memory release is not guaranteed; aggregate residency accounting, incompatible-state migration and ordinary task-level candidate routing remain absent |
 | Execute registered Praxis candidate over HTTP | Partial | `crates/cogfabric-server/src/lib.rs` exposes authenticated bounded `/v1/jev/praxis-step`, SQLite-backed durable session create/step/close, and guarded `/v1/jev/praxis/unload`; Engine checks finite feature bounds and exact artifact observation/action schema; session state is pinned to model ID, artifact hash and candidate selection, with atomic single-writer claims and a 64-step cap; tests cover auth/schema/dimension denial, continuation, stale-pin rejection, active-session unload refusal, and inference denial after unload | No integration with broader task orchestration, tools or independent verification; the trained candidate scored 0/8 on its same-runner test split; aggregate residency limits remain absent |
