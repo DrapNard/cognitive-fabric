@@ -26,6 +26,7 @@ use std::{
 };
 
 pub mod experiment;
+pub mod noesis_maze_snapshot;
 pub use cogfabric_jev_model as jev_model;
 
 const INPUT_WIDTH: usize = 8;

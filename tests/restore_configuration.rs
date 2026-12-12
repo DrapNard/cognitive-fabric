@@ -70,7 +70,7 @@ fn cli_backup_and_explicit_restore_preserve_settings_in_a_new_workspace() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&older, std::fs::Permissions::from_mode(0o600)).unwrap();
     let db = rusqlite::Connection::open(&older).unwrap();
-    db.execute_batch("DROP TABLE native_model_candidate_events; DROP TABLE native_model_candidates; DROP TABLE training_runners; DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs; DROP TABLE agent_session_calls; DROP TABLE agent_sessions; DROP TRIGGER project_memory_records_no_update; DROP TRIGGER project_memory_records_no_delete; DROP INDEX project_memory_project_revision; DROP TABLE project_memory_records; DROP TABLE project_profiles; DROP INDEX native_task_lifecycle_history; DROP TABLE managed_residency_resolution_members; DROP TABLE managed_residency_resolutions; DROP TABLE managed_residency_receipt_archive; DROP TRIGGER managed_residency_hot_no_archive_duplicate; DROP TABLE managed_residency_receipts; DROP INDEX managed_residency_event_scan; DROP INDEX idx_tasks_status; DROP INDEX event_conversation_task; DROP TABLE retention_audit; PRAGMA user_version=5;").unwrap();
+    db.execute_batch("DROP TRIGGER episodic_memory_audit_no_delete; DROP TRIGGER episodic_memory_audit_no_update; DROP INDEX episodic_memory_audit_record; DROP TABLE episodic_memory_audit; DROP TRIGGER episodic_memory_revocations_no_delete; DROP TRIGGER episodic_memory_revocations_no_update; DROP TABLE episodic_memory_revocations; DROP INDEX episodic_memory_tags_lookup; DROP TRIGGER episodic_memory_tags_no_delete; DROP TRIGGER episodic_memory_tags_no_update; DROP TRIGGER episodic_memory_tags_quota; DROP TABLE episodic_memory_tags; DROP TRIGGER episodic_memory_records_no_delete; DROP TRIGGER episodic_memory_records_no_update; DROP TRIGGER episodic_memory_records_quota; DROP TABLE episodic_memory_records; DROP TABLE native_model_candidate_events; DROP TABLE native_model_candidates; DROP TABLE training_runners; DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs; DROP TABLE agent_session_calls; DROP TABLE agent_sessions; DROP TRIGGER project_memory_records_no_update; DROP TRIGGER project_memory_records_no_delete; DROP INDEX project_memory_project_revision; DROP TABLE project_memory_records; DROP TABLE project_profiles; DROP INDEX native_task_lifecycle_history; DROP TABLE managed_residency_resolution_members; DROP TABLE managed_residency_resolutions; DROP TABLE managed_residency_receipt_archive; DROP TRIGGER managed_residency_hot_no_archive_duplicate; DROP TABLE managed_residency_receipts; DROP INDEX managed_residency_event_scan; DROP INDEX idx_tasks_status; DROP INDEX event_conversation_task; DROP TABLE retention_audit; PRAGMA user_version=5;").unwrap();
     drop(db);
     let checksum = cogfabric::store::sha256(&std::fs::read(&older).unwrap());
     let migrated = root.join("migrated");
@@ -91,7 +91,7 @@ fn cli_backup_and_explicit_restore_preserve_settings_in_a_new_workspace() {
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["source_schema_version"], 5);
-    assert_eq!(report["schema_version"], 14);
+    assert_eq!(report["schema_version"], 15);
     let restored_db = rusqlite::Connection::open(migrated.join("fabric.sqlite3")).unwrap();
     let receipts: u32 = restored_db
         .query_row(

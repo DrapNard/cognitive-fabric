@@ -1,0 +1,620 @@
+//! Operator-published, content-minimized records of terminal task episodes.
+//!
+//! Episodes contain hashes and bounded operator tags, never raw objectives,
+//! answers, conversation text, permissions, or verification claims.
+
+use crate::{security, store::Store};
+use anyhow::{ensure, Result};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const MAX_EPISODIC_RECORDS: u64 = 4096;
+pub const MAX_EPISODIC_TAGS: usize = 16;
+pub const MAX_EPISODIC_TAG_BYTES: usize = 48;
+pub const MAX_EPISODIC_EVIDENCE_EVENTS: u64 = 10_000;
+pub const MAX_EPISODIC_EVIDENCE_BYTES: u64 = 1_000_000;
+pub const MAX_EPISODIC_OBJECTIVE_BYTES: u64 = 512_000;
+pub const MAX_EPISODIC_RESULT_BYTES: u64 = 512_000;
+pub const MAX_EPISODIC_SEARCH_LIMIT: u32 = 100;
+
+pub(crate) const SCHEMA_V15: &str = r#"
+CREATE TABLE episodic_memory_records (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE RESTRICT,
+ task_status TEXT NOT NULL CHECK(task_status IN ('completed','unverified','demo','failed','rejected','exhausted','cancelled','needs_clarification','interrupted')),
+ task_mode TEXT NOT NULL CHECK(length(CAST(task_mode AS BLOB)) BETWEEN 1 AND 32),
+ objective_sha256 TEXT NOT NULL CHECK(length(objective_sha256)=64 AND objective_sha256 NOT GLOB '*[^0-9a-f]*'),
+ result_sha256 TEXT NOT NULL CHECK(length(result_sha256)=64 AND result_sha256 NOT GLOB '*[^0-9a-f]*'),
+ evidence_sha256 TEXT NOT NULL CHECK(length(evidence_sha256)=64 AND evidence_sha256 NOT GLOB '*[^0-9a-f]*'),
+ record_sha256 TEXT NOT NULL CHECK(length(record_sha256)=64 AND record_sha256 NOT GLOB '*[^0-9a-f]*'),
+ created REAL NOT NULL
+);
+CREATE TRIGGER episodic_memory_records_quota BEFORE INSERT ON episodic_memory_records
+WHEN (SELECT count(*) FROM episodic_memory_records)>=4096
+BEGIN SELECT RAISE(ABORT,'episodic memory capacity exhausted'); END;
+CREATE TRIGGER episodic_memory_records_no_update BEFORE UPDATE ON episodic_memory_records BEGIN
+ SELECT RAISE(ABORT,'episodic memory records are immutable'); END;
+CREATE TRIGGER episodic_memory_records_no_delete BEFORE DELETE ON episodic_memory_records BEGIN
+ SELECT RAISE(ABORT,'episodic memory records are retained'); END;
+CREATE TABLE episodic_memory_tags (
+ record_id TEXT NOT NULL REFERENCES episodic_memory_records(id) ON DELETE RESTRICT,
+ tag TEXT NOT NULL CHECK(length(CAST(tag AS BLOB)) BETWEEN 2 AND 48
+   AND tag NOT GLOB '*[^a-z0-9._+-]*'),
+ PRIMARY KEY(record_id,tag)
+);
+CREATE TRIGGER episodic_memory_tags_quota BEFORE INSERT ON episodic_memory_tags
+WHEN (SELECT count(*) FROM episodic_memory_tags WHERE record_id=NEW.record_id)>=16
+BEGIN SELECT RAISE(ABORT,'episodic memory tag capacity exhausted'); END;
+CREATE TRIGGER episodic_memory_tags_no_update BEFORE UPDATE ON episodic_memory_tags BEGIN
+ SELECT RAISE(ABORT,'episodic memory tags are immutable'); END;
+CREATE TRIGGER episodic_memory_tags_no_delete BEFORE DELETE ON episodic_memory_tags BEGIN
+ SELECT RAISE(ABORT,'episodic memory tags are retained'); END;
+CREATE INDEX episodic_memory_tags_lookup ON episodic_memory_tags(tag,record_id);
+CREATE TABLE episodic_memory_revocations (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ record_id TEXT NOT NULL UNIQUE REFERENCES episodic_memory_records(id) ON DELETE RESTRICT,
+ note TEXT NOT NULL CHECK(length(CAST(note AS BLOB)) BETWEEN 1 AND 256),
+ created REAL NOT NULL
+);
+CREATE TRIGGER episodic_memory_revocations_no_update BEFORE UPDATE ON episodic_memory_revocations BEGIN
+ SELECT RAISE(ABORT,'episodic memory revocations are append-only'); END;
+CREATE TRIGGER episodic_memory_revocations_no_delete BEFORE DELETE ON episodic_memory_revocations BEGIN
+ SELECT RAISE(ABORT,'episodic memory revocations are append-only'); END;
+CREATE TABLE episodic_memory_audit (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ record_id TEXT NOT NULL REFERENCES episodic_memory_records(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind IN ('published','revoked')),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE INDEX episodic_memory_audit_record ON episodic_memory_audit(record_id,id);
+CREATE TRIGGER episodic_memory_audit_no_update BEFORE UPDATE ON episodic_memory_audit BEGIN
+ SELECT RAISE(ABORT,'episodic memory audit is append-only'); END;
+CREATE TRIGGER episodic_memory_audit_no_delete BEFORE DELETE ON episodic_memory_audit BEGIN
+ SELECT RAISE(ABORT,'episodic memory audit is append-only'); END;
+PRAGMA user_version=15;
+"#;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpisodicMemoryRecord {
+    pub id: String,
+    pub task_id: String,
+    pub task_status: String,
+    pub task_mode: String,
+    pub objective_sha256: String,
+    pub result_sha256: String,
+    pub evidence_sha256: String,
+    pub record_sha256: String,
+    pub tags: Vec<String>,
+    /// Derived from the separate append-only revocation ledger.
+    pub revoked: bool,
+    pub created: f64,
+}
+
+impl EpisodicMemoryRecord {
+    fn digest(&self) -> Result<String> {
+        Ok(crate::store::sha256(&serde_json::to_vec(&(
+            &self.id,
+            &self.task_id,
+            &self.task_status,
+            &self.task_mode,
+            &self.objective_sha256,
+            &self.result_sha256,
+            &self.evidence_sha256,
+            &self.tags,
+            self.created,
+        ))?))
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            uuid(&self.id) && uuid(&self.task_id),
+            "Invalid episode identity"
+        );
+        ensure!(terminal_status(&self.task_status), "Invalid episode status");
+        ensure!(
+            !self.task_mode.is_empty() && self.task_mode.len() <= 32,
+            "Invalid episode mode"
+        );
+        for hash in [
+            &self.objective_sha256,
+            &self.result_sha256,
+            &self.evidence_sha256,
+            &self.record_sha256,
+        ] {
+            ensure!(
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+                "Invalid episode checksum"
+            );
+        }
+        validate_tags(&self.tags)?;
+        ensure!(
+            self.digest()? == self.record_sha256,
+            "Episodic memory integrity check failed"
+        );
+        Ok(())
+    }
+}
+
+fn uuid(value: &str) -> bool {
+    uuid::Uuid::parse_str(value).is_ok()
+}
+
+fn terminal_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed"
+            | "unverified"
+            | "demo"
+            | "failed"
+            | "rejected"
+            | "exhausted"
+            | "cancelled"
+            | "needs_clarification"
+            | "interrupted"
+    )
+}
+
+fn validate_tags(tags: &[String]) -> Result<()> {
+    ensure!(
+        tags.len() <= MAX_EPISODIC_TAGS,
+        "Too many episodic memory tags"
+    );
+    let mut unique = BTreeSet::new();
+    for tag in tags {
+        ensure!(
+            (2..=MAX_EPISODIC_TAG_BYTES).contains(&tag.len())
+                && tag.bytes().all(|byte| byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || b"._+-".contains(&byte))
+                && unique.insert(tag),
+            "Invalid or duplicate episodic memory tag"
+        );
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Publish a hash-only episode for an existing terminal task. Publication
+    /// never marks the task verified and never copies its raw content.
+    pub fn publish_episodic_memory(
+        &self,
+        task_id: &str,
+        tags: &[String],
+    ) -> Result<EpisodicMemoryRecord> {
+        security::authorize("human-cli", "episodic_memory.publish")?;
+        ensure!(uuid(task_id), "Invalid task identity");
+        validate_tags(tags)?;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::storage::admit(&tx)?;
+        let (objective_bytes, result_bytes, status, mode): (u64, u64, String, String) = tx.query_row(
+            "SELECT length(CAST(query AS BLOB)),length(CAST(answer AS BLOB)),status,mode FROM tasks WHERE id=?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        ensure!(
+            terminal_status(&status),
+            "Only terminal task episodes can be published"
+        );
+        ensure!(
+            objective_bytes <= MAX_EPISODIC_OBJECTIVE_BYTES,
+            "Task objective exceeds episodic memory bounds"
+        );
+        ensure!(
+            result_bytes <= MAX_EPISODIC_RESULT_BYTES,
+            "Task result exceeds episodic memory bounds"
+        );
+        ensure!(mode.len() <= 32, "Task mode exceeds episodic memory bounds");
+        let (objective, result): (String, String) = tx.query_row(
+            "SELECT query,answer FROM tasks WHERE id=?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let evidence_sha256 = evidence_digest(&tx, task_id)?;
+        let mut record = EpisodicMemoryRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            task_id: task_id.to_owned(),
+            task_status: status,
+            task_mode: mode,
+            objective_sha256: crate::store::sha256(objective.as_bytes()),
+            result_sha256: crate::store::sha256(result.as_bytes()),
+            evidence_sha256,
+            record_sha256: String::new(),
+            tags: tags.to_vec(),
+            revoked: false,
+            created: now(),
+        };
+        record.tags.sort();
+        record.record_sha256 = record.digest()?;
+        record.validate()?;
+        tx.execute(
+            "INSERT INTO episodic_memory_records(id,task_id,task_status,task_mode,objective_sha256,result_sha256,evidence_sha256,record_sha256,created) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![record.id, record.task_id, record.task_status, record.task_mode, record.objective_sha256, record.result_sha256, record.evidence_sha256, record.record_sha256, record.created],
+        )?;
+        for tag in &record.tags {
+            tx.execute(
+                "INSERT INTO episodic_memory_tags(record_id,tag) VALUES (?1,?2)",
+                params![record.id, tag],
+            )?;
+        }
+        let payload = serde_json::json!({"task_id":record.task_id,"record_sha256":record.record_sha256,"tags":record.tags});
+        tx.execute("INSERT INTO episodic_memory_audit(record_id,kind,payload_json,created) VALUES (?1,'published',?2,?3)", params![record.id, serde_json::to_string(&payload)?, record.created])?;
+        tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES (?1,'episodic_memory_publish','human-cli',?2,?3)", params![task_id, serde_json::to_string(&serde_json::json!({"record_id":record.id,"record_sha256":record.record_sha256}))?, record.created])?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Revoke retrieval by appending an immutable revocation event. The record
+    /// remains present for audit and is never edited or deleted.
+    pub fn revoke_episodic_memory(&self, id: &str, note: &str) -> Result<()> {
+        security::authorize("human-cli", "episodic_memory.revoke")?;
+        ensure!(uuid(id), "Invalid episodic memory identity");
+        ensure!(
+            !note.trim().is_empty() && note.len() <= 256,
+            "Invalid revocation note"
+        );
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::storage::admit(&tx)?;
+        let task_id: String = tx.query_row(
+            "SELECT task_id FROM episodic_memory_records WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let created = now();
+        tx.execute(
+            "INSERT INTO episodic_memory_revocations(record_id,note,created) VALUES (?1,?2,?3)",
+            params![id, note, created],
+        )?;
+        tx.execute("INSERT INTO episodic_memory_audit(record_id,kind,payload_json,created) VALUES (?1,'revoked',?2,?3)", params![id,serde_json::to_string(&serde_json::json!({"note":note}))?,created])?;
+        tx.execute("INSERT INTO events(task_id,kind,source,payload,created) VALUES (?1,'episodic_memory_revoke','human-cli',?2,?3)", params![task_id,serde_json::to_string(&serde_json::json!({"record_id":id}))?,created])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Search active records by exact metadata. Results contain hashes and tags
+    /// only; they are not automatically inserted into a task or treated as proof.
+    pub fn search_episodic_memories(
+        &self,
+        tag: Option<&str>,
+        status: Option<&str>,
+        mode: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<EpisodicMemoryRecord>> {
+        security::authorize("human-cli", "episodic_memory.search")?;
+        ensure!(
+            (1..=MAX_EPISODIC_SEARCH_LIMIT).contains(&limit),
+            "Invalid episodic memory search limit"
+        );
+        if let Some(tag) = tag {
+            validate_tags(&[tag.to_owned()])?;
+        }
+        if let Some(status) = status {
+            ensure!(
+                terminal_status(status),
+                "Invalid episodic memory status filter"
+            );
+        }
+        if let Some(mode) = mode {
+            ensure!(
+                !mode.is_empty() && mode.len() <= 32,
+                "Invalid episodic memory mode filter"
+            );
+        }
+        let db = self.lock()?;
+        let mut statement = db.prepare(
+            "SELECT r.id,r.task_id,r.task_status,r.task_mode,r.objective_sha256,r.result_sha256,r.evidence_sha256,r.record_sha256,r.created FROM episodic_memory_records r WHERE (?1 IS NULL OR r.task_status=?1) AND (?2 IS NULL OR r.task_mode=?2) AND (?3 IS NULL OR EXISTS(SELECT 1 FROM episodic_memory_tags t WHERE t.record_id=r.id AND t.tag=?3)) AND NOT EXISTS(SELECT 1 FROM episodic_memory_revocations v WHERE v.record_id=r.id) ORDER BY r.created DESC,r.id LIMIT ?4"
+        )?;
+        let records = statement
+            .query_map(params![status, mode, tag, limit], record_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut verified = Vec::with_capacity(records.len());
+        for mut record in records {
+            record.tags = tags_for(&db, &record.id)?;
+            record.validate()?;
+            verified.push(record);
+        }
+        Ok(verified)
+    }
+
+    /// Return the immutable record by ID, including revocation state inferred
+    /// separately from the append-only event table.
+    pub fn episodic_memory(&self, id: &str) -> Result<Option<EpisodicMemoryRecord>> {
+        security::authorize("human-cli", "episodic_memory.search")?;
+        ensure!(uuid(id), "Invalid episodic memory identity");
+        let db = self.lock()?;
+        let record = db.query_row(
+            "SELECT id,task_id,task_status,task_mode,objective_sha256,result_sha256,evidence_sha256,record_sha256,created FROM episodic_memory_records WHERE id=?1",
+            [id], record_from_row,
+        ).optional()?;
+        let Some(mut record) = record else {
+            return Ok(None);
+        };
+        record.tags = tags_for(&db, id)?;
+        record.revoked = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM episodic_memory_revocations WHERE record_id=?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        record.validate()?;
+        Ok(Some(record))
+    }
+}
+
+fn evidence_digest(tx: &Transaction<'_>, task_id: &str) -> Result<String> {
+    let (count, bytes): (u64, u64) = tx.query_row(
+        "SELECT count(*),coalesce(sum(length(CAST(kind AS BLOB))+length(CAST(source AS BLOB))+length(CAST(payload AS BLOB))),0) FROM events WHERE task_id=?1",
+        [task_id], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    ensure!(
+        count <= MAX_EPISODIC_EVIDENCE_EVENTS && bytes <= MAX_EPISODIC_EVIDENCE_BYTES,
+        "Task evidence exceeds episodic memory bounds"
+    );
+    let mut statement =
+        tx.prepare("SELECT id,kind,source,payload FROM events WHERE task_id=?1 ORDER BY id")?;
+    let mut rows = statement.query([task_id])?;
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let kind: String = row.get(1)?;
+        let source: String = row.get(2)?;
+        let payload: String = row.get(3)?;
+        let id_bytes = id.to_be_bytes();
+        for bytes in [
+            id_bytes.as_slice(),
+            kind.as_bytes(),
+            source.as_bytes(),
+            payload.as_bytes(),
+        ] {
+            hasher.update((bytes.len() as u64).to_be_bytes());
+            hasher.update(bytes);
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodicMemoryRecord> {
+    Ok(EpisodicMemoryRecord {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        task_status: row.get(2)?,
+        task_mode: row.get(3)?,
+        objective_sha256: row.get(4)?,
+        result_sha256: row.get(5)?,
+        evidence_sha256: row.get(6)?,
+        record_sha256: row.get(7)?,
+        tags: Vec::new(),
+        revoked: false,
+        created: row.get(8)?,
+    })
+}
+
+fn tags_for(db: &Connection, id: &str) -> Result<Vec<String>> {
+    let mut statement =
+        db.prepare("SELECT tag FROM episodic_memory_tags WHERE record_id=?1 ORDER BY tag")?;
+    let rows = statement.query_map([id], |row| row.get(0))?;
+    let tags = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(tags)
+}
+
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(store: &Store, status: &str) -> String {
+        let id = store.create_task("private objective text", "fast").unwrap();
+        store
+            .event(
+                &id,
+                "evidence",
+                "test",
+                serde_json::json!({"private":"payload"}),
+            )
+            .unwrap();
+        store
+            .finish_task(&id, status, "private result text")
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn episodes_are_hash_only_searchable_revocable_and_never_verify_a_task() {
+        let store = Store::in_memory().unwrap();
+        let source = task(&store, "unverified");
+        let record = store
+            .publish_episodic_memory(&source, &["routing".into(), "tool-use".into()])
+            .unwrap();
+        assert_eq!(
+            record.objective_sha256,
+            crate::store::sha256(b"private objective text")
+        );
+        assert_eq!(
+            record.result_sha256,
+            crate::store::sha256(b"private result text")
+        );
+        assert_ne!(record.evidence_sha256, crate::store::sha256(b""));
+        let encoded = serde_json::to_string(&record).unwrap();
+        assert!(!encoded.contains("private objective text"));
+        assert!(!encoded.contains("private result text"));
+        assert!(!encoded.contains("private payload"));
+        assert_eq!(
+            store
+                .search_episodic_memories(Some("routing"), None, None, 10)
+                .unwrap(),
+            vec![record.clone()]
+        );
+
+        // Historical status and retrieval are metadata only; they neither alter
+        // a new task nor authorize an operation or mark that task verified.
+        let fresh = store
+            .create_task("independent new objective", "fast")
+            .unwrap();
+        assert!(store
+            .search_episodic_memories(None, Some("unverified"), None, 10)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id == record.id));
+        assert_eq!(store.task(&fresh).unwrap()["task"]["status"], "running");
+        assert!(security::authorize("noesis", "episodic_memory.publish").is_err());
+        assert!(security::authorize("praxis", "episodic_memory.revoke").is_err());
+
+        store
+            .revoke_episodic_memory(&record.id, "operator review")
+            .unwrap();
+        assert!(store
+            .search_episodic_memories(Some("routing"), None, None, 10)
+            .unwrap()
+            .is_empty());
+        let inspection = store.episodic_memory(&record.id).unwrap().unwrap();
+        let mut retained_record = record.clone();
+        retained_record.revoked = true;
+        assert_eq!(inspection, retained_record);
+        assert!(inspection.revoked);
+        assert!(store.revoke_episodic_memory(&record.id, "again").is_err());
+        let db = store.lock().unwrap();
+        assert!(db
+            .execute(
+                "UPDATE episodic_memory_records SET task_status='completed' WHERE id=?1",
+                [&record.id]
+            )
+            .is_err());
+        assert!(db
+            .execute(
+                "DELETE FROM episodic_memory_records WHERE id=?1",
+                [&record.id]
+            )
+            .is_err());
+        assert!(db
+            .execute(
+                "UPDATE episodic_memory_revocations SET note='tampered' WHERE record_id=?1",
+                [&record.id]
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn rejects_nonterminal_duplicate_oversized_and_tampered_records() {
+        let store = Store::in_memory().unwrap();
+        let running = store.create_task("not done", "standard").unwrap();
+        assert!(store.publish_episodic_memory(&running, &[]).is_err());
+        let id = task(&store, "completed");
+        let mut tags = vec!["same".to_owned(), "same".to_owned()];
+        assert!(store.publish_episodic_memory(&id, &tags).is_err());
+        tags = (0..=MAX_EPISODIC_TAGS)
+            .map(|i| format!("tag-{i}"))
+            .collect();
+        assert!(store.publish_episodic_memory(&id, &tags).is_err());
+        let record = store
+            .publish_episodic_memory(&id, &["safe-tag".into()])
+            .unwrap();
+        assert!(store.publish_episodic_memory(&id, &[]).is_err());
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER episodic_memory_tags_no_update;")
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE episodic_memory_tags SET tag='tampered' WHERE record_id=?1",
+                [&record.id],
+            )
+            .unwrap();
+        assert!(store.episodic_memory(&record.id).is_err());
+    }
+
+    #[test]
+    fn oversized_objective_and_result_are_refused_before_hashing() {
+        let store = Store::in_memory().unwrap();
+        let oversized_objective = store
+            .create_task(
+                &"o".repeat(MAX_EPISODIC_OBJECTIVE_BYTES as usize + 1),
+                "fast",
+            )
+            .unwrap();
+        store
+            .finish_task(&oversized_objective, "completed", "small")
+            .unwrap();
+        assert!(store
+            .publish_episodic_memory(&oversized_objective, &[])
+            .is_err());
+
+        let oversized_result = store.create_task("small", "fast").unwrap();
+        store
+            .finish_task(
+                &oversized_result,
+                "completed",
+                &"r".repeat(MAX_EPISODIC_RESULT_BYTES as usize + 1),
+            )
+            .unwrap();
+        assert!(store
+            .publish_episodic_memory(&oversized_result, &[])
+            .is_err());
+    }
+
+    #[test]
+    fn episodic_record_quota_is_enforced_by_sqlite() {
+        let store = Store::in_memory().unwrap();
+        let first = task(&store, "completed");
+        let second = task(&store, "completed");
+        let db = store.lock().unwrap();
+        db.execute_batch("DROP TRIGGER episodic_memory_records_quota; CREATE TRIGGER episodic_memory_records_quota BEFORE INSERT ON episodic_memory_records WHEN (SELECT count(*) FROM episodic_memory_records)>=1 BEGIN SELECT RAISE(ABORT,'episodic memory capacity exhausted'); END;").unwrap();
+        db.execute("INSERT INTO episodic_memory_records(id,task_id,task_status,task_mode,objective_sha256,result_sha256,evidence_sha256,record_sha256,created) VALUES (?1,?2,'completed','fast',?3,?3,?3,?3,?4)", params![uuid::Uuid::new_v4().to_string(), first, "a".repeat(64), 1.0]).unwrap();
+        let err = db.execute("INSERT INTO episodic_memory_records(id,task_id,task_status,task_mode,objective_sha256,result_sha256,evidence_sha256,record_sha256,created) VALUES (?1,?2,'completed','fast',?3,?3,?3,?3,?4)", params![uuid::Uuid::new_v4().to_string(), second, "b".repeat(64), 2.0]).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("episodic memory capacity exhausted"));
+    }
+
+    #[test]
+    fn schema_fourteen_migration_rolls_back_on_conflict_and_preserves_task_data() {
+        let path =
+            std::env::temp_dir().join(format!("episodic-migration-{}.db", uuid::Uuid::new_v4()));
+        let store = Store::open(&path).unwrap();
+        let task_id = task(&store, "completed");
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch("DROP TRIGGER episodic_memory_audit_no_delete; DROP TRIGGER episodic_memory_audit_no_update; DROP INDEX episodic_memory_audit_record; DROP TABLE episodic_memory_audit; DROP TRIGGER episodic_memory_revocations_no_delete; DROP TRIGGER episodic_memory_revocations_no_update; DROP TABLE episodic_memory_revocations; DROP INDEX episodic_memory_tags_lookup; DROP TRIGGER episodic_memory_tags_no_delete; DROP TRIGGER episodic_memory_tags_no_update; DROP TRIGGER episodic_memory_tags_quota; DROP TABLE episodic_memory_tags; DROP TRIGGER episodic_memory_records_no_delete; DROP TRIGGER episodic_memory_records_no_update; DROP TRIGGER episodic_memory_records_quota; DROP TABLE episodic_memory_records; CREATE TABLE episodic_memory_audit(id TEXT); INSERT INTO episodic_memory_audit VALUES ('fixture'); PRAGMA user_version=14;").unwrap();
+        }
+        drop(store);
+        let result = Store::open(&path);
+        assert!(result.is_err());
+        let db = Connection::open(&path).unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 14);
+        let task_result: String = db
+            .query_row("SELECT answer FROM tasks WHERE id=?1", [&task_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(task_result, "private result text");
+        let records_table: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='episodic_memory_records')", [], |row| row.get(0)).unwrap();
+        assert!(
+            !records_table,
+            "migration DDL before the conflict must roll back atomically"
+        );
+        let audit_row: String = db
+            .query_row("SELECT id FROM episodic_memory_audit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(audit_row, "fixture");
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+}

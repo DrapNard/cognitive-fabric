@@ -5450,7 +5450,7 @@ without an aggregate summary. No Engine integration or model promotion occurred.
 | 4, 9 | Praxis coordination | Partial | `src/engine.rs`, `src/planning.rs`, `src/store.rs::route`, `src/resource_scheduler/`: pinned capability coverage, dependency scheduling, bounded parallel advisory waves, target/role working allocations, resource-aware per-role Broker eligibility, operator-approved managed native residency receipts, exact pinned route-scope recovery, original-budget completed-wave continuation and admission budgets; dependency, routing, recovery and budget tests | Automatic ownership-aware residency, calibrated measured escalation, incomplete in-flight outcome reconciliation and physical scheduling telemetry |
 | 5 | Noesis reasoning | Partial | `src/reasoning.rs`, `src/agent/collective.rs`, `src/agent/sessions.rs`, `src/verification/provider.rs`: planner/solver/explorer/critic/reflector, bounded revisions/search, progress stopping, durable client tool-loop continuation with root-pinned cumulative budgets and exact history/call binding, original-goal pure compiled checks and optional trusted host verification | Full Engine expert integration through the external agent API, untrusted executable verifier isolation, broader criterion families, host-provider restoration and independent live-model effectiveness measurements |
 | 6 | Expert network | Partial | `src/registry.rs`: immutable semantic-versioned reference manifests, dependency/reverse-dependency checks, health, activate/disable/metadata rollback, bounded registry; lifecycle/tampering tests | General executable loading and health, measured workflow usefulness and real weight residency; trusted tool/inference rollback is implemented |
-| 7 | Persistent memory | Partial | `src/store.rs`: SQLite WAL/FTS5, schema migrations through 9, durable task/events, bounded hash-checked agent session checkpoints/call bindings and pinned local reference identities, isolated explicit history, pinned registry/document snapshots, lease-protected recovery, immutable model manifests, episodic snapshots, quotas and reviewed retention | Broader independent fact verifiers, backend model residency, physical WAL/filesystem bounds, general external/neural artifact portability and automatic checkpoint resumption |
+| 7 | Persistent memory | Partial | `src/store.rs`, `src/episodic_memory.rs`: SQLite WAL/FTS5, schema migrations through 15, durable task/events, bounded hash-checked agent session checkpoints/call bindings, pinned local references, typed project memory, and operator-published hash-only terminal-task episodes with bounded tags, append-only audit/revocation, quotas and integrity checks; migration, tamper, permission, and CLI tests | Episode retrieval is not yet connected to later task prompts; no automatic memory writing, general independent fact verifiers, physical WAL/filesystem bounds, general external/neural artifact portability or automatic checkpoint resumption |
 | 8 A/B | RAG evolution | Partial | `src/evolution.rs`, `src/evaluation.rs`: content-addressed quarantine, hashes/provenance/deduplication/quotas, isolated held-out retrieval, bounded cumulative approved-version regression gates and immutable accepted suites, atomic paired review records, transactional human promotion/rollback; integrity, regression, concurrency and rollback tests | Stronger poisoning/security evaluation, automatic source discovery and cleaning; dataset independence remains operator-attested |
 | 8 C | Offline neural adaptation | Experimental | `training/train_lora.py`, inactive artifact registration; neural evaluation/promotion denied | Base-model provenance and independent neural evaluation manifests, actual training and externally isolated pipeline; no hot-swap claim |
 | 8 D, 14 | Novel neural reconstruction | Experimental | `research/jev-lab/`: independently trained 386-parameter Noesis graph-transition candidate, Burn checkpoint lifecycle, official CLRS-30 DAG shortest-path import and held-out size test; one official result has only 43.75% exact-distance agreement vs 100% exact solver | Learned reflection, Praxis/role models, latent communication/memory, broader tasks and multi-seed comparisons; no general reasoning claim or Engine integration |
@@ -9069,7 +9069,7 @@ and operator approval.
 | Durable bounded job specifications, revisions and audit | Partial | `src/store/training_jobs.rs`, schema-13 migration, supervised `training-job execute`; `research/jev-lab/src/bin/noesis_roles.rs`; migration, descriptor, hash-pin, output-bundle, transition and audit tests | Supervised execution currently covers Solver only under pinned hashes, job limits and report/artifact checks. It has no compatible optimizer/RNG recovery or separate-process cancel; same-runner held-out metrics are not independent; outputs remain inactive and unregistered. |
 | Checkpoint and output artifact persistence | Implemented as content-addressed file storage | Private job directories, SHA-256 checks, no-follow reads, immutable SQL inventory, 64 MB per-file and 1 GB total limits | This is local integrity/quota accounting, not hostile-owner isolation or host filesystem quotas; crash or audit failure may leave unreferenced files. |
 | Explicit checkpoint continuation and cancellation state | Partial | Revision-checked state transitions; resume verifies saved checkpoint bytes; cancel/interrupt events have negative transition coverage | No optimizer/RNG/schema compatibility loader is connected, and cancellation does not stop any separately launched process. |
-| Held-out report recording and candidate handoff | Partial | `TrainingResult` binds artifact/report hashes, sizes and report fields; completed output remains outside active registries | Evaluator identity and report content are operator declarations; the runtime does not run an independent evaluator or create an inactive model candidate. |
+| Held-out report recording and candidate handoff | Partial | `TrainingResult` binds trainer report/artifact hashes; separate research evaluator now loads a pinned native Solver artifact against an input-only snapshot; completed output is separately registered as inactive | The durable supervisor still records same-runner metrics only; external evaluator executable/report are not registered or bound into candidate lifecycle. |
 
 Focused validation passes six training-job store tests and one CLI workflow test.
 The full `cargo test --workspace --all-targets --quiet` run passes 916 root-library
@@ -9081,9 +9081,10 @@ also passes; it now guarantees a changed digest even when the original begins wi
 `cargo clippy --workspace --all-targets -- -D warnings` pass. Artifact-dependent
 Engine smokes and installed OpenCode tests remain intentionally ignored.
 
-The next milestone is an immutable pretraining test snapshot and a separately
-pinned held-out evaluator. Compatible optimizer/RNG recovery also remains open;
-job output stays outside the active model set.
+The next milestone is binding the separate evaluator identity, snapshot and
+report into the durable job/candidate lifecycle. This experiment does not prove
+semantic independence or neural safety. Compatible optimizer/RNG recovery also
+remains open.
 
 ## Content-bound Noesis training data — 2026-12-12
 
@@ -9114,8 +9115,8 @@ artifact/report validation remains part of the end-to-end training-job tests.
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Versioned native Noesis artifact registration | Partial | Schema-14 `native_model_candidates`, `Store::register_native_candidate`, `native-candidate register/list`; validates completed runner-pinned v2 job, result hashes, bundle, Flex-loaded role/architecture/parameter cap; immutable inactive rows and append-only audit | Same-runner evaluation is non-independent; only format-2 Noesis artifacts are accepted; no activation, independent evaluator, or candidate-ID-based service dispatch |
-| Execution of a registered bundle | Partial | `Store::native_candidate_bundle` revalidates provenance/content; `Engine::with_registered_modular_noesis_candidates` requires `model.select` and explicit approval; regression runs a registered Solver artifact through native inference and asserts `unverified` | Fixed startup selection only; no dynamic unload/replacement, independent result verification, or active registry state |
+| Versioned native Noesis artifact registration | Partial | Schema-14 `native_model_candidates`, `Store::register_native_candidate`, `native-candidate register/list`; validates completed runner-pinned v2 job, result hashes, bundle, Flex-loaded role/architecture/parameter cap; immutable inactive rows and append-only audit | Same-runner evaluation is non-independent; separate evaluator reports are not stored with candidates; no activation or promotion |
+| Execution of a registered bundle | Partial | `Store::native_candidate_bundle` revalidates provenance/content; `Engine::with_registered_modular_noesis_candidates` requires `model.select` and explicit approval; real native HTTP route returns `unverified` and audits candidate ID/version | Fixed startup selection only; no dynamic unload/replacement, evaluator-backed result verification, or active registry state |
 | Schema migration and registry integrity | Implemented | v13→14 migration, atomic conflict rollback, duplicate job rejection, immutable/inactive-state triggers, artifact tamper checks and role/architecture validation | Same-user DB/file modification remains detectable integrity failure, not hostile-owner isolation |
 
 Focused verification: `cargo test --lib store::native_candidates::tests` and
@@ -9125,9 +9126,41 @@ Focused verification: `cargo test --lib store::native_candidates::tests` and
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Operator-pinned candidate service loading | Partial | `crates/cogfabric-server/src/main.rs`: repeated `--native-noesis-candidate ID@VERSION` plus required `--approve-native-noesis-candidates`; Store revalidates the artifact and Engine retains registry ID/version in dispatch audit; no client-supplied candidate selector | Candidate loading is limited to five Noesis roles and per-process memory; dynamic replacement/unload, API result verification, and independent evaluator remain |
+| Operator-pinned candidate service loading | Partial | `crates/cogfabric-server/src/main.rs`: repeated `--native-noesis-candidate ID@VERSION` plus required `--approve-native-noesis-candidates`; Store revalidates the artifact and Engine retains registry ID/version in dispatch audit; no client-supplied candidate selector | Candidate loading is limited to five Noesis roles and per-process memory; dynamic replacement/unload, API result verification, and linking the separate evaluator report remain |
 
 `crates/cogfabric-server/tests/native_candidate_startup.rs` covers missing
 selection/approval denials. Core tests cover bundle provenance, explicit
-`model.select`, native execution and audit identity. The `/v1/jev/noesis-step`
-route remains authenticated and returns `verified=false`.
+`model.select`, native execution and audit identity; `tests/http.rs` exercises
+the registered Solver candidate through the authenticated route. The
+`/v1/jev/noesis-step` route returns `verified=false` and leaves the registry
+record inactive.
+
+## Hash-only operator-published episodic memory — 2026-12-12
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Typed, durable episode records | Implemented | Schema 15 and `src/episodic_memory.rs`: terminal task ID/status/mode, SHA-256 hashes of objective, result and bounded task-event evidence, operator tags, record checksum; raw task content is never copied | Records are metadata snapshots; evidence hash does not establish evidence truth or task correctness |
+| Operator publication, search and revocation | Implemented | `episodic-memory-publish/search/show/revoke`; Store methods require `human-cli`, tags/notes and result/evidence bytes are bounded, immutable record/tag/audit tables and separate append-only revocation ledger | Retrieval is CLI/Store only and is not inserted into model prompts; memory is not auto-published |
+| Migration, integrity and privacy checks | Implemented | v14→15 migration and atomic rollback test; schema quotas, tamper rejection, revocation immutability, oversized-content refusal, permission denials, and real CLI workflow tests | Local database owner can still alter files; checksums detect accidental/unauthorized edits but are not signatures or hostile-owner isolation |
+
+Retrieval of an episode returns metadata and hashes only. It does not mark a new
+task verified, grant a capability, or authorize a model selection. Prompt
+integration requires a separate bounded, untrusted-context design and is not
+implemented by this slice.
+
+## Frozen Noesis Solver snapshot and separate evaluator — 2026-12-12
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Versioned input-only held-out snapshot | Partial | `research/jev-lab/src/noesis_maze_snapshot.rs` and `prepare_noesis_solver_snapshot`: bounded 4×4 cases contain only IDs/endpoints/walls; exact-byte SHA-256, strict fields, connectivity/duplicate checks, no-follow reads and create-new read-only output | Snapshot lifecycle is operator-run and not pinned into training-job specs; synthetic generator has no external source or semantic independence review |
+| Separate native Solver evaluation executable | Partial | `noesis_solver_evaluator`: verifies artifact/snapshot hashes, Flex-loads fixed Solver architecture, performs bounded CPU rollout and independently checks route legality/goal arrival; report binds executable, artifact and snapshot hashes | Report is not stored in SQLite/candidate row; `independent_evaluation=false` remains correct; no neural safety evaluation or task-level verification |
+| Real small-scale train-register-serve workflow | Experimental | CPU format-2 job: 8 updates, 9,912 parameters; registered inactive Solver v1 and invoked through authenticated `/v1/jev/noesis-step`; HTTP task trace contains candidate ID/version, response is unverified | One synthetic 4×4 seed and tiny split only; no competence claim, other roles, multi-seed generalization or measured utility |
+
+The supervised runner's own 8-case route score was 0.375. The separate
+evaluator scored the same trained artifact at 0.5 (4/8) on an 8-case snapshot
+prepared before the supervised run. These scores use different generated case
+sets and are not a controlled comparison. The report's evaluator executable,
+snapshot and artifact hashes are recorded in the run output; it states
+`independent_evaluation=false` because semantic or external-source independence
+has not been established. Root workspace checks passed after this addition; the
+research-lab all-target tests, strict Clippy and format checks also passed.

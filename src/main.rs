@@ -698,6 +698,34 @@ enum Command {
     MemoryRevoke {
         id: String,
     },
+    /// Publish a hash-only episode for an existing terminal task.
+    EpisodicMemoryPublish {
+        task: String,
+        /// Operator-assigned lowercase search tag; may be supplied up to 16 times.
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+    },
+    /// Search active hash-only episode records by exact metadata.
+    EpisodicMemorySearch {
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long, default_value = "20")]
+        limit: u32,
+    },
+    /// Inspect one episode record by immutable ID, including its tags.
+    EpisodicMemoryShow {
+        id: String,
+    },
+    /// Append an operator revocation event for an episode record.
+    EpisodicMemoryRevoke {
+        id: String,
+        #[arg(long, default_value = "operator_revoked")]
+        note: String,
+    },
     Task {
         id: String,
     },
@@ -2029,6 +2057,36 @@ async fn run_cli() -> Result<()> {
             let store = Store::open_existing_with_limit(&cfg.db(), cfg.max_database_bytes)?;
             return output(store.publish_project_memory(&record)?, cli.json);
         }
+        Command::EpisodicMemoryPublish { task, tags } => {
+            let store = Store::open_existing_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+            return output(store.publish_episodic_memory(task, tags)?, cli.json);
+        }
+        Command::EpisodicMemorySearch {
+            tag,
+            status,
+            mode,
+            limit,
+        } => {
+            let store = Store::open_existing_read_only(&cfg.db())?;
+            return output(
+                store.search_episodic_memories(
+                    tag.as_deref(),
+                    status.as_deref(),
+                    mode.as_deref(),
+                    *limit,
+                )?,
+                cli.json,
+            );
+        }
+        Command::EpisodicMemoryShow { id } => {
+            let store = Store::open_existing_read_only(&cfg.db())?;
+            return output(store.episodic_memory(id)?, cli.json);
+        }
+        Command::EpisodicMemoryRevoke { id, note } => {
+            let store = Store::open_existing_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+            store.revoke_episodic_memory(id, note)?;
+            return output(json!({"revoked":id}), cli.json);
+        }
         Command::ProjectMemoryShow { reference } => {
             let store = Store::open_existing_read_only(&cfg.db())?;
             return output(store.project_memories(reference)?, cli.json);
@@ -3013,6 +3071,12 @@ async fn run_cli() -> Result<()> {
         | Command::ProjectMemoryShow { .. }
         | Command::ProjectMemoryConflicts { .. } => {
             bail!("Project commands must run before engine initialization")
+        }
+        Command::EpisodicMemoryPublish { .. }
+        | Command::EpisodicMemorySearch { .. }
+        | Command::EpisodicMemoryShow { .. }
+        | Command::EpisodicMemoryRevoke { .. } => {
+            bail!("Episodic memory commands must run before engine initialization")
         }
         Command::SecurityCorpusEvaluate { .. } => {
             bail!("Security corpus evaluation must precede state initialization")

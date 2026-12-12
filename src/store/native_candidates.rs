@@ -515,7 +515,7 @@ mod tests {
                 "DROP TRIGGER native_model_candidate_events_no_delete;
                  DROP TRIGGER native_model_candidate_events_no_update;
                  DROP INDEX native_model_candidate_events_candidate;
-                 DROP TABLE native_model_candidate_events;
+                 DROP TRIGGER episodic_memory_audit_no_delete; DROP TRIGGER episodic_memory_audit_no_update; DROP INDEX episodic_memory_audit_record; DROP TABLE episodic_memory_audit; DROP TRIGGER episodic_memory_revocations_no_delete; DROP TRIGGER episodic_memory_revocations_no_update; DROP TABLE episodic_memory_revocations; DROP INDEX episodic_memory_tags_lookup; DROP TRIGGER episodic_memory_tags_no_delete; DROP TRIGGER episodic_memory_tags_no_update; DROP TRIGGER episodic_memory_tags_quota; DROP TABLE episodic_memory_tags; DROP TRIGGER episodic_memory_records_no_delete; DROP TRIGGER episodic_memory_records_no_update; DROP TRIGGER episodic_memory_records_quota; DROP TABLE episodic_memory_records; DROP TABLE native_model_candidate_events;
                  DROP TRIGGER native_model_candidates_no_delete;
                  DROP TRIGGER native_model_candidates_no_update;
                  DROP INDEX native_model_candidates_role_version;
@@ -552,7 +552,7 @@ mod tests {
                 "DROP TRIGGER native_model_candidate_events_no_delete;
                  DROP TRIGGER native_model_candidate_events_no_update;
                  DROP INDEX native_model_candidate_events_candidate;
-                 DROP TABLE native_model_candidate_events;
+                 DROP TRIGGER episodic_memory_audit_no_delete; DROP TRIGGER episodic_memory_audit_no_update; DROP INDEX episodic_memory_audit_record; DROP TABLE episodic_memory_audit; DROP TRIGGER episodic_memory_revocations_no_delete; DROP TRIGGER episodic_memory_revocations_no_update; DROP TABLE episodic_memory_revocations; DROP INDEX episodic_memory_tags_lookup; DROP TRIGGER episodic_memory_tags_no_delete; DROP TRIGGER episodic_memory_tags_no_update; DROP TRIGGER episodic_memory_tags_quota; DROP TABLE episodic_memory_tags; DROP TRIGGER episodic_memory_records_no_delete; DROP TRIGGER episodic_memory_records_no_update; DROP TRIGGER episodic_memory_records_quota; DROP TABLE episodic_memory_records; DROP TABLE native_model_candidate_events;
                  DROP TRIGGER native_model_candidates_no_delete;
                  DROP TRIGGER native_model_candidates_no_update;
                  DROP INDEX native_model_candidates_role_version;

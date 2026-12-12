@@ -9,6 +9,7 @@ pub mod config;
 pub mod corpus;
 pub mod diagnostics;
 pub mod engine;
+pub mod episodic_memory;
 pub mod escalation;
 pub mod evaluation;
 pub mod events;

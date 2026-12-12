@@ -189,6 +189,9 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "memory.publish"
                 | "memory.revoke"
                 | "memory.search"
+                | "episodic_memory.publish"
+                | "episodic_memory.revoke"
+                | "episodic_memory.search"
                 | "candidate.create"
                 | "candidate.prepare"
                 | "candidate.acquire"
@@ -408,6 +411,20 @@ mod tests {
         for actor in ["noesis", "praxis", "interface", "rust.s1"] {
             assert!(authorize(actor, "project.publish").is_err());
             assert!(authorize(actor, "project.read").is_err());
+        }
+    }
+
+    #[test]
+    fn episodic_memory_is_human_managed_only() {
+        for capability in [
+            "episodic_memory.publish",
+            "episodic_memory.search",
+            "episodic_memory.revoke",
+        ] {
+            assert!(authorize("human-cli", capability).is_ok());
+            for actor in ["noesis", "praxis", "interface", "rust.s1"] {
+                assert!(authorize(actor, capability).is_err());
+            }
         }
     }
 }

@@ -8,12 +8,16 @@ execution for the fixed Noesis role trainer. Format-2 job specs pin its role,
 data split identities, configuration, parameter floor, update budget and
 CPU-only device. Completed Noesis Solver bundles can be registered in a
 separate immutable native model registry and subsequently loaded into an
-explicitly approved Engine instance. These candidates remain inactive, their
-same-runner evaluation is not independent, and there is no activation or
-automatic dispatch path. Independent evaluation and compatible optimizer/RNG
-recovery remain unintegrated. Offline LoRA training remains a separate optional
-Python experiment; neural promotion is disabled. Level D architecture
-reconstruction remains future research.
+explicitly approved Engine or server process. These candidates remain inactive,
+their same-runner evaluation is not independent, and model selection is pinned
+by the operator at server startup. A separate-process native Solver evaluator
+now scores a hash-pinned input-only Maze snapshot, but its report is not stored
+with the candidate and explicitly does not claim semantic independence. Neural
+activation/promotion and compatible optimizer/RNG recovery remain unintegrated.
+See [the Solver snapshot and evaluator procedure](../research/jev-lab/NOESIS_SOLVER_EVALUATION.md).
+Offline LoRA training remains a separate optional Python experiment; neural
+promotion is disabled. Level D architecture reconstruction remains future
+research.
 
 ## Native training-job ledger and runner registry (schema 13)
 
@@ -86,11 +90,15 @@ are provenance and are explicitly not independent approval.
 
 `Store::native_candidate_bundle` revalidates the completed job, candidate row,
 bundle digest and model manifest before returning bytes. An operator can then
-pass the bundle to `Engine::with_modular_noesis_bundles(..., true)`, which
-requires `model.select` authority and explicit approval, pins the bundle hash
-inside that Engine instance, and does not change global configuration. The
-inference result remains `unverified`; a separate independently implemented
-evaluator and task-level verification remain required. `cogfabric-server` can
+pass the bundle to `Engine::with_registered_modular_noesis_candidates(..., true)`,
+which requires `model.select` authority and explicit approval, pins the bundle
+hash inside that Engine instance, and does not change global configuration. The
+inference result remains `unverified`. The experimental
+`noesis_solver_evaluator` process separately loads a Solver artifact and checks
+routes on an input-only hash-pinned Maze snapshot; it sets
+`independent_evaluation:false`, and its report is not yet attached to the Store
+candidate. Other-role evaluation and task-level verification remain required.
+`cogfabric-server` can
 pin `--native-noesis-candidate ID@VERSION` selections at startup with the
 required `--approve-native-noesis-candidates` flag. Its existing authenticated
 `/v1/jev/noesis-step` route can call only the mechanisms loaded for that process.

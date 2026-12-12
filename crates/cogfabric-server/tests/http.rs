@@ -325,6 +325,210 @@ async fn modular_noesis_http_loads_critic_and_resumes_hash_bound_state() {
     handle.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn registered_native_solver_candidate_runs_through_authenticated_http_route() {
+    use cogfabric::{
+        jev_model::{
+            checkpoint_bytes, cpu_device,
+            modular_noesis::{
+                encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
+            },
+        },
+        store::training_jobs::{
+            TrainingJobConfig, TrainingJobSpec, TrainingResult, NOESIS_ROLE_ARCHITECTURE_ID,
+            NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
+        },
+    };
+    use serde_json::json;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let store = Arc::new(Store::in_memory().unwrap());
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "http-native-candidate-{}-{nonce}",
+        std::process::id()
+    ));
+    let runner_root = root.join("runners");
+    let artifact_root = root.join("artifacts");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&runner_root)
+        .unwrap();
+    let runner = store
+        .register_training_runner(
+            NOESIS_ROLE_TRAINER_ID,
+            NOESIS_ROLE_TRAINER_REVISION,
+            b"\x7fELF-reviewed-test-runner",
+            &runner_root,
+        )
+        .unwrap();
+    let spec = TrainingJobSpec {
+        format_version: 2,
+        capability: "noesis.solver.navigation".into(),
+        role: "solver".into(),
+        architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+        architecture_revision: "2".into(),
+        trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+        trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+        trainer_config: Some(TrainingJobConfig::NoesisRoles {
+            train_instances: 8,
+            validation_instances: 4,
+            test_instances: 4,
+            learning_rate_micros: 1_000,
+        }),
+        dataset_sha256: cogfabric::store::sha256(b"dataset"),
+        train_split_sha256: cogfabric::store::sha256(b"train"),
+        validation_split_sha256: cogfabric::store::sha256(b"validation"),
+        test_split_sha256: cogfabric::store::sha256(b"test"),
+        source: "http candidate fixture".into(),
+        license: "CC0".into(),
+        seed: 7,
+        max_epochs: 1,
+        max_updates: 8,
+        max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
+        max_wall_seconds: 30,
+        max_cuda_vram_bytes: 0,
+    };
+    let job = store.create_training_job(spec).unwrap();
+    let running = store
+        .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+        .unwrap();
+
+    let model =
+        ModularNoesisModel::new(NoesisMechanism::Solver, 3, 2, 16, 4, 3, &cpu_device()).unwrap();
+    let checkpoint = checkpoint_bytes(&model).unwrap();
+    let manifest = ModularNoesisManifest::for_model(
+        "http-native-solver-fixture",
+        NoesisMechanism::Solver,
+        &model,
+        8,
+        &checkpoint,
+    );
+    let bundle = encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+    let evaluation = serde_json::to_vec(&json!({
+        "evaluator_id":"noesis_roles.same_runner_test_split.v1",
+        "evaluator_independent":false,
+        "held_out_examples":4,
+        "metric_name":"solver_trajectory_success_rate",
+        "metric_value":0.5,
+        "trainer_sha256":runner.sha256,
+        "optimizer_updates":8,
+        "dataset_identity":{
+            "role":"solver","seed":7,"dataset_sha256":job.spec.dataset_sha256,
+            "train_split_sha256":job.spec.train_split_sha256,
+            "validation_split_sha256":job.spec.validation_split_sha256,
+            "test_split_sha256":job.spec.test_split_sha256
+        }
+    }))
+    .unwrap();
+    let result = TrainingResult {
+        artifact_sha256: cogfabric::store::sha256(&bundle),
+        artifact_bytes: bundle.len() as u64,
+        evaluation_sha256: cogfabric::store::sha256(&evaluation),
+        evaluation_bytes: evaluation.len() as u64,
+        evaluator_id: "noesis_roles.same_runner_test_split.v1".into(),
+        held_out_examples: 4,
+        metric_name: "solver_trajectory_success_rate".into(),
+        metric_value: 0.5,
+    };
+    store
+        .finish_executed_training_job(
+            &job.id,
+            running.revision,
+            result,
+            &bundle,
+            &evaluation,
+            &artifact_root,
+        )
+        .unwrap();
+    let candidate = store
+        .register_native_candidate(&job.id, &artifact_root)
+        .unwrap();
+    let (_, registered_bundle) = store
+        .native_candidate_bundle(&candidate.id, &artifact_root)
+        .unwrap();
+
+    let cfg = Config {
+        max_cycles: 4,
+        ..Config::default()
+    };
+    let fixture = Arc::new(Fixture {
+        calls: AtomicUsize::new(0),
+        efforts: std::sync::Mutex::new(Vec::new()),
+        pending: false,
+        entered: tokio::sync::Notify::new(),
+        exited: AtomicUsize::new(0),
+    });
+    let runtime = AgentRuntime::with_backend(cfg.clone(), store.clone(), fixture).unwrap();
+    let engine = Engine::new(cfg, store.clone())
+        .with_registered_modular_noesis_candidates(
+            [(
+                NoesisMechanism::Solver,
+                (candidate.clone(), registered_bundle),
+            )]
+            .into_iter()
+            .collect(),
+            true,
+        )
+        .unwrap();
+    let server = Server::new(runtime, engine, KEY).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(serve_until(server, listener, async {
+        let _ = stopped.await;
+    }));
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1/jev/noesis-step"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "schema_version":1,
+            "mechanism":"solver",
+            "input":{
+                "schema_version":2,
+                "observation_features":[0.1,0.2,0.3,-0.1,-0.2,-0.3],
+                "candidate_features":[0.0,1.0,1.0,0.0]
+            },
+            "entity_ids":["entity-a","entity-b"],
+            "attention_mask":[1,1,1,1],
+            "peer_message":[0.0,0.0,0.0,0.0],
+            "max_steps":2,
+            "halt_threshold":1.0,
+            "stream":false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["mechanism"], "solver");
+    assert_eq!(body["status"], "unverified");
+    assert_eq!(body["verified"], false);
+    let task = store.task(body["task_id"].as_str().unwrap()).unwrap();
+    let dispatch = task["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "jev_modular_dispatch")
+        .unwrap();
+    assert_eq!(dispatch["payload"]["native_candidate_id"], candidate.id);
+    assert_eq!(
+        dispatch["payload"]["native_candidate_version"],
+        candidate.version
+    );
+    assert_eq!(
+        store.native_model_candidates().unwrap()[0].state,
+        "inactive"
+    );
+    let _ = stop.send(());
+    handle.await.unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn jev_body(state: Value, stream: bool) -> Value {
     json!({
         "schema_version": 1,

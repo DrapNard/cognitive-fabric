@@ -5338,6 +5338,50 @@ their datasets depend on a trained Solver output. Schema 14 adds a separate
 immutable native candidate registry and explicit Engine loading for registered
 artifact bundles. Registration always records `inactive`; in-memory or
 server-startup loading requires operator approval and leaves results unverified.
-Independent evaluation, optimizer/RNG recovery, dynamic unload/replacement, and
-activation remain incomplete. Neural promotion is still gated. See `docs/EVOLUTION.md` and
+The separate Solver evaluator exists as a research executable, but its report is
+not attached to the candidate registry and semantic independence is not
+established. Optimizer/RNG recovery, dynamic unload/replacement, and activation
+remain incomplete. Neural promotion is still gated. See `docs/EVOLUTION.md` and
 the latest implementation-matrix entries.
+
+## Hash-only episodic memory — 2026-12-12
+
+Schema 15 adds operator-published episodic records in `src/episodic_memory.rs`.
+Each record binds one terminal task identity, its historical status and mode,
+SHA-256 hashes of the objective, result and bounded ordered event evidence, and
+up to sixteen operator-assigned tags. Raw objectives, answers and event payloads
+are not copied. The record and tags are immutable; publication and bounded
+operator revocation notes are retained in append-only audit tables, and
+revocation state is stored separately from the record.
+
+`episodic-memory-publish`, `episodic-memory-search`, `episodic-memory-show`, and
+`episodic-memory-revoke` require the human CLI authority through the Store API.
+Records are metadata snapshots: a historical `completed` status or evidence hash
+does not prove correctness, verify a later task, or grant permissions. Retrieval
+is currently limited to Store/CLI inspection and is not included in model prompts.
+Migration rollback, size and count bounds, tamper checks, permission denials, and
+the CLI lifecycle have focused tests. Checksums are integrity checks, not
+signatures or protection from a hostile database owner.
+
+## Frozen Solver snapshot and separate evaluator — 2026-12-12
+
+`research/jev-lab` now provides a versioned input-only 4×4 Maze snapshot and a
+separate `noesis_solver_evaluator` process. Snapshot cases contain only IDs,
+start/goal cells and walls; exact bytes are hash-pinned. The evaluator loads the
+native Solver artifact through the Flex CPU loader, runs three bounded steps,
+then deterministically checks route legality and goal arrival. Its report binds
+the snapshot, artifact and evaluator executable hashes. The report correctly
+sets `independent_evaluation:false`: semantic or external-source independence
+and neural safety have not been established, and the evaluator is not integrated
+into SQLite candidate records.
+
+A real CPU lifecycle smoke used seed 991, 8/4/8 train/validation/test mazes,
+one epoch, 8 optimizer updates and 9,912 trainable parameters. The supervised
+job completed, the Solver artifact registered as inactive candidate v1, and an
+operator-approved server startup loaded it for one authenticated
+`/v1/jev/noesis-step` request. The response was `unverified`; its task trace
+included the candidate ID/version and the registry remained inactive. The
+trainer's route score was 0.375 on its 8 generated test mazes. A separate
+evaluation of that same artifact scored 0.5 (4/8) on an 8-case snapshot prepared
+before the supervised run. The two scores use different generated case sets and
+are not a controlled comparison or evidence of useful general reasoning.
