@@ -68,6 +68,16 @@ artifacts; it does not measure learned quality.
 Outputs remain unverified; live pair replacement, ordinary-task routing through
 the pair, independent quality evidence, and useful cognitive competence remain
 unimplemented.
+
+**Pair task-contract validation: Implemented experimentally.** Registration and
+every later artifact revalidation now require the Solver's
+`jev.noesis.maze4x4-solver/v1` schema and exact maze task dimensions for both
+roles (observation 6, candidate 2, hidden 24, message 12, output 5). A pair
+with the correct role names and message contract but an unrelated task schema
+is rejected before an inactive candidate row is written. This prevents a
+mislabelled or dimensionally incompatible artifact from being selected under
+the fixed maze-pair capability. It does not route ordinary maze tasks through
+the pair or establish useful learned communication.
 A real CPU pair job completed end to end through the CLI; standalone SIGTERM
 resume at update 8/64 and deterministic resumed/uninterrupted loss tests pass.
 A supervisor-owned SIGINT after checkpoint step 8 persisted the job as

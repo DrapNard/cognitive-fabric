@@ -88,6 +88,25 @@ fn validate_bundle(bytes: &[u8], expected_pair_run_sha256: &str) -> Result<PairA
             && critic.manifest.training_steps > 0,
         "Noesis pair bundle requires trained Solver and Critic roles"
     );
+    // This registry capability names one fixed task contract. Refuse pair
+    // artifacts with merely compatible message widths but incompatible task
+    // inputs or outputs; otherwise selection could succeed while execution
+    // fails later or silently adapts the wrong schema.
+    let task_schema = cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID;
+    for (role, manifest) in [("Solver", &solver.manifest), ("Critic", &critic.manifest)] {
+        ensure!(
+            manifest.observation_width == crate::verification::maze4x4::OBSERVATION_WIDTH
+                && manifest.candidate_width == crate::verification::maze4x4::CANDIDATE_WIDTH
+                && manifest.hidden_width == 24
+                && manifest.message_width == 12
+                && manifest.output_width == crate::verification::maze4x4::OUTPUT_WIDTH,
+            "Noesis pair {role} dimensions do not match the maze4x4/v1 trainer contract"
+        );
+    }
+    ensure!(
+        solver.manifest.task_schema_id.as_deref() == Some(task_schema),
+        "Noesis pair Solver is missing the maze4x4/v1 task schema"
+    );
     let contract = ModularNoesisPairContract::from_json_bytes(&bundle.pair_contract_json)?;
     contract.validate(&solver.manifest, &critic.manifest)?;
     ensure!(
@@ -606,25 +625,49 @@ mod tests {
     };
     use cogfabric_jev_model::{checkpoint_bytes, cpu_device};
 
-    fn pair_artifact(pair_run_sha256: &str, wrong_critic_role: bool) -> Vec<u8> {
+    fn pair_artifact(
+        pair_run_sha256: &str,
+        wrong_critic_role: bool,
+        wrong_solver_schema: bool,
+    ) -> Vec<u8> {
         let device = cpu_device();
-        let solver =
-            ModularNoesisModel::new(NoesisMechanism::Solver, 3, 2, 16, 4, 3, &device).unwrap();
+        let solver = ModularNoesisModel::new(
+            NoesisMechanism::Solver,
+            crate::verification::maze4x4::OBSERVATION_WIDTH,
+            crate::verification::maze4x4::CANDIDATE_WIDTH,
+            24,
+            12,
+            crate::verification::maze4x4::OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
         let critic_mechanism = if wrong_critic_role {
             NoesisMechanism::Explorer
         } else {
             NoesisMechanism::Critic
         };
-        let critic = ModularNoesisModel::new(critic_mechanism, 3, 2, 16, 4, 3, &device).unwrap();
+        let critic = ModularNoesisModel::new(
+            critic_mechanism,
+            crate::verification::maze4x4::OBSERVATION_WIDTH,
+            crate::verification::maze4x4::CANDIDATE_WIDTH,
+            24,
+            12,
+            crate::verification::maze4x4::OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
         let solver_checkpoint = checkpoint_bytes(&solver).unwrap();
         let critic_checkpoint = checkpoint_bytes(&critic).unwrap();
-        let solver_manifest = ModularNoesisManifest::for_model(
+        let mut solver_manifest = ModularNoesisManifest::for_model(
             "pair-test-solver",
             NoesisMechanism::Solver,
             &solver,
             1,
             &solver_checkpoint,
         );
+        solver_manifest.task_schema_id = (!wrong_solver_schema).then(|| {
+            cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID.into()
+        });
         let critic_manifest = ModularNoesisManifest::for_model(
             "pair-test-critic",
             critic_mechanism,
@@ -663,7 +706,10 @@ mod tests {
         .unwrap()
     }
 
-    fn completed_pair_job(wrong_critic_role: bool) -> (Store, TrainingJob, std::path::PathBuf) {
+    fn completed_pair_job(
+        wrong_critic_role: bool,
+        wrong_solver_schema: bool,
+    ) -> (Store, TrainingJob, std::path::PathBuf) {
         let store = Store::in_memory().unwrap();
         let root = std::env::temp_dir().join(format!("cgf-pair-candidate-{}", Uuid::new_v4()));
         let runner_root = root.join("runners");
@@ -723,11 +769,7 @@ mod tests {
         let running = store
             .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
             .unwrap();
-        let artifact = if wrong_critic_role {
-            pair_artifact(&pair_run_sha256, true)
-        } else {
-            pair_artifact(&pair_run_sha256, false)
-        };
+        let artifact = pair_artifact(&pair_run_sha256, wrong_critic_role, wrong_solver_schema);
         let evaluation = serde_json::to_vec(&json!({
             "evaluator_id":"noesis_roles.paired_test_ablation.v1",
             "held_out_examples":4,
@@ -772,7 +814,7 @@ mod tests {
 
     #[test]
     fn pair_candidate_registration_is_atomic_inactive_and_pinned_to_one_completed_job() {
-        let (store, job, artifact_root) = completed_pair_job(false);
+        let (store, job, artifact_root) = completed_pair_job(false, false);
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .unwrap();
@@ -824,7 +866,17 @@ mod tests {
 
     #[test]
     fn pair_candidate_registration_rejects_mixed_role_bundle_without_writing_a_row() {
-        let (store, job, artifact_root) = completed_pair_job(true);
+        let (store, job, artifact_root) = completed_pair_job(true, false);
+        assert!(store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .is_err());
+        assert!(store.noesis_pair_candidates().unwrap().is_empty());
+        std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pair_candidate_registration_rejects_wrong_solver_task_schema() {
+        let (store, job, artifact_root) = completed_pair_job(false, true);
         assert!(store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .is_err());
@@ -834,7 +886,7 @@ mod tests {
 
     #[test]
     fn pair_selection_is_versioned_immutable_and_supports_authorized_rollback() {
-        let (store, job, artifact_root) = completed_pair_job(false);
+        let (store, job, artifact_root) = completed_pair_job(false, false);
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .unwrap();
@@ -906,7 +958,7 @@ mod tests {
 
     #[test]
     fn selected_pair_loads_both_roles_and_rejects_a_different_contract() {
-        let (store, job, artifact_root) = completed_pair_job(false);
+        let (store, job, artifact_root) = completed_pair_job(false, false);
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .unwrap();

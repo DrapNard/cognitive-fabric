@@ -97,17 +97,21 @@ fn prepare_selected_pair(home: &Path) -> (String, Value) {
         .unwrap();
 
     let device = cpu_device();
-    let solver = ModularNoesisModel::new(NoesisMechanism::Solver, 3, 2, 12, 4, 5, &device).unwrap();
-    let critic = ModularNoesisModel::new(NoesisMechanism::Critic, 3, 2, 12, 4, 5, &device).unwrap();
+    let solver =
+        ModularNoesisModel::new(NoesisMechanism::Solver, 6, 2, 24, 12, 5, &device).unwrap();
+    let critic =
+        ModularNoesisModel::new(NoesisMechanism::Critic, 6, 2, 24, 12, 5, &device).unwrap();
     let solver_checkpoint = checkpoint_bytes(&solver).unwrap();
     let critic_checkpoint = checkpoint_bytes(&critic).unwrap();
-    let solver_manifest = ModularNoesisManifest::for_model(
+    let mut solver_manifest = ModularNoesisManifest::for_model(
         "registered-pair.solver.v1",
         NoesisMechanism::Solver,
         &solver,
         1,
         &solver_checkpoint,
     );
+    solver_manifest.task_schema_id =
+        Some(cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID.into());
     let critic_manifest = ModularNoesisManifest::for_model(
         "registered-pair.critic.v1",
         NoesisMechanism::Critic,
@@ -256,11 +260,15 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
         .initialize_modular_noesis_state(NoesisMechanism::Critic, entity_ids)
         .unwrap();
     let solver_input = cogfabric_jev_model::modular_noesis::ModularNoesisInput::new(
-        vec![0.1, 0.2, 0.3, -0.1, -0.2, -0.3],
+        vec![
+            0.1, 0.2, 0.3, 0.4, 0.5, 0.6, -0.1, -0.2, -0.3, -0.4, -0.5, -0.6,
+        ],
         vec![0.0, 0.0, 0.0, 0.0],
     );
     let critic_input = cogfabric_jev_model::modular_noesis::ModularNoesisInput::new(
-        vec![0.1, 0.2, 0.3, -0.1, -0.2, -0.3],
+        vec![
+            0.1, 0.2, 0.3, 0.4, 0.5, 0.6, -0.1, -0.2, -0.3, -0.4, -0.5, -0.6,
+        ],
         vec![0.0, 1.0, 1.0, 0.0],
     )
     .with_candidate(cogfabric_jev_model::modular_noesis::TypedHypothesis {
@@ -330,13 +338,13 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
             "contract":contract,
             "solver_input":{
                 "schema_version":2,
-                "observation_features":[0.1,0.2,0.3,-0.1,-0.2,-0.3],
+                "observation_features":[0.1,0.2,0.3,0.4,0.5,0.6,-0.1,-0.2,-0.3,-0.4,-0.5,-0.6],
                 "candidate_features":[0.0,0.0,0.0,0.0],
                 "candidate_hypothesis":null
             },
             "critic_input":{
                 "schema_version":2,
-                "observation_features":[0.1,0.2,0.3,-0.1,-0.2,-0.3],
+                "observation_features":[0.1,0.2,0.3,0.4,0.5,0.6,-0.1,-0.2,-0.3,-0.4,-0.5,-0.6],
                 "candidate_features":[0.0,1.0,1.0,0.0],
                 "candidate_hypothesis":{
                     "id":"candidate.registered.pair",

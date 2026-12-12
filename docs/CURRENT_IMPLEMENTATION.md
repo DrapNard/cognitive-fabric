@@ -187,7 +187,10 @@ Schema 21 adds a pair-specific immutable registry; schema 22 adds its append-onl
 operator selection history with compare-and-swap revisions and rollback.
 `native-candidate register-pair JOB_ID` accepts only a completed, runner-pinned format-2
 Solver→Critic job after checking the report pins, both trained role manifests,
-and the run-bound pair contract. It records both roles and their contract as
+and the run-bound pair contract. It also requires the Solver's exact 4×4 maze
+task schema and both roles' trainer dimensions (6 observation, 2 candidate,
+24 hidden, 12 message, 5 output); wrong-schema pairs are rejected before
+registration. It records both roles and their contract as
 one inactive object; `native-candidate pairs` lists registered pairs.
 `select-pair` and `rollback-pair` require explicit approval and an expected
 current revision, and revalidate the stored training artifact before appending
