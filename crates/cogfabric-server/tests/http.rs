@@ -689,6 +689,29 @@ async fn native_jev_graph_step_is_authenticated_structured_and_persistent() {
     assert_eq!(replay.status(), reqwest::StatusCode::OK);
     let session_output: Value = replay.json().await.unwrap();
     assert_eq!(session_output["session"]["cycle"], 2);
+    let closed = client
+        .post(format!("{base}/v1/jev/praxis-sessions/{session_id}/close"))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), reqwest::StatusCode::OK);
+    let after_close = client
+        .post(&session_step_url)
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"features":[0.2,0.1,-0.1]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_close.status(), reqwest::StatusCode::CONFLICT);
+    let disabled_reload = client
+        .post(format!("{base}/v1/jev/praxis/reload"))
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"capability":"research.praxis.s1","expected_selection_revision":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_reload.status(), reqwest::StatusCode::FORBIDDEN);
     let mut stale_state = praxis_output["state"].clone();
     stale_state["artifact_sha256"] = json!("0".repeat(64));
     assert_eq!(

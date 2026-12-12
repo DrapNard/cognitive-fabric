@@ -9,8 +9,8 @@ claims one writer, persists recurrent state, and enforces a 64-step limit.
 Interrupted or failed inference marks the session non-replayable. Proposals
 remain unverified and carry no tool permissions. This supports continuation
 of one loaded role artifact; it does not yet compose Noesis roles into normal
-task execution. Guarded live replacement of a loaded Noesis role is described
-below; Praxis replacement and aggregate resident-model budgeting remain open.
+task execution. Guarded live replacement of loaded Noesis and Praxis roles is
+described below; aggregate resident-model budgeting remains open.
 
 A real seed-101 Critic job exercised the supervised CPU path with 8 train, 4
 validation and 4 test examples, one epoch, and a 16-update job ceiling. Rust
@@ -31,8 +31,21 @@ dimensions are checked before an atomic map swap; in-flight inference keeps its
 cloned old model. Reload refuses while the role has active durable sessions.
 Operators can close completed sessions through the authenticated close route,
 then retry against the latest selection revision. This applies only to
-already-loaded Noesis roles and does not provide Praxis hot replacement,
-cross-dimension migration, or a process-wide resident-memory/VRAM budget.
+already-loaded Noesis roles and does not provide cross-dimension migration or a
+process-wide resident-memory/VRAM budget.
+
+## Guarded native Praxis replacement — 2026-12-12
+
+With `--allow-native-praxis-reload` and an explicitly approved current Praxis
+selection, the authenticated `/v1/jev/praxis/reload` route loads the exact
+selected candidate at the requested revision. Rust validates the bundle,
+architecture, observation/action schema IDs and dimensions before an atomic
+registry swap. Active or running durable Praxis sessions block replacement;
+completed sessions can be closed through the authenticated close route.
+In-flight calls keep their cloned artifact, and stateless recurrent calls check
+the observed identity atomically with the artifact snapshot. This does not
+integrate Praxis into ordinary task routing or enforce aggregate CPU/GPU model
+residency limits.
 
 ## Praxis durable training lifecycle — 2026-12-12
 
@@ -59,7 +72,8 @@ and `/v1/jev/praxis-sessions/{id}/step` routes. Sessions pin the artifact,
 atomically admit one writer, persist latent state, and cap execution at 64
 steps. Interrupted inference leaves the session non-replayable. Dispatch and
 response remain unverified. Praxis output does not yet enter the broader task
-orchestrator, and selection changes require a server restart.
+orchestrator. Guarded live replacement requires explicit startup approval and
+the current-selection server option.
 
 Trainer revision 0.1.3 now binds the simulator's 33-value observation layout
 and 12-action index map through shared typed constants and an encoder in
@@ -88,6 +102,17 @@ the 64-value latent memory resumed under the same candidate and artifact hash.
 The model's same-runner test score was 0/8. This verifies trained-artifact load
 and recurrent execution, not learned orchestration quality or independent
 evaluation.
+
+A current 0.1.3 runner smoke trained two additional Praxis candidates on CPU
+(seeds 19 and 20; 16 train, 8 validation, 8 test episodes; one epoch and 16
+updates each). Candidates
+`2fdcab5d-9173-4504-8493-ca3495315e6b@1` and
+`ae02b3d0-b64a-4f81-9bb3-fc068c7ea332@2` were used to validate live replacement
+through the authenticated server. An open session caused reload to return 409;
+after closing the session, the exact revision-3 pin reloaded, and a new durable
+session completed a native step with the new candidate identity. Both
+same-runner test scores were 0/8. The smoke validates artifact lifecycle and
+session gating only.
 
 ## Candidate-conditioned Noesis evaluation — 2026-12-10
 

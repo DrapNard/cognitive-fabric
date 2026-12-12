@@ -11,18 +11,18 @@ CPU-only device. Completed Noesis role bundles can be registered in a separate
 immutable native model registry and subsequently loaded into an
 explicitly approved Engine or server process. Completed Praxis job artifacts
 can also be validated, registered as inactive candidates, pinned by an operator
-and loaded at server startup. Praxis exposes one bounded structured inference
-step through the loopback server with caller-persisted recurrent memory bound to
-the exact model and candidate pin; it is not integrated into the broader task
-orchestrator or durable CGF sessions. Registered candidates remain inactive,
-their same-runner evaluation is not independent, and model selection changes
-require a restart for Praxis. Already-loaded Noesis roles have an optional,
-expected-revision live replacement route that refuses while durable sessions
-are open; it does not provide aggregate resident-memory/VRAM accounting. A
-separate-process native Solver evaluator scores a hash-pinned input-only Maze
-snapshot, but its report is not stored with the candidate and does not claim
-semantic independence. Praxis runtime selection, neural activation/promotion
-and compatible optimizer/RNG recovery remain unintegrated.
+and loaded at server startup. Praxis exposes bounded structured inference and
+durable recurrent sessions through authenticated loopback routes; it is not
+integrated into the broader task orchestrator. Registered candidates remain
+inactive and their same-runner evaluation is not independent. Already-loaded
+Praxis and Noesis roles have optional, expected-revision live replacement
+routes that refuse while durable sessions are open. Replacement preserves
+in-flight model snapshots but does not provide aggregate resident-memory/VRAM
+accounting or generalized unload. A separate-process native Solver evaluator
+scores a hash-pinned input-only Maze snapshot, but its report is not stored with
+the candidate and does not claim semantic independence. Praxis task-level
+runtime selection, neural activation/promotion and compatible optimizer/RNG
+recovery remain unintegrated.
 See [the Solver snapshot and evaluator procedure](../research/jev-lab/NOESIS_SOLVER_EVALUATION.md).
 Offline LoRA training remains a separate optional Python experiment; neural
 promotion is disabled. Level D architecture reconstruction remains future
@@ -144,8 +144,9 @@ required `--approve-native-noesis-candidates` flag. Its existing authenticated
 
 Schema migration, atomic rollback, duplicate registration, immutable inactive
 state, artifact reload and real native Engine inference have focused tests.
-Optimizer/RNG recovery, independent evaluation, dynamic unload/replacement,
-direct CLI inference, and a production-safe activation gate remain incomplete.
+Optimizer/RNG recovery, independent evaluation, dynamic unload, generalized
+cross-role replacement, direct CLI inference, and a production-safe activation
+gate remain incomplete.
 The Jev research runners remain experimental programs. Do not
 treat registry provenance as proof of model quality or useful capability.
 

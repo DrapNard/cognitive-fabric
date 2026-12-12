@@ -222,8 +222,9 @@ pub struct Engine {
     native_lifecycle_digest: Option<String>,
     native_lifecycle_activation: Option<String>,
     native_lifecycle_config_digest: Option<String>,
-    experimental_jev_models:
-        Option<Arc<std::collections::BTreeMap<crate::jev::Role, ExperimentalJevModel>>>,
+    experimental_jev_models: Option<
+        Arc<std::sync::RwLock<std::collections::BTreeMap<crate::jev::Role, ExperimentalJevModel>>>,
+    >,
     modular_noesis_models: Option<
         Arc<
             std::sync::RwLock<
@@ -262,11 +263,13 @@ impl Engine {
         if artifact_paths.is_empty() || artifact_paths.len() > 2 {
             bail!("Experimental Jev requires one or two explicit role artifacts")
         }
-        let mut models = self
-            .experimental_jev_models
-            .take()
-            .map(|models| (*models).clone())
-            .unwrap_or_default();
+        let mut models = match self.experimental_jev_models.take() {
+            Some(models) => models
+                .read()
+                .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?
+                .clone(),
+            None => Default::default(),
+        };
         for (role, path) in artifact_paths {
             let manifest_bytes = crate::security::read_regular_bytes(&path, 16 * 1024)
                 .with_context(|| format!("read experimental {:?} manifest", role))?;
@@ -311,7 +314,7 @@ impl Engine {
                 bail!("A {:?} artifact is already pinned to this Engine", role)
             }
         }
-        self.experimental_jev_models = Some(Arc::new(models));
+        self.experimental_jev_models = Some(Arc::new(std::sync::RwLock::new(models)));
         Ok(self)
     }
 
@@ -350,10 +353,12 @@ impl Engine {
         {
             bail!("Registered native Praxis candidate manifest identity changed")
         }
-        let models = self
-            .experimental_jev_models
-            .get_or_insert_with(Default::default);
-        let models = Arc::make_mut(models);
+        let models = self.experimental_jev_models.get_or_insert_with(|| {
+            Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new()))
+        });
+        let mut models = models
+            .write()
+            .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?;
         if models.contains_key(&crate::jev::Role::Praxis) {
             bail!("A Praxis artifact is already pinned to this Engine")
         }
@@ -365,6 +370,7 @@ impl Engine {
                 native_candidate: Some((candidate.id, candidate.version)),
             },
         );
+        drop(models);
         Ok(self)
     }
 
@@ -929,8 +935,14 @@ impl Engine {
             bail!("Experimental Jev inference has no remaining step budget")
         }
         let input_bytes = serde_json::to_vec(&state)?;
-        self.infer_experimental_jev_input(role, state.features.to_vec(), state.memory, input_bytes)
-            .await
+        self.infer_experimental_jev_input(
+            role,
+            state.features.to_vec(),
+            state.memory,
+            input_bytes,
+            None,
+        )
+        .await
     }
 
     /// Run one bounded native inference against an explicit feature vector.
@@ -950,7 +962,30 @@ impl Engine {
             bail!("Invalid or out-of-bounds Jev feature vector")
         }
         let input_bytes = serde_json::to_vec(&(&features, &memory))?;
-        self.infer_experimental_jev_input(role, features, memory, input_bytes)
+        self.infer_experimental_jev_input(role, features, memory, input_bytes, None)
+            .await
+    }
+
+    /// Run one bounded native inference only if its current immutable identity
+    /// still matches a previously observed snapshot. The model Arc is cloned
+    /// under the same registry read lock as this check.
+    pub async fn infer_experimental_jev_vector_for_identity(
+        &self,
+        role: crate::jev::Role,
+        expected: &ExperimentalJevIdentity,
+        features: Vec<f32>,
+        memory: Vec<f32>,
+    ) -> Result<ExperimentalJevOutcome> {
+        if features.is_empty()
+            || features.len() > 512
+            || features
+                .iter()
+                .any(|value| !value.is_finite() || value.abs() > 16.0)
+        {
+            bail!("Invalid or out-of-bounds Jev feature vector")
+        }
+        let input_bytes = serde_json::to_vec(&(&features, &memory))?;
+        self.infer_experimental_jev_input(role, features, memory, input_bytes, Some(expected))
             .await
     }
 
@@ -960,10 +995,14 @@ impl Engine {
         &self,
         role: crate::jev::Role,
     ) -> Result<ExperimentalJevIdentity> {
-        let model = self
+        let models = self
             .experimental_jev_models
             .as_ref()
-            .context("Experimental Jev inference is not enabled on this Engine")?
+            .context("Experimental Jev inference is not enabled on this Engine")?;
+        let models = models
+            .read()
+            .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?;
+        let model = models
             .get(&role)
             .with_context(|| format!("No approved experimental {:?} artifact is loaded", role))?;
         Ok(ExperimentalJevIdentity {
@@ -975,12 +1014,141 @@ impl Engine {
         })
     }
 
+    /// Replace the loaded Praxis role from its exact operator-selected pin.
+    /// In-flight inference retains its cloned artifact, while durable sessions
+    /// must be closed before their role can change.
+    pub fn reload_current_native_praxis_candidate(
+        &self,
+        capability: &str,
+        expected_revision: u32,
+        artifact_root: &Path,
+        human_approve: bool,
+    ) -> Result<ExperimentalJevIdentity> {
+        use cogfabric_jev_model::{CognitiveRole, LoadedJevArtifact};
+
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Native Praxis replacement requires explicit approval"
+        );
+        anyhow::ensure!(
+            crate::registry::identifier(capability),
+            "Invalid native Praxis capability"
+        );
+        let selection = self
+            .store
+            .native_candidate_selection_current(capability, "praxis")?
+            .context("No current native Praxis selection exists")?;
+        anyhow::ensure!(
+            selection.revision == expected_revision,
+            "Native Praxis selection revision changed"
+        );
+        let (candidate, bundle) = self
+            .store
+            .native_candidate_bundle(&selection.candidate_id, artifact_root)?;
+        anyhow::ensure!(
+            candidate.capability == capability
+                && candidate.role == "praxis"
+                && candidate.version == selection.candidate_version
+                && candidate.artifact_sha256 == selection.artifact_sha256
+                && candidate.state == "inactive"
+                && candidate.artifact_bytes == bundle.len() as u64,
+            "Selected Praxis candidate no longer matches its pinned bundle"
+        );
+        let (manifest_bytes, checkpoint_bytes) =
+            cogfabric_jev_model::decode_jev_artifact_bundle(&bundle)?;
+        let model = LoadedJevArtifact::load_bytes(
+            &manifest_bytes,
+            &checkpoint_bytes,
+            CognitiveRole::Praxis,
+            cogfabric_jev_model::cpu_device(),
+        )?;
+        anyhow::ensure!(
+            model.manifest.architecture_id == candidate.architecture_id
+                && model.manifest.training_steps > 0,
+            "Selected Praxis candidate manifest does not match its registry identity"
+        );
+        let artifact_sha256 = crate::store::sha256(&bundle);
+        let registry = self
+            .experimental_jev_models
+            .as_ref()
+            .context("Native Praxis artifacts are not enabled on this Engine")?;
+        let mut models = registry
+            .write()
+            .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?;
+        let current = models
+            .get(&crate::jev::Role::Praxis)
+            .context("Praxis role is not loaded in this Engine")?;
+        anyhow::ensure!(
+            current.model.manifest.architecture_id == model.manifest.architecture_id
+                && current.model.manifest.observation_width == model.manifest.observation_width
+                && current.model.manifest.hidden_width == model.manifest.hidden_width
+                && current.model.manifest.action_count == model.manifest.action_count
+                && current.model.manifest.observation_schema_id
+                    == model.manifest.observation_schema_id
+                && current.model.manifest.action_schema_id == model.manifest.action_schema_id,
+            "Praxis candidate is incompatible with the loaded observation/action contract"
+        );
+
+        let mut db = self.store.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_selection: (String, u32, String, u32) = tx.query_row(
+            "SELECT candidate_id,candidate_version,artifact_sha256,revision FROM native_model_selections WHERE capability=?1 AND role='praxis' ORDER BY revision DESC LIMIT 1",
+            [capability],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        anyhow::ensure!(
+            current_selection
+                == (
+                    selection.candidate_id.clone(),
+                    selection.candidate_version,
+                    selection.artifact_sha256.clone(),
+                    expected_revision,
+                ),
+            "Native Praxis selection changed while the candidate was loading"
+        );
+        let active_sessions: u32 = tx.query_row(
+            "SELECT count(*) FROM praxis_sessions WHERE status IN ('active','running')",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            active_sessions == 0,
+            "Close active Praxis sessions before replacing this role"
+        );
+        let model_id = model.manifest.model_id.clone();
+        let observation_width = model.manifest.observation_width;
+        let hidden_width = model.manifest.hidden_width;
+        let previous = models.insert(
+            crate::jev::Role::Praxis,
+            ExperimentalJevModel {
+                model: Arc::new(model),
+                artifact_sha256: artifact_sha256.clone(),
+                native_candidate: Some((candidate.id.clone(), candidate.version)),
+            },
+        );
+        if let Err(error) = tx.commit() {
+            if let Some(previous) = previous {
+                models.insert(crate::jev::Role::Praxis, previous);
+            }
+            return Err(error.into());
+        }
+        Ok(ExperimentalJevIdentity {
+            model_id,
+            artifact_sha256,
+            native_candidate: Some((candidate.id, candidate.version)),
+            observation_width,
+            hidden_width,
+        })
+    }
+
     async fn infer_experimental_jev_input(
         &self,
         role: crate::jev::Role,
         features: Vec<f32>,
         memory: Vec<f32>,
         input_bytes: Vec<u8>,
+        expected_identity: Option<&ExperimentalJevIdentity>,
     ) -> Result<ExperimentalJevOutcome> {
         self.cfg.validate()?;
         if self.cfg.max_calls == 0 || self.cfg.max_cycles == 0 {
@@ -991,9 +1159,21 @@ impl Engine {
             .as_ref()
             .context("Experimental Jev inference is not enabled on this Engine")?;
         let pinned = models
+            .read()
+            .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?
             .get(&role)
             .with_context(|| format!("No approved experimental {:?} artifact is loaded", role))?
             .clone();
+        if let Some(expected) = expected_identity {
+            anyhow::ensure!(
+                expected.model_id == pinned.model.manifest.model_id
+                    && expected.artifact_sha256 == pinned.artifact_sha256
+                    && expected.native_candidate == pinned.native_candidate
+                    && expected.observation_width == pinned.model.manifest.observation_width
+                    && expected.hidden_width == pinned.model.manifest.hidden_width,
+                "Jev artifact changed after the recurrent state identity was checked"
+            );
+        }
         if features.len() != pinned.model.manifest.observation_width
             || (!memory.is_empty() && memory.len() != pinned.model.manifest.hidden_width)
             || memory.len() > 2048
@@ -1174,18 +1354,25 @@ impl Engine {
         if self.cfg.max_calls < 2 || self.cfg.max_cycles == 0 {
             bail!("Praxis-Noesis cycle exceeds configured call or cycle limits")
         }
-        let models = self
-            .experimental_jev_models
-            .as_ref()
-            .context("Experimental Jev inference is not enabled on this Engine")?;
-        let praxis = models
-            .get(&crate::jev::Role::Praxis)
-            .context("A Praxis artifact is required for cooperative inference")?
-            .clone();
-        let noesis = models
-            .get(&crate::jev::Role::Noesis)
-            .context("A Noesis artifact is required for cooperative inference")?
-            .clone();
+        let (praxis, noesis) = {
+            let registry = self
+                .experimental_jev_models
+                .as_ref()
+                .context("Experimental Jev inference is not enabled on this Engine")?;
+            let models = registry
+                .read()
+                .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?;
+            (
+                models
+                    .get(&crate::jev::Role::Praxis)
+                    .context("A Praxis artifact is required for cooperative inference")?
+                    .clone(),
+                models
+                    .get(&crate::jev::Role::Noesis)
+                    .context("A Noesis artifact is required for cooperative inference")?
+                    .clone(),
+            )
+        };
         state.validate(&praxis.model, &noesis.model)?;
         if state.cycle >= self.cfg.max_cycles as u64 {
             bail!("Praxis-Noesis recurrent session exhausted its cycle budget")
@@ -1444,18 +1631,25 @@ impl Engine {
         if self.cfg.max_calls < 2 || self.cfg.max_cycles == 0 {
             bail!("Praxis-Noesis graph cycle exceeds configured call or cycle limits")
         }
-        let models = self
-            .experimental_jev_models
-            .as_ref()
-            .context("Experimental Jev inference is not enabled on this Engine")?;
-        let praxis = models
-            .get(&crate::jev::Role::Praxis)
-            .context("A Praxis artifact is required for cooperative inference")?
-            .clone();
-        let noesis = models
-            .get(&crate::jev::Role::Noesis)
-            .context("A Noesis artifact is required for cooperative inference")?
-            .clone();
+        let (praxis, noesis) = {
+            let registry = self
+                .experimental_jev_models
+                .as_ref()
+                .context("Experimental Jev inference is not enabled on this Engine")?;
+            let models = registry
+                .read()
+                .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?;
+            (
+                models
+                    .get(&crate::jev::Role::Praxis)
+                    .context("A Praxis artifact is required for cooperative inference")?
+                    .clone(),
+                models
+                    .get(&crate::jev::Role::Noesis)
+                    .context("A Noesis artifact is required for cooperative inference")?
+                    .clone(),
+            )
+        };
         state.validate(&praxis.model, &noesis.model)?;
         if state.cycle >= self.cfg.max_cycles as u64 {
             bail!("Praxis-Noesis recurrent session exhausted its cycle budget")

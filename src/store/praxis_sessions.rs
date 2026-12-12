@@ -38,6 +38,19 @@ fn now() -> Result<f64> {
 }
 
 impl Store {
+    pub fn close_praxis_session(&self, id: &str) -> Result<()> {
+        crate::security::authorize("human-cli", "jev.praxis.session.close")?;
+        let db = self.lock()?;
+        if db.execute(
+            "UPDATE praxis_sessions SET status='closed',updated=?2 WHERE id=?1 AND status='active'",
+            params![id, now()?],
+        )? != 1
+        {
+            bail!("Praxis session is missing, running, or already closed")
+        }
+        Ok(())
+    }
+
     pub fn create_praxis_session(
         &self,
         model_id: &str,

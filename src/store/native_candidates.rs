@@ -1398,12 +1398,71 @@ mod tests {
                 .id,
             rollback.id
         );
-        let engine = crate::engine::Engine::new(
-            crate::config::Config::default(),
-            std::sync::Arc::new(store),
-        )
-        .with_registered_praxis_candidate(candidate.clone(), registered_bundle, true)
-        .unwrap();
+        let store = std::sync::Arc::new(store);
+        let engine = crate::engine::Engine::new(crate::config::Config::default(), store.clone())
+            .with_registered_praxis_candidate(candidate.clone(), registered_bundle, true)
+            .unwrap();
+        let identity = engine
+            .experimental_jev_identity(crate::jev::Role::Praxis)
+            .unwrap();
+        let session = store
+            .create_praxis_session(
+                &identity.model_id,
+                &identity.artifact_sha256,
+                identity.native_candidate.clone(),
+                identity.hidden_width,
+            )
+            .unwrap();
+        let replacement_selection = store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                rollback.revision,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert!(
+            engine
+                .reload_current_native_praxis_candidate(
+                    &candidate.capability,
+                    replacement_selection.revision,
+                    &artifact_root,
+                    true,
+                )
+                .is_err(),
+            "active durable Praxis sessions must block role replacement"
+        );
+        store.close_praxis_session(&session.id).unwrap();
+        let replacement_identity = engine
+            .reload_current_native_praxis_candidate(
+                &candidate.capability,
+                replacement_selection.revision,
+                &artifact_root,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            replacement_identity.native_candidate,
+            Some((candidate.id.clone(), candidate.version))
+        );
+        let mut stale_identity = replacement_identity.clone();
+        stale_identity.artifact_sha256 = "0".repeat(64);
+        assert!(
+            engine
+                .infer_experimental_jev_vector_for_identity(
+                    crate::jev::Role::Praxis,
+                    &stale_identity,
+                    vec![0.2; 33],
+                    vec![0.0; stale_identity.hidden_width],
+                )
+                .await
+                .is_err(),
+            "a recurrent state identity must be checked atomically with the loaded snapshot"
+        );
         let result = engine
             .infer_experimental_jev_vector(crate::jev::Role::Praxis, vec![0.2; 33], Vec::new())
             .await

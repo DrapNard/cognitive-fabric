@@ -61,6 +61,27 @@ fn native_candidate_startup_requires_pinned_selection_and_explicit_approval() {
     assert!(!reload_without_approval.status.success());
     assert!(String::from_utf8_lossy(&reload_without_approval.stderr)
         .contains("approve-native-noesis-candidates"));
+
+    let praxis_reload_without_selection = run(&[
+        "--approve-native-praxis-candidates",
+        "--allow-native-praxis-reload",
+    ]);
+    assert!(!praxis_reload_without_selection.status.success());
+    assert!(
+        String::from_utf8_lossy(&praxis_reload_without_selection.stderr)
+            .contains("native-praxis-current-selection")
+    );
+
+    let praxis_reload_without_approval = run(&[
+        "--native-praxis-current-selection",
+        "praxis.orchestration@praxis",
+        "--allow-native-praxis-reload",
+    ]);
+    assert!(!praxis_reload_without_approval.status.success());
+    assert!(
+        String::from_utf8_lossy(&praxis_reload_without_approval.stderr)
+            .contains("approve-native-praxis-candidates")
+    );
 }
 
 #[test]

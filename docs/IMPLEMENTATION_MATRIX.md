@@ -21,8 +21,20 @@ open, and swaps the role map atomically. In-flight calls retain their prior
 model `Arc`; completed sessions can be closed explicitly. Regression coverage
 checks active-session refusal, replacement and execution under the new model,
 HTTP session closure, disabled-by-default behavior, and startup approval flags.
-Praxis replacement, cross-dimension state migration, and aggregate residency
-accounting remain incomplete.
+Cross-dimension state migration and aggregate residency accounting remain
+incomplete.
+
+**Guarded Praxis replacement: Implemented experimentally.** An opt-in
+authenticated loopback route loads one already-selected Praxis candidate at its
+expected immutable selection revision. The bundle, architecture, observation
+and action schema IDs, and dimensions are validated before an atomic registry
+swap. Open durable sessions block replacement until explicitly closed; a
+stateless continuation also checks its artifact identity against the same
+loaded snapshot used for inference. Regression coverage checks session refusal,
+closure, stale identity and execution under the selected candidate. A live CPU
+smoke switched between two separately trained 21,849-parameter candidates
+through the authenticated server. Praxis still does not select ordinary task
+routes, and aggregate residency accounting or dynamic unload remain incomplete.
 
 **Critic train-register-select-serve smoke: Implemented experimentally.** A
 real seed-101 supervised CPU job used 8/4/4 train/validation/test examples and
@@ -70,9 +82,9 @@ simulator contract only; the fixed two-task, three-expert encoding is not
 compatible with arbitrary live CGF tasks.
 
 **Remaining lifecycle gap:** Praxis is not yet incorporated into broader task
-orchestration. Candidate changes require process restart; dynamic
-replacement/unloading is absent. Generated split identities are not independent
-data provenance, and same-runner evaluation is not independent.
+orchestration. Dynamic unloading and cross-dimension state migration are absent.
+Generated split identities are not independent data provenance, and
+same-runner evaluation is not independent.
 
 **Checks:** root `cargo fmt --all -- --check`, `cargo check --all-targets`,
 `cargo test --all-targets` (937 library tests passed, one ignored, and all
@@ -9230,7 +9242,7 @@ Focused verification: `cargo test --lib store::native_candidates::tests` and
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Operator-pinned candidate service loading | Partial | `crates/cogfabric-server/src/main.rs`: repeated `--native-noesis-candidate ID@VERSION` plus required `--approve-native-noesis-candidates`; Store revalidates the artifact and Engine retains registry ID/version in dispatch audit; no client-supplied candidate selector | Candidate loading is limited to five Noesis roles and per-process memory; dynamic replacement/unload, API result verification, and linking the separate evaluator report remain |
+| Operator-pinned candidate service loading | Partial | `crates/cogfabric-server/src/main.rs`: repeated `--native-noesis-candidate ID@VERSION` plus required `--approve-native-noesis-candidates`; Store revalidates the artifact and Engine retains registry ID/version in dispatch audit; no client-supplied candidate selector | Candidate loading is limited to five Noesis roles and per-process memory; result verification, unloading, and linking the separate evaluator report remain |
 
 `crates/cogfabric-server/tests/native_candidate_startup.rs` covers missing
 selection/approval denials. Core tests cover bundle provenance, explicit
@@ -9304,7 +9316,7 @@ SQLite, a model report or user-supplied payload is signaled.
 |---|---|---|---|
 | Persist exact native candidate selection history | Partial | Schema 17 `native_model_selections` is append-only and bounded; operator `select` pins candidate ID/version/artifact SHA under capability+role with compare-and-swap revision; `current-selection`/`selection-history` inspection and startup loading resolve the current pin | Pins are per Store rather than a transactional engine routing state; model remains marked inactive; dynamic load/unload, task-level selection migration and production approval are absent |
 | Roll back to an earlier native selection | Partial | `native-candidate rollback` appends a new revision referencing an earlier exact selection; Store revalidates the candidate bundle and rejects stale revisions, mismatched capability/role, wrong artifact, and non-earlier targets for Noesis and Praxis | Rollback is an experimental startup pin, not candidate promotion or neural safety approval |
-| Guard selected-candidate startup loading | Implemented | Server requires explicit approval, resolves exact current Noesis and Praxis pins, rechecks candidate version/hash and full artifact bundle, and loads candidates into Engine; responses remain unverified | One startup-bound set only; runtime changes require restart; no asynchronous unloading or live task migration |
+| Guard selected-candidate startup loading | Implemented | Server requires explicit approval, resolves exact current Noesis and Praxis pins, rechecks candidate version/hash and full artifact bundle, and loads candidates into Engine; authenticated expected-revision routes can atomically replace loaded Praxis and Noesis roles after active durable sessions close; responses remain unverified | Unloading and aggregate residency accounting are absent; no incompatible-state migration or ordinary task-level candidate routing |
 | Execute registered Praxis candidate over HTTP | Partial | `crates/cogfabric-server/src/lib.rs` exposes authenticated bounded `/v1/jev/praxis-step`; Engine checks finite feature bounds and exact artifact observation width; caller-persisted recurrent memory is bound to model ID, artifact hash and candidate pin; tests cover auth/schema/dimension denial, continuation and stale-pin rejection; a real seed-7 candidate loaded from its current Store pin completed two consecutive HTTP steps | Multi-step state is caller-persisted rather than stored as a durable CGF session; no integration with broader task orchestration, tools or independent verification; the trained candidate scored 0/8 on its same-runner test split |
 
 Schema 17 selection history is a reversible operator deployment choice. It does

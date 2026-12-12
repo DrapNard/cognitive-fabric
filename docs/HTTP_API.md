@@ -128,6 +128,17 @@ memory and returns the incremented cycle/revision. Sessions allow at most 64
 steps. Concurrent claims conflict; inference failures mark the session
 interrupted, which prevents replay after an uncertain step. Session memory is
 bounded and is never treated as authority to invoke tools or external actions.
+To enable guarded replacement, start the server with a current Praxis selection
+and both `--approve-native-praxis-candidates` and
+`--allow-native-praxis-reload`. Send
+`POST /v1/jev/praxis/reload` with `{ "schema_version": 1, "capability":
+"CAPABILITY", "expected_selection_revision": 2 }`. The service loads only the
+candidate at that exact current revision and rejects stale pins, incompatible
+architecture/schema/dimensions, or roles with active durable sessions. Close a
+completed session with `POST /v1/jev/praxis-sessions/{id}/close` before retrying.
+Stateless recurrent calls reject a state whose artifact pin changed. In-flight
+inference retains its loaded model snapshot. This does not add Praxis to normal
+task routing or enforce a process-wide model residency budget.
 
 Native conversations support direct inference and opt-in managed inference.
 Enable the latter before starting the server:

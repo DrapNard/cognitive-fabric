@@ -175,6 +175,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "model.lifecycle"
                 | "jev.praxis.session.create"
                 | "jev.praxis.session.step"
+                | "jev.praxis.session.close"
                 | "jev.noesis.session.create"
                 | "jev.noesis.session.step"
                 | "jev.noesis.session.close"
