@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 21;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 22;
 
 const PRAXIS_SESSIONS_SCHEMA_V18: &str = r#"
 CREATE TABLE praxis_sessions (
@@ -169,6 +169,34 @@ CREATE TRIGGER noesis_pair_candidate_events_no_delete BEFORE DELETE ON noesis_pa
  SELECT RAISE(ABORT,'Noesis pair candidate events are append-only');
 END;
 PRAGMA user_version=21;
+"#;
+
+const NOESIS_PAIR_SELECTIONS_SCHEMA_V22: &str = r#"
+CREATE TABLE noesis_pair_candidate_selections (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 1000000) UNIQUE,
+ action TEXT NOT NULL CHECK(action IN ('select','rollback')),
+ candidate_id TEXT NOT NULL REFERENCES noesis_pair_candidates(id) ON DELETE RESTRICT,
+ candidate_version INTEGER NOT NULL CHECK(candidate_version BETWEEN 1 AND 1000000),
+ artifact_sha256 TEXT NOT NULL CHECK(length(artifact_sha256)=64 AND artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ previous_selection_id TEXT REFERENCES noesis_pair_candidate_selections(id) ON DELETE RESTRICT,
+ rollback_target_selection_id TEXT REFERENCES noesis_pair_candidate_selections(id) ON DELETE RESTRICT,
+ created REAL NOT NULL,
+ CHECK((action='select' AND rollback_target_selection_id IS NULL)
+    OR (action='rollback' AND rollback_target_selection_id IS NOT NULL))
+);
+CREATE INDEX noesis_pair_candidate_selections_current
+ ON noesis_pair_candidate_selections(revision DESC);
+CREATE TRIGGER noesis_pair_candidate_selections_quota BEFORE INSERT ON noesis_pair_candidate_selections
+WHEN (SELECT count(*) FROM noesis_pair_candidate_selections)>=1024
+BEGIN SELECT RAISE(ABORT,'Noesis pair selection history capacity exhausted'); END;
+CREATE TRIGGER noesis_pair_candidate_selections_no_update BEFORE UPDATE ON noesis_pair_candidate_selections BEGIN
+ SELECT RAISE(ABORT,'Noesis pair selection history is append-only');
+END;
+CREATE TRIGGER noesis_pair_candidate_selections_no_delete BEFORE DELETE ON noesis_pair_candidate_selections BEGIN
+ SELECT RAISE(ABORT,'Noesis pair selection history is retained');
+END;
+PRAGMA user_version=22;
 "#;
 
 const NATIVE_CANDIDATES_SCHEMA_V14: &str = r#"
@@ -708,7 +736,12 @@ pub fn sha256(bytes: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) fn drop_pair_candidate_schema_for_migration_fixture(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "DROP TRIGGER IF EXISTS noesis_pair_candidate_events_no_delete;
+        "DROP TRIGGER IF EXISTS noesis_pair_candidate_selections_no_delete;
+         DROP TRIGGER IF EXISTS noesis_pair_candidate_selections_no_update;
+         DROP TRIGGER IF EXISTS noesis_pair_candidate_selections_quota;
+         DROP INDEX IF EXISTS noesis_pair_candidate_selections_current;
+         DROP TABLE IF EXISTS noesis_pair_candidate_selections;
+         DROP TRIGGER IF EXISTS noesis_pair_candidate_events_no_delete;
          DROP TRIGGER IF EXISTS noesis_pair_candidate_events_no_update;
          DROP TRIGGER IF EXISTS noesis_pair_candidates_no_delete;
          DROP TRIGGER IF EXISTS noesis_pair_candidates_no_update;
@@ -1040,6 +1073,9 @@ impl Store {
         }
         if version < 21 {
             tx.execute_batch(NOESIS_PAIR_CANDIDATES_SCHEMA_V21)?;
+        }
+        if version < 22 {
+            tx.execute_batch(NOESIS_PAIR_SELECTIONS_SCHEMA_V22)?;
         }
         tx.commit()?;
         Ok(Self {

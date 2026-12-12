@@ -32,11 +32,14 @@ struct Args {
     #[arg(long)]
     allow_client_model_key_evidence: bool,
     /// Pin an immutable native Noesis candidate by ID@VERSION for this server process.
-    #[arg(long = "native-noesis-candidate", action = clap::ArgAction::Append, requires = "approve_native_noesis_candidates", conflicts_with = "native_noesis_current_selection")]
+    #[arg(long = "native-noesis-candidate", action = clap::ArgAction::Append, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_current_selection", "native_noesis_pair_current_selection"])]
     native_noesis_candidate: Vec<String>,
     /// Load the persisted current candidate pin for CAPABILITY@ROLE into this server process.
-    #[arg(long = "native-noesis-current-selection", action = clap::ArgAction::Append, requires = "approve_native_noesis_candidates", conflicts_with = "native_noesis_candidate")]
+    #[arg(long = "native-noesis-current-selection", action = clap::ArgAction::Append, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_candidate", "native_noesis_pair_current_selection"])]
     native_noesis_current_selection: Vec<String>,
+    /// Load the persisted exact Solver→Critic pair selection for this process.
+    #[arg(long, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_candidate", "native_noesis_current_selection", "allow_native_noesis_reload"])]
+    native_noesis_pair_current_selection: bool,
     /// Explicitly approve loading pinned native Noesis candidates into this process.
     #[arg(long)]
     approve_native_noesis_candidates: bool,
@@ -120,6 +123,7 @@ async fn main() -> Result<()> {
             || args.allow_client_model_key_evidence
             || !args.native_noesis_candidate.is_empty()
             || !args.native_noesis_current_selection.is_empty()
+            || args.native_noesis_pair_current_selection
             || args.approve_native_noesis_candidates
             || args.native_praxis_candidate.is_some()
             || args.native_praxis_current_selection.is_some()
@@ -174,7 +178,8 @@ async fn main() -> Result<()> {
         anyhow::bail!("Set typed_module_worker inside the approved native lifecycle policy")
     }
     let has_native_noesis_selection = !args.native_noesis_candidate.is_empty()
-        || !args.native_noesis_current_selection.is_empty();
+        || !args.native_noesis_current_selection.is_empty()
+        || args.native_noesis_pair_current_selection;
     if has_native_noesis_selection != args.approve_native_noesis_candidates {
         anyhow::bail!("Native Noesis loading requires a pinned candidate set and explicit approval")
     }
@@ -259,6 +264,21 @@ async fn main() -> Result<()> {
     let engine = Engine::new(cfg, store.clone());
     let engine = if !has_native_noesis_selection {
         engine
+    } else if args.native_noesis_pair_current_selection {
+        let selection = store
+            .current_noesis_pair_candidate_selection()?
+            .ok_or_else(|| anyhow::anyhow!("No current Noesis pair candidate selection exists"))?;
+        let pair_artifacts = store.noesis_pair_candidate_artifacts(
+            &selection.candidate_id,
+            selection.candidate_version,
+            &selection.artifact_sha256,
+            &native_candidate_root,
+        )?;
+        engine.with_registered_modular_noesis_pair_candidate(
+            &pair_artifacts.candidate,
+            pair_artifacts.artifact_bundle,
+            args.approve_native_noesis_candidates,
+        )?
     } else {
         let candidates = if args.native_noesis_candidate.is_empty() {
             load_current_native_noesis_selections(

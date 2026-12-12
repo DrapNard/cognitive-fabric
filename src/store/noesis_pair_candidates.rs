@@ -19,13 +19,13 @@ const MAX_PAIR_CANDIDATES: usize = 256;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct PairArtifactBundle {
-    format_version: u16,
-    pair_run_sha256: String,
-    solver_artifact_bundle: Vec<u8>,
-    critic_artifact_bundle: Vec<u8>,
-    pair_contract_json: Vec<u8>,
-    pair_contract_sha256: String,
+pub(crate) struct PairArtifactBundle {
+    pub(crate) format_version: u16,
+    pub(crate) pair_run_sha256: String,
+    pub(crate) solver_artifact_bundle: Vec<u8>,
+    pub(crate) critic_artifact_bundle: Vec<u8>,
+    pub(crate) pair_contract_json: Vec<u8>,
+    pub(crate) pair_contract_sha256: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -41,6 +41,25 @@ pub struct NoesisPairCandidate {
     pub pair_contract_sha256: String,
     pub state: String,
     pub created: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct NoesisPairCandidateSelection {
+    pub id: String,
+    pub revision: u32,
+    pub action: String,
+    pub candidate_id: String,
+    pub candidate_version: u32,
+    pub artifact_sha256: String,
+    pub previous_selection_id: Option<String>,
+    pub rollback_target_selection_id: Option<String>,
+    pub created: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoesisPairCandidateArtifacts {
+    pub candidate: NoesisPairCandidate,
+    pub artifact_bundle: Vec<u8>,
 }
 
 fn validate_bundle(bytes: &[u8], expected_pair_run_sha256: &str) -> Result<PairArtifactBundle> {
@@ -75,6 +94,24 @@ fn validate_bundle(bytes: &[u8], expected_pair_run_sha256: &str) -> Result<PairA
         contract.pair_training_run_sha256 == expected_pair_run_sha256
             && contract.contract_sha256()? == bundle.pair_contract_sha256,
         "Noesis pair contract identity does not match the pinned artifacts"
+    );
+    Ok(bundle)
+}
+
+pub(crate) fn validate_candidate_artifact_bundle(
+    candidate: &NoesisPairCandidate,
+    bytes: &[u8],
+) -> Result<PairArtifactBundle> {
+    ensure!(
+        candidate.state == "inactive"
+            && candidate.version > 0
+            && super::sha256(bytes) == candidate.artifact_sha256,
+        "Noesis pair artifact bytes do not match the inactive candidate"
+    );
+    let bundle = validate_bundle(bytes, &candidate.pair_run_sha256)?;
+    ensure!(
+        bundle.pair_contract_sha256 == candidate.pair_contract_sha256,
+        "Noesis pair contract digest differs from the candidate registry"
     );
     Ok(bundle)
 }
@@ -217,6 +254,22 @@ fn candidate_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoesisPairCan
     })
 }
 
+fn selection_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoesisPairCandidateSelection> {
+    Ok(NoesisPairCandidateSelection {
+        id: row.get(0)?,
+        revision: row.get(1)?,
+        action: row.get(2)?,
+        candidate_id: row.get(3)?,
+        candidate_version: row.get(4)?,
+        artifact_sha256: row.get(5)?,
+        previous_selection_id: row.get(6)?,
+        rollback_target_selection_id: row.get(7)?,
+        created: row.get(8)?,
+    })
+}
+
+const SELECTION_COLUMNS: &str = "id,revision,action,candidate_id,candidate_version,artifact_sha256,previous_selection_id,rollback_target_selection_id,created";
+
 impl Store {
     /// Validate a completed paired job and record its two roles plus contract
     /// as one immutable inactive object. This never selects or loads it.
@@ -295,6 +348,42 @@ impl Store {
         .ok_or_else(|| anyhow::anyhow!("Unknown Noesis pair candidate"))
     }
 
+    /// Resolve an exact pair candidate back to its validated role bundles and
+    /// contract. The immutable registry row remains inactive; callers still
+    /// need an explicit host-side approval before loading it into an Engine.
+    pub fn noesis_pair_candidate_artifacts(
+        &self,
+        id: &str,
+        expected_version: u32,
+        expected_artifact_sha256: &str,
+        artifact_root: &Path,
+    ) -> Result<NoesisPairCandidateArtifacts> {
+        crate::security::authorize("human-cli", "model.select")?;
+        let candidate = self.noesis_pair_candidate(id)?;
+        ensure!(
+            candidate.state == "inactive"
+                && candidate.version == expected_version
+                && candidate.artifact_sha256 == expected_artifact_sha256,
+            "Noesis pair selection pin does not match an inactive candidate"
+        );
+        let (job, trainer_sha256, checked_artifact_sha256, contract_sha256, artifact_bytes) =
+            pair_job_details(self, &candidate.job_id, artifact_root)?;
+        ensure!(
+            candidate.spec_sha256 == job.spec_sha256
+                && candidate.trainer_sha256 == trainer_sha256
+                && candidate.artifact_sha256 == checked_artifact_sha256
+                && candidate.pair_contract_sha256 == contract_sha256
+                && candidate.artifact_bytes == artifact_bytes,
+            "Noesis pair candidate no longer matches its validated training artifact"
+        );
+        let bytes = self.read_training_job_blob(&job, "artifact", artifact_root)?;
+        validate_candidate_artifact_bundle(&candidate, &bytes)?;
+        Ok(NoesisPairCandidateArtifacts {
+            candidate,
+            artifact_bundle: bytes,
+        })
+    }
+
     pub fn noesis_pair_candidates(&self) -> Result<Vec<NoesisPairCandidate>> {
         crate::security::authorize("human-cli", "model.select")?;
         let db = self.lock()?;
@@ -306,6 +395,203 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+
+    /// Append an operator-approved current pair pin. Selection is a durable
+    /// startup choice; the candidate remains immutable and inactive.
+    pub fn select_noesis_pair_candidate(
+        &self,
+        candidate_id: &str,
+        candidate_version: u32,
+        artifact_sha256: &str,
+        expected_revision: u32,
+        human_approve: bool,
+        artifact_root: &Path,
+    ) -> Result<NoesisPairCandidateSelection> {
+        crate::security::authorize("human-cli", "model.select")?;
+        ensure!(human_approve, "Noesis pair selection requires --approve");
+        Uuid::parse_str(candidate_id)?;
+        let candidate = self.noesis_pair_candidate(candidate_id)?;
+        let (job, trainer_sha256, checked_artifact_sha256, contract_sha256, artifact_bytes) =
+            pair_job_details(self, &candidate.job_id, artifact_root)?;
+        ensure!(
+            candidate.state == "inactive"
+                && candidate.version == candidate_version
+                && candidate.artifact_sha256 == artifact_sha256
+                && candidate.spec_sha256 == job.spec_sha256
+                && candidate.trainer_sha256 == trainer_sha256
+                && candidate.artifact_sha256 == checked_artifact_sha256
+                && candidate.pair_contract_sha256 == contract_sha256
+                && candidate.artifact_bytes == artifact_bytes,
+            "Noesis pair candidate no longer matches its validated training artifact"
+        );
+        let created = super::now();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<(String, u32)> = tx
+            .query_row(
+                "SELECT id,revision FROM noesis_pair_candidate_selections ORDER BY revision DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (previous_selection_id, current_revision) = match current {
+            Some((id, revision)) => (Some(id), revision),
+            None => (None, 0),
+        };
+        ensure!(
+            expected_revision == current_revision,
+            "Noesis pair selection revision changed"
+        );
+        let exact_candidate: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM noesis_pair_candidates WHERE id=?1 AND version=?2 AND artifact_sha256=?3 AND state='inactive')",
+            params![candidate.id, candidate.version, candidate.artifact_sha256],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            exact_candidate,
+            "Noesis pair candidate changed before selection"
+        );
+        let selection = NoesisPairCandidateSelection {
+            id: Uuid::new_v4().to_string(),
+            revision: current_revision
+                .checked_add(1)
+                .filter(|revision| *revision <= 1_000_000)
+                .ok_or_else(|| anyhow::anyhow!("Noesis pair selection revision exhausted"))?,
+            action: "select".into(),
+            candidate_id: candidate.id,
+            candidate_version: candidate.version,
+            artifact_sha256: candidate.artifact_sha256,
+            previous_selection_id,
+            rollback_target_selection_id: None,
+            created,
+        };
+        insert_pair_selection(&tx, &selection)?;
+        tx.commit()?;
+        drop(connection);
+        self.noesis_pair_candidate_selection(&selection.id)
+    }
+
+    /// Append a new current pin to an earlier exact pair selection.
+    pub fn rollback_noesis_pair_candidate_selection(
+        &self,
+        target_selection_id: &str,
+        expected_revision: u32,
+        human_approve: bool,
+        artifact_root: &Path,
+    ) -> Result<NoesisPairCandidateSelection> {
+        crate::security::authorize("human-cli", "model.select")?;
+        ensure!(human_approve, "Noesis pair rollback requires --approve");
+        Uuid::parse_str(target_selection_id)?;
+        let target = self.noesis_pair_candidate_selection(target_selection_id)?;
+        let candidate = self.noesis_pair_candidate(&target.candidate_id)?;
+        let (job, trainer_sha256, checked_artifact_sha256, contract_sha256, artifact_bytes) =
+            pair_job_details(self, &candidate.job_id, artifact_root)?;
+        ensure!(
+            candidate.state == "inactive"
+                && candidate.version == target.candidate_version
+                && candidate.artifact_sha256 == target.artifact_sha256
+                && candidate.spec_sha256 == job.spec_sha256
+                && candidate.trainer_sha256 == trainer_sha256
+                && candidate.artifact_sha256 == checked_artifact_sha256
+                && candidate.pair_contract_sha256 == contract_sha256
+                && candidate.artifact_bytes == artifact_bytes,
+            "Noesis pair rollback target no longer matches its validated artifact"
+        );
+        let created = super::now();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<(String, u32)> = tx
+            .query_row(
+                "SELECT id,revision FROM noesis_pair_candidate_selections ORDER BY revision DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (previous_selection_id, current_revision) = match current {
+            Some((id, revision)) => (Some(id), revision),
+            None => (None, 0),
+        };
+        ensure!(
+            expected_revision == current_revision,
+            "Noesis pair selection revision changed"
+        );
+        ensure!(
+            target.revision < current_revision,
+            "Noesis pair rollback target is not an earlier selection"
+        );
+        let selection = NoesisPairCandidateSelection {
+            id: Uuid::new_v4().to_string(),
+            revision: current_revision
+                .checked_add(1)
+                .filter(|revision| *revision <= 1_000_000)
+                .ok_or_else(|| anyhow::anyhow!("Noesis pair selection revision exhausted"))?,
+            action: "rollback".into(),
+            candidate_id: target.candidate_id,
+            candidate_version: target.candidate_version,
+            artifact_sha256: target.artifact_sha256,
+            previous_selection_id,
+            rollback_target_selection_id: Some(target.id),
+            created,
+        };
+        insert_pair_selection(&tx, &selection)?;
+        tx.commit()?;
+        drop(connection);
+        self.noesis_pair_candidate_selection(&selection.id)
+    }
+
+    pub fn current_noesis_pair_candidate_selection(
+        &self,
+    ) -> Result<Option<NoesisPairCandidateSelection>> {
+        crate::security::authorize("human-cli", "model.select")?;
+        let db = self.lock()?;
+        db.query_row(
+            &format!("SELECT {SELECTION_COLUMNS} FROM noesis_pair_candidate_selections ORDER BY revision DESC LIMIT 1"),
+            [], selection_from_row,
+        ).optional().map_err(Into::into)
+    }
+
+    pub fn noesis_pair_candidate_selection_history(
+        &self,
+    ) -> Result<Vec<NoesisPairCandidateSelection>> {
+        crate::security::authorize("human-cli", "model.select")?;
+        let db = self.lock()?;
+        let mut statement = db.prepare(&format!(
+            "SELECT {SELECTION_COLUMNS} FROM noesis_pair_candidate_selections ORDER BY revision LIMIT 1024"
+        ))?;
+        let rows = statement
+            .query_map([], selection_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn noesis_pair_candidate_selection(
+        &self,
+        selection_id: &str,
+    ) -> Result<NoesisPairCandidateSelection> {
+        crate::security::authorize("human-cli", "model.select")?;
+        Uuid::parse_str(selection_id)?;
+        let db = self.lock()?;
+        db.query_row(
+            &format!(
+                "SELECT {SELECTION_COLUMNS} FROM noesis_pair_candidate_selections WHERE id=?1"
+            ),
+            [selection_id],
+            selection_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("Unknown Noesis pair selection"))
+    }
+}
+
+fn insert_pair_selection(
+    tx: &rusqlite::Transaction<'_>,
+    selection: &NoesisPairCandidateSelection,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO noesis_pair_candidate_selections(id,revision,action,candidate_id,candidate_version,artifact_sha256,previous_selection_id,rollback_target_selection_id,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![selection.id, selection.revision, selection.action, selection.candidate_id, selection.candidate_version, selection.artifact_sha256, selection.previous_selection_id, selection.rollback_target_selection_id, selection.created],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -547,7 +833,145 @@ mod tests {
     }
 
     #[test]
-    fn schema_twenty_migrates_pair_candidate_tables_transactionally() {
+    fn pair_selection_is_versioned_immutable_and_supports_authorized_rollback() {
+        let (store, job, artifact_root) = completed_pair_job(false);
+        let candidate = store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .unwrap();
+        let first = store
+            .select_noesis_pair_candidate(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(first.revision, 1);
+        assert!(store
+            .select_noesis_pair_candidate(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        let second = store
+            .select_noesis_pair_candidate(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                1,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(
+            second.previous_selection_id.as_deref(),
+            Some(first.id.as_str())
+        );
+        let rollback = store
+            .rollback_noesis_pair_candidate_selection(&first.id, 2, true, &artifact_root)
+            .unwrap();
+        assert_eq!(rollback.revision, 3);
+        assert_eq!(rollback.action, "rollback");
+        assert_eq!(
+            rollback.rollback_target_selection_id.as_deref(),
+            Some(first.id.as_str())
+        );
+        assert_eq!(
+            store.current_noesis_pair_candidate_selection().unwrap(),
+            Some(rollback.clone())
+        );
+        assert_eq!(
+            store
+                .noesis_pair_candidate_selection_history()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE noesis_pair_candidate_selections SET action='select' WHERE id=?1",
+                [&rollback.id],
+            )
+            .is_err());
+        std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn selected_pair_loads_both_roles_and_rejects_a_different_contract() {
+        let (store, job, artifact_root) = completed_pair_job(false);
+        let candidate = store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .unwrap();
+        store
+            .select_noesis_pair_candidate(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        let artifacts = store
+            .noesis_pair_candidate_artifacts(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                &artifact_root,
+            )
+            .unwrap();
+        let candidate = artifacts.candidate;
+        let pair_bundle =
+            validate_candidate_artifact_bundle(&candidate, &artifacts.artifact_bundle).unwrap();
+        let contract =
+            ModularNoesisPairContract::from_json_bytes(&pair_bundle.pair_contract_json).unwrap();
+        let engine = crate::engine::Engine::new(
+            crate::config::Config::default(),
+            std::sync::Arc::new(store),
+        )
+        .with_registered_modular_noesis_pair_candidate(
+            &candidate,
+            artifacts.artifact_bundle.clone(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            engine
+                .validate_modular_noesis_pair_contract(&contract)
+                .unwrap(),
+            candidate.pair_contract_sha256
+        );
+
+        let mut mismatched = contract;
+        mismatched.pair_training_run_sha256 = sha256(b"different-run");
+        assert!(engine
+            .validate_modular_noesis_pair_contract(&mismatched)
+            .is_err());
+        assert!(
+            crate::engine::Engine::new(
+                crate::config::Config::default(),
+                std::sync::Arc::new(Store::in_memory().unwrap()),
+            )
+            .with_registered_modular_noesis_pair_candidate(
+                &candidate,
+                artifacts.artifact_bundle,
+                false,
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn schema_twenty_migrates_pair_candidate_tables_and_selections_transactionally() {
         let root = std::env::temp_dir().join(format!("cgf-pair-migration-{}", Uuid::new_v4()));
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
@@ -557,25 +981,15 @@ mod tests {
         let path = root.join("fabric.sqlite3");
         drop(Store::open(&path).unwrap());
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(
-            "DROP TRIGGER noesis_pair_candidate_events_no_delete;
-             DROP TRIGGER noesis_pair_candidate_events_no_update;
-             DROP TRIGGER noesis_pair_candidates_no_delete;
-             DROP TRIGGER noesis_pair_candidates_no_update;
-             DROP TRIGGER noesis_pair_candidates_quota;
-             DROP INDEX noesis_pair_candidate_events_candidate;
-             DROP TABLE noesis_pair_candidate_events;
-             DROP TABLE noesis_pair_candidates;
-             PRAGMA user_version=20;",
-        )
-        .unwrap();
+        crate::store::drop_pair_candidate_schema_for_migration_fixture(&db).unwrap();
+        db.execute_batch("PRAGMA user_version=20;").unwrap();
         drop(db);
         drop(Store::open(&path).unwrap());
         let db = rusqlite::Connection::open(&path).unwrap();
         assert_eq!(
             db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            21
+            22
         );
         let table_exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='noesis_pair_candidates')",
@@ -583,6 +997,12 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert!(table_exists);
+        let selection_table_exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='noesis_pair_candidate_selections')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(selection_table_exists);
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

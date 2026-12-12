@@ -55,8 +55,16 @@ checkpoints both models and Adam every eight updates, and restores from a
 validated checkpoint. The pair job uses a 3× model-update budget and combined
 19,824 parameter ceiling; completion validates both artifact manifests and the
 contract, then stores a bounded bundle. A pair-specific schema 21 registry now
-accepts validated completed jobs as one immutable inactive object; selection and
-server loading are not implemented.
+accepts validated completed jobs as one immutable inactive object. Schema 22
+adds an append-only, compare-and-swap selection history with explicit approval
+and rollback; exact candidate bytes and provenance are revalidated before each
+selection. Pair-specific startup loading is implemented experimentally through
+`--native-noesis-pair-current-selection --approve-native-noesis-candidates`.
+The server revalidates the selected job and complete bundle, loads Solver and
+Critic together, and enforces the registered contract digest for pair sessions.
+Outputs remain unverified; live pair replacement, ordinary-task routing through
+the pair, independent quality evidence, and useful cognitive competence remain
+unimplemented.
 A real CPU pair job completed end to end through the CLI; standalone SIGTERM
 resume at update 8/64 and deterministic resumed/uninterrupted loss tests pass.
 A supervisor-owned SIGINT after checkpoint step 8 persisted the job as

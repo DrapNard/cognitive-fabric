@@ -872,6 +872,30 @@ enum NativeCandidateAction {
     },
     /// List immutable inactive Solver→Critic pair candidates.
     Pairs,
+    /// Append an operator-approved current pin for an exact pair candidate.
+    SelectPair {
+        candidate_id: String,
+        #[arg(long)]
+        expected_current_revision: u32,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// Append a new current pin to an earlier pair selection.
+    RollbackPair {
+        selection_id: String,
+        #[arg(long)]
+        expected_current_revision: u32,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// Inspect the current pair candidate selection.
+    CurrentPairSelection,
+    /// List immutable pair candidate selection history.
+    PairSelectionHistory,
+    /// Inspect one immutable pair candidate selection.
+    PairSelection {
+        selection_id: String,
+    },
     /// Record a bounded separate Solver evaluator report; this never activates a candidate.
     RecordEvaluation {
         candidate_id: String,
@@ -3444,6 +3468,48 @@ async fn run_cli() -> Result<()> {
                     .register_noesis_pair_candidate(job_id, &cfg.home.join("training-artifacts"))?,
             )?,
             NativeCandidateAction::Pairs => serde_json::to_value(store.noesis_pair_candidates()?)?,
+            NativeCandidateAction::SelectPair {
+                candidate_id,
+                expected_current_revision,
+                approve,
+            } => {
+                if !approve {
+                    anyhow::bail!("Selecting a Noesis pair candidate requires --approve");
+                }
+                let candidate = store.noesis_pair_candidate(candidate_id)?;
+                serde_json::to_value(store.select_noesis_pair_candidate(
+                    candidate_id,
+                    candidate.version,
+                    &candidate.artifact_sha256,
+                    *expected_current_revision,
+                    *approve,
+                    &cfg.home.join("training-artifacts"),
+                )?)?
+            }
+            NativeCandidateAction::RollbackPair {
+                selection_id,
+                expected_current_revision,
+                approve,
+            } => {
+                if !approve {
+                    anyhow::bail!("Rolling back a Noesis pair selection requires --approve");
+                }
+                serde_json::to_value(store.rollback_noesis_pair_candidate_selection(
+                    selection_id,
+                    *expected_current_revision,
+                    *approve,
+                    &cfg.home.join("training-artifacts"),
+                )?)?
+            }
+            NativeCandidateAction::CurrentPairSelection => {
+                serde_json::to_value(store.current_noesis_pair_candidate_selection()?)?
+            }
+            NativeCandidateAction::PairSelectionHistory => {
+                serde_json::to_value(store.noesis_pair_candidate_selection_history()?)?
+            }
+            NativeCandidateAction::PairSelection { selection_id } => {
+                serde_json::to_value(store.noesis_pair_candidate_selection(selection_id)?)?
+            }
             NativeCandidateAction::RecordEvaluation {
                 candidate_id,
                 report,

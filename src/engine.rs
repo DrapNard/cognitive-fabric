@@ -249,6 +249,7 @@ pub struct Engine {
             >,
         >,
     >,
+    modular_noesis_pair_contract_sha256: Option<String>,
     experimental_jev_slots: Arc<tokio::sync::Semaphore>,
 }
 impl Engine {
@@ -709,7 +710,14 @@ impl Engine {
             .get(&NoesisMechanism::Critic)
             .context("No approved Critic artifact is loaded")?;
         contract.validate(&sender.model.manifest, &receiver.model.manifest)?;
-        contract.contract_sha256()
+        let contract_sha256 = contract.contract_sha256()?;
+        if let Some(expected) = &self.modular_noesis_pair_contract_sha256 {
+            anyhow::ensure!(
+                &contract_sha256 == expected,
+                "Noesis pair contract does not match the operator-selected candidate"
+            );
+        }
+        Ok(contract_sha256)
     }
 
     /// Compatibility wrapper for callers using the earlier research API.
@@ -817,7 +825,64 @@ impl Engine {
             );
         }
         self.modular_noesis_models = Some(Arc::new(std::sync::RwLock::new(models)));
+        self.modular_noesis_pair_contract_sha256 = None;
         Ok(self)
+    }
+
+    /// Load the exact two roles and contract from one approved inactive pair
+    /// candidate. Pair requests must supply that registered contract digest.
+    pub fn with_registered_modular_noesis_pair_candidate(
+        self,
+        candidate: &crate::store::noesis_pair_candidates::NoesisPairCandidate,
+        artifact_bundle: Vec<u8>,
+        human_approve: bool,
+    ) -> Result<Self> {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Noesis pair loading requires explicit operator approval"
+        );
+        anyhow::ensure!(
+            candidate.state == "inactive"
+                && candidate.version > 0
+                && candidate.pair_run_sha256.len() == 64
+                && candidate.pair_contract_sha256.len() == 64,
+            "Noesis pair candidate identity is invalid"
+        );
+        let pair_bundle = crate::store::noesis_pair_candidates::validate_candidate_artifact_bundle(
+            candidate,
+            &artifact_bundle,
+        )?;
+        let pair_contract =
+            cogfabric_jev_model::modular_noesis::ModularNoesisPairContract::from_json_bytes(
+                &pair_bundle.pair_contract_json,
+            )?;
+        let pair_contract_sha256 = pair_contract.contract_sha256()?;
+        let artifacts = std::collections::BTreeMap::from([
+            (NoesisMechanism::Solver, pair_bundle.solver_artifact_bundle),
+            (NoesisMechanism::Critic, pair_bundle.critic_artifact_bundle),
+        ]);
+        let engine = self.with_modular_noesis_bundles(artifacts, true)?;
+        let mut models = engine
+            .modular_noesis_models
+            .as_ref()
+            .expect("pair bundle loader populated Noesis models")
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
+        for mechanism in [NoesisMechanism::Solver, NoesisMechanism::Critic] {
+            let loaded = models
+                .get_mut(&mechanism)
+                .ok_or_else(|| anyhow::anyhow!("Selected pair role was not loaded"))?;
+            loaded.native_candidate = Some((candidate.id.clone(), candidate.version));
+            loaded.native_capability =
+                Some(crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.to_owned());
+        }
+        drop(models);
+        let mut engine = engine;
+        engine.modular_noesis_pair_contract_sha256 = Some(pair_contract_sha256);
+        Ok(engine)
     }
 
     /// Load candidates resolved from the immutable native registry. Candidate
@@ -2284,6 +2349,7 @@ impl Engine {
             native_lifecycle_config_digest: None,
             experimental_jev_models: None,
             modular_noesis_models: None,
+            modular_noesis_pair_contract_sha256: None,
             experimental_jev_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }

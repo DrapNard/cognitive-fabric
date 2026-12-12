@@ -183,13 +183,21 @@ pair checkpoint step 8 left the job `checkpointed`; a fresh CLI resumed it to
 was 0.25 over four examples. Independent evaluation and learned competence
 remain open.
 
-Schema 21 adds a pair-specific immutable registry. The command
+Schema 21 adds a pair-specific immutable registry; schema 22 adds its append-only
+operator selection history with compare-and-swap revisions and rollback.
 `native-candidate register-pair JOB_ID` accepts only a completed, runner-pinned format-2
 Solver→Critic job after checking the report pins, both trained role manifests,
 and the run-bound pair contract. It records both roles and their contract as
-one inactive object; `native-candidate pairs` lists registered pairs. Selection
-and server loading remain unimplemented. The same-runner metric does not
-establish independent quality or competence.
+one inactive object; `native-candidate pairs` lists registered pairs.
+`select-pair` and `rollback-pair` require explicit approval and an expected
+current revision, and revalidate the stored training artifact before appending
+a selection. `current-pair-selection` and `pair-selection-history` inspect the
+pin. `cogfabric-server --native-noesis-pair-current-selection
+--approve-native-noesis-candidates` revalidates the selected job and complete
+pair bundle, loads both roles together, and restricts pair-session contracts to
+the selected contract digest. Loading is process-scoped and requires explicit
+startup approval. Pair outputs remain unverified; the same-runner metric does
+not establish independent quality or competence.
 
 The modular Noesis differentiable training output exposes Arche's projected
 peer message. The lab now supports a joint Solver→Critic training mode with

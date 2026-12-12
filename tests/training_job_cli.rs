@@ -66,6 +66,11 @@ fn native_candidate_cli_lists_registry_and_refuses_unknown_jobs() {
     assert_eq!(listed.as_array().unwrap().len(), 0);
     let pairs = require_success(run(&home, &["native-candidate", "pairs"]));
     assert_eq!(pairs.as_array().unwrap().len(), 0);
+    let pair_selection =
+        require_success(run(&home, &["native-candidate", "current-pair-selection"]));
+    assert!(pair_selection.is_null());
+    let pair_history = require_success(run(&home, &["native-candidate", "pair-selection-history"]));
+    assert_eq!(pair_history.as_array().unwrap().len(), 0);
     let unknown = run(
         &home,
         &[

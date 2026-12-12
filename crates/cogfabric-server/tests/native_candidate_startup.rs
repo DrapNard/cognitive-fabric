@@ -22,10 +22,48 @@ fn native_candidate_startup_requires_pinned_selection_and_explicit_approval() {
     assert!(String::from_utf8_lossy(&missing_current_approval.stderr)
         .contains("approve-native-noesis-candidates"));
 
+    let pair_missing_approval = run(&["--native-noesis-pair-current-selection"]);
+    assert!(!pair_missing_approval.status.success());
+    assert!(String::from_utf8_lossy(&pair_missing_approval.stderr)
+        .contains("approve-native-noesis-candidates"));
+
+    let pair_with_role_selection = run(&[
+        "--native-noesis-pair-current-selection",
+        "--approve-native-noesis-candidates",
+        "--native-noesis-current-selection",
+        "noesis.solver@solver",
+    ]);
+    assert!(!pair_with_role_selection.status.success());
+
     let missing_selection = run(&["--approve-native-noesis-candidates"]);
     assert!(!missing_selection.status.success());
     assert!(String::from_utf8_lossy(&missing_selection.stderr)
         .contains("Native Noesis loading requires"));
+
+    let pair_home = std::env::temp_dir().join(format!(
+        "cgf-pair-selection-startup-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let missing_pair_selection = Command::new(env!("CARGO_BIN_EXE_cogfabric-server"))
+        .env(
+            "COGFABRIC_SERVER_API_KEY",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .arg("--home")
+        .arg(&pair_home)
+        .args([
+            "--native-noesis-pair-current-selection",
+            "--approve-native-noesis-candidates",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_pair_selection.status.success());
+    assert!(String::from_utf8_lossy(&missing_pair_selection.stderr)
+        .contains("No current Noesis pair candidate selection exists"));
+    let _ = std::fs::remove_dir_all(pair_home);
 
     let praxis_candidate = run(&["--native-praxis-candidate", candidate]);
     assert!(!praxis_candidate.status.success());
