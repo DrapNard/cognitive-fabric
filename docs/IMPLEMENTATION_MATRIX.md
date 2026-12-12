@@ -239,7 +239,7 @@ bounded refinement and learned halting. Critic inference requires an exact
 typed candidate and consumes its separate candidate feature tensor. The
 artifacts are independently hash-pinned and replaceable. `research/jev-lab/src/bin/noesis_roles.rs` now trains all five roles as separate artifacts on procedural 4×4 maze trajectories. Three held-out seeds produced 0% Solver pass@1. Search pass@k and Critic selection were both 100% only because each fixed pool includes a BFS solution and exposes goal membership; treat these as a trivial ceiling, not a reflection result. The trained artifacts were loaded through `LoadedModularNoesis` and executed in the ignored Engine smoke test. They remain research artifacts and have not been promoted. A canonical typed-candidate feature encoder is still outstanding.
 
-`ModularNoesisTensorOutput` exposes the differentiable Arche peer projection. `research/jev-lab/src/bin/noesis_roles.rs --role solver_critic_pair` jointly trains one Solver→Critic direction, keeps candidate labels on the receiver side, and evaluates learned, zero, and rotated-shuffled messages over the same hashed candidate pools. `ModularNoesisPairContract` binds both role/checkpoint identities, direction, message schema/width, and paired run hash. `Engine::infer_modular_noesis_solver_critic` validates that contract against loaded artifacts, refuses candidate-conditioned Solver input, and forwards the emitted message. The authenticated loopback API also exposes a bounded fresh pair operation at `POST /v1/jev/noesis-pair-step`; `crates/cogfabric-server/tests/http.rs::modular_noesis_pair_http_requires_auth_and_returns_unverified_composed_step` covers auth, contract-hash response, role composition, unverified status, candidate-isolation denial, and SSE completion. It does not persist paired sessions or route normal tasks through the pair. Gradient, malformed/mismatched-contract, random-weight composition, and HTTP tests pass; an actual trained artifact pair also completed the ignored Engine smoke test. The one-seed CPU pilot used eight Solver warm-start updates plus eight joint pair steps (24 model-weight updates total), reducing pair loss 2.6875→2.3875 but test selected-success was 0.25 for learned/zero/shuffled conditions, with mean success scores 0.2209/0.2204/0.2209. The oracle-inclusive maze pools are low-signal and show no useful message gain. Standard independent-role training still sends zero messages; Critic→Solver, broader held-out data, and all other role links remain incomplete. Mark communication Partial; no competence claim.
+`ModularNoesisTensorOutput` exposes the differentiable Arche peer projection. `research/jev-lab/src/bin/noesis_roles.rs --role solver_critic_pair` jointly trains one Solver→Critic direction, keeps candidate labels on the receiver side, and evaluates learned, zero, and rotated-shuffled messages over the same hashed candidate pools. `ModularNoesisPairContract` binds both role/checkpoint identities, direction, message schema/width, and paired run hash. `Engine::infer_modular_noesis_solver_critic` validates that contract against loaded artifacts, refuses candidate-conditioned Solver input, and forwards the emitted message. The authenticated loopback API exposes a bounded one-shot operation at `POST /v1/jev/noesis-pair-step`; it is stateless and does not route ordinary tasks through the pair. Durable sessions use the separate authenticated `POST /v1/jev/noesis-pair-sessions` create/step/close routes, persist both role states atomically under the same contract digest, and interrupt failed calls to prevent replay; see “Durable Solver→Critic pair sessions” below. HTTP tests cover one-shot composition and session auth, persistence, joint state advancement, interruption and closure. Gradient, malformed/mismatched-contract, and random-weight composition tests pass; an actual trained artifact pair also completed the ignored Engine smoke test. The one-seed CPU pilot used eight Solver warm-start updates plus eight joint pair steps (24 model-weight updates total), reducing pair loss 2.6875→2.3875 but test selected-success was 0.25 for learned/zero/shuffled conditions, with mean success scores 0.2209/0.2204/0.2209. The oracle-inclusive maze pools are low-signal and show no useful message gain. Standard independent-role training still sends zero messages; Critic→Solver, broader held-out data, and all other role links remain incomplete. Mark communication Partial; no competence claim.
 
 **Engine loading and bounded inference: Implemented experimentally.**
 `Engine::with_modular_noesis_artifacts` loads per-mechanism JSON manifests and
@@ -249,8 +249,10 @@ resource accounting, cancellation, audit records, and explicit unverified
 status. An Engine regression test executes and resumes a Critic snapshot across
 two calls and enforces the cumulative cycle limit. The fixture weights are
 random; this test verifies loading and recurrent state, not trained capability.
-State is caller-carried;
-durable server-owned session IDs and recovery are not implemented.
+The standalone Engine call uses caller-carried state. The authenticated server
+also offers durable Solver→Critic session IDs under a pair-contract digest;
+both role states advance atomically, each session is capped at 64 steps, and a
+failed or cancelled step interrupts the session to prevent stale replay.
 
 **Native HTTP cognitive workflow: Implemented experimentally.**
 `POST /v1/jev/graph-step` accepts strict, bounded JSON and bearer auth, invokes
@@ -261,7 +263,8 @@ initialized or resumed hash-bound state. SSE disconnect/shutdown cancellation
 is covered. The language-only route rejects client tool selection and cognitive
 continuations before provider dispatch. HTTP is 16/16 and the native-worker
 suite is 8/8. This does not supply learned task-level tool selection or
-server-managed task resume; those remain partial.
+server-managed ordinary task resume; those remain partial. Solver→Critic pair
+sessions are a separate contract-bound API and do not yet route ordinary tasks.
 
 The HTTP binary now accepts a shared Jev pair through two explicit
 `--experimental-jev-artifact ROLE=MANIFEST` flags and requires
