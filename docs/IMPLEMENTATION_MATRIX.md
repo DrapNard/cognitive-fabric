@@ -9066,9 +9066,9 @@ and operator approval.
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Durable bounded job specifications, revisions and audit | Partial | `src/store/training_jobs.rs`, schema-13 migration, supervised `training-job execute`; `research/jev-lab/src/bin/noesis_roles.rs`; migration, descriptor, hash-pin, output-bundle, transition and audit tests | Supervised execution currently covers Solver only under pinned hashes, job limits and report/artifact checks. It has no compatible optimizer/RNG recovery or separate-process cancel; same-runner held-out metrics are not independent; outputs remain inactive and unregistered. |
+| Durable bounded job specifications, revisions and audit | Partial | `src/store/training_jobs.rs`, schema-13 migration, supervised `training-job execute`; `research/jev-lab/src/bin/noesis_roles.rs`; migration, descriptor, hash-pin, output-bundle, transition and audit tests | Supervised execution currently covers Solver only under pinned hashes, job limits and report/artifact checks. It has no compatible optimizer/RNG recovery; same-runner held-out metrics are not independent; outputs remain inactive and unregistered. |
 | Checkpoint and output artifact persistence | Implemented as content-addressed file storage | Private job directories, SHA-256 checks, no-follow reads, immutable SQL inventory, 64 MB per-file and 1 GB total limits | This is local integrity/quota accounting, not hostile-owner isolation or host filesystem quotas; crash or audit failure may leave unreferenced files. |
-| Explicit checkpoint continuation and cancellation state | Partial | Revision-checked state transitions; resume verifies saved checkpoint bytes; cancel/interrupt events have negative transition coverage | No optimizer/RNG/schema compatibility loader is connected, and cancellation does not stop any separately launched process. |
+| Explicit checkpoint continuation and cancellation state | Partial | Revision-checked state transitions; resume verifies saved checkpoint bytes; `src/training_supervisor.rs` polls durable revisions and kills/reaps the owned runner child after an external operator state change; `tests/training_supervisor_cancel.rs` exercises a separate CLI cancellation process | No optimizer/RNG/schema compatibility loader is connected; process-tree isolation and hard filesystem/GPU bounds remain incomplete. |
 | Held-out report recording and candidate handoff | Partial | `TrainingResult` binds trainer report/artifact hashes; separate research evaluator now loads a pinned native Solver artifact against an input-only snapshot; completed output is separately registered as inactive | The durable supervisor still records same-runner metrics only; external evaluator executable/report are not registered or bound into candidate lifecycle. |
 
 Focused validation passes six training-job store tests and one CLI workflow test.
@@ -9184,3 +9184,12 @@ candidate safe or independently evaluated.
 
 Native candidates shown in the gap response are advisory operator-load options,
 not evidence that an expert is active, usable or verified.
+
+## Live native trainer cancellation — 2026-12-12
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Stop a live trainer after external operator cancellation | Partial | `src/training_supervisor.rs` polls the persisted job revision every 100 ms; a state/revision change kills and waits on the supervisor-owned child handle; `tests/training_supervisor_cancel.rs` invokes cancellation through a separate CLI process and verifies the child exited and the durable state stayed `cancelled` | Polling adds bounded SQLite read load; a child process tree is not isolated or killed as a group; DB-owner tampering, process crash recovery, GPU limits and compatible optimizer/RNG resume remain open |
+
+Cancellation uses the live `Child` handle owned by the supervisor. No PID from
+SQLite, a model report or user-supplied payload is signaled.

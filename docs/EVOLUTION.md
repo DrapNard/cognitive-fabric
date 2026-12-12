@@ -52,11 +52,13 @@ artifact is stored as a versioned, bounded manifest/checkpoint bundle.
 
 Execution currently has no compatible optimizer/RNG checkpoint, so it is a
 one-shot lifecycle. A process interrupted by Ctrl-C is marked interrupted but
-cannot resume; a wall timeout or invalid output fails the job. A separate CLI
-cancel does not signal a live child. The test metric is emitted by the same
-trainer on its held-out split and is not an independent evaluator. Completion
-does not activate a model candidate. Process limits are not a complete
-same-user sandbox or process-tree boundary.
+cannot resume; a wall timeout or invalid output fails the job. The supervisor
+polls the durable job revision and kills/reaps its owned child when a separate
+operator CLI cancels or otherwise changes the running job state. It does not
+signal PIDs read from SQLite. The test metric is emitted by the same trainer on
+its held-out split and is not an independent evaluator. Completion does not
+activate a model candidate. Process limits are not a complete same-user sandbox
+or process-tree boundary.
 
 The operator-managed lifecycle can still record run state and artifacts:
 `training-job start ID REVISION` records a start declaration, `checkpoint` copies

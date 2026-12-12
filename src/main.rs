@@ -1232,37 +1232,44 @@ async fn execute_training_job(
         }),
     )?;
     let running = store.start_training_job_with_runner(id, expected_revision, &runner.sha256)?;
-    let mut child = match command.spawn() {
+    let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             let _ = store.fail_training_job(id, running.revision, "runner_spawn_failed");
             return Err(error.into());
         }
     };
-    let run_outcome = tokio::select! {
-        wait = tokio::time::timeout(Duration::from_secs(u64::from(job.spec.max_wall_seconds)), child.wait()) => {
-            match wait {
-                Ok(Ok(status)) if status.success() => Ok(()),
-                Ok(Ok(_)) => Err(anyhow!("Training runner exited unsuccessfully")),
-                Ok(Err(error)) => Err(error.into()),
-                Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    Err(anyhow!("Training runner exceeded its wall-time budget"))
-                }
-            }
+    match cogfabric::training_supervisor::supervise_training_runner(
+        store,
+        id,
+        running.revision,
+        Duration::from_secs(u64::from(job.spec.max_wall_seconds)),
+        child,
+    )
+    .await?
+    {
+        cogfabric::training_supervisor::SupervisedRunnerOutcome::Completed(status)
+            if status.success() => {}
+        cogfabric::training_supervisor::SupervisedRunnerOutcome::Completed(_) => {
+            let _ = store.fail_training_job(id, running.revision, "runner_execution_failed");
+            bail!("Training runner exited unsuccessfully")
         }
-        signal = tokio::signal::ctrl_c() => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            store.interrupt_training_job(id, running.revision)?;
-            signal?;
+        cogfabric::training_supervisor::SupervisedRunnerOutcome::TimedOut(_) => {
+            let _ = store.fail_training_job(id, running.revision, "runner_execution_failed");
+            bail!("Training runner exceeded its wall-time budget and was reaped")
+        }
+        cogfabric::training_supervisor::SupervisedRunnerOutcome::JobStateChanged {
+            state, ..
+        } => {
+            return Err(cogfabric::training_supervisor::state_change_error(&state));
+        }
+        cogfabric::training_supervisor::SupervisedRunnerOutcome::Interrupted(_) => {
+            let current = store.training_job(id)?;
+            if current.state == TrainingJobState::Running && current.revision == running.revision {
+                store.interrupt_training_job(id, running.revision)?;
+            }
             bail!("Training job was interrupted and reaped")
         }
-    };
-    if let Err(error) = run_outcome {
-        let _ = store.fail_training_job(id, running.revision, "runner_execution_failed");
-        return Err(error);
     }
 
     let completion = (|| -> Result<TrainingJob> {

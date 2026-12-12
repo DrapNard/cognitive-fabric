@@ -5330,7 +5330,9 @@ Human CLI authority, per-file/storage quotas, no-follow reads and audit events
 remain in force.
 
 The supervised path is one-shot: it does not persist compatible optimizer/RNG
-state, resume interrupted training, or let a separate process cancel a live run.
+state or resume interrupted training. The supervisor now polls the durable job
+revision while its runner is live; when another operator process cancels or
+otherwise changes the job state, it kills and reaps only its owned child handle.
 The same trainer supplies the held-out metric, so it is not independent
 evaluation. Durable format-2 execution currently supports Solver jobs only;
 Critic/Explorer/Planner/Reflector remain direct experimental runner modes because

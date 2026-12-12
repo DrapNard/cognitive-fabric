@@ -1506,3 +1506,14 @@ Eager native lifecycle policies are refused when this gate is configured; approv
 version-3 first-use activation remains behind the guarded call. Manual operator
 residency changes and weights already managed by an external provider remain
 outside this gate. Defaults introduce no GPU query or additional model grant.
+
+## Native training child cancellation
+
+The supervised runner owns its `tokio::process::Child` handle and polls the
+bounded durable job record every 100 ms. A revision or state change causes the
+supervisor to kill and wait on that exact child before returning. It never
+signals a PID read from SQLite, model output or user payload. This establishes
+single-child cancellation and reaping for a live supervisor, not process-tree
+containment, filesystem/network isolation, a GPU/VRAM cap, or recovery after the
+supervisor itself crashes. SQLite polling is synchronous and may block briefly
+under local database contention.

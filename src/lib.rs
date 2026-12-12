@@ -44,6 +44,7 @@ pub mod strict_json;
 mod structured;
 pub mod telemetry;
 pub mod token_admission;
+pub mod training_supervisor;
 pub mod verification;
 pub use verification::{
     VerificationClaim, VerificationFuture, VerificationRequest, VerifierDescriptor,
