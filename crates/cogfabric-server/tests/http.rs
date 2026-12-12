@@ -241,6 +241,74 @@ async fn setup_modular_jev() -> (
     (base, fixture, tx, handle)
 }
 
+async fn setup_modular_jev_pair() -> (
+    String,
+    Value,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    use cogfabric::jev_model::modular_noesis::{
+        ModularNoesisManifest, ModularNoesisModel, ModularNoesisPairContract, NoesisMechanism,
+    };
+    let cfg = Config {
+        max_cycles: 4,
+        ..Config::default()
+    };
+    let store = Arc::new(Store::in_memory().unwrap());
+    let fixture = Arc::new(Fixture {
+        calls: AtomicUsize::new(0),
+        efforts: std::sync::Mutex::new(Vec::new()),
+        pending: false,
+        entered: tokio::sync::Notify::new(),
+        exited: AtomicUsize::new(0),
+    });
+    let runtime = AgentRuntime::with_backend(cfg.clone(), store.clone(), fixture).unwrap();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "fabric-http-modular-jev-pair-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let device = cogfabric::jev_model::cpu_device();
+    let mut artifacts = std::collections::BTreeMap::new();
+    let mut manifests = std::collections::BTreeMap::new();
+    for (mechanism, model_id) in [
+        (NoesisMechanism::Solver, "noesis.http-pair-solver.v1"),
+        (NoesisMechanism::Critic, "noesis.http-pair-critic.v1"),
+    ] {
+        let model = ModularNoesisModel::new(mechanism, 3, 2, 12, 4, 5, &device).unwrap();
+        let checkpoint = cogfabric::jev_model::checkpoint_bytes(&model).unwrap();
+        let manifest =
+            ModularNoesisManifest::for_model(model_id, mechanism, &model, 1, &checkpoint);
+        let path = root.join(format!("{}.manifest.json", mechanism.canonical_name()));
+        std::fs::write(&path, manifest.to_json_bytes().unwrap()).unwrap();
+        std::fs::write(path.with_extension("bpk"), checkpoint).unwrap();
+        artifacts.insert(mechanism, path);
+        manifests.insert(mechanism, manifest);
+    }
+    let contract = ModularNoesisPairContract::solver_to_critic(
+        manifests.get(&NoesisMechanism::Solver).unwrap(),
+        manifests.get(&NoesisMechanism::Critic).unwrap(),
+        &"a".repeat(64),
+    )
+    .unwrap();
+    let engine = Engine::new(cfg, store)
+        .with_modular_noesis_artifacts(artifacts, true)
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    let server = Server::new(runtime, engine, KEY).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(serve_until(server, listener, async {
+        let _ = rx.await;
+    }));
+    (base, serde_json::to_value(contract).unwrap(), tx, handle)
+}
+
 fn modular_noesis_body(state: Option<Value>) -> Value {
     let mut body = json!({
         "schema_version": 1,
@@ -389,6 +457,74 @@ async fn modular_noesis_http_loads_critic_and_resumes_hash_bound_state() {
         .unwrap();
     assert_eq!(disabled_reload.status(), reqwest::StatusCode::FORBIDDEN);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    let _ = stop.send(());
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn modular_noesis_pair_http_requires_auth_and_returns_unverified_composed_step() {
+    let (base, contract, stop, handle) = setup_modular_jev_pair().await;
+    let contract_hash =
+        cogfabric::jev_model::modular_noesis::ModularNoesisPairContract::from_json_bytes(
+            &serde_json::to_vec(&contract).unwrap(),
+        )
+        .unwrap()
+        .contract_sha256()
+        .unwrap();
+    let client = reqwest::Client::new();
+    let url = format!("{base}/v1/jev/noesis-pair-step");
+    let body = json!({
+        "schema_version": 1,
+        "contract": contract,
+        "solver_input": {
+            "schema_version": 2,
+            "observation_features": [0.1,0.2,0.3,-0.1,-0.2,-0.3],
+            "candidate_features": [0.0,0.0,0.0,0.0],
+            "candidate_hypothesis": null
+        },
+        "critic_input": {
+            "schema_version": 2,
+            "observation_features": [0.1,0.2,0.3,-0.1,-0.2,-0.3],
+            "candidate_features": [0.0,1.0,1.0,0.0],
+            "candidate_hypothesis": {
+                "id": "candidate.http.pair",
+                "values": [{"type":"integer_vector","value":[0,1]}],
+                "confidence": 0.5,
+                "origin": "solver"
+            }
+        },
+        "entity_ids": ["entity-a", "entity-b"],
+        "attention_mask": [1,1,1,1],
+        "max_steps": 2,
+        "halt_threshold": 1.0,
+        "stream": false
+    });
+    let unauthorized = client.post(&url).json(&body).send().await.unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let response = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let response: Value = response.json().await.unwrap();
+    assert_eq!(response["schema_version"], 1);
+    assert_eq!(response["pair_contract_sha256"], contract_hash);
+    assert_eq!(response["status"], "unverified");
+    assert_eq!(response["verified"], false);
+    assert_eq!(response["solver"]["mechanism"], "solver");
+    assert_eq!(response["critic"]["mechanism"], "critic");
+    assert_eq!(response["solver"]["status"], "unverified");
+    assert_eq!(response["critic"]["status"], "unverified");
+    assert_eq!(
+        response["solver"]["next_peer_message"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
     let _ = stop.send(());
     handle.await.unwrap().unwrap();
 }

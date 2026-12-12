@@ -111,6 +111,7 @@ impl Server {
             .route("/v1/chat/completions", post(chat))
             .route("/v1/jev/graph-step", post(jev_graph_step))
             .route("/v1/jev/noesis-step", post(jev_noesis_step))
+            .route("/v1/jev/noesis-pair-step", post(jev_noesis_pair_step))
             .route("/v1/jev/noesis-sessions", post(create_noesis_session))
             .route(
                 "/v1/jev/noesis-sessions/{id}/step",
@@ -168,6 +169,23 @@ struct ModularNoesisStepRequest {
     peer_message: Vec<f32>,
     #[serde(default)]
     state: Option<cogfabric::jev_model::modular_noesis::ModularNoesisState>,
+    max_steps: usize,
+    halt_threshold: f32,
+    #[serde(default)]
+    stream: bool,
+}
+
+/// One fresh, bounded Solver→Critic turn. The server initializes both role
+/// states and forwards the Solver's emitted message to the Critic.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModularNoesisPairStepRequest {
+    schema_version: u16,
+    contract: cogfabric::jev_model::modular_noesis::ModularNoesisPairContract,
+    solver_input: cogfabric::jev_model::modular_noesis::ModularNoesisInput,
+    critic_input: cogfabric::jev_model::modular_noesis::ModularNoesisInput,
+    entity_ids: Vec<String>,
+    attention_mask: Vec<u8>,
     max_steps: usize,
     halt_threshold: f32,
     #[serde(default)]
@@ -517,6 +535,93 @@ async fn jev_noesis_step(
             Err(_) => {
                 let _ = tx
                     .send(r#"{"error":{"message":"Native Noesis inference failed","type":"server_error"}}"#.into())
+                    .await;
+            }
+        }
+        let _ = tx.send("[DONE]".into()).await;
+    });
+    let events = stream::unfold(rx, |mut receiver| async move {
+        receiver.recv().await.map(|data| {
+            (
+                Ok::<Event, Infallible>(Event::default().data(data)),
+                receiver,
+            )
+        })
+    });
+    Sse::new(events)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+async fn jev_noesis_pair_step(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 512 * 1024).and_then(|value| {
+        Ok(serde_json::from_value::<ModularNoesisPairStepRequest>(
+            value,
+        )?)
+    }) {
+        Ok(request)
+            if request.schema_version == 1
+                && !request.entity_ids.is_empty()
+                && request.entity_ids.len()
+                    <= cogfabric::jev_model::modular_noesis::MAX_REASONING_ENTITIES =>
+        {
+            request
+        }
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid modular Noesis pair request",
+            )
+        }
+    };
+    let permit = match server.admission.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server request capacity exhausted",
+            )
+        }
+    };
+    if !request.stream {
+        let _permit = permit;
+        return match run_jev_noesis_pair_step(&server, request, stop_signal(&server)).await {
+            Ok(result) => Json(jev_noesis_pair_response(result)).into_response(),
+            Err(_) => error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Native Noesis pair inference failed",
+            ),
+        };
+    }
+    let (tx, rx) = mpsc::channel::<String>(1);
+    tokio::spawn(async move {
+        let _permit = permit;
+        let disconnected = tx.closed();
+        match run_jev_noesis_pair_step(&server, request, stop_or_disconnect(&server, disconnected))
+            .await
+        {
+            Ok(result) => {
+                if let Ok(data) = serde_json::to_string(&jev_noesis_pair_response(result)) {
+                    let _ = tx.send(data).await;
+                }
+            }
+            Err(_) => {
+                let _ = tx
+                    .send(r#"{"error":{"message":"Native Noesis pair inference failed","type":"server_error"}}"#.into())
                     .await;
             }
         }
@@ -1134,6 +1239,50 @@ fn jev_noesis_response(result: cogfabric::engine::ModularNoesisOutcome) -> Value
         "halt_probability": result.halt_probability,
         "steps": result.steps,
         "next_peer_message": result.next_peer_message,
+    })
+}
+
+async fn run_jev_noesis_pair_step(
+    server: &Server,
+    request: ModularNoesisPairStepRequest,
+    cancel: impl std::future::Future<Output = ()> + Send,
+) -> anyhow::Result<cogfabric::engine::ModularNoesisPairOutcome> {
+    anyhow::ensure!(
+        request.schema_version == 1,
+        "Unsupported modular Noesis pair schema"
+    );
+    let solver_state = server.engine.initialize_modular_noesis_state(
+        cogfabric::jev_model::modular_noesis::NoesisMechanism::Solver,
+        request.entity_ids.clone(),
+    )?;
+    let critic_state = server.engine.initialize_modular_noesis_state(
+        cogfabric::jev_model::modular_noesis::NoesisMechanism::Critic,
+        request.entity_ids,
+    )?;
+    server
+        .engine
+        .infer_modular_noesis_solver_critic(
+            &request.contract,
+            request.solver_input,
+            request.critic_input,
+            request.attention_mask,
+            solver_state,
+            critic_state,
+            request.max_steps,
+            request.halt_threshold,
+            cancel,
+        )
+        .await
+}
+
+fn jev_noesis_pair_response(result: cogfabric::engine::ModularNoesisPairOutcome) -> Value {
+    json!({
+        "schema_version": 1,
+        "pair_contract_sha256": result.pair_contract_sha256,
+        "status": result.status,
+        "verified": result.verified,
+        "solver": jev_noesis_response(result.solver),
+        "critic": jev_noesis_response(result.critic),
     })
 }
 

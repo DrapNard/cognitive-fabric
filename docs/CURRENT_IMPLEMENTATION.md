@@ -99,6 +99,14 @@ from the lab pilot and successfully executed the full Solver→Critic path. This
 proves artifact compatibility and execution only; it is not evidence that a
 trained pair communicates usefully.
 
+The authenticated loopback API exposes that operation at
+`POST /v1/jev/noesis-pair-step`. It accepts a bounded fresh pair request, pins
+the supplied contract to the loaded artifacts through Engine validation, and
+returns both role results as `unverified`; a CPU HTTP regression checks bearer
+authentication, composition, and the returned contract hash. This endpoint
+does not persist paired session state or connect pair execution to ordinary
+task orchestration.
+
 A CPU pair pilot (seed 620, 8 train/4 validation/4 test mazes, one epoch) used
 eight Solver warm-start updates followed by eight joint Solver/Critic steps
 (24 total model-weight updates) and reduced pair loss from 2.6875 to 2.3875.
