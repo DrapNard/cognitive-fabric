@@ -2,6 +2,28 @@
 
 **Status: active research; no general cognitive capability is claimed.**
 
+## Praxis dataset preparation contract — 12 December 2026
+
+The Praxis orchestration runner now emits a versioned CPU `--describe`
+contract and a `--prepare-only` report for outcome actor-critic training with
+curriculum and heuristic pretraining disabled. The profile is bounded to
+16–4,096 training episodes, 1–100 epochs and 20,000 optimizer updates. Split
+hashes bind the deterministic procedural environment identities under
+separate train, validation and test seed namespaces; they are generator
+identities, not independently sourced data or an attestation of semantic
+independence. The contract pins the shared recurrent Praxis dimensions and
+parameter count (21,849).
+
+For seed 7 with 16 episodes and one epoch, preparation and an actual CPU smoke
+run produced matching hashes: train
+`263e22df40ff31106b193170008e9275282a484edc82e654aa2f7b2bd2a8a3f5`, validation
+`8cd60e65ac04c545a34ff826b7333dda354cd12ca7b2d2554c8b7c981e106d70`, and test
+`f822653489f5045cf7904048d063302578f5c3c36ead69ac722121073353f144`. The smoke
+run used 16 optimizer updates and reported 0% learned greedy success on each
+eight-episode held-out split. This small result is a mechanics check, not a
+capability evaluation. Praxis is not yet integrated with durable job creation,
+runner registration/execution, or native candidate storage.
+
 ## Corrected Praxis policy gradient and Noesis maze supervision — 11 December 2026
 
 The earlier Praxis policy-gradient results are invalid: multiplying cross-
@@ -64,14 +86,18 @@ provenance). The new seed-101 trained Solver, Critic, Explorer, Planner and
 Reflector checkpoints also pass the ignored Engine smoke test: each artifact
 loads through the standard Engine path and executes one bounded inference
 cycle, returning unverified output. This is artifact/runtime compatibility,
-not an Engine-completed maze task. Strict Clippy for the full lab passes. Root
-format, all-target check and strict Clippy pass. The root all-target test command still
-has six failures in `crates/cogfabric-server/tests/http.rs`; they concern old
-agent/tool-call expectations, effort alias behavior, admission timing and
-disconnect cancellation. No legacy LLM cognitive path was restored to make
-those tests pass. Noesis remains a narrow experimental maze policy; distance
-prediction, variable board sizes, broader task families, and native task-level
-Praxis–Noesis integration remain open.
+not an Engine-completed maze task. Strict Clippy for the full lab passes.
+
+The earlier 11 December root test run recorded six failures in
+`crates/cogfabric-server/tests/http.rs`, covering legacy provider-backed
+agent/tool expectations, effort aliases, admission timing and disconnect
+cancellation. That result is superseded by the 12 December
+`cargo test --all-targets` run on the current development branch, which passed
+all default workspace targets, including the server HTTP tests. Root format,
+all-target check and strict Clippy also pass. No legacy LLM cognitive path was
+restored to clear the earlier failures. Noesis remains a narrow experimental
+maze policy; distance prediction, variable board sizes, broader task families,
+and native task-level Praxis–Noesis integration remain open.
 
 ## Independent modular Noesis roles and orchestration policy — 11 December 2026
 
@@ -108,14 +134,13 @@ success versus 63.28–66.41% for a task-aware heuristic. An 8,192-update run an
 several objective adjustments did not close the gap. This is a negative
 training result, not a capable orchestration policy.
 
-The release boundary remains experimental. The six old server HTTP tests for
-provider-backed agent tool selection/pending calls still fail under the
-language-only architecture; native Jev endpoints and their auth, bounds,
-state-resume, cancellation, and malformed-input tests pass. There is not yet a
-trained task-level Praxis–Noesis tool workflow or durable server-owned Jev
-session API. No independently sourced reasoning dataset, cross-family
-generalization, useful learned communication, or capability promotion is
-demonstrated by these runs.
+The release boundary remains experimental. The earlier test failures concerned
+provider-backed agent tool selection/pending calls under the language-only
+architecture; a later root all-target run passed the server HTTP suite without
+restoring those cognitive provider paths. There is not yet a trained task-level
+Praxis–Noesis tool workflow or durable server-owned Jev session API. No
+independently sourced reasoning dataset, cross-family generalization, useful
+learned communication, or capability promotion is demonstrated by these runs.
 
 ## Candidate-conditioned reflection audit and paired held-out experiment — 10 December 2026
 

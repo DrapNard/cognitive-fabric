@@ -1,5 +1,20 @@
 # Current Rust implementation
 
+## Praxis trainer identity and preparation contract — 2026-12-12
+
+`research/jev-lab/src/bin/praxis_orchestration.rs` now exposes a versioned
+`--describe` CPU contract and `--prepare-only` report for one bounded profile:
+outcome-based actor-critic training without curriculum or heuristic
+pretraining. It fixes the shared Praxis architecture dimensions, parameter
+count, deterministic procedural train/validation/test seed identities and a
+20,000-update ceiling. A 16-episode/one-epoch CPU smoke run completed and its
+report matched all three prepared split hashes; learned greedy success was 0%
+on both tiny held-out splits. This adds reproducible preparation metadata, not
+useful learned behavior. Praxis descriptors are not yet accepted by the
+durable training-job ledger, runner registry, executor or candidate registry.
+
+See `docs/JEV_RESEARCH.md` and `docs/EVOLUTION.md` for the experiment boundary.
+
 ## Candidate-conditioned Noesis evaluation — 2026-12-10
 
 The Noesis experiment now conditions criticism on the sampled candidate and

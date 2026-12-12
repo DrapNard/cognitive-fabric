@@ -12,7 +12,7 @@ use burn::{
     tensor::{activation, Device, Int, Tensor, TensorData},
 };
 use clap::{Parser, ValueEnum};
-use cogfabric_jev_model::{ArtifactManifest, PraxisModel};
+use cogfabric_jev_model::{cpu_device, ArtifactManifest, PraxisModel, ARTIFACT_ARCHITECTURE_ID};
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 use serde::Serialize;
@@ -32,6 +32,12 @@ const PPO_POLICY_CLIP: f32 = 0.2;
 const PPO_VALUE_CLIP: f32 = 0.2;
 const PPO_VALUE_COEFFICIENT: f32 = 0.3;
 const MIN_EXPLAINED_VARIANCE_TARGET_VARIANCE: f32 = 1.0e-4;
+const TRAINER_ID: &str = "jev_lab.praxis_orchestration";
+const TRAINER_REVISION: &str = "0.1.1";
+const TRAINER_EXPERIMENT: &str = "jev_praxis_outcome_orchestration_v9";
+const TRAIN_SPLIT_DOMAIN: &[u8] = b"jev-praxis-train-seeds-v1\0";
+const VALIDATION_SPLIT_DOMAIN: &[u8] = b"jev-praxis-validation-seeds-v1\0";
+const TEST_SPLIT_DOMAIN: &[u8] = b"jev-praxis-test-seeds-v1\0";
 
 #[derive(Parser)]
 #[command(
@@ -66,6 +72,12 @@ struct Args {
     seed: u64,
     #[arg(long)]
     output_dir: Option<PathBuf>,
+    /// Emit the pinned CPU trainer contract and exit without training.
+    #[arg(long)]
+    describe: bool,
+    /// Emit deterministic split identities for the supported outcome-training profile.
+    #[arg(long)]
+    prepare_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -516,6 +528,7 @@ impl PpoMetrics {
     }
 }
 
+#[derive(Clone)]
 struct EpisodeResult {
     reward: f32,
     success: bool,
@@ -545,6 +558,10 @@ struct Report {
     seed: u64,
     train_episodes: usize,
     evaluation_episodes: usize,
+    validation_episodes: usize,
+    test_episodes: usize,
+    validation_greedy_success: f64,
+    test_greedy_success: f64,
     parameter_count: usize,
     optimizer_updates: usize,
     pretrain_epochs: usize,
@@ -570,13 +587,236 @@ struct Report {
     mean_resource_cost: f64,
     mean_invalid_actions: f64,
     dataset_sha256: String,
+    dataset_identities: PraxisDatasetIdentities,
     training_millis: u128,
     peak_rss_kib: Option<u64>,
     caveat: &'static str,
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct PraxisDatasetIdentities {
+    generator_id: &'static str,
+    generator_revision: &'static str,
+    train_split_sha256: String,
+    validation_split_sha256: String,
+    test_split_sha256: String,
+    dataset_sha256: String,
+}
+
+#[derive(Serialize)]
+struct PraxisDatasetPreparationReport {
+    format_version: u16,
+    experiment: &'static str,
+    trainer_id: &'static str,
+    trainer_revision: &'static str,
+    architecture_id: &'static str,
+    architecture_revision: &'static str,
+    role: &'static str,
+    training_mode: &'static str,
+    objective: &'static str,
+    curriculum: bool,
+    pretrain_epochs: usize,
+    seed: u64,
+    train_episodes: usize,
+    validation_episodes: usize,
+    test_episodes: usize,
+    epochs: usize,
+    learning_rate_micros: u32,
+    max_optimizer_updates: usize,
+    parameter_count: usize,
+    dataset_identities: PraxisDatasetIdentities,
+}
+
+fn update_environment_identity(digest: &mut Sha256, environment: &Environment) {
+    for task in &environment.tasks {
+        digest.update((task.kind as u64).to_le_bytes());
+        digest.update(task.difficulty.to_bits().to_le_bytes());
+        digest.update(task.uncertainty.to_bits().to_le_bytes());
+        digest.update([task.tool_available as u8]);
+        digest.update([task.dependency.map_or(u8::MAX, |value| value as u8)]);
+    }
+}
+
+fn split_hash(domain: &[u8], seed: u64, count: usize, epochs: usize, curriculum: bool) -> String {
+    let mut digest = Sha256::new();
+    digest.update(domain);
+    digest.update(seed.to_le_bytes());
+    digest.update((count as u64).to_le_bytes());
+    digest.update((epochs as u64).to_le_bytes());
+    digest.update([curriculum as u8]);
+    match domain {
+        TRAIN_SPLIT_DOMAIN => {
+            for epoch in 0..epochs {
+                for episode in 0..count {
+                    let episode_seed = derive_seed(seed, epoch, episode);
+                    update_environment_identity(
+                        &mut digest,
+                        &training_environment(episode_seed, epoch, epochs, curriculum),
+                    );
+                }
+            }
+        }
+        VALIDATION_SPLIT_DOMAIN | TEST_SPLIT_DOMAIN => {
+            for index in 0..count {
+                let namespace = if domain == VALIDATION_SPLIT_DOMAIN {
+                    0x5641_4c49_4441_5445
+                } else {
+                    0x5445_5354_0000_0001
+                };
+                let evaluation_seed = derive_seed(seed ^ namespace, 0, index);
+                update_environment_identity(&mut digest, &Environment::new(evaluation_seed));
+            }
+        }
+        _ => unreachable!("Praxis split hash uses a fixed domain"),
+    }
+    format!("{:x}", digest.finalize())
+}
+
+fn dataset_identities(
+    seed: u64,
+    train_episodes: usize,
+    validation_episodes: usize,
+    test_episodes: usize,
+    epochs: usize,
+    curriculum: bool,
+) -> PraxisDatasetIdentities {
+    let train_split_sha256 =
+        split_hash(TRAIN_SPLIT_DOMAIN, seed, train_episodes, epochs, curriculum);
+    let validation_split_sha256 = split_hash(
+        VALIDATION_SPLIT_DOMAIN,
+        seed,
+        validation_episodes,
+        epochs,
+        false,
+    );
+    let test_split_sha256 = split_hash(TEST_SPLIT_DOMAIN, seed, test_episodes, epochs, false);
+    let mut digest = Sha256::new();
+    digest.update(b"jev-praxis-dataset-v1\0");
+    digest.update(train_split_sha256.as_bytes());
+    digest.update(validation_split_sha256.as_bytes());
+    digest.update(test_split_sha256.as_bytes());
+    PraxisDatasetIdentities {
+        generator_id: "jev_lab.praxis_orchestration_environment",
+        generator_revision: "1",
+        train_split_sha256,
+        validation_split_sha256,
+        test_split_sha256,
+        dataset_sha256: format!("{:x}", digest.finalize()),
+    }
+}
+
+fn learning_rate_micros(learning_rate: f64) -> Result<u32> {
+    let scaled = learning_rate * 1_000_000.0;
+    if !scaled.is_finite() || !(10.0..=50_000.0).contains(&scaled) {
+        bail!("Praxis learning rate cannot be represented in the bounded job contract")
+    }
+    let rounded = scaled.round();
+    if (scaled - rounded).abs() >= 0.001 {
+        bail!("Praxis learning rate must have at most six decimal places")
+    }
+    Ok(rounded as u32)
+}
+
+fn praxis_parameter_count() -> Result<usize> {
+    Ok(PraxisModel::new(OBS, 64, 12, ACTIONS, &cpu_device())?.parameter_count())
+}
+
+fn prepare_praxis_dataset(args: &Args) -> Result<PraxisDatasetPreparationReport> {
+    anyhow::ensure!(
+        args.training_mode == TrainingMode::Outcome
+            && args.objective == PolicyObjective::ActorCritic
+            && !args.curriculum
+            && args.pretrain_epochs == 0,
+        "Praxis durable preparation supports outcome actor-critic without curriculum or pretraining"
+    );
+    anyhow::ensure!(
+        (16..=4096).contains(&args.episodes)
+            && (1..=100).contains(&args.epochs)
+            && args.epochs.saturating_mul(args.episodes) <= 20_000,
+        "Praxis preparation exceeds the durable episode or update budget"
+    );
+    let validation_episodes = args.episodes.min(256) / 2;
+    let test_episodes = args.episodes.min(256) - validation_episodes;
+    let updates = args
+        .epochs
+        .checked_mul(args.episodes)
+        .ok_or_else(|| anyhow::anyhow!("Praxis optimizer update budget overflow"))?;
+    Ok(PraxisDatasetPreparationReport {
+        format_version: 1,
+        experiment: "jev_praxis_outcome_orchestration_dataset_preparation_v1",
+        trainer_id: TRAINER_ID,
+        trainer_revision: TRAINER_REVISION,
+        architecture_id: ARTIFACT_ARCHITECTURE_ID,
+        architecture_revision: "2",
+        role: "praxis",
+        training_mode: "outcome",
+        objective: "actor_critic",
+        curriculum: false,
+        pretrain_epochs: 0,
+        seed: args.seed,
+        train_episodes: args.episodes,
+        validation_episodes,
+        test_episodes,
+        epochs: args.epochs,
+        learning_rate_micros: learning_rate_micros(args.learning_rate)?,
+        max_optimizer_updates: updates,
+        parameter_count: praxis_parameter_count()?,
+        dataset_identities: dataset_identities(
+            args.seed,
+            args.episodes,
+            validation_episodes,
+            test_episodes,
+            args.epochs,
+            false,
+        ),
+    })
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.describe {
+        #[derive(Serialize)]
+        struct Descriptor {
+            format_version: u16,
+            trainer_id: &'static str,
+            trainer_revision: &'static str,
+            architecture_id: &'static str,
+            architecture_revision: &'static str,
+            role: &'static str,
+            device: &'static str,
+            observation_width: usize,
+            hidden_width: usize,
+            message_width: usize,
+            action_count: usize,
+            parameter_count: usize,
+            max_episodes: usize,
+            max_epochs: usize,
+            max_optimizer_updates: usize,
+            supports_prepare_only: bool,
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&Descriptor {
+                format_version: 1,
+                trainer_id: TRAINER_ID,
+                trainer_revision: TRAINER_REVISION,
+                architecture_id: ARTIFACT_ARCHITECTURE_ID,
+                architecture_revision: "2",
+                role: "praxis",
+                device: "cpu",
+                observation_width: OBS,
+                hidden_width: 64,
+                message_width: 12,
+                action_count: ACTIONS,
+                parameter_count: praxis_parameter_count()?,
+                max_episodes: 4096,
+                max_epochs: 100,
+                max_optimizer_updates: 20_000,
+                supports_prepare_only: true,
+            })?
+        );
+        return Ok(());
+    }
     if !(16..=4096).contains(&args.episodes)
         || args.epochs > 100
         || (args.epochs == 0 && args.pretrain_epochs == 0)
@@ -601,7 +841,28 @@ fn main() -> Result<()> {
     if args.output_dir.as_ref().is_some_and(|path| path.exists()) {
         bail!("refusing to overwrite experiment output");
     }
-    let device = Device::flex();
+    if args.prepare_only {
+        let report = prepare_praxis_dataset(&args)?;
+        let bytes = serde_json::to_vec_pretty(&report)?;
+        if let Some(directory) = args.output_dir {
+            fs::create_dir(&directory)?;
+            let report_path = directory.join("preparation.json");
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(report_path)?;
+            use std::io::Write;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::File::open(directory)?.sync_all()?;
+        }
+        println!("{}", String::from_utf8(bytes)?);
+        return Ok(());
+    }
+    let device = cpu_device();
     device.seed(args.seed);
     let train_device = device.clone().autodiff();
     let mut model = PraxisModel::new(OBS, 64, 12, ACTIONS, &train_device)?;
@@ -939,17 +1200,43 @@ fn main() -> Result<()> {
     let training_millis = training_start.elapsed().as_millis();
     let model = model.valid();
     let evaluation_count = args.episodes.min(256);
+    let validation_episodes = evaluation_count / 2;
+    let test_episodes = evaluation_count - validation_episodes;
+    let dataset_identities = dataset_identities(
+        args.seed,
+        args.episodes,
+        validation_episodes,
+        test_episodes,
+        args.epochs,
+        args.curriculum,
+    );
     let mut learned = Vec::new();
     let mut learned_greedy = Vec::new();
+    let mut validation_greedy = Vec::new();
+    let mut test_greedy = Vec::new();
     let mut heuristic = Vec::new();
     let mut random = Vec::new();
     let mut oracle_expected = 0.0;
     for index in 0..evaluation_count {
-        let seed = derive_seed(args.seed ^ 0x4556_414c_0000_0001, 0, index);
+        let seed = if index < validation_episodes {
+            derive_seed(args.seed ^ 0x5641_4c49_4441_5445, 0, index)
+        } else {
+            derive_seed(
+                args.seed ^ 0x5445_5354_0000_0001,
+                0,
+                index - validation_episodes,
+            )
+        };
         let initial = Environment::new(seed);
         oracle_expected += exact_expected_utility(&initial);
         learned.push(rollout_model(&model, &device, initial.clone(), seed, false)?.1);
-        learned_greedy.push(rollout_model(&model, &device, initial.clone(), seed, true)?.1);
+        let greedy = rollout_model(&model, &device, initial.clone(), seed, true)?.1;
+        if index < validation_episodes {
+            validation_greedy.push(greedy.clone());
+        } else {
+            test_greedy.push(greedy.clone());
+        }
+        learned_greedy.push(greedy);
         heuristic.push(run_baseline(initial.clone(), seed, Baseline::Heuristic));
         random.push(run_baseline(initial, seed, Baseline::Random));
     }
@@ -957,7 +1244,7 @@ fn main() -> Result<()> {
         items.iter().map(select).sum::<f64>() / items.len().max(1) as f64
     };
     let report = Report {
-        experiment: "jev_praxis_outcome_orchestration_v8",
+        experiment: TRAINER_EXPERIMENT,
         status: "experimental_not_engine_integrated",
         objective: match args.training_mode {
             TrainingMode::BehaviorCloning => {
@@ -991,20 +1278,24 @@ fn main() -> Result<()> {
         },
         evaluation_protocol: match args.training_mode {
             TrainingMode::BehaviorCloning => {
-                "Fresh procedural evaluation; heuristic demonstration training and learned sampled/greedy policy controls"
+                "Disjoint procedural validation and test seeds; heuristic demonstration training and learned sampled/greedy policy controls"
             }
             TrainingMode::Dagger => {
-                "Fresh procedural evaluation; DAgger labels use learner-visited training states; evaluation split uses distinct derived seeds"
+                "Disjoint procedural validation and test seeds; DAgger labels use learner-visited training states"
             }
             TrainingMode::Outcome => match args.advantage_mode {
-                AdvantageMode::None => "Fresh procedural evaluation; unnormalized advantages; no task-family shift",
-                AdvantageMode::Episode => "Fresh procedural evaluation; per-episode advantage normalization (single-step episodes retain raw advantage); no task-family shift",
-                AdvantageMode::Batch => "Fresh procedural evaluation; advantages normalized over each 8-episode collection batch; no task-family shift",
+                AdvantageMode::None => "Disjoint procedural validation and test seeds; unnormalized advantages; no task-family shift",
+                AdvantageMode::Episode => "Disjoint procedural validation and test seeds; per-episode advantage normalization (single-step episodes retain raw advantage); no task-family shift",
+                AdvantageMode::Batch => "Disjoint procedural validation and test seeds; advantages normalized over each 8-episode collection batch; no task-family shift",
             },
         },
         seed: args.seed,
         train_episodes: args.episodes,
         evaluation_episodes: evaluation_count,
+        validation_episodes,
+        test_episodes,
+        validation_greedy_success: mean(&validation_greedy, |x| x.success as u8 as f64),
+        test_greedy_success: mean(&test_greedy, |x| x.success as u8 as f64),
         parameter_count: model.parameter_count(),
         optimizer_updates: updates,
         pretrain_epochs: args.pretrain_epochs,
@@ -1061,7 +1352,8 @@ fn main() -> Result<()> {
         mean_steps: mean(&learned, |x| x.steps as f64),
         mean_resource_cost: mean(&learned, |x| x.cost as f64),
         mean_invalid_actions: mean(&learned, |x| x.invalid_actions as f64),
-        dataset_sha256: dataset_hash(args.seed, args.episodes, args.epochs),
+        dataset_sha256: dataset_identities.dataset_sha256.clone(),
+        dataset_identities,
         training_millis,
         peak_rss_kib: peak_rss_kib(),
         caveat: "Procedural two-task benchmark, small sample and one seed. The finite-plan oracle exhaustively selects static per-task expert/tool/retry choices under conservative worst-case budget feasibility and computes expected return under the environment's stochastic model; it is an optimal restricted static plan, not an optimal dynamic policy. No counterfactual action alternatives are added because this complete-plan oracle does not provide verified action labels for arbitrary visited partial states. DAgger's heuristic teacher uses observed task state, but it is not an optimal policy. Results do not establish external transfer or deployment capability.",
@@ -1072,7 +1364,7 @@ fn main() -> Result<()> {
         model.clone().save_file(&checkpoint_path)?;
         let checkpoint = fs::read(&checkpoint_path)?;
         let manifest = ArtifactManifest::for_praxis(
-            "praxis.outcome-orchestration.v8.64",
+            "praxis.outcome-orchestration.v9.64",
             &model,
             updates as u64,
             &checkpoint,
@@ -1821,27 +2113,6 @@ fn derive_seed(seed: u64, epoch: usize, episode: usize) -> u64 {
     x ^ (x >> 31)
 }
 
-fn dataset_hash(seed: u64, episodes: usize, epochs: usize) -> String {
-    let mut digest = Sha256::new();
-    digest.update(b"jev-praxis-orchestration-v3\0");
-    digest.update(seed.to_le_bytes());
-    digest.update((episodes as u64).to_le_bytes());
-    digest.update((epochs as u64).to_le_bytes());
-    for epoch in 0..epochs {
-        for episode in 0..episodes {
-            let environment = Environment::new(derive_seed(seed, epoch, episode));
-            for task in environment.tasks {
-                digest.update((task.kind as u64).to_le_bytes());
-                digest.update(task.difficulty.to_bits().to_le_bytes());
-                digest.update(task.uncertainty.to_bits().to_le_bytes());
-                digest.update([task.tool_available as u8]);
-                digest.update([task.dependency.map_or(u8::MAX, |value| value as u8)]);
-            }
-        }
-    }
-    format!("{:x}", digest.finalize())
-}
-
 fn supervised_update_budget(
     episodes: usize,
     warmstart_epochs: usize,
@@ -2268,5 +2539,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn praxis_preparation_pins_disjoint_repeatable_splits_and_update_budget() {
+        let args = Args::try_parse_from([
+            "praxis_orchestration",
+            "--episodes",
+            "16",
+            "--epochs",
+            "2",
+            "--seed",
+            "7",
+            "--prepare-only",
+        ])
+        .unwrap();
+        let report = prepare_praxis_dataset(&args).unwrap();
+        let repeated = prepare_praxis_dataset(&args).unwrap();
+        assert_eq!(
+            report.dataset_identities.train_split_sha256,
+            repeated.dataset_identities.train_split_sha256
+        );
+        assert_eq!(
+            report.dataset_identities.validation_split_sha256,
+            repeated.dataset_identities.validation_split_sha256
+        );
+        assert_eq!(
+            report.dataset_identities.test_split_sha256,
+            repeated.dataset_identities.test_split_sha256
+        );
+        assert_ne!(
+            report.dataset_identities.train_split_sha256,
+            report.dataset_identities.validation_split_sha256
+        );
+        assert_ne!(
+            report.dataset_identities.train_split_sha256,
+            report.dataset_identities.test_split_sha256
+        );
+        assert_ne!(
+            report.dataset_identities.validation_split_sha256,
+            report.dataset_identities.test_split_sha256
+        );
+        assert_eq!(report.validation_episodes, 8);
+        assert_eq!(report.test_episodes, 8);
+        assert_eq!(report.max_optimizer_updates, 32);
+        assert_eq!(report.parameter_count, 21_849);
+        assert_eq!(
+            report.dataset_identities.dataset_sha256,
+            repeated.dataset_identities.dataset_sha256
+        );
+    }
+
+    #[test]
+    fn praxis_preparation_rejects_curriculum_and_over_budget_update_counts() {
+        let mut args = Args::try_parse_from([
+            "praxis_orchestration",
+            "--episodes",
+            "4096",
+            "--epochs",
+            "100",
+            "--seed",
+            "7",
+            "--prepare-only",
+        ])
+        .unwrap();
+        assert!(prepare_praxis_dataset(&args).is_err());
+        args.episodes = 16;
+        args.epochs = 2;
+        args.curriculum = true;
+        assert!(prepare_praxis_dataset(&args).is_err());
     }
 }

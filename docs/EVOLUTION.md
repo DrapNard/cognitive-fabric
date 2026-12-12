@@ -19,6 +19,14 @@ Offline LoRA training remains a separate optional Python experiment; neural
 promotion is disabled. Level D architecture reconstruction remains future
 research.
 
+The Praxis orchestration research binary now has a versioned CPU `--describe`
+contract and a deterministic `--prepare-only` report for a bounded
+outcome-actor-critic profile. It reports distinct procedural train,
+validation, and test seed identities and enforces a 20,000-update ceiling.
+This is preparation metadata only: the durable job schema, reviewed runner
+registry, supervised executor, and inactive candidate registry still support
+Noesis roles only. No Praxis candidate is created or activated by this path.
+
 ## Native training-job ledger and runner registry (schema 13)
 
 The operator can create and inspect bounded immutable training descriptors with

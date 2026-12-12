@@ -1,5 +1,24 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Praxis preparation contract — 2026-12-12
+
+**Praxis trainer descriptor and bounded preparation report: Implemented
+experimentally.** `research/jev-lab/src/bin/praxis_orchestration.rs` provides
+`--describe` for a pinned CPU architecture/trainer contract and `--prepare-only`
+for deterministic procedural train/validation/test seed hashes. The supported
+durable-preparation profile is outcome actor-critic with no curriculum or
+pretraining, 16–4,096 training episodes, 1–100 epochs, and at most 20,000
+updates. Tests cover descriptor bounds, rejected unsupported profiles,
+repeatable disjoint split identities and parameter/update counts. A real
+16-episode CPU smoke run matched the prepared hashes, but achieved 0% learned
+greedy success on both small held-out splits. This does not yet create or
+execute a durable Praxis training job, register an artifact, or prove capability.
+
+**Checks:** research-lab `cargo fmt -- --check`,
+`cargo test --all-targets`, and `cargo clippy --all-targets -- -D warnings`
+passed on 2026-12-12. No root workspace checks were rerun for this
+research-only slice.
+
 ## Modular Noesis Engine path and native HTTP workflow — 2026-12-11
 
 **Modular Noesis architecture and artifact loading: Implemented experimentally.**
@@ -65,9 +84,9 @@ reflection. A shared canonical typed-candidate encoder, nontrivial role
 composition and task-level Engine execution remain. Praxis training is below
 the task-aware heuristic. Independently sourced/multifamily data, durable
 server-owned cognitive sessions, and native tool routing plus evidence
-verification remain. Six provider-agent HTTP tests still fail; see
-`docs/JEV_RESEARCH.md` for exact behavior and the required architecture-safe
-replacement coverage.
+verification remain. An earlier 11 December root test run had six HTTP test
+failures; a later 12 December `cargo test --all-targets` run passed the current
+workspace. The historical failure context is retained in `docs/JEV_RESEARCH.md`.
 
 ## Typed Noesis observations, fixed-pool reflection and multitask Praxis — 2026-12-11
 
