@@ -5612,8 +5612,10 @@ hash-verified show/list/export commands, and enforces `independent_evaluation=fa
 The evaluator hash is report-declared provenance, not executable attestation;
 semantic independence and neural safety evaluation are not established.
 Noesis model/Adam recovery is implemented experimentally in trainer revision
-0.1.4; Praxis optimizer recovery remains incomplete. Dynamic unload/replacement
-and activation also remain incomplete. Neural promotion is still gated. See
+0.1.4 for one pinned role per job; Praxis model/Adam recovery is implemented
+experimentally for its bounded outcome actor-critic profile. Other Praxis
+trainer profiles remain unsupported. Dynamic unload/replacement and activation
+also remain incomplete. Neural promotion is still gated. See
 `docs/EVOLUTION.md` and the latest implementation-matrix entries.
 
 ## Durable multi-role Noesis training smoke — 2026-12-12
