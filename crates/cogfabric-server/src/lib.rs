@@ -41,6 +41,41 @@ pub struct Server {
     allow_native_noesis_reload: bool,
     allow_native_praxis_reload: bool,
 }
+
+/// A durable pair-session claim must not remain `running` if its HTTP handler
+/// is cancelled or dropped before both updated role states are committed.
+struct NoesisPairSessionClaimGuard<'a> {
+    store: &'a cogfabric::store::Store,
+    id: String,
+    revision: u32,
+    armed: bool,
+}
+
+impl<'a> NoesisPairSessionClaimGuard<'a> {
+    fn new(store: &'a cogfabric::store::Store, id: &str, revision: u32) -> Self {
+        Self {
+            store,
+            id: id.to_owned(),
+            revision,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for NoesisPairSessionClaimGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .store
+                .interrupt_noesis_pair_session(&self.id, self.revision);
+        }
+    }
+}
+
 impl Server {
     pub fn new(agent: AgentRuntime, engine: Engine, token: &str) -> anyhow::Result<Self> {
         let agent = if engine.uses_native_lifecycle() {
@@ -1448,29 +1483,41 @@ async fn step_noesis_pair_session(
             )
         }
     };
-    match server.engine.infer_modular_noesis_solver_critic(
-        &request.contract,
-        request.solver_input,
-        request.critic_input,
-        request.attention_mask,
-        claimed.solver_state.clone(),
-        claimed.critic_state.clone(),
-        request.max_steps,
-        request.halt_threshold,
-        stop_signal(&server),
-    ).await {
+    let mut claim_guard =
+        NoesisPairSessionClaimGuard::new(&server.engine.store, &claimed.id, claimed.revision);
+    match server
+        .engine
+        .infer_modular_noesis_solver_critic(
+            &request.contract,
+            request.solver_input,
+            request.critic_input,
+            request.attention_mask,
+            claimed.solver_state.clone(),
+            claimed.critic_state.clone(),
+            request.max_steps,
+            request.halt_threshold,
+            stop_signal(&server),
+        )
+        .await
+    {
         Ok(result) => match server.engine.store.finish_noesis_pair_session_step(
             &claimed,
             result.solver.state.clone(),
             result.critic.state.clone(),
         ) {
-            Ok(session) => Json(json!({"schema_version":1,"result":jev_noesis_pair_response(result),"session":session})).into_response(),
-            Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "Noesis pair session persistence failed"),
+            Ok(session) => {
+                claim_guard.disarm();
+                Json(json!({"schema_version":1,"result":jev_noesis_pair_response(result),"session":session})).into_response()
+            }
+            Err(_) => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Noesis pair session persistence failed",
+            ),
         },
-        Err(_) => {
-            let _ = server.engine.store.interrupt_noesis_pair_session(&id, claimed.revision);
-            error(StatusCode::UNPROCESSABLE_ENTITY, "Native Noesis pair inference failed; session was interrupted")
-        }
+        Err(_) => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Native Noesis pair inference failed; session was interrupted",
+        ),
     }
 }
 
@@ -2079,4 +2126,58 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
     Sse::new(events)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(5)))
         .into_response()
+}
+
+#[cfg(test)]
+mod noesis_pair_claim_guard_tests {
+    use super::NoesisPairSessionClaimGuard;
+    use cogfabric::{
+        jev_model::modular_noesis::{ModularNoesisState, NoesisMechanism},
+        store::Store,
+    };
+
+    fn state(mechanism: NoesisMechanism, cycle: u64) -> ModularNoesisState {
+        ModularNoesisState {
+            format_version: cogfabric::jev_model::modular_noesis::MODULAR_NOESIS_STATE_VERSION,
+            mechanism,
+            model_id: format!("noesis.{}.guard-test", mechanism.canonical_name()),
+            artifact_sha256: if mechanism == NoesisMechanism::Solver {
+                "a".repeat(64)
+            } else {
+                "b".repeat(64)
+            },
+            cycle,
+            entity_ids: vec!["guard-test".into()],
+            latent: vec![0.0; 4],
+            memory: vec![0.0; 4],
+            hypotheses: vec![],
+            actions: vec![],
+        }
+    }
+
+    #[test]
+    fn dropping_a_claim_guard_interrupts_the_uncommitted_pair_session() {
+        let store = Store::in_memory().unwrap();
+        let contract = "c".repeat(64);
+        let session = store
+            .create_noesis_pair_session(
+                &contract,
+                state(NoesisMechanism::Solver, 0),
+                state(NoesisMechanism::Critic, 0),
+            )
+            .unwrap();
+        let claimed = store
+            .claim_noesis_pair_session(&session.id, &contract)
+            .unwrap();
+        let guard = NoesisPairSessionClaimGuard::new(&store, &session.id, claimed.revision);
+        drop(guard);
+
+        assert!(store
+            .finish_noesis_pair_session_step(
+                &claimed,
+                state(NoesisMechanism::Solver, 2),
+                state(NoesisMechanism::Critic, 2),
+            )
+            .is_err());
+    }
 }

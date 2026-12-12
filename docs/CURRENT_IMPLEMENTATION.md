@@ -5813,10 +5813,12 @@ contract digest, and uses an atomic single-writer claim followed by one
 revision-checked update for both states. The authenticated loopback API exposes
 create, step and close routes under `/v1/jev/noesis-pair-sessions`. Each step
 revalidates the contract against the currently loaded role artifacts and keeps
-native model replacement serialized for the whole paired inference. Failed or
-cancelled calls mark the session interrupted and prevent replay; successful
-steps are capped at 64. A Store reopen test verifies persistence and the HTTP
-test verifies auth, joint state advancement and close behavior.
+native model replacement serialized for the whole paired inference. Failed,
+cancelled, or dropped HTTP handlers mark the session interrupted and prevent
+replay; successful steps are capped at 64. A client-disconnect regression
+confirms a claimed session cannot commit after its request future is dropped. A
+Store reopen test verifies persistence and the HTTP tests verify auth, joint
+state advancement, interruption and close behavior.
 
 This composes only the existing Solver→Critic link. It does not provide the
 Planner/Explorer/Reflector/Verifier cycle, ordinary task routing, independent

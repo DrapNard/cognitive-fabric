@@ -118,11 +118,12 @@ behavior as an observed test flake until its cause is established.
 20 stores the Solver and Critic recurrent states together under one pair-contract
 hash. Authenticated loopback create/step/close routes validate the contract
 against the loaded artifacts, serialize each pair step against native model
-replacement, and commit both states in one revision-checked update. A cancelled
-or failed inference interrupts the session so it cannot replay from stale state;
-the 64-step cap applies per paired session. Tests cover authentication, both
-role states advancing together, persistence, contract mismatch, single-writer
-claims and closed-session denial. Outputs remain unverified. This supports only
+replacement, and commit both states in one revision-checked update. A cancelled,
+failed, or dropped HTTP handler interrupts the session so it cannot replay from
+stale state; the 64-step cap applies per paired session. Tests cover
+authentication, both role states advancing together, persistence, contract
+mismatch, single-writer claims, client-disconnect interruption and closed-session
+denial. Outputs remain unverified. This supports only
 the trained Solver→Critic edge; it does not create a multi-role Noesis cycle,
 normal task routing, independent quality evidence or model competence.
 

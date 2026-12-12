@@ -271,6 +271,19 @@ async fn setup_modular_jev() -> (
 async fn setup_modular_jev_pair() -> (
     String,
     Value,
+    Arc<Store>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    setup_modular_jev_pair_with_store(Arc::new(Store::in_memory().unwrap())).await
+}
+
+async fn setup_modular_jev_pair_with_store(
+    store: Arc<Store>,
+) -> (
+    String,
+    Value,
+    Arc<Store>,
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
@@ -278,10 +291,9 @@ async fn setup_modular_jev_pair() -> (
         ModularNoesisManifest, ModularNoesisModel, ModularNoesisPairContract, NoesisMechanism,
     };
     let cfg = Config {
-        max_cycles: 4,
+        max_cycles: 16,
         ..Config::default()
     };
-    let store = Arc::new(Store::in_memory().unwrap());
     let fixture = Arc::new(Fixture {
         calls: AtomicUsize::new(0),
         efforts: std::sync::Mutex::new(Vec::new()),
@@ -322,7 +334,7 @@ async fn setup_modular_jev_pair() -> (
         &"a".repeat(64),
     )
     .unwrap();
-    let engine = Engine::new(cfg, store)
+    let engine = Engine::new(cfg, store.clone())
         .with_modular_noesis_artifacts(artifacts, true)
         .unwrap();
     std::fs::remove_dir_all(root).unwrap();
@@ -333,7 +345,13 @@ async fn setup_modular_jev_pair() -> (
     let handle = tokio::spawn(serve_until(server, listener, async {
         let _ = rx.await;
     }));
-    (base, serde_json::to_value(contract).unwrap(), tx, handle)
+    (
+        base,
+        serde_json::to_value(contract).unwrap(),
+        store,
+        tx,
+        handle,
+    )
 }
 
 fn modular_noesis_body(state: Option<Value>) -> Value {
@@ -498,7 +516,7 @@ async fn modular_noesis_http_loads_critic_and_resumes_hash_bound_state() {
 
 #[tokio::test]
 async fn modular_noesis_pair_http_requires_auth_and_returns_unverified_composed_step() {
-    let (base, contract, stop, handle) = setup_modular_jev_pair().await;
+    let (base, contract, _store, stop, handle) = setup_modular_jev_pair().await;
     let contract_hash =
         cogfabric::jev_model::modular_noesis::ModularNoesisPairContract::from_json_bytes(
             &serde_json::to_vec(&contract).unwrap(),
@@ -591,7 +609,7 @@ async fn modular_noesis_pair_http_requires_auth_and_returns_unverified_composed_
 
 #[tokio::test]
 async fn modular_noesis_pair_http_persists_both_role_states_and_closes_session() {
-    let (base, contract, stop, handle) = setup_modular_jev_pair().await;
+    let (base, contract, _store, stop, handle) = setup_modular_jev_pair().await;
     let client = reqwest::Client::new();
     let create_url = format!("{base}/v1/jev/noesis-pair-sessions");
     let create_body = json!({
@@ -708,6 +726,146 @@ async fn modular_noesis_pair_http_persists_both_role_states_and_closes_session()
     assert_eq!(retry.status(), reqwest::StatusCode::CONFLICT);
     let _ = stop.send(());
     handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pair_session_client_disconnect_interrupts_the_claimed_session() {
+    use cogfabric::store::noesis_pair_sessions::NoesisPairSession;
+
+    let root = std::env::temp_dir().join(format!(
+        "noesis-pair-disconnect-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let database = root.join("fabric.sqlite3");
+    let store = Arc::new(Store::open(&database).unwrap());
+    let (base, contract, store, stop, handle) = setup_modular_jev_pair_with_store(store).await;
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let entity_ids: Vec<String> = (0..64).map(|index| format!("entity-{index}")).collect();
+    let create = client
+        .post(format!("{base}/v1/jev/noesis-pair-sessions"))
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"contract":contract,"entity_ids":entity_ids}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), reqwest::StatusCode::CREATED);
+    let created: Value = create.json().await.unwrap();
+    let session: NoesisPairSession = serde_json::from_value(created["session"].clone()).unwrap();
+    let step_url = format!("{base}/v1/jev/noesis-pair-sessions/{}/step", session.id);
+    let step_body = json!({
+        "schema_version":1,
+        "contract":contract,
+        "solver_input": {
+            "schema_version":2,
+            "observation_features":vec![0.1f32;64 * 3],
+            "candidate_features":vec![0.0f32;64 * 2],
+            "candidate_hypothesis":null
+        },
+        "critic_input": {
+            "schema_version":2,
+            "observation_features":vec![0.1f32;64 * 3],
+            "candidate_features":vec![0.5f32;64 * 2],
+            "candidate_hypothesis":{
+                "id":"candidate.http.pair.disconnect",
+                "values":[{"type":"integer_vector","value":[0,1]}],
+                "confidence":0.5,
+                "origin":"solver"
+            }
+        },
+        "attention_mask":vec![1u8;64 * 64],
+        "max_steps":16,
+        "halt_threshold":1.0
+    });
+    let pending = tokio::spawn(async move {
+        client
+            .post(step_url)
+            .bearer_auth(KEY)
+            .json(&step_body)
+            .send()
+            .await
+    });
+    let status_connection = rusqlite::Connection::open_with_flags(
+        &database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let claimed_status = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status: String = status_connection
+                .query_row(
+                    "SELECT status FROM noesis_pair_sessions WHERE id=?1",
+                    [&session.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if status != "active" {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("HTTP request must claim the pair session before disconnect");
+    if claimed_status != "running" {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let response = pending.await.unwrap().unwrap();
+        let code = response.status();
+        let body = response.text().await.unwrap();
+        panic!("pair inference failed before cancellation: {code} {body}");
+    }
+    if pending.is_finished() {
+        let response = pending.await.unwrap().unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        panic!("the pair request completed before disconnect: {status} {body}");
+    }
+    pending.abort();
+    let _ = pending.await;
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status: String = status_connection
+                .query_row(
+                    "SELECT status FROM noesis_pair_sessions WHERE id=?1",
+                    [&session.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if status == "interrupted" {
+                break;
+            }
+            assert_eq!(
+                status, "running",
+                "disconnected pair session was not interrupted"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("dropped handler must interrupt the pair session");
+
+    let mut solver_next = session.solver_state.clone();
+    let mut critic_next = session.critic_state.clone();
+    solver_next.cycle = 1;
+    critic_next.cycle = 1;
+    assert!(
+        store
+            .finish_noesis_pair_session_step(&session, solver_next, critic_next)
+            .is_err(),
+        "a dropped HTTP claim must be interrupted before stale state can commit"
+    );
+
+    let _ = stop.send(());
+    handle.await.unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
