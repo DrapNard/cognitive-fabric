@@ -1,4 +1,5 @@
 mod finite;
+pub(crate) mod maze4x4;
 mod path;
 pub mod provider;
 #[cfg(feature = "wasm-verifier")]

@@ -25,6 +25,7 @@ struct LoadedNoesisMechanism {
     model: Arc<cogfabric_jev_model::modular_noesis::LoadedModularNoesis>,
     artifact_sha256: String,
     native_candidate: Option<(String, u32)>,
+    native_capability: Option<String>,
 }
 
 /// Explicit opt-in result from the isolated structured-input Jev inference path.
@@ -63,6 +64,7 @@ pub struct ModularNoesisIdentity {
     pub model_id: String,
     pub artifact_sha256: String,
     pub native_candidate: Option<(String, u32)>,
+    pub native_capability: Option<String>,
     pub hidden_width: usize,
 }
 
@@ -768,6 +770,7 @@ impl Engine {
                     model: Arc::new(model),
                     artifact_sha256,
                     native_candidate: None,
+                    native_capability: None,
                 },
             );
         }
@@ -809,6 +812,7 @@ impl Engine {
                     model: Arc::new(model),
                     artifact_sha256,
                     native_candidate: None,
+                    native_capability: None,
                 },
             );
         }
@@ -859,6 +863,7 @@ impl Engine {
                 bail!("Registered native candidate architecture identity changed")
             }
             pinned.native_candidate = Some((candidate.id, candidate.version));
+            pinned.native_capability = Some(candidate.capability);
         }
         drop(models);
         Ok(engine)
@@ -902,8 +907,28 @@ impl Engine {
             model_id: pinned.model.manifest.model_id.clone(),
             artifact_sha256: pinned.artifact_sha256.clone(),
             native_candidate: pinned.native_candidate.clone(),
+            native_capability: pinned.native_capability.clone(),
             hidden_width: pinned.model.dimensions().hidden_width,
         })
+    }
+
+    /// Return the exact immutable manifest loaded for one role. Task adapters
+    /// must validate its semantic schema as well as tensor dimensions.
+    pub fn modular_noesis_manifest(
+        &self,
+        mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+    ) -> Result<cogfabric_jev_model::modular_noesis::ModularNoesisManifest> {
+        Ok(self
+            .modular_noesis_models
+            .as_ref()
+            .context("Modular Noesis artifacts are not enabled on this Engine")?
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?
+            .get(&mechanism)
+            .with_context(|| format!("No approved {:?} artifact is loaded", mechanism))?
+            .model
+            .manifest
+            .clone())
     }
 
     /// Atomically replace one loaded Noesis role from the operator's current
@@ -1007,6 +1032,7 @@ impl Engine {
                 model: Arc::new(model),
                 artifact_sha256: artifact_sha256.clone(),
                 native_candidate: Some((candidate.id.clone(), candidate.version)),
+                native_capability: Some(candidate.capability.clone()),
             },
         );
         if let Err(error) = tx.commit() {
@@ -1020,6 +1046,7 @@ impl Engine {
             model_id,
             artifact_sha256,
             native_candidate: Some((candidate.id, candidate.version)),
+            native_capability: Some(candidate.capability),
             hidden_width,
         })
     }
@@ -1104,6 +1131,7 @@ impl Engine {
             model_id: loaded.model.manifest.model_id.clone(),
             artifact_sha256: loaded.artifact_sha256.clone(),
             native_candidate: loaded.native_candidate.clone(),
+            native_capability: loaded.native_capability.clone(),
             hidden_width: loaded.model.dimensions().hidden_width,
         })
     }
@@ -2882,10 +2910,162 @@ impl Engine {
         let mut language_reservation = None;
         let mut initial_interpretation = None;
         let mut translated_solver_request = None;
+        let (native_cancel_tx, native_cancel_rx) = tokio::sync::watch::channel(false);
         let language_boundary =
             self.cfg.language_model().is_some() && profile != ExecutionProfile::Alone;
         let execution = async {
             session.record_verifier_provider_snapshot(query)?;
+            if let Some(maze) = crate::verification::maze4x4::Maze4x4::from_query(query)? {
+                if profile != ExecutionProfile::Full {
+                    session.stop_reason = "maze_solver_requires_full_profile".into();
+                    return Ok((
+                        "The native maze Solver is available only in the full execution profile."
+                            .into(),
+                        "unsupported".into(),
+                    ));
+                }
+                use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+                let identity = self.modular_noesis_identity(NoesisMechanism::Solver)?;
+                let manifest = self.modular_noesis_manifest(NoesisMechanism::Solver)?;
+                anyhow::ensure!(
+                    identity.native_candidate.is_some()
+                        && identity.native_capability.as_deref() == Some("maze.solve")
+                        && manifest.task_schema_id.as_deref()
+                            == Some(
+                                cogfabric_jev_model::modular_noesis::
+                                    MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+                            )
+                        && manifest.observation_width
+                            == crate::verification::maze4x4::OBSERVATION_WIDTH
+                        && manifest.candidate_width
+                            == crate::verification::maze4x4::CANDIDATE_WIDTH
+                        && manifest.output_width == crate::verification::maze4x4::OUTPUT_WIDTH,
+                    "Loaded Solver is not a registered candidate for the maze4x4/v1 task schema"
+                );
+                let task_policy = crate::security::TaskPolicy::native_maze_solver(&id)?;
+                task_policy.authorize(&id, "noesis", "maze.solve")?;
+                self.store.event(
+                    &id,
+                    "native_task_capability_grant",
+                    "security-kernel",
+                    task_policy.snapshot(),
+                )?;
+                let (observation_features, attention_mask) = maze.model_inputs();
+                let input = cogfabric_jev_model::modular_noesis::ModularNoesisInput::new(
+                    observation_features,
+                    vec![
+                        0.0;
+                        crate::verification::maze4x4::CELLS
+                            * crate::verification::maze4x4::CANDIDATE_WIDTH
+                    ],
+                );
+                let input_sha256 =
+                    store::sha256(&serde_json::to_vec(&(&input, &attention_mask, &identity))?);
+                self.store.event(
+                    &id,
+                    "native_solver_task_pin",
+                    "praxis",
+                    json!({
+                        "format_version":1,
+                        "capability":"maze.solve",
+                        "task_schema_id":manifest.task_schema_id,
+                        "native_candidate_id":identity.native_candidate.as_ref().map(|candidate|&candidate.0),
+                        "native_candidate_version":identity.native_candidate.as_ref().map(|candidate|candidate.1),
+                        "model_id":identity.model_id,
+                        "artifact_sha256":identity.artifact_sha256,
+                        "input_sha256":input_sha256,
+                        "max_invocations":1,
+                        "verified":false
+                    }),
+                )?;
+                let state = self.initialize_modular_noesis_state(
+                    NoesisMechanism::Solver,
+                    (0..crate::verification::maze4x4::CELLS)
+                        .map(|cell| format!("cell-{cell}"))
+                        .collect(),
+                )?;
+                let max_steps = self.cfg.max_cycles.clamp(1, 3);
+                let mut cancellation = native_cancel_rx.clone();
+                let cancel_inference = async move {
+                    while !*cancellation.borrow() {
+                        if cancellation.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let inference = self
+                    .infer_modular_noesis(
+                        NoesisMechanism::Solver,
+                        input,
+                        attention_mask,
+                        vec![0.0; manifest.message_width],
+                        state,
+                        max_steps,
+                        1.0,
+                        cancel_inference,
+                    )
+                    .await?;
+                session.resources.calls = session.resources.calls.saturating_add(1);
+                session.resources.cycles = session
+                    .resources
+                    .cycles
+                    .saturating_add(inference.steps as u32);
+                session.resources.inference_ms += inference.elapsed_ms;
+                session.verification_attempted = true;
+                let proposal = crate::verification::maze4x4::Maze4x4::decode_actions(
+                    &maze,
+                    &inference.candidate_logits,
+                );
+                let verified = match proposal {
+                    Ok(path) => maze.check(&path).map(|()| path),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = &verified {
+                    self.store.event(
+                        &id,
+                        "verification",
+                        "verifier-r",
+                        json!({
+                            "checker":"maze4x4/v1",
+                            "candidate_task_id":inference.task_id,
+                            "native_candidate_id":identity.native_candidate.as_ref().map(|candidate|&candidate.0),
+                            "artifact_sha256":identity.artifact_sha256,
+                            "verified":false,
+                            "reason":error.to_string().chars().take(200).collect::<String>()
+                        }),
+                    )?;
+                    session.has_solution = true;
+                    session.stop_reason = "native_maze_proposal_rejected".into();
+                    return Ok((
+                        "The native Solver proposal failed independent maze verification.".into(),
+                        "rejected".into(),
+                    ));
+                }
+                let path = verified.expect("verified maze path");
+                let answer = serde_json::to_string(&path)?;
+                session.has_solution = true;
+                session.verified = true;
+                session.verified_criterion = Some("maze4x4/v1");
+                session.stop_reason = "verified".into();
+                evidence.push(format!(
+                    "verified:maze4x4/v1:{}",
+                    store::sha256(answer.as_bytes())
+                ));
+                self.store.event(
+                    &id,
+                    "verification",
+                    "verifier-r",
+                    json!({
+                        "checker":"maze4x4/v1",
+                        "candidate_task_id":inference.task_id,
+                        "native_candidate_id":identity.native_candidate.as_ref().map(|candidate|&candidate.0),
+                        "artifact_sha256":identity.artifact_sha256,
+                        "answer_sha256":store::sha256(answer.as_bytes()),
+                        "verified":true
+                    }),
+                )?;
+                return Ok((answer, "completed".into()));
+            }
             let retrieval_requested = !self.cfg.noesis_only
                 && matches!(
                     profile,
@@ -3689,11 +3869,18 @@ impl Engine {
                 tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
             }
         };
-        tokio::pin!(cancel);
+        let cancel_signal = async {
+            cancel.await;
+            let _ = native_cancel_tx.send(true);
+        };
+        tokio::pin!(cancel_signal);
         let result: Result<(String, String)> = tokio::select! {
             biased;
-            _=&mut cancel=>Ok(("Task cancelled".into(),"cancelled".into())),
-            _=deadline_reached=>Ok(("Task wall clock budget exhausted".into(),"exhausted".into())),
+            _=&mut cancel_signal=>Ok(("Task cancelled".into(),"cancelled".into())),
+            _=deadline_reached=>{
+                let _ = native_cancel_tx.send(true);
+                Ok(("Task wall clock budget exhausted".into(),"exhausted".into()))
+            },
             result=execution=>result,
         };
         let result = match (result, language_reservation.take()) {
@@ -3709,7 +3896,7 @@ impl Engine {
                 );
                 tokio::select! {
                     biased;
-                    _=&mut cancel => Ok(("Task cancelled".into(), "cancelled".into())),
+                    _=&mut cancel_signal => Ok(("Task cancelled".into(), "cancelled".into())),
                     _=async { tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await } =>
                         Ok(("Task wall clock budget exhausted".into(), "exhausted".into())),
                     result=presentation => result.map(|answer| (answer,status)),
@@ -5153,6 +5340,117 @@ mod execution_settings_tests {
             .await
             .is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn maze_task_pins_native_solver_and_uses_independent_verification() {
+        use cogfabric_jev_model::modular_noesis::{
+            encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
+        };
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        store::bootstrap(&store).unwrap();
+        let engine = Engine::new(
+            Config {
+                max_cycles: 3,
+                ..Config::default()
+            },
+            store.clone(),
+        );
+        let engine = if let Some(path) = std::env::var_os("CGF_MAZE_SOLVER_MANIFEST") {
+            engine
+                .with_modular_noesis_artifacts(
+                    [(NoesisMechanism::Solver, std::path::PathBuf::from(path))].into(),
+                    true,
+                )
+                .unwrap()
+        } else {
+            let device = cogfabric_jev_model::cpu_device();
+            let model =
+                ModularNoesisModel::new(NoesisMechanism::Solver, 6, 2, 12, 4, 5, &device).unwrap();
+            let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+            let mut manifest = ModularNoesisManifest::for_model(
+                "noesis.solver.maze-fixture.v1",
+                NoesisMechanism::Solver,
+                &model,
+                1,
+                &checkpoint,
+            );
+            manifest.task_schema_id = Some(
+                cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID.into(),
+            );
+            let manifest_bytes = manifest.to_json_bytes().unwrap();
+            let bundle = encode_artifact_bundle(&manifest_bytes, &checkpoint).unwrap();
+            engine
+                .with_modular_noesis_bundles([(NoesisMechanism::Solver, bundle)].into(), true)
+                .unwrap()
+        };
+        let query = r#"maze4x4:{"walls":[],"start":0,"goal":1}"#;
+        let missing_candidate = engine.run(query, "fast").await.unwrap();
+        assert_eq!(missing_candidate.status, "failed");
+        engine
+            .modular_noesis_models
+            .as_ref()
+            .unwrap()
+            .write()
+            .unwrap()
+            .get_mut(&NoesisMechanism::Solver)
+            .unwrap()
+            .native_candidate = Some(("candidate-maze-fixture".into(), 7));
+        engine
+            .modular_noesis_models
+            .as_ref()
+            .unwrap()
+            .write()
+            .unwrap()
+            .get_mut(&NoesisMechanism::Solver)
+            .unwrap()
+            .native_capability = Some("unrelated.capability".into());
+        let wrong_capability = engine.run(query, "fast").await.unwrap();
+        assert_eq!(wrong_capability.status, "failed");
+        engine
+            .modular_noesis_models
+            .as_ref()
+            .unwrap()
+            .write()
+            .unwrap()
+            .get_mut(&NoesisMechanism::Solver)
+            .unwrap()
+            .native_capability = Some("maze.solve".into());
+
+        let outcome = engine.run(query, "fast").await.unwrap();
+        assert!(matches!(outcome.status.as_str(), "completed" | "rejected"));
+        assert_eq!(outcome.calls, 1);
+        assert!((1..=3).contains(&outcome.cycles));
+        let trace = store.task(&outcome.task_id).unwrap();
+        let events = trace["events"].as_array().unwrap();
+        let grant = events
+            .iter()
+            .find(|event| event["kind"] == "native_task_capability_grant")
+            .unwrap();
+        assert!(grant["payload"]["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|grant| grant["actor"] == "noesis" && grant["capability"] == "maze.solve"));
+        let pin = events
+            .iter()
+            .find(|event| event["kind"] == "native_solver_task_pin")
+            .unwrap();
+        assert_eq!(
+            pin["payload"]["native_candidate_id"],
+            "candidate-maze-fixture"
+        );
+        assert_eq!(pin["payload"]["native_candidate_version"], 7);
+        assert_eq!(
+            pin["payload"]["task_schema_id"],
+            "jev.noesis.maze4x4-solver/v1"
+        );
+        assert!(events.iter().any(|event| {
+            event["kind"] == "verification"
+                && event["payload"]["checker"] == "maze4x4/v1"
+                && event["payload"]["candidate_task_id"].is_string()
+        }));
     }
 
     #[tokio::test]

@@ -26,6 +26,10 @@ pub const MAX_TYPED_CANDIDATES: usize = 32;
 pub const MAX_REASONING_ACTIONS: usize = 128;
 pub const MAX_REASONING_FEATURE_WIDTH: usize = 4096;
 pub const MODULAR_NOESIS_INPUT_SCHEMA_VERSION: u16 = 2;
+/// Fixed task semantics for the supervised 4x4 Solver used by the research
+/// trainer. The manifest field is optional for compatibility, but task
+/// execution must require this exact identifier before adapting inputs.
+pub const MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID: &str = "jev.noesis.maze4x4-solver/v1";
 
 /// Separate trainable policies for the five Noesis responsibilities. Each
 /// artifact has its own Arche weights; modules can be trained or replaced
@@ -787,6 +791,8 @@ pub struct ModularNoesisManifest {
     pub training_steps: u64,
     pub parameter_count: usize,
     pub checkpoint_sha256: String,
+    #[serde(default)]
+    pub task_schema_id: Option<String>,
 }
 
 /// A versioned contract for a single trained Noesis message direction. Role
@@ -935,6 +941,7 @@ impl ModularNoesisManifest {
             training_steps,
             parameter_count: model.parameter_count(),
             checkpoint_sha256: format!("{:x}", Sha256::digest(checkpoint)),
+            task_schema_id: None,
         }
     }
 
@@ -961,6 +968,13 @@ impl ModularNoesisManifest {
                 && (1..=4096).contains(&self.output_width)
                 && self.training_steps > 0
                 && self.parameter_count > 0
+                && self.task_schema_id.as_ref().is_none_or(|schema_id| {
+                    schema_id == MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID
+                        && self.mechanism == NoesisMechanism::Solver
+                        && self.observation_width == 6
+                        && self.candidate_width == 2
+                        && self.output_width == 5
+                })
                 && self.checkpoint_sha256.len() == 64
                 && self
                     .checkpoint_sha256

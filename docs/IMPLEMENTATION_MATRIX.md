@@ -1,5 +1,40 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Native Noesis task routing for a bounded maze contract — 2026-12-12
+
+**Task-specific native routing: Implemented experimentally.** The Solver trainer
+now marks 4×4 maze artifacts with `jev.noesis.maze4x4-solver/v1`. Candidate
+registration for `maze.solve` requires that schema and the Noesis Solver role.
+Ordinary full-profile Engine tasks using the strict `maze4x4:{...}` input are
+sent to a pinned Solver candidate only when its task schema and dimensions
+match. The Engine grants only `noesis:maze.solve` for that task, allows one
+native inference call and at most three cycles, records candidate/artifact/input
+pins, and independently checks the proposed route with the maze verifier. A
+failed proposal stays rejected; there is no deterministic fallback. Parser,
+checker, grant, candidate-denial, pin and execution tests pass. A fresh CPU
+training smoke (seed 827, 12/4/4 generated examples, one epoch) emitted a
+9,912-parameter artifact with the expected task schema and 25% greedy
+trajectory success on four same-runner test examples. An Engine smoke can load
+that actual artifact via `CGF_MAZE_SOLVER_MANIFEST`; its candidate identity is
+test-injected, so this is not yet a complete persisted train-register-select-
+execute lifecycle for this task contract. The task surface is fixed to reachable
+4×4 mazes, and the tiny same-runner metric is not evidence of general reasoning
+competence. Other task families and normal Noesis multi-role composition remain
+unrouted.
+
+**Status:** Experimental; candidate registry and task execution are connected
+for this one versioned capability only. Broader native model routing, real
+operator-selected candidate end-to-end execution, HTTP task workflow coverage,
+and independent skill evaluation remain open.
+
+**Checks:** format, all-target check, all-target tests, and all-target Clippy
+pass on the final rerun; the `noesis_roles` trainer's 17 unit tests pass, and
+the seed-827 artifact passes the Engine task-route regression. An earlier
+full-suite run intermittently failed two existing Noesis pair HTTP fixtures
+with checkpoint digest mismatches; both passed in a concurrent focused rerun
+and in the subsequent full suite. Treat that fixture behavior as an observed
+test flake until its cause is established.
+
 ## Durable contract-bound Solver→Critic sessions — 2026-12-12
 
 **Paired Noesis session persistence: Implemented experimentally.** SQLite schema

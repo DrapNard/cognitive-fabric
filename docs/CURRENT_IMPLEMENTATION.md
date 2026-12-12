@@ -1,5 +1,28 @@
 # Current Rust implementation
 
+## Native Solver route for versioned 4×4 maze tasks — 2026-12-12
+
+The Noesis Solver trainer now pins the `jev.noesis.maze4x4-solver/v1` task
+schema in its artifact manifest. Registration of a `maze.solve` native
+candidate checks the Solver role and this exact schema. In the full Engine
+profile, a strict `maze4x4:{"walls":[...],"start":N,"goal":N}` task is
+encoded to that model's fixed six-value cell observation, 16×16 adjacency mask,
+and five-action output. The host grants only the task-local `noesis:maze.solve`
+capability, makes one native call with a three-cycle maximum, records the
+candidate, artifact and input pins, and independently verifies the resulting
+path. Invalid proposals are rejected without fallback. Parser, verifier,
+registration constraint and Engine permission/pinning regressions pass.
+
+A fresh seed-827 CPU training run used 12/4/4 generated train/validation/test
+examples and one epoch, producing a 9,912-parameter artifact with the expected
+schema and 25% greedy trajectory success on four same-runner test examples. The
+Engine task-route smoke can load this actual artifact through
+`CGF_MAZE_SOLVER_MANIFEST`; its candidate identity is injected by the test, so
+the task-specific persisted train-register-select-execute loop is not yet
+validated end to end. This is a fixed, reachable 4×4 maze contract, not general
+pathfinding or evidence of learned reasoning quality. Other candidate task
+schemas still do not enter ordinary task routing.
+
 ## Server-owned Noesis sessions — 2026-12-12
 
 SQLite schema 19 adds bounded, durable sessions for the separately loaded

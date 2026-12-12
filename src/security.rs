@@ -59,6 +59,12 @@ impl TaskPolicy {
         Self::scoped(task, &[(role, "cognitive.infer")])
     }
 
+    /// Task-local grant for the one typed, read-only 4x4 native maze Solver.
+    /// It does not authorize graph solving, tools, or arbitrary Jev inputs.
+    pub(crate) fn native_maze_solver(task: &str) -> Result<Self> {
+        Self::scoped(task, &[("noesis", "maze.solve")])
+    }
+
     fn reasoning_scoped(task: &str, finite_search: bool) -> Result<Self> {
         let mut grants = vec![
             ("interface", "llm.generate"),
@@ -146,7 +152,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
         "interface" => matches!(capability, "llm.generate"),
         "noesis" => matches!(
             capability,
-            "knowledge.search" | "math.evaluate" | "cognitive.infer"
+            "knowledge.search" | "math.evaluate" | "cognitive.infer" | "maze.solve"
         ),
         "praxis" => matches!(
             capability,

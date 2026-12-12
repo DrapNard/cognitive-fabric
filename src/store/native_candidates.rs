@@ -597,6 +597,12 @@ impl Store {
                 },
             "Native candidate requires a supported supervised Jev job contract"
         );
+        if job.spec.capability == "maze.solve" {
+            ensure!(
+                !praxis_candidate && job.spec.role == "solver",
+                "maze.solve candidates require the native Noesis Solver role"
+            );
+        }
         let trainer_sha256 = job
             .trainer_sha256
             .as_deref()
@@ -738,7 +744,13 @@ impl Store {
                 loaded.manifest.architecture_id == job.spec.architecture_id
                     && loaded.manifest.mechanism.canonical_name() == job.spec.role
                     && loaded.manifest.parameter_count
-                        <= job.spec.max_trainable_parameters as usize,
+                        <= job.spec.max_trainable_parameters as usize
+                    && (job.spec.capability != "maze.solve"
+                        || loaded.manifest.task_schema_id.as_deref()
+                            == Some(
+                                cogfabric_jev_model::modular_noesis::
+                                    MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+                            )),
                 "Native artifact does not match the completed job contract"
             );
         }

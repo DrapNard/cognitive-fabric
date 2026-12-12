@@ -1568,13 +1568,18 @@ fn evaluate_role(
     let mut solver_reachable_states = 0usize;
     let mut solver_trajectory_successes = 0usize;
     let checkpoint = checkpoint_bytes(&model)?;
-    let manifest = ModularNoesisManifest::for_model(
+    let mut manifest = ModularNoesisManifest::for_model(
         format!("noesis.{}.maze.seed-{seed}", mechanism.canonical_name()),
         mechanism,
         &model,
         args.epochs as u64,
         &checkpoint,
     );
+    if mechanism == NoesisMechanism::Solver {
+        manifest.task_schema_id = Some(
+            cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID.into(),
+        );
+    }
     let manifest_bytes = manifest.to_json_bytes()?;
     let loaded = LoadedModularNoesis::load_bytes(&manifest_bytes, &checkpoint, device.clone())?;
 
@@ -1863,13 +1868,19 @@ fn artifact_manifest_for_eval(
     seed: u64,
 ) -> Result<ModularNoesisManifest> {
     let bytes = checkpoint_bytes(model)?;
-    Ok(ModularNoesisManifest::for_model(
+    let mut manifest = ModularNoesisManifest::for_model(
         format!("eval.{}.seed-{seed}", mechanism.canonical_name()),
         mechanism,
         model,
         1,
         &bytes,
-    ))
+    );
+    if mechanism == NoesisMechanism::Solver {
+        manifest.task_schema_id = Some(
+            cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID.into(),
+        );
+    }
+    Ok(manifest)
 }
 
 fn argmax(values: &[f32]) -> usize {
