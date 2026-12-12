@@ -23,6 +23,7 @@ struct ExperimentalJevModel {
 struct LoadedNoesisMechanism {
     model: Arc<cogfabric_jev_model::modular_noesis::LoadedModularNoesis>,
     artifact_sha256: String,
+    native_candidate: Option<(String, u32)>,
 }
 
 /// Explicit opt-in result from the isolated structured-input Jev inference path.
@@ -380,6 +381,8 @@ impl Engine {
                 "mechanism":mechanism.canonical_name(),
                 "model_id":pinned.model.manifest.model_id,
                 "artifact_sha256":pinned.artifact_sha256,
+                "native_candidate_id":pinned.native_candidate.as_ref().map(|candidate| candidate.0.as_str()),
+                "native_candidate_version":pinned.native_candidate.as_ref().map(|candidate| candidate.1),
                 "input_sha256":input_digest,
                 "candidate_conditioned":mechanism == cogfabric_jev_model::modular_noesis::NoesisMechanism::Critic,
                 "max_steps":max_steps,
@@ -568,6 +571,7 @@ impl Engine {
                 LoadedNoesisMechanism {
                     model: Arc::new(model),
                     artifact_sha256,
+                    native_candidate: None,
                 },
             );
         }
@@ -608,11 +612,59 @@ impl Engine {
                 LoadedNoesisMechanism {
                     model: Arc::new(model),
                     artifact_sha256,
+                    native_candidate: None,
                 },
             );
         }
         self.modular_noesis_models = Some(Arc::new(models));
         Ok(self)
+    }
+
+    /// Load candidates resolved from the immutable native registry. Candidate
+    /// identity is retained in dispatch audit events; the rows remain inactive.
+    pub fn with_registered_modular_noesis_candidates(
+        self,
+        candidates: std::collections::BTreeMap<
+            cogfabric_jev_model::modular_noesis::NoesisMechanism,
+            (
+                crate::store::native_candidates::NativeModelCandidate,
+                Vec<u8>,
+            ),
+        >,
+        human_approve: bool,
+    ) -> Result<Self> {
+        if candidates.is_empty() || candidates.len() > 5 {
+            bail!("Select one to five registered native Noesis candidates")
+        }
+        let bundles = candidates
+            .iter()
+            .map(|(mechanism, (_, bundle))| (*mechanism, bundle.clone()))
+            .collect();
+        let mut engine = self.with_modular_noesis_bundles(bundles, human_approve)?;
+        let models = Arc::make_mut(
+            engine
+                .modular_noesis_models
+                .as_mut()
+                .expect("bundle loader populated Noesis models"),
+        );
+        for (mechanism, (candidate, bundle)) in candidates {
+            if candidate.state != "inactive"
+                || candidate.role != mechanism.canonical_name()
+                || candidate.version == 0
+                || candidate.artifact_bytes != bundle.len() as u64
+                || candidate.artifact_sha256 != crate::store::sha256(&bundle)
+            {
+                bail!("Registered native candidate identity does not match its role")
+            }
+            let pinned = models
+                .get_mut(&mechanism)
+                .ok_or_else(|| anyhow::anyhow!("Selected Noesis candidate was not loaded"))?;
+            if pinned.model.manifest.architecture_id != candidate.architecture_id {
+                bail!("Registered native candidate architecture identity changed")
+            }
+            pinned.native_candidate = Some((candidate.id, candidate.version));
+        }
+        Ok(engine)
     }
 
     /// Initialize a state snapshot bound to the currently loaded role artifact.

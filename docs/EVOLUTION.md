@@ -90,13 +90,16 @@ pass the bundle to `Engine::with_modular_noesis_bundles(..., true)`, which
 requires `model.select` authority and explicit approval, pins the bundle hash
 inside that Engine instance, and does not change global configuration. The
 inference result remains `unverified`; a separate independently implemented
-evaluator and task-level verification remain required.
+evaluator and task-level verification remain required. `cogfabric-server` can
+pin `--native-noesis-candidate ID@VERSION` selections at startup with the
+required `--approve-native-noesis-candidates` flag. Its existing authenticated
+`/v1/jev/noesis-step` route can call only the mechanisms loaded for that process.
 
 Schema migration, atomic rollback, duplicate registration, immutable inactive
 state, artifact reload and real native Engine inference have focused tests.
-Optimizer/RNG recovery, independent evaluation, service/CLI selection of these
-candidate IDs, dynamic unload/replacement, and a production-safe activation gate
-remain incomplete. The Jev research runners remain experimental programs. Do not
+Optimizer/RNG recovery, independent evaluation, dynamic unload/replacement,
+direct CLI inference, and a production-safe activation gate remain incomplete.
+The Jev research runners remain experimental programs. Do not
 treat registry provenance as proof of model quality or useful capability.
 
 ## Offline training experiment validation

@@ -31,6 +31,12 @@ struct Args {
     /// Accept model-key/inventory evidence for OpenAI tool proposals; no response-instance attestation.
     #[arg(long)]
     allow_client_model_key_evidence: bool,
+    /// Pin an immutable native Noesis candidate by ID@VERSION for this server process.
+    #[arg(long = "native-noesis-candidate", action = clap::ArgAction::Append, requires = "approve_native_noesis_candidates")]
+    native_noesis_candidate: Vec<String>,
+    /// Explicitly approve loading the pinned native Noesis candidate set into this process.
+    #[arg(long, requires = "native_noesis_candidate")]
+    approve_native_noesis_candidates: bool,
     #[command(subcommand)]
     worker: Option<Worker>,
 }
@@ -88,6 +94,8 @@ async fn main() -> Result<()> {
             || args.bind_client_existing_native_models
             || args.activate_client_native_models
             || args.allow_client_model_key_evidence
+            || !args.native_noesis_candidate.is_empty()
+            || args.approve_native_noesis_candidates
             || args.typed_module_worker
         {
             anyhow::bail!("Policy options are not valid for worker commands")
@@ -134,6 +142,9 @@ async fn main() -> Result<()> {
     }
     if args.native_lifecycle_policy.is_some() && args.typed_module_worker {
         anyhow::bail!("Set typed_module_worker inside the approved native lifecycle policy")
+    }
+    if args.approve_native_noesis_candidates && args.native_noesis_candidate.is_empty() {
+        anyhow::bail!("Native Noesis candidate approval requires at least one pinned candidate")
     }
     // Read and validate reviewed policy before configuration or runtime state
     // is loaded. HTTP requests cannot replace this pinned policy.
@@ -204,7 +215,21 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let engine = Engine::new(cfg, store);
+    let native_candidate_root = cfg.home.join("training-artifacts");
+    let engine = Engine::new(cfg, store.clone());
+    let engine = if args.native_noesis_candidate.is_empty() {
+        engine
+    } else {
+        let candidates = load_native_noesis_candidates(
+            &store,
+            &args.native_noesis_candidate,
+            &native_candidate_root,
+        )?;
+        engine.with_registered_modular_noesis_candidates(
+            candidates,
+            args.approve_native_noesis_candidates,
+        )?
+    };
     let engine = if args.typed_module_worker {
         engine.with_builtin_module_worker()?
     } else {
@@ -237,4 +262,56 @@ async fn main() -> Result<()> {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await
+}
+
+fn load_native_noesis_candidates(
+    store: &Store,
+    selections: &[String],
+    artifact_root: &std::path::Path,
+) -> Result<
+    std::collections::BTreeMap<
+        cogfabric::jev_model::modular_noesis::NoesisMechanism,
+        (
+            cogfabric::store::native_candidates::NativeModelCandidate,
+            Vec<u8>,
+        ),
+    >,
+> {
+    use cogfabric::jev_model::modular_noesis::NoesisMechanism;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    anyhow::ensure!(
+        !selections.is_empty() && selections.len() <= 5,
+        "Select one to five native Noesis candidates"
+    );
+    let mut ids = BTreeSet::new();
+    let mut models = BTreeMap::new();
+    for selection in selections {
+        let (id, version) = selection
+            .split_once('@')
+            .ok_or_else(|| anyhow::anyhow!("Native Noesis candidate must use ID@VERSION"))?;
+        let version: u32 = version.parse()?;
+        anyhow::ensure!(
+            version > 0 && ids.insert(id.to_owned()),
+            "Duplicate candidate or invalid candidate version"
+        );
+        let (candidate, bundle) = store.native_candidate_bundle(id, artifact_root)?;
+        anyhow::ensure!(
+            candidate.version == version,
+            "Native Noesis candidate version changed"
+        );
+        let mechanism = match candidate.role.as_str() {
+            "solver" => NoesisMechanism::Solver,
+            "critic" => NoesisMechanism::Critic,
+            "explorer" => NoesisMechanism::Explorer,
+            "planner" => NoesisMechanism::Planner,
+            "reflector" => NoesisMechanism::Reflector,
+            _ => anyhow::bail!("Unsupported native Noesis candidate role"),
+        };
+        anyhow::ensure!(
+            models.insert(mechanism, (candidate, bundle)).is_none(),
+            "Only one pinned candidate per Noesis mechanism may be loaded"
+        );
+    }
+    Ok(models)
 }

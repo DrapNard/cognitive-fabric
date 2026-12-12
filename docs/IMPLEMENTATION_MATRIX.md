@@ -9081,9 +9081,9 @@ also passes; it now guarantees a changed digest even when the original begins wi
 `cargo clippy --workspace --all-targets -- -D warnings` pass. Artifact-dependent
 Engine smokes and installed OpenCode tests remain intentionally ignored.
 
-The next milestone is a compatible optimizer/RNG checkpoint format, independent
-held-out evaluation, and an inactive native artifact registry. Job output remains
-outside the active Engine model set.
+The next milestone is an immutable pretraining test snapshot and a separately
+pinned held-out evaluator. Compatible optimizer/RNG recovery also remains open;
+job output stays outside the active model set.
 
 ## Content-bound Noesis training data — 2026-12-12
 
@@ -9115,8 +9115,19 @@ artifact/report validation remains part of the end-to-end training-job tests.
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
 | Versioned native Noesis artifact registration | Partial | Schema-14 `native_model_candidates`, `Store::register_native_candidate`, `native-candidate register/list`; validates completed runner-pinned v2 job, result hashes, bundle, Flex-loaded role/architecture/parameter cap; immutable inactive rows and append-only audit | Same-runner evaluation is non-independent; only format-2 Noesis artifacts are accepted; no activation, independent evaluator, or candidate-ID-based service dispatch |
-| Execution of a registered bundle | Partial | `Store::native_candidate_bundle` revalidates provenance/content; `Engine::with_modular_noesis_bundles` requires `model.select` and explicit approval; regression runs a registered Solver artifact through native inference and asserts `unverified` | Per-instance load only; no dynamic unload/replacement, durable selection policy, independent result verification, or active registry state |
+| Execution of a registered bundle | Partial | `Store::native_candidate_bundle` revalidates provenance/content; `Engine::with_registered_modular_noesis_candidates` requires `model.select` and explicit approval; regression runs a registered Solver artifact through native inference and asserts `unverified` | Fixed startup selection only; no dynamic unload/replacement, independent result verification, or active registry state |
 | Schema migration and registry integrity | Implemented | v13→14 migration, atomic conflict rollback, duplicate job rejection, immutable/inactive-state triggers, artifact tamper checks and role/architecture validation | Same-user DB/file modification remains detectable integrity failure, not hostile-owner isolation |
 
 Focused verification: `cargo test --lib store::native_candidates::tests` and
 `cargo test --lib execution_settings_tests::modular_noesis_critic_loads_independently_and_carries_state` pass. The small Solver integration uses a synthetic untrained initialization serialized as an artifact fixture; it verifies loading and inference plumbing only, not a trained candidate or useful competence.
+
+## Server startup selection of registered Noesis candidates — 2026-12-12
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Operator-pinned candidate service loading | Partial | `crates/cogfabric-server/src/main.rs`: repeated `--native-noesis-candidate ID@VERSION` plus required `--approve-native-noesis-candidates`; Store revalidates the artifact and Engine retains registry ID/version in dispatch audit; no client-supplied candidate selector | Candidate loading is limited to five Noesis roles and per-process memory; dynamic replacement/unload, API result verification, and independent evaluator remain |
+
+`crates/cogfabric-server/tests/native_candidate_startup.rs` covers missing
+selection/approval denials. Core tests cover bundle provenance, explicit
+`model.select`, native execution and audit identity. The `/v1/jev/noesis-step`
+route remains authenticated and returns `verified=false`.

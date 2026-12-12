@@ -5335,9 +5335,9 @@ The same trainer supplies the held-out metric, so it is not independent
 evaluation. Durable format-2 execution currently supports Solver jobs only;
 Critic/Explorer/Planner/Reflector remain direct experimental runner modes because
 their datasets depend on a trained Solver output. Schema 14 adds a separate
-immutable native candidate registry and explicit in-memory Engine loading for
-registered artifact bundles. Registration always records `inactive`; Engine
-loading requires operator approval and leaves results unverified. Independent
-evaluation, ID-based service selection, optimizer/RNG recovery, and activation
-remain incomplete. Neural promotion is still gated. See `docs/EVOLUTION.md` and
+immutable native candidate registry and explicit Engine loading for registered
+artifact bundles. Registration always records `inactive`; in-memory or
+server-startup loading requires operator approval and leaves results unverified.
+Independent evaluation, optimizer/RNG recovery, dynamic unload/replacement, and
+activation remain incomplete. Neural promotion is still gated. See `docs/EVOLUTION.md` and
 the latest implementation-matrix entries.

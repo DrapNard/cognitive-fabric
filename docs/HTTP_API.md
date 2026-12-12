@@ -66,6 +66,29 @@ Ctrl-C stops admission, cancels pending turns and drains native ownership for
 up to ten seconds. Cleanup failure disables further native worker admission and
 makes shutdown exit with an error; inspect its audit before restarting.
 
+## Explicit native Noesis candidate selection
+
+After registering a completed supervised artifact with
+`cogfabric native-candidate register JOB_ID`, an operator may pin one or more
+inactive candidates to a server process by immutable candidate ID and version:
+
+```bash
+cargo run -p cogfabric-server -- --home "$HOME/.local/share/cogfabric-http" \
+  --bind 127.0.0.1:8234 \
+  --native-noesis-candidate CANDIDATE_UUID@1 \
+  --approve-native-noesis-candidates
+```
+
+Repeat `--native-noesis-candidate ID@VERSION` to load distinct Noesis roles.
+Each bundle is revalidated against the stored job and artifact hashes before the
+server starts, and the operator must approve loading. The selected set is fixed
+for that process. Client requests can call only the mechanisms already loaded;
+they cannot select another candidate or alter global model configuration. The
+native `/v1/jev/noesis-step` result remains unverified and grants no tool or
+external-action authority. The registry row remains `inactive`; per-process
+loading is not promotion, independent evaluation or evidence of useful model
+competence. Candidate selection currently supports supervised Solver artifacts.
+
 Native conversations support direct inference and opt-in managed inference.
 Enable the latter before starting the server:
 

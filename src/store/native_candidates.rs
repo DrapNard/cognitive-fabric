@@ -442,10 +442,13 @@ mod tests {
         .unwrap();
         let state = loaded.initialize_state(vec!["entity-a".into()]).unwrap();
         let engine = crate::engine::Engine::new(crate::config::Config::default(), store.clone())
-            .with_modular_noesis_bundles(
-                [(NoesisMechanism::Solver, registered_bundle)]
-                    .into_iter()
-                    .collect(),
+            .with_registered_modular_noesis_candidates(
+                [(
+                    NoesisMechanism::Solver,
+                    (candidate.clone(), registered_bundle),
+                )]
+                .into_iter()
+                .collect(),
                 true,
             )
             .unwrap();
@@ -468,6 +471,18 @@ mod tests {
         assert_eq!(inference.mechanism, NoesisMechanism::Solver);
         assert_eq!(inference.status, "unverified");
         assert!(!inference.verified);
+        let trace = store.task(&inference.task_id).unwrap();
+        let dispatch = trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["kind"] == "jev_modular_dispatch")
+            .unwrap();
+        assert_eq!(dispatch["payload"]["native_candidate_id"], candidate.id);
+        assert_eq!(
+            dispatch["payload"]["native_candidate_version"],
+            candidate.version
+        );
         let db = store.lock().unwrap();
         assert!(db
             .execute("UPDATE native_model_candidates SET state='active'", [])
