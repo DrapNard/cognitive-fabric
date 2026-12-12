@@ -100,6 +100,14 @@ in a caller-persisted `state`; send that state with the next request to continue
 State from a different model, artifact or candidate pin is rejected. Each call
 executes one native step, remains unverified, and cannot invoke tools or external
 actions. The server does not persist this Praxis state as a durable session.
+For server-owned recurrent state, `POST /v1/jev/praxis-sessions` creates a
+SQLite-backed session pinned to the loaded model/artifact/candidate. Then call
+`POST /v1/jev/praxis-sessions/{id}/step` with `{ "schema_version": 1,
+"features": [...] }`; the server atomically claims each step, persists latent
+memory and returns the incremented cycle/revision. Sessions allow at most 64
+steps. Concurrent claims conflict; inference failures mark the session
+interrupted, which prevents replay after an uncertain step. Session memory is
+bounded and is never treated as authority to invoke tools or external actions.
 
 Native conversations support direct inference and opt-in managed inference.
 Enable the latter before starting the server:

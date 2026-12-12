@@ -590,6 +590,37 @@ async fn native_jev_graph_step_is_authenticated_structured_and_persistent() {
     assert_eq!(praxis_continuation.status(), reqwest::StatusCode::OK);
     let continued: Value = praxis_continuation.json().await.unwrap();
     assert_eq!(continued["state"]["cycle"], 2);
+    let session_response = client
+        .post(format!("{base}/v1/jev/praxis-sessions"))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(session_response.status(), reqwest::StatusCode::CREATED);
+    let session_body: Value = session_response.json().await.unwrap();
+    let session_id = session_body["session"]["id"].as_str().unwrap();
+    let session_step_url = format!("{base}/v1/jev/praxis-sessions/{session_id}/step");
+    let session_step = client
+        .post(&session_step_url)
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"features":[0.2,0.1,-0.1]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(session_step.status(), reqwest::StatusCode::OK);
+    let session_output: Value = session_step.json().await.unwrap();
+    assert_eq!(session_output["session"]["cycle"], 1);
+    assert_eq!(session_output["session"]["steps"], 1);
+    let replay = client
+        .post(&session_step_url)
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"features":[0.2,0.1,-0.1]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), reqwest::StatusCode::OK);
+    let session_output: Value = replay.json().await.unwrap();
+    assert_eq!(session_output["session"]["cycle"], 2);
     let mut stale_state = praxis_output["state"].clone();
     stale_state["artifact_sha256"] = json!("0".repeat(64));
     assert_eq!(

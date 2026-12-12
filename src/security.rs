@@ -173,6 +173,8 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "model.register"
                 | "model.select"
                 | "model.lifecycle"
+                | "jev.praxis.session.create"
+                | "jev.praxis.session.step"
                 | "storage.retention"
                 | "storage.checkpoint"
                 | "storage.backup"

@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[path = "store/agent_sessions_migration_tests.rs"]
 mod agent_sessions_migration_tests;
 pub mod native_candidates;
+pub mod praxis_sessions;
 #[cfg(test)]
 mod skill_inventory_tests;
 pub mod training_jobs;
@@ -56,7 +57,29 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 17;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 18;
+
+const PRAXIS_SESSIONS_SCHEMA_V18: &str = r#"
+CREATE TABLE praxis_sessions (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ model_id TEXT NOT NULL CHECK(length(CAST(model_id AS BLOB)) BETWEEN 1 AND 128),
+ artifact_sha256 TEXT NOT NULL CHECK(length(CAST(artifact_sha256 AS BLOB)) BETWEEN 1 AND 160),
+ candidate_id TEXT CHECK(candidate_id IS NULL OR length(CAST(candidate_id AS BLOB))=36),
+ candidate_version INTEGER CHECK(candidate_version IS NULL OR candidate_version BETWEEN 1 AND 1000000),
+ memory_json TEXT NOT NULL CHECK(length(CAST(memory_json AS BLOB)) BETWEEN 2 AND 32768),
+ cycle INTEGER NOT NULL CHECK(cycle BETWEEN 0 AND 4096),
+ revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 4096),
+ steps INTEGER NOT NULL CHECK(steps BETWEEN 0 AND 64),
+ status TEXT NOT NULL CHECK(status IN ('active','running','interrupted','closed')),
+ created REAL NOT NULL, updated REAL NOT NULL,
+ CHECK((candidate_id IS NULL)=(candidate_version IS NULL))
+);
+CREATE INDEX praxis_sessions_status_updated ON praxis_sessions(status,updated);
+CREATE TRIGGER praxis_sessions_quota BEFORE INSERT ON praxis_sessions
+WHEN (SELECT count(*) FROM praxis_sessions)>=4096
+BEGIN SELECT RAISE(ABORT,'Praxis session capacity exhausted'); END;
+PRAGMA user_version=18;
+"#;
 
 const NATIVE_CANDIDATES_SCHEMA_V14: &str = r#"
 CREATE TABLE native_model_candidates (
@@ -900,6 +923,9 @@ impl Store {
         }
         if version < 17 {
             tx.execute_batch(NATIVE_CANDIDATE_SELECTIONS_SCHEMA_V17)?;
+        }
+        if version < 18 {
+            tx.execute_batch(PRAXIS_SESSIONS_SCHEMA_V18)?;
         }
         tx.commit()?;
         Ok(Self {

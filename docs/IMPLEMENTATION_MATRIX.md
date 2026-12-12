@@ -22,17 +22,23 @@ immutable and inactive. A regression test verifies registration and bundle
 reload, durable operator pinning and native Engine inference with the selected
 candidate identity returned in the unverified outcome. The loopback server can
 load that pin at startup and exposes `/v1/jev/praxis-step` for one structured
-decision; it does not grant tool permissions.
+decision; it does not grant tool permissions. SQLite schema 18 adds bounded
+Praxis sessions with model/artifact/candidate pins, atomic single-writer step
+claims, persisted latent memory, a 64-step cap, and fail-closed interrupted
+state. The authenticated loopback API creates sessions and advances them
+without client-managed memory; tests cover persistence progression, replay
+denial, wrong-artifact rejection and HTTP execution.
 
 **Remaining lifecycle gap:** Praxis is not yet incorporated into broader task
-orchestration or durable sessions. Candidate changes require process restart;
-dynamic replacement/unloading is absent. Generated split identities are not
-independent data provenance, and same-runner evaluation is not independent.
+orchestration. Candidate changes require process restart; dynamic
+replacement/unloading is absent. Generated split identities are not independent
+data provenance, and same-runner evaluation is not independent.
 
 **Checks:** root `cargo fmt --all -- --check`, `cargo check --all-targets`,
-`cargo test --all-targets` (935 library tests passed, one ignored, plus all
-binary and integration targets), and `cargo clippy --all-targets -- -D warnings`
-passed on 2026-12-12. The end-to-end CLI CPU smoke also completed successfully.
+`cargo test --all-targets` (937 library tests passed, one ignored, and all
+binary and integration targets passed), and `cargo clippy --all-targets -- -D warnings`
+passed on 2026-12-12. The session HTTP progression test and the end-to-end CLI
+CPU training/server smoke also completed successfully.
 
 ## Modular Noesis Engine path and native HTTP workflow — 2026-12-11
 

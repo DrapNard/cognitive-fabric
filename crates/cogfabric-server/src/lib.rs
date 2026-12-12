@@ -2,7 +2,7 @@
 mod listener;
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{
@@ -74,6 +74,11 @@ impl Server {
             .route("/v1/jev/graph-step", post(jev_graph_step))
             .route("/v1/jev/noesis-step", post(jev_noesis_step))
             .route("/v1/jev/praxis-step", post(jev_praxis_step))
+            .route("/v1/jev/praxis-sessions", post(create_praxis_session))
+            .route(
+                "/v1/jev/praxis-sessions/{id}/step",
+                post(step_praxis_session),
+            )
             .fallback(|| async { error(StatusCode::NOT_FOUND, "Unknown API route") })
             .layer(DefaultBodyLimit::max(512 * 1024))
             .layer(middleware::from_fn_with_state(self.clone(), authorize))
@@ -125,6 +130,13 @@ struct PraxisStepRequest {
     features: Vec<f32>,
     #[serde(default)]
     state: Option<PraxisStepState>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PraxisSessionStepRequest {
+    schema_version: u16,
+    features: Vec<f32>,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -527,6 +539,149 @@ async fn jev_praxis_step(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Native Praxis inference failed",
         ),
+    }
+}
+
+async fn create_praxis_session(State(server): State<Server>) -> Response {
+    let identity = match server
+        .engine
+        .experimental_jev_identity(cogfabric::jev::Role::Praxis)
+    {
+        Ok(identity) => identity,
+        Err(_) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "No native Praxis artifact is enabled",
+            )
+        }
+    };
+    match server.engine.store.create_praxis_session(
+        &identity.model_id,
+        &identity.artifact_sha256,
+        identity.native_candidate,
+        identity.hidden_width,
+    ) {
+        Ok(session) => (
+            StatusCode::CREATED,
+            Json(json!({"schema_version":1,"session":session})),
+        )
+            .into_response(),
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Unable to create Praxis session",
+        ),
+    }
+}
+
+async fn step_praxis_session(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 64 * 1024)
+        .and_then(|value| Ok(serde_json::from_value::<PraxisSessionStepRequest>(value)?))
+    {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid Praxis session step request",
+            )
+        }
+    };
+    if request.features.is_empty()
+        || request.features.len() > 512
+        || request
+            .features
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > 16.0)
+    {
+        return error(StatusCode::BAD_REQUEST, "Invalid Praxis feature vector");
+    }
+    let _permit = match server.admission.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server request capacity exhausted",
+            )
+        }
+    };
+    let identity = match server
+        .engine
+        .experimental_jev_identity(cogfabric::jev::Role::Praxis)
+    {
+        Ok(identity) => identity,
+        Err(_) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "No native Praxis artifact is enabled",
+            )
+        }
+    };
+    if request.features.len() != identity.observation_width {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Praxis feature vector has the wrong width",
+        );
+    }
+    let claimed = match server.engine.store.claim_praxis_session(
+        &id,
+        &identity.model_id,
+        &identity.artifact_sha256,
+        &identity.native_candidate,
+    ) {
+        Ok(session) => session,
+        Err(_) => {
+            return error(
+                StatusCode::CONFLICT,
+                "Praxis session is unavailable or pinned to another artifact",
+            )
+        }
+    };
+    match server
+        .engine
+        .infer_experimental_jev_vector(
+            cogfabric::jev::Role::Praxis,
+            request.features,
+            claimed.memory.clone(),
+        )
+        .await
+    {
+        Ok(result) => match server
+            .engine
+            .store
+            .finish_praxis_session_step(&claimed, &result.cognition.latent)
+        {
+            Ok(session) => {
+                Json(json!({"schema_version":1,"result":result,"session":session})).into_response()
+            }
+            Err(_) => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Praxis session persistence failed",
+            ),
+        },
+        Err(_) => {
+            let _ = server
+                .engine
+                .store
+                .interrupt_praxis_session(&id, claimed.revision);
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Native Praxis inference failed; session was interrupted",
+            )
+        }
     }
 }
 
