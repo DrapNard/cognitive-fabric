@@ -9361,17 +9361,20 @@ also passes; it now guarantees a changed digest even when the original begins wi
 `cargo clippy --workspace --all-targets -- -D warnings` pass. Artifact-dependent
 Engine smokes and installed OpenCode tests remain intentionally ignored.
 
-The next milestone is binding the separate evaluator identity, snapshot and
-report into the durable job/candidate lifecycle. This experiment does not prove
-semantic independence or neural safety. Praxis optimizer/RNG recovery also
-remains open.
+That milestone is now implemented for single Solver candidates: schema 16
+stores a separate evaluator report bound to the supplied evaluator binary,
+candidate artifact and frozen input-only snapshot. Pair evaluation still has
+only the trainer's same-runner report; neither report proves semantic
+independence or neural safety. Praxis checkpoint recovery is implemented
+experimentally for its bounded outcome actor-critic profile; other trainer
+profiles remain unsupported.
 
 ## Content-bound Noesis training data — 2026-12-12
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
 | Role-scoped Noesis training and reproducible train/validation/test identities | Implemented experimentally | `research/jev-lab/src/bin/noesis_roles.rs`; `--role` trains one selected role plus the Solver teacher dependency; serialized split hashes bind consumed maze/episode values, with teacher checkpoint digest retained as separate lineage metadata; mutation and role-selection regressions | The current generator is synthetic and fixed-size. This records data identity but does not prove semantic independence, external provenance, or independent evaluation. |
-| Noesis optimizer checkpoint, pair jobs, and exact-update recovery | Implemented experimentally | `crates/cogfabric-jev-model/src/training_checkpoint.rs`, `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/src/bin/noesis_roles.rs`; format-1 checkpoint metadata preserves old single-role decode and adds a distinct pair-run identity; trainer revision 0.1.5 pair profile pins the content-derived dataset, teacher weights, pair run hash, split hashes, 3× update cap and combined 19,824 parameter budget; durable runner validates resume/adoption and report contents, then stores both role artifact bundles plus their pair contract as one inactive bundle. Pair preparation, format-2 create/execute, and SIGINT checkpoint/adoption/resume completed in real CPU CLI smokes; the interrupted job persisted at step 8, then a fresh CLI completed it with a 315,573-byte pair bundle. Pair checkpoint validator, budget, descriptor, preparation, legacy-checkpoint and trainer-resume tests pass. | Held-out evaluation is same-runner and not independent; no pair candidate registration or activation is implied; multi-seed recovery and learned competence remain unestablished. Praxis optimizer recovery remains experimental for its bounded outcome actor-critic profile; other Praxis trainers remain unsupported. |
+| Noesis optimizer checkpoint, pair jobs, and exact-update recovery | Implemented experimentally | `crates/cogfabric-jev-model/src/training_checkpoint.rs`, `src/store/training_jobs.rs`, `src/store/noesis_pair_candidates.rs`, `src/main.rs`, `research/jev-lab/src/bin/noesis_roles.rs`; format-1 checkpoint metadata preserves old single-role decode and adds a distinct pair-run identity; trainer revision 0.1.5 pair profile pins the content-derived dataset, teacher weights, pair run hash, split hashes, 3× update cap and combined 19,824 parameter budget; durable runner validates resume/adoption and report contents, then stores both role artifact bundles plus their pair contract as one inactive bundle. Pair preparation, format-2 create/execute, SIGINT checkpoint/adoption/resume, inactive candidate registration, explicit selection and guarded startup serving completed in CPU CLI/server smokes. | Held-out evaluation is same-runner and not independent; pair candidates have no separate evaluator ledger and remain unverified; multi-seed recovery and learned competence remain unestablished. Praxis optimizer recovery remains experimental for its bounded outcome actor-critic profile; other Praxis trainers remain unsupported. |
 
 Verification: research-lab `cargo test --manifest-path research/jev-lab/Cargo.toml
 --bin noesis_roles` passes all 17 role-runner tests; research-lab format check
