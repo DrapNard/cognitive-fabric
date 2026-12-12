@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 15;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 16;
 
 const NATIVE_CANDIDATES_SCHEMA_V14: &str = r#"
 CREATE TABLE native_model_candidates (
@@ -106,6 +106,61 @@ CREATE TRIGGER native_model_candidate_events_no_delete BEFORE DELETE ON native_m
  SELECT RAISE(ABORT,'native candidate events are append-only');
 END;
 PRAGMA user_version=14;
+"#;
+
+const NATIVE_CANDIDATE_EVALUATIONS_SCHEMA_V16: &str = r#"
+CREATE TABLE native_model_candidate_evaluations (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ candidate_id TEXT NOT NULL REFERENCES native_model_candidates(id) ON DELETE RESTRICT,
+ candidate_version INTEGER NOT NULL CHECK(candidate_version BETWEEN 1 AND 1000000),
+ artifact_sha256 TEXT NOT NULL CHECK(length(artifact_sha256)=64 AND artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ evaluator_id TEXT NOT NULL CHECK(evaluator_id='jev_lab.noesis_solver_evaluator'),
+ evaluator_revision TEXT NOT NULL CHECK(evaluator_revision='0.1.1'),
+ evaluator_sha256 TEXT NOT NULL CHECK(length(evaluator_sha256)=64 AND evaluator_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_sha256 TEXT NOT NULL CHECK(length(snapshot_sha256)=64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_split TEXT NOT NULL CHECK(snapshot_split='held_out_test'),
+ snapshot_generator_id TEXT NOT NULL CHECK(snapshot_generator_id='jev_lab.noesis_solver_snapshot'),
+ snapshot_generator_revision TEXT NOT NULL CHECK(snapshot_generator_revision='1'),
+ cases INTEGER NOT NULL CHECK(cases BETWEEN 1 AND 10000),
+ successes INTEGER NOT NULL CHECK(successes BETWEEN 0 AND cases),
+ metric_name TEXT NOT NULL CHECK(metric_name='solver_trajectory_success_rate'),
+ metric_value REAL NOT NULL CHECK(metric_value BETWEEN 0.0 AND 1.0),
+ independent_evaluation INTEGER NOT NULL CHECK(independent_evaluation=0),
+ report_sha256 TEXT NOT NULL CHECK(length(report_sha256)=64 AND report_sha256 NOT GLOB '*[^0-9a-f]*'),
+ report_bytes BLOB NOT NULL CHECK(length(report_bytes) BETWEEN 1 AND 2000000),
+ created REAL NOT NULL,
+ UNIQUE(candidate_id,report_sha256),
+ CHECK(length(report_bytes)>0),
+ CHECK(abs(metric_value - (1.0 * successes / cases)) < 0.000000000001)
+);
+CREATE INDEX native_model_candidate_evaluations_candidate
+ ON native_model_candidate_evaluations(candidate_id,id);
+CREATE TRIGGER native_model_candidate_evaluations_quota BEFORE INSERT ON native_model_candidate_evaluations
+WHEN (SELECT count(*) FROM native_model_candidate_evaluations)>=4096
+ OR (SELECT coalesce(sum(length(report_bytes)),0) FROM native_model_candidate_evaluations)+length(NEW.report_bytes)>64000000
+BEGIN SELECT RAISE(ABORT,'native candidate evaluation ledger capacity exhausted'); END;
+CREATE TRIGGER native_model_candidate_evaluations_no_update BEFORE UPDATE ON native_model_candidate_evaluations BEGIN
+ SELECT RAISE(ABORT,'native candidate evaluations are append-only');
+END;
+CREATE TRIGGER native_model_candidate_evaluations_no_delete BEFORE DELETE ON native_model_candidate_evaluations BEGIN
+ SELECT RAISE(ABORT,'native candidate evaluations are append-only');
+END;
+CREATE TABLE native_model_candidate_evaluation_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ evaluation_id TEXT NOT NULL REFERENCES native_model_candidate_evaluations(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind='evaluation_recorded'),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE INDEX native_model_candidate_evaluation_events_record
+ ON native_model_candidate_evaluation_events(evaluation_id,id);
+CREATE TRIGGER native_model_candidate_evaluation_events_no_update BEFORE UPDATE ON native_model_candidate_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'native candidate evaluation events are append-only');
+END;
+CREATE TRIGGER native_model_candidate_evaluation_events_no_delete BEFORE DELETE ON native_model_candidate_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'native candidate evaluation events are append-only');
+END;
+PRAGMA user_version=16;
 "#;
 
 const MANAGED_RESIDENCY_SCHEMA: &str = r#"
@@ -805,6 +860,9 @@ impl Store {
         }
         if version < 15 {
             tx.execute_batch(crate::episodic_memory::SCHEMA_V15)?;
+        }
+        if version < 16 {
+            tx.execute_batch(NATIVE_CANDIDATE_EVALUATIONS_SCHEMA_V16)?;
         }
         tx.commit()?;
         Ok(Self {

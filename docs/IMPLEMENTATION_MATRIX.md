@@ -9153,7 +9153,7 @@ implemented by this slice.
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
 | Versioned input-only held-out snapshot | Partial | `research/jev-lab/src/noesis_maze_snapshot.rs` and `prepare_noesis_solver_snapshot`: bounded 4×4 cases contain only IDs/endpoints/walls; exact-byte SHA-256, strict fields, connectivity/duplicate checks, no-follow reads and create-new read-only output | Snapshot lifecycle is operator-run and not pinned into training-job specs; synthetic generator has no external source or semantic independence review |
-| Separate native Solver evaluation executable | Partial | `noesis_solver_evaluator`: verifies artifact/snapshot hashes, Flex-loads fixed Solver architecture, performs bounded CPU rollout and independently checks route legality/goal arrival; report binds executable, artifact and snapshot hashes | Report is not stored in SQLite/candidate row; `independent_evaluation=false` remains correct; no neural safety evaluation or task-level verification |
+| Separate native Solver evaluation executable | Partial | `noesis_solver_evaluator`: verifies artifact/snapshot hashes, Flex-loads fixed Solver architecture, performs bounded CPU rollout and independently checks route legality/goal arrival; report binds executable, artifact and snapshot hashes; schema 16 stores bounded report bytes as inactive-candidate provenance | Evaluator SHA remains report-declared rather than attested; `independent_evaluation=false` remains correct; no neural safety evaluation or task-level verification |
 | Real small-scale train-register-serve workflow | Experimental | CPU format-2 job: 8 updates, 9,912 parameters; registered inactive Solver v1 and invoked through authenticated `/v1/jev/noesis-step`; HTTP task trace contains candidate ID/version, response is unverified | One synthetic 4×4 seed and tiny split only; no competence claim, other roles, multi-seed generalization or measured utility |
 
 The supervised runner's own 8-case route score was 0.375. The separate
@@ -9164,3 +9164,23 @@ snapshot and artifact hashes are recorded in the run output; it states
 `independent_evaluation=false` because semantic or external-source independence
 has not been established. Root workspace checks passed after this addition; the
 research-lab all-target tests, strict Clippy and format checks also passed.
+
+## Inactive candidate evaluator-report ledger — 2026-12-12
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Durable operator recording of separate Solver reports | Partial | Schema 16 append-only `native_model_candidate_evaluations` and event ledger; `native-candidate record-evaluation ... --approve`; fixed report contract, false independence flag, exact report SHA/BLOB, candidate version/artifact binding, quotas, integrity-checked show/list/export | Evaluator executable SHA is self-declared report data, not attested; semantic/external-source independence and neural safety evaluation remain unproven; no activation or promotion gate |
+| Migration and integrity behavior | Implemented | v15→16 transactional schema migration, immutable rows/events, duplicate and mismatch rejection, malformed/inconsistent report checks, artifact/report tamper checks and migration rollback test | Database owner can bypass triggers; integrity hashes detect content changes but do not provide signatures or hostile-owner isolation |
+
+The ledger records provenance only. It does not activate, promote, or mark a
+candidate safe or independently evaluated.
+
+## Native candidate options in capability-gap preparation — 2026-12-12
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Surface exact-capability inactive native candidates during gap preparation | Partial | `src/gaps.rs` filters the bounded candidate registry by exact capability and `inactive` state; options expose role/version/job/artifact hash and explicitly require operator loading while remaining unverified | Candidate labels do not route work or register a provider; only current Solver startup loading exists; no dynamic expert activation or general Praxis integration |
+| Keep native options separate from available capabilities and permissions | Implemented | `available_now` still derives solely from reviewed skill/provider registries; candidate preparation remains human-cli-only and creates no candidate or permission; exact-match/state regression test | Tests exercise filtering plus existing unavailable case separately; no full native-capability-to-expert execution path |
+
+Native candidates shown in the gap response are advisory operator-load options,
+not evidence that an expert is active, usable or verified.

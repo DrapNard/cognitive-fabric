@@ -125,6 +125,17 @@ observation with timing overhead, not physical task attribution, GPU isolation,
 weight attestation, verifier evidence or permission. No result can promote a model
 or increase the original inference/tool/deadline/resource ceilings.
 
+## Inactive native candidates in gap reports
+
+Capability-gap preparation may display exact-capability native candidate
+metadata only when the registry marks that immutable record inactive. The
+response labels candidates unverified and requires explicit operator loading.
+Candidate metadata cannot satisfy `available_now`, become a provider, choose a
+route, change candidate/task state or grant a model capability. Only human-cli
+can prepare the gap report; existing model-selection authority and startup
+approval gates remain separate. Artifact and evaluator hashes provide
+integrity/provenance checks, not attestation, safety or competence evidence.
+
 ## Local source discovery drafts
 
 Discovery enumerates a selected directory descriptor through trusted Linux procfs,

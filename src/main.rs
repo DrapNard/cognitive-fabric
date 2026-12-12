@@ -823,7 +823,28 @@ enum Command {
 
 #[derive(Subcommand)]
 enum NativeCandidateAction {
-    Register { job_id: String },
+    Register {
+        job_id: String,
+    },
+    /// Record a bounded separate Solver evaluator report; this never activates a candidate.
+    RecordEvaluation {
+        candidate_id: String,
+        report: PathBuf,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// List hash-verified evaluation reports recorded for one candidate.
+    Evaluations {
+        candidate_id: String,
+    },
+    /// Inspect a recorded evaluation report's metadata and integrity.
+    Evaluation {
+        evaluation_id: String,
+    },
+    /// Write the exact hash-verified report bytes to stdout.
+    EvaluationReport {
+        evaluation_id: String,
+    },
     List,
 }
 
@@ -1786,6 +1807,34 @@ async fn run_cli() -> Result<()> {
             NativeCandidateAction::Register { job_id } => serde_json::to_value(
                 store.register_native_candidate(job_id, &cfg.home.join("training-artifacts"))?,
             )?,
+            NativeCandidateAction::RecordEvaluation {
+                candidate_id,
+                report,
+                approve,
+            } => {
+                if !approve {
+                    anyhow::bail!("Recording a candidate evaluation requires --approve");
+                }
+                let bytes = security::read_regular_bytes(
+                    report,
+                    cogfabric::store::native_candidates::MAX_NATIVE_EVALUATION_REPORT_BYTES,
+                )?;
+                serde_json::to_value(
+                    store.record_native_candidate_evaluation(candidate_id, &bytes)?,
+                )?
+            }
+            NativeCandidateAction::Evaluation { evaluation_id } => {
+                serde_json::to_value(store.native_candidate_evaluation(evaluation_id)?)?
+            }
+            NativeCandidateAction::Evaluations { candidate_id } => {
+                serde_json::to_value(store.native_candidate_evaluations(candidate_id)?)?
+            }
+            NativeCandidateAction::EvaluationReport { evaluation_id } => {
+                let bytes = store.native_candidate_evaluation_report(evaluation_id)?;
+                use std::io::Write;
+                std::io::stdout().write_all(&bytes)?;
+                return Ok(());
+            }
             NativeCandidateAction::List => serde_json::to_value(store.native_model_candidates()?)?,
         };
         return output(value, cli.json);

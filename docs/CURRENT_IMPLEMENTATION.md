@@ -5338,11 +5338,15 @@ their datasets depend on a trained Solver output. Schema 14 adds a separate
 immutable native candidate registry and explicit Engine loading for registered
 artifact bundles. Registration always records `inactive`; in-memory or
 server-startup loading requires operator approval and leaves results unverified.
-The separate Solver evaluator exists as a research executable, but its report is
-not attached to the candidate registry and semantic independence is not
-established. Optimizer/RNG recovery, dynamic unload/replacement, and activation
-remain incomplete. Neural promotion is still gated. See `docs/EVOLUTION.md` and
-the latest implementation-matrix entries.
+The separate Solver evaluator exists as a research executable. Schema 16 adds an
+append-only operator-recorded report ledger bound to the candidate version and
+artifact hash. It stores exact bounded report bytes in SQLite, exposes
+hash-verified show/list/export commands, and enforces `independent_evaluation=false`.
+The evaluator hash is report-declared provenance, not executable attestation;
+semantic independence and neural safety evaluation are not established.
+Optimizer/RNG recovery, dynamic unload/replacement, and activation remain
+incomplete. Neural promotion is still gated. See `docs/EVOLUTION.md` and the
+latest implementation-matrix entries.
 
 ## Hash-only episodic memory — 2026-12-12
 
@@ -5372,8 +5376,9 @@ native Solver artifact through the Flex CPU loader, runs three bounded steps,
 then deterministically checks route legality and goal arrival. Its report binds
 the snapshot, artifact and evaluator executable hashes. The report correctly
 sets `independent_evaluation:false`: semantic or external-source independence
-and neural safety have not been established, and the evaluator is not integrated
-into SQLite candidate records.
+and neural safety have not been established. Schema 16 records its bounded
+report bytes against an inactive candidate as operator-reviewed provenance;
+the copied evaluator SHA is not executable attestation.
 
 A real CPU lifecycle smoke used seed 991, 8/4/8 train/validation/test mazes,
 one epoch, 8 optimizer updates and 9,912 trainable parameters. The supervised
@@ -5385,3 +5390,35 @@ trainer's route score was 0.375 on its 8 generated test mazes. A separate
 evaluation of that same artifact scored 0.5 (4/8) on an 8-case snapshot prepared
 before the supervised run. The two scores use different generated case sets and
 are not a controlled comparison or evidence of useful general reasoning.
+
+## Inactive candidate evaluator-report ledger — 2026-12-12
+
+Schema 16 adds append-only candidate evaluation rows and an append-only event
+ledger. `native-candidate record-evaluation CANDIDATE_ID REPORT.json --approve`
+strictly parses a bounded standalone Solver evaluator report, requires the
+fixed evaluator/snapshot contract, `independent_evaluation=false`, consistent
+case counts and success ratio, and a matching still-inactive candidate
+artifact/version. Exact report bytes are stored as a bounded SQLite BLOB under
+per-report, aggregate-byte and row quotas. The show/list commands recheck the
+stored report digest; export writes the exact report bytes after the same check.
+
+This records operator-reviewed provenance only. Evaluator executable SHA is
+copied from the report and is not attested; this ledger does not prove
+independence, model quality, neural safety, candidate approval, activation or
+promotion. Candidate loading and activation behavior are unchanged.
+
+## Inactive native candidates in capability-gap preparation — 2026-12-12
+
+`candidate prepare-gap TASK_ID --capability ID` now lists bounded native
+candidate records only when their capability exactly matches the requested gap
+and their registry state is `inactive`. Each option carries its role, version,
+job ID, architecture and artifact hash, and is explicitly marked
+`verified=false` and `requires_operator_load=true`.
+
+These records remain distinct from `available_now`, which is computed only from
+reviewed skill/provider registries. Listing a native candidate neither loads it,
+registers it as a provider, changes task or candidate state, grants permissions,
+nor verifies capability. The operator must review and explicitly load an exact
+candidate through the existing guarded native Noesis startup path. Current
+native candidate execution remains limited to Solver; capability labels do not
+drive general expert routing.

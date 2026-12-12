@@ -8,6 +8,44 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct InactiveNativeCandidateOption {
+    pub candidate_id: String,
+    pub capability: String,
+    pub role: String,
+    pub version: u32,
+    pub job_id: String,
+    pub artifact_sha256: String,
+    pub architecture_id: String,
+    pub architecture_revision: String,
+    pub state: &'static str,
+    pub verified: bool,
+    pub requires_operator_load: bool,
+}
+
+fn inactive_native_candidate_options(
+    candidates: impl IntoIterator<Item = crate::store::native_candidates::NativeModelCandidate>,
+    capability: &str,
+) -> Vec<InactiveNativeCandidateOption> {
+    candidates
+        .into_iter()
+        .filter(|candidate| candidate.capability == capability && candidate.state == "inactive")
+        .map(|candidate| InactiveNativeCandidateOption {
+            candidate_id: candidate.id,
+            capability: candidate.capability,
+            role: candidate.role,
+            version: candidate.version,
+            job_id: candidate.job_id,
+            artifact_sha256: candidate.artifact_sha256,
+            architecture_id: candidate.architecture_id,
+            architecture_revision: candidate.architecture_revision,
+            state: "inactive",
+            verified: false,
+            requires_operator_load: true,
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 pub struct Preparation {
     pub task_id: String,
@@ -15,6 +53,7 @@ pub struct Preparation {
     pub gap_event_id: i64,
     pub gap_checksum: String,
     pub available_now: bool,
+    pub inactive_native_candidates: Vec<InactiveNativeCandidateOption>,
     pub next_steps: Vec<&'static str>,
     pub candidate_created: bool,
     pub permissions_granted: bool,
@@ -58,6 +97,8 @@ pub(crate) fn prepare_before(
     if !crate::registry::identifier(capability) {
         bail!("Invalid capability identity")
     }
+    let inactive_native_candidates =
+        inactive_native_candidate_options(store.native_model_candidates()?, capability);
     inspect(store, deadline, |connection| {
         let db = connection.transaction()?;
         let mut statement = db.prepare("SELECT id,substr(payload,1,16001) FROM events WHERE task_id=?1 AND EXISTS(SELECT 1 FROM tasks WHERE id=?1) AND kind='capability_gap' AND source='praxis' ORDER BY id DESC LIMIT 65")?;
@@ -104,7 +145,7 @@ pub(crate) fn prepare_before(
         )
         .is_some();
         db.commit()?;
-        Ok(Preparation {task_id:task.into(), capability:capability.into(), gap_event_id:id, gap_checksum:checksum,
+        Ok(Preparation {task_id:task.into(), capability:capability.into(), gap_event_id:id, gap_checksum:checksum, inactive_native_candidates,
         available_now:available, next_steps:vec!["Reuse an available reviewed skill before preparing new artifacts", "Review and register reference capability metadata if absent", "Select a reviewed source catalog and approve licensed source documents before preparing a quarantined RAG candidate", "Supply independent held-out retrieval cases and evaluate integrity, quality and historical regressions", "Review results before explicit human promotion"], candidate_created:false, permissions_granted:false})
     })
 }
@@ -143,6 +184,50 @@ pub fn recorded(store: &Store, task: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn native_candidate(
+        id: &str,
+        capability: &str,
+        state: &str,
+    ) -> crate::store::native_candidates::NativeModelCandidate {
+        crate::store::native_candidates::NativeModelCandidate {
+            id: id.into(),
+            capability: capability.into(),
+            role: "solver".into(),
+            version: 2,
+            job_id: "00000000-0000-4000-8000-000000000001".into(),
+            spec_sha256: "a".repeat(64),
+            trainer_sha256: "b".repeat(64),
+            architecture_id: "jev.arche.modular_noesis/v2".into(),
+            architecture_revision: "2".into(),
+            artifact_sha256: "c".repeat(64),
+            artifact_bytes: 4096,
+            evaluation_sha256: "d".repeat(64),
+            state: state.into(),
+            created: 1.0,
+        }
+    }
+
+    #[test]
+    fn only_exact_capability_inactive_native_candidates_are_operator_load_options() {
+        let options = inactive_native_candidate_options(
+            [
+                native_candidate("matching", "rust.async.s1", "inactive"),
+                native_candidate("other-capability", "rust.s1", "inactive"),
+                native_candidate("active", "rust.async.s1", "active"),
+            ],
+            "rust.async.s1",
+        );
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].candidate_id, "matching");
+        assert_eq!(options[0].role, "solver");
+        assert_eq!(options[0].version, 2);
+        assert_eq!(options[0].artifact_sha256, "c".repeat(64));
+        assert_eq!(options[0].state, "inactive");
+        assert!(!options[0].verified);
+        assert!(options[0].requires_operator_load);
+    }
+
     #[test]
     fn duplicate_gap_keys_are_refused_and_inspection_hooks_are_cleared() {
         let store = Store::in_memory().unwrap();
@@ -208,6 +293,37 @@ mod tests {
         assert_eq!(prepared.gap_checksum.len(), 64);
         assert!(store.candidates().unwrap().is_empty());
         assert!(prepare(&store, &task, "shell.execute").is_err());
+        {
+            let db = store.lock().unwrap();
+            db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            db.execute(
+                "INSERT INTO native_model_candidates(id,capability,role,version,job_id,spec_sha256,trainer_sha256,architecture_id,architecture_revision,artifact_kind,artifact_sha256,artifact_bytes,evaluation_sha256,state,created) VALUES(?1,?2,'solver',1,?3,?4,?5,'jev.arche.modular_noesis/v2','2','artifact',?6,1024,?7,'inactive',1.0)",
+                rusqlite::params![
+                    "00000000-0000-4000-8000-000000000002",
+                    "rust.async.s1",
+                    "00000000-0000-4000-8000-000000000003",
+                    "a".repeat(64),
+                    "b".repeat(64),
+                    "c".repeat(64),
+                    "d".repeat(64),
+                ],
+            )
+            .unwrap();
+            db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        }
+        let before = store.native_model_candidates().unwrap();
+        assert_eq!(before.len(), 1);
+        let prepared = prepare(&store, &task, "rust.async.s1").unwrap();
+        assert!(!prepared.available_now);
+        assert_eq!(prepared.inactive_native_candidates.len(), 1);
+        assert_eq!(
+            prepared.inactive_native_candidates[0].candidate_id,
+            before[0].id
+        );
+        assert!(prepared.inactive_native_candidates[0].requires_operator_load);
+        assert!(!prepared.inactive_native_candidates[0].verified);
+        assert_eq!(store.native_model_candidates().unwrap(), before);
+        assert!(store.candidates().unwrap().is_empty());
         store
             .ensure_skill("rust.async.s1", "Reviewed reference", &["rust".into()])
             .unwrap();

@@ -276,6 +276,14 @@ quality, historical regression and explicit promotion gates remain mandatory.
 This implements traceable gap-guided preparation from reviewed documents; unattended
 source acquisition, dataset cleaning and poisoning evaluation remain incomplete.
 
+Capability-gap preparation also returns exact-capability matches from the
+inactive native candidate registry. These are separately labeled with role,
+version, job, artifact hash, `verified=false` and `requires_operator_load=true`.
+They never make `available_now` true, become providers, change registry/task
+state, grant permissions or participate in routing. Loading remains an explicit
+operator action through the existing guarded Solver startup path; general
+native-expert routing is not implemented.
+
 ## Rust ownership reference draft
 
 `examples/rust_ownership_reference.md` is original explanatory text linked to three

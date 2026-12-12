@@ -34,7 +34,242 @@ pub struct NativeModelCandidate {
     pub created: f64,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCandidateEvaluation {
+    pub id: String,
+    pub candidate_id: String,
+    pub candidate_version: u32,
+    pub artifact_sha256: String,
+    pub evaluator_id: String,
+    pub evaluator_revision: String,
+    pub evaluator_sha256: String,
+    pub snapshot_sha256: String,
+    pub snapshot_split: String,
+    pub snapshot_generator_id: String,
+    pub snapshot_generator_revision: String,
+    pub cases: u32,
+    pub successes: u32,
+    pub metric_name: String,
+    pub metric_value: f64,
+    pub independent_evaluation: bool,
+    pub report_sha256: String,
+    pub report_bytes: u64,
+    pub created: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SolverEvaluationReport {
+    format_version: u16,
+    evaluator_id: String,
+    evaluator_revision: String,
+    evaluator_sha256: String,
+    evaluator_execution: String,
+    artifact_sha256: String,
+    architecture_id: String,
+    architecture_revision: String,
+    artifact_format_version: u16,
+    role: String,
+    snapshot_sha256: String,
+    snapshot_split: String,
+    snapshot_generator_id: String,
+    snapshot_generator_revision: String,
+    cases: u32,
+    successes: u32,
+    metric_name: String,
+    metric_value: f64,
+    inference_steps: u8,
+    halt_threshold: f32,
+    max_route_moves: u8,
+    independent_evaluation: bool,
+    independence_limit: String,
+    case_scores: Vec<SolverCaseScore>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SolverCaseScore {
+    case_id: String,
+    reached_goal_with_legal_simple_route: bool,
+}
+
+pub const MAX_NATIVE_EVALUATION_REPORT_BYTES: usize = 2_000_000;
+
+fn validate_solver_evaluation_report(report: &SolverEvaluationReport) -> Result<()> {
+    let sha256 = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    ensure!(
+        report.format_version == 1
+            && report.evaluator_id == "jev_lab.noesis_solver_evaluator"
+            && report.evaluator_revision == "0.1.1"
+            && report.evaluator_execution == "standalone Rust CLI binary"
+            && sha256(&report.evaluator_sha256)
+            && report.architecture_id == "jev.arche.modular_noesis/v2"
+            && report.architecture_revision == "2"
+            && report.artifact_format_version == 2
+            && report.role == "solver"
+            && sha256(&report.artifact_sha256)
+            && sha256(&report.snapshot_sha256)
+            && report.snapshot_split == "held_out_test"
+            && report.snapshot_generator_id == "jev_lab.noesis_solver_snapshot"
+            && report.snapshot_generator_revision == "1"
+            && (1..=10_000).contains(&report.cases)
+            && report.successes <= report.cases
+            && report.metric_name == "solver_trajectory_success_rate"
+            && report.metric_value.is_finite()
+            && (report.metric_value - report.successes as f64 / report.cases as f64).abs() < 1e-12
+            && report.inference_steps == 3
+            && report.halt_threshold == 1.0
+            && report.max_route_moves == 16
+            && !report.independent_evaluation
+            && report.independence_limit.len() <= 1024
+            && report
+                .independence_limit
+                .to_ascii_lowercase()
+                .contains("not a neural safety evaluation")
+            && report.case_scores.len() == report.cases as usize,
+        "Report does not match the fixed Noesis Solver evaluator contract"
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    let score_count = report
+        .case_scores
+        .iter()
+        .filter(|score| score.reached_goal_with_legal_simple_route)
+        .count();
+    ensure!(
+        report.case_scores.iter().all(|score| {
+            !score.case_id.is_empty()
+                && score.case_id.len() <= 96
+                && ids.insert(score.case_id.as_str())
+        }) && score_count == report.successes as usize,
+        "Report case scores are inconsistent or contain duplicate IDs"
+    );
+    Ok(())
+}
+
 impl Store {
+    /// Record a separate evaluator report as immutable operator-reviewed
+    /// provenance. This does not attest evaluator identity or approve a model.
+    pub fn record_native_candidate_evaluation(
+        &self,
+        candidate_id: &str,
+        report_bytes: &[u8],
+    ) -> Result<NativeCandidateEvaluation> {
+        crate::security::authorize("human-cli", "model.register")?;
+        ensure!(
+            !candidate_id.is_empty() && candidate_id.len() <= 64,
+            "Invalid candidate ID"
+        );
+        ensure!(
+            !report_bytes.is_empty() && report_bytes.len() <= MAX_NATIVE_EVALUATION_REPORT_BYTES,
+            "Evaluation report exceeds its byte limit"
+        );
+        let value = crate::strict_json::value(report_bytes, MAX_NATIVE_EVALUATION_REPORT_BYTES)?;
+        let report: SolverEvaluationReport = serde_json::from_value(value)?;
+        validate_solver_evaluation_report(&report)?;
+        let report_sha256 = super::sha256(report_bytes);
+        let created = now();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let candidate: (u32, String, String, String) = tx
+            .query_row(
+                "SELECT version,artifact_sha256,architecture_id,architecture_revision FROM native_model_candidates WHERE id=?1 AND state='inactive' AND role='solver'",
+                [candidate_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("Unknown or non-inactive Solver candidate"))?;
+        ensure!(
+            report.artifact_sha256 == candidate.1
+                && report.architecture_id == candidate.2
+                && report.architecture_revision == candidate.3,
+            "Evaluation report does not match the candidate artifact"
+        );
+        ensure!(
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_model_candidate_evaluations WHERE candidate_id=?1 AND report_sha256=?2)",
+                params![candidate_id, report_sha256],
+                |row| row.get::<_, bool>(0),
+            )?,
+            "This report is already recorded for the candidate"
+        );
+        let id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO native_model_candidate_evaluations(id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,report_bytes,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16,?17,?18)",
+            params![id,candidate_id,candidate.0,candidate.1,report.evaluator_id,report.evaluator_revision,report.evaluator_sha256,report.snapshot_sha256,report.snapshot_split,report.snapshot_generator_id,report.snapshot_generator_revision,report.cases,report.successes,report.metric_name,report.metric_value,report_sha256,report_bytes,created],
+        )?;
+        tx.execute(
+            "INSERT INTO native_model_candidate_evaluation_events(evaluation_id,kind,payload_json,created) VALUES(?1,'evaluation_recorded',?2,?3)",
+            params![id,serde_json::to_string(&json!({"candidate_id":candidate_id,"candidate_version":candidate.0,"report_sha256":report_sha256,"independent_evaluation":false}))?,created],
+        )?;
+        tx.commit()?;
+        drop(connection);
+        self.native_candidate_evaluation(&id)
+    }
+
+    pub fn native_candidate_evaluation(
+        &self,
+        evaluation_id: &str,
+    ) -> Result<NativeCandidateEvaluation> {
+        crate::security::authorize("human-cli", "model.select")?;
+        let db = self.lock()?;
+        let row: NativeCandidateEvaluation = db.query_row(
+            "SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),created FROM native_model_candidate_evaluations WHERE id=?1",
+            [evaluation_id],
+            |row| Ok(NativeCandidateEvaluation { id:row.get(0)?,candidate_id:row.get(1)?,candidate_version:row.get(2)?,artifact_sha256:row.get(3)?,evaluator_id:row.get(4)?,evaluator_revision:row.get(5)?,evaluator_sha256:row.get(6)?,snapshot_sha256:row.get(7)?,snapshot_split:row.get(8)?,snapshot_generator_id:row.get(9)?,snapshot_generator_revision:row.get(10)?,cases:row.get(11)?,successes:row.get(12)?,metric_name:row.get(13)?,metric_value:row.get(14)?,independent_evaluation:row.get(15)?,report_sha256:row.get(16)?,report_bytes:row.get::<_,i64>(17)? as u64,created:row.get(18)?}),
+        ).optional()?.ok_or_else(|| anyhow!("Unknown candidate evaluation"))?;
+        let bytes: Vec<u8> = db.query_row(
+            "SELECT report_bytes FROM native_model_candidate_evaluations WHERE id=?1",
+            [evaluation_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            bytes.len() as u64 == row.report_bytes && super::sha256(&bytes) == row.report_sha256,
+            "Stored evaluation report integrity check failed"
+        );
+        Ok(row)
+    }
+
+    pub fn native_candidate_evaluations(
+        &self,
+        candidate_id: &str,
+    ) -> Result<Vec<NativeCandidateEvaluation>> {
+        crate::security::authorize("human-cli", "model.select")?;
+        let ids = {
+            let db = self.lock()?;
+            let mut statement = db.prepare(
+                "SELECT id FROM native_model_candidate_evaluations WHERE candidate_id=?1 ORDER BY created,id LIMIT 4096",
+            )?;
+            let rows = statement
+                .query_map([candidate_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        ids.iter()
+            .map(|evaluation_id| self.native_candidate_evaluation(evaluation_id))
+            .collect()
+    }
+
+    pub fn native_candidate_evaluation_report(&self, evaluation_id: &str) -> Result<Vec<u8>> {
+        let metadata = self.native_candidate_evaluation(evaluation_id)?;
+        let db = self.lock()?;
+        let bytes: Vec<u8> = db.query_row(
+            "SELECT report_bytes FROM native_model_candidate_evaluations WHERE id=?1",
+            [evaluation_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            super::sha256(&bytes) == metadata.report_sha256,
+            "Stored report hash mismatch"
+        );
+        Ok(bytes)
+    }
+
     /// Validate a completed job artifact and record it as an inactive native
     /// candidate. The job's evaluator is retained as provenance, not approval.
     pub fn register_native_candidate(
@@ -429,6 +664,69 @@ mod tests {
         assert!(store
             .register_native_candidate(&job.id, &artifact_root)
             .is_err());
+        let report_bytes = serde_json::to_vec(&json!({
+            "format_version":1,
+            "evaluator_id":"jev_lab.noesis_solver_evaluator",
+            "evaluator_revision":"0.1.1",
+            "evaluator_sha256":hash(b"evaluator"),
+            "evaluator_execution":"standalone Rust CLI binary",
+            "artifact_sha256":candidate.artifact_sha256,
+            "architecture_id":"jev.arche.modular_noesis/v2",
+            "architecture_revision":"2",
+            "artifact_format_version":2,
+            "role":"solver",
+            "snapshot_sha256":hash(b"snapshot"),
+            "snapshot_split":"held_out_test",
+            "snapshot_generator_id":"jev_lab.noesis_solver_snapshot",
+            "snapshot_generator_revision":"1",
+            "cases":2,
+            "successes":1,
+            "metric_name":"solver_trajectory_success_rate",
+            "metric_value":0.5,
+            "inference_steps":3,
+            "halt_threshold":1.0,
+            "max_route_moves":16,
+            "independent_evaluation":false,
+            "independence_limit":"Separate process does not establish semantic independence; this is not a neural safety evaluation.",
+            "case_scores":[
+                {"case_id":"maze-1","reached_goal_with_legal_simple_route":true},
+                {"case_id":"maze-2","reached_goal_with_legal_simple_route":false}
+            ]
+        })).unwrap();
+        let recorded = store
+            .record_native_candidate_evaluation(&candidate.id, &report_bytes)
+            .unwrap();
+        assert_eq!(recorded.candidate_version, candidate.version);
+        assert_eq!(recorded.artifact_sha256, candidate.artifact_sha256);
+        assert_eq!(recorded.report_sha256, hash(&report_bytes));
+        assert!(!recorded.independent_evaluation);
+        assert_eq!(
+            store
+                .native_candidate_evaluation_report(&recorded.id)
+                .unwrap(),
+            report_bytes
+        );
+        assert!(store
+            .record_native_candidate_evaluation(&candidate.id, &report_bytes)
+            .is_err());
+        let mut mismatched = serde_json::from_slice::<serde_json::Value>(&report_bytes).unwrap();
+        mismatched["artifact_sha256"] = json!(hash(b"another artifact"));
+        let mismatched = serde_json::to_vec(&mismatched).unwrap();
+        assert!(store
+            .record_native_candidate_evaluation(&candidate.id, &mismatched)
+            .is_err());
+        let mut inconsistent = serde_json::from_slice::<serde_json::Value>(&report_bytes).unwrap();
+        inconsistent["successes"] = json!(2);
+        let inconsistent = serde_json::to_vec(&inconsistent).unwrap();
+        assert!(store
+            .record_native_candidate_evaluation(&candidate.id, &inconsistent)
+            .is_err());
+        let mut independent = serde_json::from_slice::<serde_json::Value>(&report_bytes).unwrap();
+        independent["independent_evaluation"] = json!(true);
+        let independent = serde_json::to_vec(&independent).unwrap();
+        assert!(store
+            .record_native_candidate_evaluation(&candidate.id, &independent)
+            .is_err());
         let (_, registered_bundle) = store
             .native_candidate_bundle(&candidate.id, &artifact_root)
             .unwrap();
@@ -490,6 +788,12 @@ mod tests {
         assert!(db
             .execute("DELETE FROM native_model_candidates", [])
             .is_err());
+        assert!(db
+            .execute(
+                "UPDATE native_model_candidate_evaluations SET report_bytes=x'00' WHERE id=?1",
+                [&recorded.id],
+            )
+            .is_err());
         drop(db);
         let artifact_path = artifact_root
             .join(&candidate.job_id)
@@ -499,6 +803,16 @@ mod tests {
         assert!(store
             .native_candidate_bundle(&candidate.id, &artifact_root)
             .is_err());
+        let db = store.lock().unwrap();
+        db.execute_batch("DROP TRIGGER native_model_candidate_evaluations_no_update")
+            .unwrap();
+        db.execute(
+            "UPDATE native_model_candidate_evaluations SET report_bytes=x'00' WHERE id=?1",
+            [&recorded.id],
+        )
+        .unwrap();
+        drop(db);
+        assert!(store.native_candidate_evaluation(&recorded.id).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -512,7 +826,16 @@ mod tests {
         let connection = rusqlite::Connection::open(&database).unwrap();
         connection
             .execute_batch(
-                "DROP TRIGGER native_model_candidate_events_no_delete;
+                "DROP TRIGGER native_model_candidate_evaluation_events_no_delete;
+                 DROP TRIGGER native_model_candidate_evaluation_events_no_update;
+                 DROP INDEX native_model_candidate_evaluation_events_record;
+                 DROP TABLE native_model_candidate_evaluation_events;
+                 DROP TRIGGER native_model_candidate_evaluations_no_delete;
+                 DROP TRIGGER native_model_candidate_evaluations_no_update;
+                 DROP TRIGGER native_model_candidate_evaluations_quota;
+                 DROP INDEX native_model_candidate_evaluations_candidate;
+                 DROP TABLE native_model_candidate_evaluations;
+                 DROP TRIGGER native_model_candidate_events_no_delete;
                  DROP TRIGGER native_model_candidate_events_no_update;
                  DROP INDEX native_model_candidate_events_candidate;
                  DROP TRIGGER episodic_memory_audit_no_delete; DROP TRIGGER episodic_memory_audit_no_update; DROP INDEX episodic_memory_audit_record; DROP TABLE episodic_memory_audit; DROP TRIGGER episodic_memory_revocations_no_delete; DROP TRIGGER episodic_memory_revocations_no_update; DROP TABLE episodic_memory_revocations; DROP INDEX episodic_memory_tags_lookup; DROP TRIGGER episodic_memory_tags_no_delete; DROP TRIGGER episodic_memory_tags_no_update; DROP TRIGGER episodic_memory_tags_quota; DROP TABLE episodic_memory_tags; DROP TRIGGER episodic_memory_records_no_delete; DROP TRIGGER episodic_memory_records_no_update; DROP TRIGGER episodic_memory_records_quota; DROP TABLE episodic_memory_records; DROP TABLE native_model_candidate_events;
@@ -570,6 +893,48 @@ mod tests {
                 .unwrap(),
             13
         );
+        drop(connection);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn schema_fifteen_evaluation_migration_rolls_back_on_conflict() {
+        let root = std::env::temp_dir().join(format!("native-evaluation-v15-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let database = root.join("fabric.sqlite3");
+        drop(Store::open(&database).unwrap());
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "DROP TRIGGER native_model_candidate_evaluation_events_no_delete;
+                 DROP TRIGGER native_model_candidate_evaluation_events_no_update;
+                 DROP INDEX native_model_candidate_evaluation_events_record;
+                 DROP TABLE native_model_candidate_evaluation_events;
+                 DROP TRIGGER native_model_candidate_evaluations_no_delete;
+                 DROP TRIGGER native_model_candidate_evaluations_no_update;
+                 DROP TRIGGER native_model_candidate_evaluations_quota;
+                 DROP INDEX native_model_candidate_evaluations_candidate;
+                 DROP TABLE native_model_candidate_evaluations;
+                 CREATE TABLE native_model_candidate_evaluations(conflict INTEGER);
+                 PRAGMA user_version=15;",
+            )
+            .unwrap();
+        drop(connection);
+        assert!(Store::open(&database).is_err());
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            15
+        );
+        assert!(connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_model_candidate_evaluations')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
         drop(connection);
         std::fs::remove_dir_all(root).unwrap();
     }
