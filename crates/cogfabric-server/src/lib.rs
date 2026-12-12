@@ -109,6 +109,7 @@ impl Server {
         Router::new()
             .route("/v1/models", get(models))
             .route("/v1/chat/completions", post(chat))
+            .route("/v1/tasks/maze4x4/solve", post(solve_maze4x4_task))
             .route("/v1/jev/graph-step", post(jev_graph_step))
             .route("/v1/jev/noesis-step", post(jev_noesis_step))
             .route("/v1/jev/noesis-pair-step", post(jev_noesis_pair_step))
@@ -371,6 +372,99 @@ async fn models() -> Json<Value> {
     .map(|id| json!({"id":id,"object":"model","created":0,"owned_by":"cognitive-fabric"}))
     .collect::<Vec<_>>();
     Json(json!({"object":"list","data":models}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MazeTaskRequest {
+    schema_version: u16,
+    walls: Vec<usize>,
+    start: usize,
+    goal: usize,
+}
+
+async fn solve_maze4x4_task(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 4096)
+        .and_then(|value| Ok(serde_json::from_value::<MazeTaskRequest>(value)?))
+    {
+        Ok(request)
+            if request.schema_version == 1
+                && request.walls.len() <= 14
+                && request.walls.iter().all(|wall| *wall < 16)
+                && request
+                    .walls
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == request.walls.len()
+                && request.start < 16
+                && request.goal < 16
+                && !request.walls.contains(&request.start)
+                && !request.walls.contains(&request.goal) =>
+        {
+            request
+        }
+        _ => return error(StatusCode::BAD_REQUEST, "Invalid maze4x4 task request"),
+    };
+    let _permit = match server.admission.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server request capacity exhausted",
+            )
+        }
+    };
+    let query = match serde_json::to_string(&json!({
+        "walls": request.walls,
+        "start": request.start,
+        "goal": request.goal
+    }))
+    .map(|encoded| format!("maze4x4:{encoded}"))
+    {
+        Ok(query) => query,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "Invalid maze4x4 task request"),
+    };
+    match server
+        .engine
+        .run_until(&query, "fast", stop_signal(&server))
+        .await
+    {
+        Ok(outcome) if matches!(outcome.status.as_str(), "failed" | "unsupported") => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Maze task could not be executed",
+        ),
+        Ok(outcome) => Json(json!({
+            "schema_version":1,
+            "task_id":outcome.task_id,
+            "status":outcome.status,
+            "answer":outcome.answer,
+            "calls":outcome.calls,
+            "cycles":outcome.cycles,
+            "verified":outcome.status == "completed",
+            "stop_reason":outcome.stop_reason
+        }))
+        .into_response(),
+        Err(_) => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Native maze task execution failed",
+        ),
+    }
 }
 
 async fn jev_graph_step(

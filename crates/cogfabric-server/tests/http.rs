@@ -851,7 +851,7 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
         .unwrap();
     let spec = TrainingJobSpec {
         format_version: 2,
-        capability: "noesis.solver.navigation".into(),
+        capability: "maze.solve".into(),
         role: "solver".into(),
         architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
         architecture_revision: "2".into(),
@@ -882,15 +882,17 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
         .unwrap();
 
     let model =
-        ModularNoesisModel::new(NoesisMechanism::Solver, 3, 2, 16, 4, 3, &cpu_device()).unwrap();
+        ModularNoesisModel::new(NoesisMechanism::Solver, 6, 2, 16, 4, 5, &cpu_device()).unwrap();
     let checkpoint = checkpoint_bytes(&model).unwrap();
-    let manifest = ModularNoesisManifest::for_model(
+    let mut manifest = ModularNoesisManifest::for_model(
         "http-native-solver-fixture",
         NoesisMechanism::Solver,
         &model,
         8,
         &checkpoint,
     );
+    manifest.task_schema_id =
+        Some(cogfabric::jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID.into());
     let bundle = encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
     let evaluation = serde_json::to_vec(&json!({
         "evaluator_id":"noesis_roles.same_runner_test_split.v1",
@@ -982,12 +984,66 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
         let _ = stopped.await;
     }));
     let client = reqwest::Client::new();
+    let maze_url = format!("{base}/v1/tasks/maze4x4/solve");
+    assert_eq!(
+        client
+            .post(&maze_url)
+            .json(&json!({"schema_version":1,"walls":[],"start":0,"goal":1}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(&maze_url)
+            .bearer_auth(KEY)
+            .json(&json!({"schema_version":1,"walls":[1,1],"start":0,"goal":3}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    let maze_response = client
+        .post(&maze_url)
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"walls":[],"start":0,"goal":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(maze_response.status(), reqwest::StatusCode::OK);
+    let maze_outcome: Value = maze_response.json().await.unwrap();
+    assert!(matches!(
+        maze_outcome["status"].as_str(),
+        Some("completed" | "rejected")
+    ));
+    assert_eq!(maze_outcome["calls"], 1);
+    assert!((1..=3).contains(&maze_outcome["cycles"].as_u64().unwrap()));
+    assert_eq!(
+        maze_outcome["verified"],
+        maze_outcome["status"] == "completed"
+    );
+    let maze_task = store
+        .task(maze_outcome["task_id"].as_str().unwrap())
+        .unwrap();
+    let maze_events = maze_task["events"].as_array().unwrap();
+    assert!(maze_events.iter().any(|event| {
+        event["kind"] == "native_solver_task_pin"
+            && event["payload"]["native_candidate_id"] == candidate.id
+            && event["payload"]["native_candidate_version"] == candidate.version
+    }));
+    assert!(maze_events.iter().any(|event| {
+        event["kind"] == "verification" && event["payload"]["checker"] == "maze4x4/v1"
+    }));
+
     let step_request = json!({
         "schema_version":1,
         "mechanism":"solver",
         "input":{
             "schema_version":2,
-            "observation_features":[0.1,0.2,0.3,-0.1,-0.2,-0.3],
+            "observation_features":[0.1,0.2,0.3,-0.1,-0.2,-0.3,0.4,0.5,0.6,-0.4,-0.5,-0.6],
             "candidate_features":[0.0,1.0,1.0,0.0]
         },
         "entity_ids":["entity-a","entity-b"],

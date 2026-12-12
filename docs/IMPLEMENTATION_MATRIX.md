@@ -11,7 +11,9 @@ match. The Engine grants only `noesis:maze.solve` for that task, allows one
 native inference call and at most three cycles, records candidate/artifact/input
 pins, and independently checks the proposed route with the maze verifier. A
 failed proposal stays rejected; there is no deterministic fallback. Parser,
-checker, grant, candidate-denial, pin and execution tests pass. A fresh CPU
+checker, grant, candidate-denial, pin and execution tests pass. Authenticated
+`POST /v1/tasks/maze4x4/solve` exposes this exact contract through the HTTP
+server and returns the Engine's checked result. A fresh CPU
 training job (seed 827, 12/4/4 generated examples, one epoch) emitted a
 9,912-parameter artifact with the expected task schema and 25% greedy
 trajectory success on four same-runner test examples. The Rust supervisor
@@ -26,8 +28,8 @@ composition remain unrouted.
 
 **Status:** Experimental; prepared training, registration, operator selection,
 Engine loading and task routing are connected for this one versioned capability
-only. Broader native model routing, HTTP task workflow coverage, and independent
-skill evaluation remain open.
+only. Broader native model routing and independent skill evaluation remain
+open.
 
 **Checks:** format, all-target check, all-target tests, and all-target Clippy
 pass on the final rerun; the `noesis_roles` trainer's 17 unit tests pass, and

@@ -11,7 +11,10 @@ and five-action output. The host grants only the task-local `noesis:maze.solve`
 capability, makes one native call with a three-cycle maximum, records the
 candidate, artifact and input pins, and independently verifies the resulting
 path. Invalid proposals are rejected without fallback. Parser, verifier,
-registration constraint and Engine permission/pinning regressions pass.
+registration constraint and Engine permission/pinning regressions pass. The
+authenticated `POST /v1/tasks/maze4x4/solve` endpoint accepts the same bounded
+schema, routes through the Engine, and returns the checked outcome; malformed
+maze data is rejected before inference.
 
 A fresh seed-827 CPU training run used 12/4/4 generated train/validation/test
 examples and one epoch, producing a 9,912-parameter artifact with the expected
