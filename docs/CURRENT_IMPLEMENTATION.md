@@ -5522,10 +5522,14 @@ Each completed job registered as inactive v1: Solver
 `bdf6a780-c30f-422c-8869-582c1fa382a1`. A server process loaded those exact
 operator-approved candidate versions. Authenticated requests created, stepped
 and closed one durable session for every role; every response advanced two
-recurrent cycles and remained `unverified`. The temporary validation database
-and artifacts are under `/tmp/cgf-noesis-all-roles-2026-12-12`; they are not
-repository artifacts. This still does not compose roles into a Noesis reasoning
-loop or connect them to normal Engine task execution.
+recurrent cycles and remained `unverified`. The regression
+`modular_noesis_http_runs_and_closes_durable_sessions_for_all_roles` in
+`crates/cogfabric-server/tests/http.rs` repeats authenticated create/step/close
+with local CPU fixtures for all five roles; it does not replace the real
+artifact smoke. The temporary validation database and artifacts are under
+`/tmp/cgf-noesis-all-roles-2026-12-12`; they are not repository artifacts. This
+still does not compose roles into a Noesis reasoning loop or connect them to
+normal Engine task execution.
 
 ## Noesis dataset preparation report — 2026-12-12
 

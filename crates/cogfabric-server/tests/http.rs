@@ -394,6 +394,131 @@ async fn modular_noesis_http_loads_critic_and_resumes_hash_bound_state() {
 }
 
 #[tokio::test]
+async fn modular_noesis_http_runs_and_closes_durable_sessions_for_all_roles() {
+    use cogfabric::jev_model::modular_noesis::{
+        ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
+    };
+
+    let cfg = Config {
+        max_cycles: 4,
+        ..Config::default()
+    };
+    let store = Arc::new(Store::in_memory().unwrap());
+    let fixture = Arc::new(Fixture {
+        calls: AtomicUsize::new(0),
+        efforts: std::sync::Mutex::new(Vec::new()),
+        pending: false,
+        entered: tokio::sync::Notify::new(),
+        exited: AtomicUsize::new(0),
+    });
+    let runtime = AgentRuntime::with_backend(cfg.clone(), store.clone(), fixture.clone()).unwrap();
+    let device = cogfabric::jev_model::cpu_device();
+    let mut artifacts = std::collections::BTreeMap::new();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    for mechanism in [
+        NoesisMechanism::Solver,
+        NoesisMechanism::Critic,
+        NoesisMechanism::Explorer,
+        NoesisMechanism::Planner,
+        NoesisMechanism::Reflector,
+    ] {
+        let model = ModularNoesisModel::new(mechanism, 3, 2, 12, 4, 5, &device).unwrap();
+        let checkpoint = cogfabric::jev_model::checkpoint_bytes(&model).unwrap();
+        let manifest = ModularNoesisManifest::for_model(
+            format!("noesis.http-{}-fixture.v1", mechanism.canonical_name()),
+            mechanism,
+            &model,
+            1,
+            &checkpoint,
+        );
+        let path = std::env::temp_dir().join(format!(
+            "cogfabric-http-{}-{}.manifest.json",
+            mechanism.canonical_name(),
+            nonce
+        ));
+        std::fs::write(&path, manifest.to_json_bytes().unwrap()).unwrap();
+        std::fs::write(path.with_extension("bpk"), checkpoint).unwrap();
+        artifacts.insert(mechanism, path);
+    }
+    let engine = Engine::new(cfg, store.clone())
+        .with_modular_noesis_artifacts(artifacts.clone(), true)
+        .unwrap();
+    for path in artifacts.values() {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("bpk"));
+    }
+    let server = Server::new(runtime, engine, KEY).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(serve_until(server, listener, async {
+        let _ = stopped.await;
+    }));
+    let client = reqwest::Client::new();
+    for mechanism in ["solver", "critic", "explorer", "planner", "reflector"] {
+        let created = client
+            .post(format!("{base}/v1/jev/noesis-sessions"))
+            .bearer_auth(KEY)
+            .json(&json!({"schema_version":1,"mechanism":mechanism,"entity_ids":["entity-a","entity-b"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            created.status(),
+            reqwest::StatusCode::CREATED,
+            "{mechanism}"
+        );
+        let created: Value = created.json().await.unwrap();
+        let session_id = created["session"]["id"].as_str().unwrap();
+        let step = client
+            .post(format!("{base}/v1/jev/noesis-sessions/{session_id}/step"))
+            .bearer_auth(KEY)
+            .json(&json!({
+                "schema_version":1,
+                "mechanism":mechanism,
+                "input":{
+                    "schema_version":2,
+                    "observation_features":[0.1,0.2,0.3,-0.1,-0.2,-0.3],
+                    "candidate_features":[0.0,1.0,1.0,0.0],
+                    "candidate_hypothesis":{
+                        "id":"candidate.http.all-roles",
+                        "values":[{"type":"integer_vector","value":[0,1]}],
+                        "confidence":0.5,
+                        "origin":"solver"
+                    }
+                },
+                "attention_mask":[1,1,1,1],
+                "peer_message":[0.0,0.0,0.0,0.0],
+                "max_steps":2,
+                "halt_threshold":1.0
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(step.status(), reqwest::StatusCode::OK, "{mechanism}");
+        let step: Value = step.json().await.unwrap();
+        assert_eq!(step["result"]["mechanism"], mechanism);
+        assert_eq!(step["result"]["status"], "unverified");
+        assert_eq!(step["result"]["verified"], false);
+        assert_eq!(step["session"]["cycle"], 2);
+        assert_eq!(step["session"]["steps"], 1);
+        let closed = client
+            .post(format!("{base}/v1/jev/noesis-sessions/{session_id}/close"))
+            .bearer_auth(KEY)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(closed.status(), reqwest::StatusCode::OK, "{mechanism}");
+    }
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    let _ = stop.send(());
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn registered_native_solver_candidate_runs_through_authenticated_http_route() {
     use cogfabric::{
         jev_model::{
