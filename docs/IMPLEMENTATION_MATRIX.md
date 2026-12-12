@@ -38,8 +38,8 @@ Praxis trainer resume and cross-process equivalence validation remain open.
 ## Durable Noesis optimizer checkpoint recovery — 2026-12-12
 
 **Noesis checkpoint recovery: Implemented experimentally for single roles and
-the Solver→Critic pair.** Trainer revision 0.1.4 writes bounded model and Adam state every
-eight updates. The Rust supervisor validates role, trainer and architecture
+the Solver→Critic pair.** Trainer revisions 0.1.4 and 0.1.5 write bounded
+model and Adam state every eight updates. The Rust supervisor validates role, trainer and architecture
 revisions, seed, learning rate, update budget, dataset and split hashes before
 resuming a checkpointed job or adopting a newer orphan checkpoint. CPU Solver
 smokes used 8/4/4 generated examples: Ctrl-C after update 8 resumed to
@@ -57,9 +57,11 @@ validated checkpoint. The pair job uses a 3× model-update budget and combined
 contract, then stores a bounded bundle without registering or activating it.
 A real CPU pair job completed end to end through the CLI; standalone SIGTERM
 resume at update 8/64 and deterministic resumed/uninterrupted loss tests pass.
-A supervisor-owned interruption/adoption smoke, independent evaluation,
-multi-seed recovery comparisons, and useful cognitive competence remain
-unestablished.
+A supervisor-owned SIGINT after checkpoint step 8 persisted the job as
+`checkpointed`; a fresh CLI resumed it to completion and stored a 315,573-byte
+pair bundle. The same-runner metric was 0.25 over four examples. Independent
+evaluation, multi-seed recovery comparisons, and useful cognitive competence
+remain unestablished.
 
 ## Authenticated Engine task API — 2026-12-12
 
