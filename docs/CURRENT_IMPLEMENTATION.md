@@ -155,6 +155,19 @@ integrity and job/runner binding are also covered by tests. A second smoke
 killed both supervisor and runner after a checkpoint, relaunched the still
 running job, adopted orphan step 2 into SQLite, and completed it.
 
+Noesis role training also persists a bounded model-and-Adam checkpoint every
+eight optimizer updates. The supervisor validates its trainer, architecture,
+role, seed, budget, learning rate, dataset and split identities before resuming
+or adopting a run-local orphan checkpoint. Two real CPU Solver smokes used
+8/4/4 generated examples: a Ctrl-C after update 8 resumed to completion, and
+an abrupt supervisor-plus-runner kill left the job `running`, after which a
+fresh CLI adopted orphan step 8 and completed the same job. The latter's
+held-out metrics matched an uninterrupted 400-update run (including validation
+loss 4.3521 and test candidate success 0.22); serialized checkpoint hashes
+differed, so byte-for-byte model equivalence is not claimed. This profile covers
+one pinned role per run; paired Solver→Critic training, other multi-role
+combinations, independent evaluation and learned competence remain open.
+
 The modular Noesis differentiable training output exposes Arche's projected
 peer message. The lab now supports a joint Solver→Critic training mode with
 receiver loss flowing through the sender projection. Solver message inputs

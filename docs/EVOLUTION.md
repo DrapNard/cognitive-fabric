@@ -86,18 +86,21 @@ REPORT --capability ID --source SOURCE --license LICENSE` to validate the report
 and create a queued job; capability and provenance remain explicit operator
 inputs, and durable execution repeats the teacher work.
 
-Execution currently has no compatible optimizer/RNG checkpoint, so it is a
-one-shot lifecycle. A process interrupted by Ctrl-C is marked interrupted but
-cannot resume; a wall timeout or invalid output fails the job. The supervisor
-polls the durable job revision and kills/reaps its owned child when a separate
-operator CLI cancels or otherwise changes the running job state. It does not
-signal PIDs read from SQLite. The test metric is emitted by the same trainer on
-its held-out split and is not an independent evaluator. Registration supports
-all five Noesis roles and keeps every candidate inactive; explicit operator
-selection can load any one through the existing Engine path, which marks
-inference unverified. External standalone evaluator reports are currently
-Solver-only. Completion does not activate a model candidate. Process limits are
-not a complete same-user sandbox or process-tree boundary.
+Noesis role jobs persist model-and-Adam state every eight optimizer updates and
+can resume or adopt a newer orphan checkpoint after the inherited run lease is
+released. This is experimentally verified for one pinned role at a time; the
+Solver→Critic paired optimizer is not resumable. A real CPU run resumed after
+Ctrl-C, and a separate process-death smoke adopted orphan step 8 and completed
+with the same held-out metrics as an uninterrupted 400-update run. The
+same-runner metric is not an independent evaluator. The supervisor polls the
+durable job revision while its runner is live and kills/reaps its owned child
+when a separate operator CLI cancels or otherwise changes the running job
+state. It does not signal PIDs read from SQLite. Registration supports all five
+Noesis roles and keeps every candidate inactive; explicit operator selection
+can load one through the existing Engine path, which marks inference
+unverified. External standalone evaluator reports are currently Solver-only.
+Completion does not activate a model candidate. Process limits are not a
+complete same-user sandbox or process-tree boundary.
 
 The operator-managed lifecycle can still record run state and artifacts:
 `training-job start ID REVISION` records a start declaration, `checkpoint` copies
