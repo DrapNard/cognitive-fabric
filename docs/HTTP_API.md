@@ -128,7 +128,7 @@ memory and returns the incremented cycle/revision. Sessions allow at most 64
 steps. Concurrent claims conflict; inference failures mark the session
 interrupted, which prevents replay after an uncertain step. Session memory is
 bounded and is never treated as authority to invoke tools or external actions.
-To enable guarded replacement, start the server with a current Praxis selection
+To enable guarded replacement and unload, start the server with a current Praxis selection
 and both `--approve-native-praxis-candidates` and
 `--allow-native-praxis-reload`. Send
 `POST /v1/jev/praxis/reload` with `{ "schema_version": 1, "capability":
@@ -136,6 +136,12 @@ and both `--approve-native-praxis-candidates` and
 candidate at that exact current revision and rejects stale pins, incompatible
 architecture/schema/dimensions, or roles with active durable sessions. Close a
 completed session with `POST /v1/jev/praxis-sessions/{id}/close` before retrying.
+To remove the loaded native role, send the same versioned request to
+`POST /v1/jev/praxis/unload`. The service checks that the current selection
+still matches the requested revision and artifact, and refuses while any
+durable Praxis session is active or running. The selection remains pinned, so
+the role can be loaded again with `/v1/jev/praxis/reload`. Unload removes the
+role from the Engine map; in-flight calls may retain their cloned model.
 Stateless recurrent calls reject a state whose artifact pin changed. In-flight
 inference retains its loaded model snapshot. This does not add Praxis to normal
 task routing or enforce a process-wide model residency budget.

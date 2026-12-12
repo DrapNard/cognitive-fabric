@@ -52,7 +52,7 @@ struct Args {
     /// Explicitly approve loading the pinned native Praxis candidate into this process.
     #[arg(long)]
     approve_native_praxis_candidates: bool,
-    /// Permit authenticated live replacement from a newer current Praxis pin.
+    /// Permit authenticated live replacement or unload of the current Praxis pin.
     #[arg(long, requires_all = ["approve_native_praxis_candidates", "native_praxis_current_selection"])]
     allow_native_praxis_reload: bool,
     /// Load an experimental shared Jev artifact as ROLE=MANIFEST (Praxis or Noesis).
