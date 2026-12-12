@@ -365,6 +365,29 @@ async fn modular_noesis_http_loads_critic_and_resumes_hash_bound_state() {
     let resumed: Value = resumed.json().await.unwrap();
     assert_eq!(resumed["session"]["steps"], 2);
     assert_eq!(resumed["session"]["cycle"], 4);
+    let closed = client
+        .post(format!("{base}/v1/jev/noesis-sessions/{session_id}/close"))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), reqwest::StatusCode::OK);
+    let after_close = client
+        .post(&session_url)
+        .bearer_auth(KEY)
+        .json(&step_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_close.status(), reqwest::StatusCode::CONFLICT);
+    let disabled_reload = client
+        .post(format!("{base}/v1/jev/noesis/reload"))
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"capability":"research.critic.s1","mechanism":"critic","expected_selection_revision":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_reload.status(), reqwest::StatusCode::FORBIDDEN);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     let _ = stop.send(());
     handle.await.unwrap().unwrap();

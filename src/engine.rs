@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 #[cfg(test)]
 use std::time::Duration;
-use std::{sync::Arc, time::Instant};
+use std::{path::Path, sync::Arc, time::Instant};
 
 #[derive(Clone)]
 struct ExperimentalJevModel {
@@ -226,9 +226,11 @@ pub struct Engine {
         Option<Arc<std::collections::BTreeMap<crate::jev::Role, ExperimentalJevModel>>>,
     modular_noesis_models: Option<
         Arc<
-            std::collections::BTreeMap<
-                cogfabric_jev_model::modular_noesis::NoesisMechanism,
-                LoadedNoesisMechanism,
+            std::sync::RwLock<
+                std::collections::BTreeMap<
+                    cogfabric_jev_model::modular_noesis::NoesisMechanism,
+                    LoadedNoesisMechanism,
+                >,
             >,
         >,
     >,
@@ -393,6 +395,8 @@ impl Engine {
             .as_ref()
             .context("Modular Noesis artifacts are not enabled on this Engine")?;
         let pinned = models
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?
             .get(&mechanism)
             .with_context(|| format!("No approved {:?} artifact is loaded", mechanism))?
             .clone();
@@ -658,7 +662,7 @@ impl Engine {
                 },
             );
         }
-        self.modular_noesis_models = Some(Arc::new(models));
+        self.modular_noesis_models = Some(Arc::new(std::sync::RwLock::new(models)));
         Ok(self)
     }
 
@@ -699,7 +703,7 @@ impl Engine {
                 },
             );
         }
-        self.modular_noesis_models = Some(Arc::new(models));
+        self.modular_noesis_models = Some(Arc::new(std::sync::RwLock::new(models)));
         Ok(self)
     }
 
@@ -723,13 +727,13 @@ impl Engine {
             .iter()
             .map(|(mechanism, (_, bundle))| (*mechanism, bundle.clone()))
             .collect();
-        let mut engine = self.with_modular_noesis_bundles(bundles, human_approve)?;
-        let models = Arc::make_mut(
-            engine
-                .modular_noesis_models
-                .as_mut()
-                .expect("bundle loader populated Noesis models"),
-        );
+        let engine = self.with_modular_noesis_bundles(bundles, human_approve)?;
+        let mut models = engine
+            .modular_noesis_models
+            .as_ref()
+            .expect("bundle loader populated Noesis models")
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
         for (mechanism, (candidate, bundle)) in candidates {
             if candidate.state != "inactive"
                 || candidate.role != mechanism.canonical_name()
@@ -747,6 +751,7 @@ impl Engine {
             }
             pinned.native_candidate = Some((candidate.id, candidate.version));
         }
+        drop(models);
         Ok(engine)
     }
 
@@ -761,6 +766,8 @@ impl Engine {
         self.modular_noesis_models
             .as_ref()
             .context("Modular Noesis artifacts are not enabled on this Engine")?
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?
             .get(&mechanism)
             .with_context(|| format!("No approved {:?} artifact is loaded", mechanism))?
             .model
@@ -772,10 +779,13 @@ impl Engine {
         &self,
         mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
     ) -> Result<ModularNoesisIdentity> {
-        let pinned = self
+        let models = self
             .modular_noesis_models
             .as_ref()
             .context("Modular Noesis artifacts are not enabled on this Engine")?
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
+        let pinned = models
             .get(&mechanism)
             .with_context(|| format!("No approved {:?} artifact is loaded", mechanism))?;
         Ok(ModularNoesisIdentity {
@@ -784,6 +794,125 @@ impl Engine {
             artifact_sha256: pinned.artifact_sha256.clone(),
             native_candidate: pinned.native_candidate.clone(),
             hidden_width: pinned.model.dimensions().hidden_width,
+        })
+    }
+
+    /// Atomically replace one loaded Noesis role from the operator's current
+    /// candidate pin. In-flight calls retain their cloned model Arc. Durable
+    /// sessions must be closed before their role can be replaced.
+    pub fn reload_current_native_noesis_candidate(
+        &self,
+        capability: &str,
+        mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+        expected_revision: u32,
+        artifact_root: &Path,
+        human_approve: bool,
+    ) -> Result<ModularNoesisIdentity> {
+        use cogfabric_jev_model::modular_noesis::{decode_artifact_bundle, LoadedModularNoesis};
+
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Native Noesis replacement requires explicit approval"
+        );
+        anyhow::ensure!(
+            crate::registry::identifier(capability),
+            "Invalid native Noesis capability"
+        );
+        let role = mechanism.canonical_name();
+        let selection = self
+            .store
+            .native_candidate_selection_current(capability, role)?
+            .context("No current native Noesis selection exists")?;
+        anyhow::ensure!(
+            selection.revision == expected_revision,
+            "Native Noesis selection revision changed"
+        );
+        let (candidate, bundle) = self
+            .store
+            .native_candidate_bundle(&selection.candidate_id, artifact_root)?;
+        anyhow::ensure!(
+            candidate.capability == capability
+                && candidate.role == role
+                && candidate.version == selection.candidate_version
+                && candidate.artifact_sha256 == selection.artifact_sha256
+                && candidate.state == "inactive"
+                && candidate.artifact_bytes == bundle.len() as u64,
+            "Selected Noesis candidate no longer matches its pinned bundle"
+        );
+        let (manifest_bytes, checkpoint_bytes) = decode_artifact_bundle(&bundle)?;
+        let model = LoadedModularNoesis::load_bytes_flex(&manifest_bytes, &checkpoint_bytes)?;
+        anyhow::ensure!(
+            model.manifest.mechanism == mechanism
+                && model.manifest.training_steps > 0
+                && model.manifest.architecture_id == candidate.architecture_id,
+            "Selected Noesis candidate manifest does not match its registry identity"
+        );
+        let artifact_sha256 = crate::store::sha256(&bundle);
+        let registry = self
+            .modular_noesis_models
+            .as_ref()
+            .context("Modular Noesis artifacts are not enabled on this Engine")?;
+        let mut models = registry
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
+        let current = models
+            .get(&mechanism)
+            .context("Noesis role is not loaded in this Engine")?;
+        anyhow::ensure!(
+            current.model.manifest.architecture_id == model.manifest.architecture_id
+                && current.model.dimensions() == model.dimensions(),
+            "Noesis candidate dimensions are incompatible with this running role"
+        );
+        let model_id = model.manifest.model_id.clone();
+        let hidden_width = model.dimensions().hidden_width;
+
+        let mut db = self.store.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_selection: (String, u32, String, u32) = tx.query_row(
+            "SELECT candidate_id,candidate_version,artifact_sha256,revision FROM native_model_selections WHERE capability=?1 AND role=?2 ORDER BY revision DESC LIMIT 1",
+            rusqlite::params![capability, role],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )?;
+        anyhow::ensure!(
+            current_selection
+                == (
+                    selection.candidate_id.clone(),
+                    selection.candidate_version,
+                    selection.artifact_sha256.clone(),
+                    expected_revision,
+                ),
+            "Native Noesis selection changed while the candidate was loading"
+        );
+        let active_sessions: u32 = tx.query_row(
+            "SELECT count(*) FROM noesis_sessions WHERE mechanism=?1 AND status IN ('active','running')",
+            [role],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            active_sessions == 0,
+            "Close active Noesis sessions before replacing this role"
+        );
+        let previous = models.insert(
+            mechanism,
+            LoadedNoesisMechanism {
+                model: Arc::new(model),
+                artifact_sha256: artifact_sha256.clone(),
+                native_candidate: Some((candidate.id.clone(), candidate.version)),
+            },
+        );
+        if let Err(error) = tx.commit() {
+            if let Some(previous) = previous {
+                models.insert(mechanism, previous);
+            }
+            return Err(error.into());
+        }
+        Ok(ModularNoesisIdentity {
+            mechanism,
+            model_id,
+            artifact_sha256,
+            native_candidate: Some((candidate.id, candidate.version)),
+            hidden_width,
         })
     }
 

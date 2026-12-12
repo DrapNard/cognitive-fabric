@@ -81,9 +81,20 @@ cargo run -p cogfabric-server -- --home "$HOME/.local/share/cogfabric-http" \
 
 Repeat `--native-noesis-candidate ID@VERSION` to load distinct Noesis roles.
 Each bundle is revalidated against the stored job and artifact hashes before the
-server starts, and the operator must approve loading. The selected set is fixed
-for that process. Client requests can call only the mechanisms already loaded;
-they cannot select another candidate or alter global model configuration. The
+server starts, and the operator must approve loading. Client requests can call
+only mechanisms already loaded; they cannot select another candidate or alter
+global model configuration. By default, the selected set stays fixed for that
+process. For guarded Noesis-only replacement, start the service with a current
+selection and `--allow-native-noesis-reload` in addition to
+`--approve-native-noesis-candidates`. Then send
+`POST /v1/jev/noesis/reload` with `{ "schema_version": 1, "capability":
+"CAPABILITY", "mechanism": "critic", "expected_selection_revision": 2 }`.
+The service loads only the candidate at that current selection revision and
+rejects stale revisions, incompatible dimensions, or roles with active durable
+sessions. Close a completed session with
+`POST /v1/jev/noesis-sessions/{id}/close` before retrying. In-flight calls keep
+their already-pinned model. This does not hot-replace Praxis models or migrate
+recurrent state across incompatible model dimensions. The
 native `/v1/jev/noesis-step` result remains unverified and grants no tool or
 external-action authority. The registry row remains `inactive`; per-process
 loading is not promotion, independent evaluation or evidence of useful model

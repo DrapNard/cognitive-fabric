@@ -40,6 +40,9 @@ struct Args {
     /// Explicitly approve loading pinned native Noesis candidates into this process.
     #[arg(long)]
     approve_native_noesis_candidates: bool,
+    /// Permit authenticated live replacement from a newer current Noesis pin.
+    #[arg(long, requires_all = ["approve_native_noesis_candidates", "native_noesis_current_selection"])]
+    allow_native_noesis_reload: bool,
     /// Pin one immutable native Praxis candidate by ID@VERSION for this server process.
     #[arg(long, requires = "approve_native_praxis_candidates", conflicts_with_all = ["native_praxis_current_selection", "experimental_jev_artifact"])]
     native_praxis_candidate: Option<String>,
@@ -318,7 +321,10 @@ async fn main() -> Result<()> {
     } else {
         agent
     };
-    let server = cogfabric_server::Server::new(agent, engine, &token)?;
+    let server = cogfabric_server::Server::new(agent, engine, &token)?.with_native_noesis_reload(
+        args.allow_native_noesis_reload,
+        args.approve_native_noesis_candidates,
+    )?;
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     eprintln!(
         "Cognitive Fabric HTTP API listening on {}",

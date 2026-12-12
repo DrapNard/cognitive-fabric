@@ -44,6 +44,23 @@ fn native_candidate_startup_requires_pinned_selection_and_explicit_approval() {
     assert!(!missing_praxis_selection.status.success());
     assert!(String::from_utf8_lossy(&missing_praxis_selection.stderr)
         .contains("Native Praxis loading requires"));
+
+    let reload_without_selection = run(&[
+        "--approve-native-noesis-candidates",
+        "--allow-native-noesis-reload",
+    ]);
+    assert!(!reload_without_selection.status.success());
+    assert!(String::from_utf8_lossy(&reload_without_selection.stderr)
+        .contains("native-noesis-current-selection"));
+
+    let reload_without_approval = run(&[
+        "--native-noesis-current-selection",
+        "noesis.solver@solver",
+        "--allow-native-noesis-reload",
+    ]);
+    assert!(!reload_without_approval.status.success());
+    assert!(String::from_utf8_lossy(&reload_without_approval.stderr)
+        .contains("approve-native-noesis-candidates"));
 }
 
 #[test]

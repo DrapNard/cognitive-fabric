@@ -177,6 +177,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "jev.praxis.session.step"
                 | "jev.noesis.session.create"
                 | "jev.noesis.session.step"
+                | "jev.noesis.session.close"
                 | "storage.retention"
                 | "storage.checkpoint"
                 | "storage.backup"

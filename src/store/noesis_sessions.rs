@@ -66,6 +66,29 @@ fn validate_state(state: &ModularNoesisState) -> Result<()> {
 }
 
 impl Store {
+    pub fn close_noesis_session(&self, id: &str) -> Result<()> {
+        crate::security::authorize("human-cli", "jev.noesis.session.close")?;
+        let db = self.lock()?;
+        if db.execute(
+            "UPDATE noesis_sessions SET status='closed',updated=?2 WHERE id=?1 AND status='active'",
+            params![id, now()?],
+        )? != 1
+        {
+            bail!("Noesis session is missing, running, or already closed")
+        }
+        Ok(())
+    }
+
+    pub fn active_noesis_session_count(&self, mechanism: NoesisMechanism) -> Result<u32> {
+        crate::security::authorize("human-cli", "model.select")?;
+        let db = self.lock()?;
+        Ok(db.query_row(
+            "SELECT count(*) FROM noesis_sessions WHERE mechanism=?1 AND status IN ('active','running')",
+            [mechanism.canonical_name()],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn create_noesis_session(
         &self,
         mechanism: NoesisMechanism,

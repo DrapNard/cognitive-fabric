@@ -1028,6 +1028,18 @@ mod tests {
             .unwrap();
         assert_eq!(candidate.state, "inactive");
         assert_eq!(candidate.role, "critic");
+        let first_selection = store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
         let (candidate, registered_bundle) = store
             .native_candidate_bundle(&candidate.id, &artifact_root)
             .unwrap();
@@ -1042,7 +1054,8 @@ mod tests {
         let state = loaded
             .initialize_state(vec!["entity-a".into(), "entity-b".into()])
             .unwrap();
-        let engine = crate::engine::Engine::new(crate::config::Config::default(), store)
+        let session_model_id = state.model_id.clone();
+        let engine = crate::engine::Engine::new(crate::config::Config::default(), store.clone())
             .with_registered_modular_noesis_candidates(
                 [(
                     NoesisMechanism::Critic,
@@ -1051,6 +1064,131 @@ mod tests {
                 .into_iter()
                 .collect(),
                 true,
+            )
+            .unwrap();
+        let session = store
+            .create_noesis_session(
+                NoesisMechanism::Critic,
+                &session_model_id,
+                &candidate.artifact_sha256,
+                Some((candidate.id.clone(), candidate.version)),
+                state,
+            )
+            .unwrap();
+
+        let replacement_spec = TrainingJobSpec {
+            seed: 8,
+            dataset_sha256: hash(b"critic dataset replacement"),
+            train_split_sha256: hash(b"critic train replacement"),
+            validation_split_sha256: hash(b"critic validation replacement"),
+            test_split_sha256: hash(b"critic test replacement"),
+            ..job.spec.clone()
+        };
+        let replacement_job = store.create_training_job(replacement_spec).unwrap();
+        let replacement_running = store
+            .start_training_job_with_runner(
+                &replacement_job.id,
+                replacement_job.revision,
+                &runner.sha256,
+            )
+            .unwrap();
+        let replacement_model =
+            ModularNoesisModel::new(NoesisMechanism::Critic, 3, 2, 16, 4, 3, &device).unwrap();
+        let replacement_checkpoint =
+            cogfabric_jev_model::checkpoint_bytes(&replacement_model).unwrap();
+        let replacement_manifest = ModularNoesisManifest::for_model(
+            "native-critic-candidate-replacement",
+            NoesisMechanism::Critic,
+            &replacement_model,
+            8,
+            &replacement_checkpoint,
+        );
+        let replacement_bundle = encode_artifact_bundle(
+            &replacement_manifest.to_json_bytes().unwrap(),
+            &replacement_checkpoint,
+        )
+        .unwrap();
+        let replacement_evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"noesis_roles.same_runner_test_split.v1",
+            "evaluator_independent":false,
+            "held_out_examples":4,
+            "metric_name":"test_candidate_success_rate",
+            "metric_value":0.25,
+            "trainer_sha256":runner.sha256,
+            "optimizer_updates":16,
+            "dataset_identity":{
+                "role":"critic","seed":8,"dataset_sha256":replacement_job.spec.dataset_sha256,
+                "train_split_sha256":replacement_job.spec.train_split_sha256,
+                "validation_split_sha256":replacement_job.spec.validation_split_sha256,
+                "test_split_sha256":replacement_job.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        store
+            .finish_executed_training_job(
+                &replacement_job.id,
+                replacement_running.revision,
+                TrainingResult {
+                    artifact_sha256: hash(&replacement_bundle),
+                    artifact_bytes: replacement_bundle.len() as u64,
+                    evaluation_sha256: hash(&replacement_evaluation),
+                    evaluation_bytes: replacement_evaluation.len() as u64,
+                    evaluator_id: "noesis_roles.same_runner_test_split.v1".into(),
+                    held_out_examples: 4,
+                    metric_name: "test_candidate_success_rate".into(),
+                    metric_value: 0.25,
+                },
+                &replacement_bundle,
+                &replacement_evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+        let replacement = store
+            .register_native_candidate(&replacement_job.id, &artifact_root)
+            .unwrap();
+        assert_eq!(replacement.version, 2);
+        store
+            .select_native_candidate(
+                &replacement.id,
+                &replacement.capability,
+                &replacement.role,
+                replacement.version,
+                &replacement.artifact_sha256,
+                first_selection.revision,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert!(
+            engine
+                .reload_current_native_noesis_candidate(
+                    &replacement.capability,
+                    NoesisMechanism::Critic,
+                    first_selection.revision + 1,
+                    &artifact_root,
+                    true,
+                )
+                .is_err(),
+            "active durable sessions must block role replacement"
+        );
+        store.close_noesis_session(&session.id).unwrap();
+        let replacement_identity = engine
+            .reload_current_native_noesis_candidate(
+                &replacement.capability,
+                NoesisMechanism::Critic,
+                first_selection.revision + 1,
+                &artifact_root,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            replacement_identity.native_candidate,
+            Some((replacement.id.clone(), 2))
+        );
+        let state = engine
+            .initialize_modular_noesis_state(
+                NoesisMechanism::Critic,
+                vec!["entity-a".into(), "entity-b".into()],
             )
             .unwrap();
         let loaded = engine
@@ -1083,6 +1221,7 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.mechanism, NoesisMechanism::Critic);
         assert_eq!(loaded.status, "unverified");
+        assert_eq!(loaded.model_id, "native-critic-candidate-replacement");
         std::fs::remove_dir_all(root).unwrap();
     }
 

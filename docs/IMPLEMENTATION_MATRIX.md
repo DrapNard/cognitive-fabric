@@ -1,6 +1,6 @@
 # Implementation matrix — 1.1.0-alpha.1
 
-## Server-owned Noesis sessions — 2026-12-12
+## Server-owned Noesis sessions and guarded replacement — 2026-12-12
 
 **Durable recurrent sessions: Implemented experimentally.** SQLite schema 19
 stores bounded per-mechanism Noesis state, exact loaded model/artifact identity,
@@ -10,8 +10,19 @@ without caller-managed latent state. Claims are single-writer, inference
 failure/interruption prevents replay, and each session is capped at 64 steps.
 Tests cover identity drift, concurrent/replayed claims, persistence progression,
 and the authenticated HTTP path. Outputs remain unverified and cannot grant
-tools. Role composition, integration into ordinary task execution, and dynamic
-model replacement remain incomplete.
+tools. Role composition and integration into ordinary task execution remain
+incomplete.
+
+**Guarded Noesis replacement: Implemented experimentally.** An opt-in
+authenticated loopback route loads one already-selected Noesis role at its
+expected immutable selection revision. It validates the bundle, role,
+architecture and dimensions, rejects while durable sessions for that role are
+open, and swaps the role map atomically. In-flight calls retain their prior
+model `Arc`; completed sessions can be closed explicitly. Regression coverage
+checks active-session refusal, replacement and execution under the new model,
+HTTP session closure, disabled-by-default behavior, and startup approval flags.
+Praxis replacement, cross-dimension state migration, and aggregate residency
+accounting remain incomplete.
 
 **Critic train-register-select-serve smoke: Implemented experimentally.** A
 real seed-101 supervised CPU job used 8/4/4 train/validation/test examples and

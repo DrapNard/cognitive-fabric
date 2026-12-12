@@ -9,7 +9,8 @@ claims one writer, persists recurrent state, and enforces a 64-step limit.
 Interrupted or failed inference marks the session non-replayable. Proposals
 remain unverified and carry no tool permissions. This supports continuation
 of one loaded role artifact; it does not yet compose Noesis roles into normal
-task execution or provide cross-model hot replacement.
+task execution. Guarded live replacement of a loaded Noesis role is described
+below; Praxis replacement and aggregate resident-model budgeting remain open.
 
 A real seed-101 Critic job exercised the supervised CPU path with 8 train, 4
 validation and 4 test examples, one epoch, and a 16-update job ceiling. Rust
@@ -19,6 +20,19 @@ registered inactive candidate was operator-selected, loaded from its current
 pin by the loopback server, and completed one authenticated durable Critic
 session step. The result stayed `unverified`; this validates the lifecycle,
 not critic quality or task-level role composition.
+
+## Guarded native Noesis replacement — 2026-12-12
+
+`Engine` now stores loaded Noesis role maps behind a shared read/write lock.
+With `--allow-native-noesis-reload`, an authenticated server request can reload
+one role from the operator's current immutable candidate selection using an
+expected selection revision. The candidate bundle, role, architecture and
+dimensions are checked before an atomic map swap; in-flight inference keeps its
+cloned old model. Reload refuses while the role has active durable sessions.
+Operators can close completed sessions through the authenticated close route,
+then retry against the latest selection revision. This applies only to
+already-loaded Noesis roles and does not provide Praxis hot replacement,
+cross-dimension migration, or a process-wide resident-memory/VRAM budget.
 
 ## Praxis durable training lifecycle — 2026-12-12
 

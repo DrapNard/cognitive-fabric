@@ -37,6 +37,8 @@ pub struct Server {
     admission: Arc<Semaphore>,
     requests: Arc<Semaphore>,
     stop: Arc<watch::Sender<bool>>,
+    native_model_lifecycle: Arc<tokio::sync::Mutex<()>>,
+    allow_native_noesis_reload: bool,
 }
 impl Server {
     pub fn new(agent: AgentRuntime, engine: Engine, token: &str) -> anyhow::Result<Self> {
@@ -65,7 +67,25 @@ impl Server {
             admission: Arc::new(Semaphore::new(8)),
             requests: Arc::new(Semaphore::new(16)),
             stop: Arc::new(watch::channel(false).0),
+            native_model_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+            allow_native_noesis_reload: false,
         })
+    }
+
+    pub fn with_native_noesis_reload(
+        mut self,
+        enabled: bool,
+        human_approve: bool,
+    ) -> anyhow::Result<Self> {
+        if enabled {
+            cogfabric::security::authorize("human-cli", "model.select")?;
+            anyhow::ensure!(
+                human_approve,
+                "Native Noesis reload requires startup approval"
+            );
+        }
+        self.allow_native_noesis_reload = enabled;
+        Ok(self)
     }
     pub fn router(self) -> Router {
         Router::new()
@@ -78,6 +98,11 @@ impl Server {
                 "/v1/jev/noesis-sessions/{id}/step",
                 post(step_noesis_session),
             )
+            .route(
+                "/v1/jev/noesis-sessions/{id}/close",
+                post(close_noesis_session),
+            )
+            .route("/v1/jev/noesis/reload", post(reload_noesis_candidate))
             .route("/v1/jev/praxis-step", post(jev_praxis_step))
             .route("/v1/jev/praxis-sessions", post(create_praxis_session))
             .route(
@@ -162,6 +187,15 @@ struct NoesisSessionStepRequest {
     peer_message: Vec<f32>,
     max_steps: usize,
     halt_threshold: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoesisReloadRequest {
+    schema_version: u16,
+    capability: String,
+    mechanism: cogfabric::jev_model::modular_noesis::NoesisMechanism,
+    expected_selection_revision: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -731,6 +765,7 @@ async fn create_noesis_session(
         Ok(request) if request.schema_version == 1 => request,
         _ => return error(StatusCode::BAD_REQUEST, "Invalid Noesis session request"),
     };
+    let _lifecycle = server.native_model_lifecycle.lock().await;
     let state = match server
         .engine
         .initialize_modular_noesis_state(request.mechanism, request.entity_ids)
@@ -807,6 +842,7 @@ async fn step_noesis_session(
             )
         }
     };
+    let lifecycle = server.native_model_lifecycle.lock().await;
     let identity = match server.engine.modular_noesis_identity(request.mechanism) {
         Ok(identity) => identity,
         Err(_) => {
@@ -831,6 +867,7 @@ async fn step_noesis_session(
             )
         }
     };
+    drop(lifecycle);
     match server
         .engine
         .infer_modular_noesis(
@@ -869,6 +906,75 @@ async fn step_noesis_session(
                 "Native Noesis inference failed; session was interrupted",
             )
         }
+    }
+}
+
+async fn close_noesis_session(State(server): State<Server>, Path(id): Path<String>) -> Response {
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    match server.engine.store.close_noesis_session(&id) {
+        Ok(()) => Json(json!({"schema_version":1,"id":id,"status":"closed"})).into_response(),
+        Err(_) => error(
+            StatusCode::CONFLICT,
+            "Noesis session cannot be closed in its current state",
+        ),
+    }
+}
+
+async fn reload_noesis_candidate(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !server.allow_native_noesis_reload {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Native Noesis reload is disabled for this server process",
+        );
+    }
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 16 * 1024)
+        .and_then(|value| Ok(serde_json::from_value::<NoesisReloadRequest>(value)?))
+    {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => return error(StatusCode::BAD_REQUEST, "Invalid Noesis reload request"),
+    };
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    let engine = server.engine.clone();
+    let artifact_root = engine.cfg.home.join("training-artifacts");
+    let capability = request.capability;
+    let mechanism = request.mechanism;
+    let revision = request.expected_selection_revision;
+    match tokio::task::spawn_blocking(move || {
+        engine.reload_current_native_noesis_candidate(
+            &capability,
+            mechanism,
+            revision,
+            &artifact_root,
+            true,
+        )
+    })
+    .await
+    {
+        Ok(Ok(identity)) => Json(json!({
+            "schema_version": 1,
+            "selection_revision": revision,
+            "identity": identity,
+            "status": "loaded"
+        }))
+        .into_response(),
+        _ => error(
+            StatusCode::CONFLICT,
+            "Noesis candidate could not be reloaded for the requested selection",
+        ),
     }
 }
 
