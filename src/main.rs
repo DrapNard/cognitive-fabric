@@ -1264,6 +1264,112 @@ fn validate_noesis_checkpoint_for_job(
     Ok(checkpoint)
 }
 
+fn validate_praxis_checkpoint_for_job(
+    job: &cogfabric::store::training_jobs::TrainingJob,
+    runner_sha256: &str,
+    bytes: &[u8],
+) -> Result<cogfabric_jev_model::praxis_training_checkpoint::DecodedPraxisTrainingCheckpoint> {
+    use cogfabric::store::training_jobs::{
+        TrainingJobConfig, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID, PRAXIS_ORCHESTRATION_TRAINER_ID,
+        PRAXIS_ORCHESTRATION_TRAINER_REVISION,
+    };
+    let (episodes, learning_rate_micros) = match job.spec.trainer_config.as_ref() {
+        Some(TrainingJobConfig::PraxisOrchestration {
+            train_episodes,
+            learning_rate_micros,
+            ..
+        }) => (*train_episodes, *learning_rate_micros),
+        _ => bail!("Checkpoint does not belong to a Praxis orchestration job"),
+    };
+    let checkpoint =
+        cogfabric_jev_model::praxis_training_checkpoint::decode_praxis_training_checkpoint(bytes)?;
+    let metadata = &checkpoint.metadata;
+    let spec_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&job.spec)?));
+    anyhow::ensure!(
+        metadata.job_id == job.id
+            && metadata.job_spec_sha256 == spec_sha256
+            && job.spec_sha256 == spec_sha256
+            && metadata.runner_sha256 == runner_sha256
+            && job.trainer_sha256.as_deref() == Some(runner_sha256)
+            && metadata.trainer_id == PRAXIS_ORCHESTRATION_TRAINER_ID
+            && metadata.trainer_revision == PRAXIS_ORCHESTRATION_TRAINER_REVISION
+            && metadata.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+            && metadata.architecture_revision == job.spec.architecture_revision
+            && metadata.seed == job.spec.seed
+            && metadata.episodes == episodes
+            && metadata.epochs == job.spec.max_epochs
+            && metadata.learning_rate_bits == (learning_rate_micros as f64 / 1_000_000.0).to_bits()
+            && metadata.dataset_sha256 == job.spec.dataset_sha256
+            && metadata.train_split_sha256 == job.spec.train_split_sha256
+            && metadata.validation_split_sha256 == job.spec.validation_split_sha256
+            && metadata.test_split_sha256 == job.spec.test_split_sha256
+            && job
+                .checkpoint_step
+                .is_none_or(|step| metadata.completed_updates >= step)
+            && metadata.completed_updates <= job.spec.max_updates,
+        "Praxis checkpoint does not match the durable job and pinned runner"
+    );
+    Ok(checkpoint)
+}
+
+fn recover_orphaned_praxis_training_job(
+    store: &Store,
+    cfg: &Config,
+    job: &cogfabric::store::training_jobs::TrainingJob,
+    expected_revision: u32,
+) -> Result<(
+    cogfabric::store::training_jobs::TrainingJob,
+    cogfabric::training_supervisor::TrainingRunLease,
+)> {
+    use cogfabric::store::training_jobs::{TrainingJobConfig, TrainingJobState};
+    anyhow::ensure!(
+        job.state == TrainingJobState::Running && job.revision == expected_revision,
+        "Orphan recovery requires the expected running Praxis job revision"
+    );
+    anyhow::ensure!(
+        matches!(
+            job.spec.trainer_config,
+            Some(TrainingJobConfig::PraxisOrchestration { .. })
+        ),
+        "Orphan recovery requires a Praxis job"
+    );
+    let runner = store.training_runner(
+        &job.spec.trainer_id,
+        &job.spec.trainer_revision,
+        &cfg.home.join("training-runners"),
+    )?;
+    let run_directory = cfg.home.join("training-runs").join(&job.id);
+    let directory_metadata = fs::symlink_metadata(&run_directory)?;
+    anyhow::ensure!(
+        directory_metadata.is_dir() && !directory_metadata.file_type().is_symlink(),
+        "Praxis run directory must be a real directory"
+    );
+    let lease = cogfabric::training_supervisor::TrainingRunLease::acquire(
+        &run_directory.join("runner.lock"),
+        false,
+    )?;
+    let orphan = security::read_regular_bytes(
+        &run_directory.join("training-state.ckpt"),
+        cogfabric::store::training_jobs::MAX_CHECKPOINT_BYTES,
+    )
+    .and_then(|bytes| {
+        let checkpoint = validate_praxis_checkpoint_for_job(job, &runner.sha256, &bytes)?;
+        Ok((bytes, checkpoint.metadata.completed_updates))
+    });
+    let recovered = match orphan {
+        Ok((bytes, step)) if step > job.checkpoint_step.unwrap_or_default() => store
+            .checkpoint_training_job(
+                &job.id,
+                expected_revision,
+                step,
+                &bytes,
+                &cfg.home.join("training-checkpoints"),
+            )?,
+        _ => store.recover_orphaned_training_job(&job.id, expected_revision)?,
+    };
+    Ok((recovered, lease))
+}
+
 fn recover_orphaned_noesis_training_job(
     store: &Store,
     cfg: &Config,
@@ -1335,15 +1441,14 @@ async fn execute_training_job(
     );
     let mut run_lease = None;
     if job.state == TrainingJobState::Running {
-        anyhow::ensure!(
-            !matches!(
-                job.spec.trainer_config.as_ref(),
-                Some(TrainingJobConfig::PraxisOrchestration { .. })
-            ),
-            "Praxis orchestration run recovery is not available"
-        );
-        let (recovered, lease) =
-            recover_orphaned_noesis_training_job(store, cfg, &job, expected_revision)?;
+        let (recovered, lease) = if matches!(
+            job.spec.trainer_config.as_ref(),
+            Some(TrainingJobConfig::PraxisOrchestration { .. })
+        ) {
+            recover_orphaned_praxis_training_job(store, cfg, &job, expected_revision)?
+        } else {
+            recover_orphaned_noesis_training_job(store, cfg, &job, expected_revision)?
+        };
         job = recovered;
         run_lease = Some(lease);
     }
@@ -1360,11 +1465,7 @@ async fn execute_training_job(
         job.spec.trainer_config.as_ref(),
         Some(TrainingJobConfig::PraxisOrchestration { .. })
     ) {
-        anyhow::ensure!(
-            job.state == TrainingJobState::Queued,
-            "Praxis orchestration checkpoints are not yet resumable"
-        );
-        return execute_praxis_training_job(store, cfg, id, expected_revision).await;
+        return execute_praxis_training_job(store, cfg, id, expected_revision, run_lease).await;
     }
     let (train_instances, validation_instances, test_instances, learning_rate_micros) =
         match job.spec.trainer_config.as_ref() {
@@ -1779,6 +1880,7 @@ async fn execute_praxis_training_job(
     cfg: &Config,
     id: &str,
     expected_revision: u32,
+    mut run_lease: Option<cogfabric::training_supervisor::TrainingRunLease>,
 ) -> Result<cogfabric::store::training_jobs::TrainingJob> {
     use cogfabric::store::training_jobs::{
         RegisteredTrainingRunner, TrainingJob, TrainingJobConfig, TrainingJobState, TrainingResult,
@@ -1788,9 +1890,14 @@ async fn execute_praxis_training_job(
     let job = store.training_job(id)?;
     anyhow::ensure!(
         job.revision == expected_revision
-            && job.state == TrainingJobState::Queued
+            && matches!(
+                job.state,
+                TrainingJobState::Queued
+                    | TrainingJobState::Checkpointed
+                    | TrainingJobState::Interrupted
+            )
             && job.spec.format_version == 2,
-        "Only the expected queued format-2 job can execute"
+        "Only the expected queued or recoverable format-2 Praxis job can execute"
     );
     let (train_episodes, validation_episodes, test_episodes, learning_rate_micros) =
         match job.spec.trainer_config.as_ref() {
@@ -1815,6 +1922,21 @@ async fn execute_praxis_training_job(
     )?;
     validate_training_runner_descriptor(&runner.executable).await?;
 
+    let checkpoint_root = cfg.home.join("training-checkpoints");
+    let resume_checkpoint = if job.state == TrainingJobState::Checkpointed
+        || (job.state == TrainingJobState::Interrupted && job.checkpoint_sha256.is_some())
+    {
+        let bytes = store.read_training_checkpoint(&job, &checkpoint_root)?;
+        let decoded = validate_praxis_checkpoint_for_job(&job, &runner.sha256, &bytes)?;
+        anyhow::ensure!(
+            Some(decoded.metadata.completed_updates) == job.checkpoint_step,
+            "Praxis checkpoint step does not match the durable job"
+        );
+        Some(bytes)
+    } else {
+        None
+    };
+
     let run_root = cfg.home.join("training-runs");
     if !run_root.exists() {
         fs::DirBuilder::new().mode(0o700).create(&run_root)?;
@@ -1825,11 +1947,51 @@ async fn execute_praxis_training_job(
         "Training run root must be a real directory"
     );
     let run_directory = run_root.join(id);
-    fs::DirBuilder::new().mode(0o700).create(&run_directory)?;
+    if run_directory.exists() {
+        let metadata = fs::symlink_metadata(&run_directory)?;
+        anyhow::ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "Praxis run directory must be a real directory"
+        );
+    } else {
+        anyhow::ensure!(
+            resume_checkpoint.is_none(),
+            "Resumable Praxis run directory is missing"
+        );
+        fs::DirBuilder::new().mode(0o700).create(&run_directory)?;
+    }
     let output_directory = run_directory.join("artifacts");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&output_directory)?;
+    if !output_directory.exists() {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&output_directory)?;
+    }
+    let output_metadata = fs::symlink_metadata(&output_directory)?;
+    anyhow::ensure!(
+        output_metadata.is_dir() && !output_metadata.file_type().is_symlink(),
+        "Praxis artifact directory must be a real directory"
+    );
+    let checkpoint_path = run_directory.join("training-state.ckpt");
+    if run_lease.is_none() {
+        run_lease = Some(cogfabric::training_supervisor::TrainingRunLease::acquire(
+            &run_directory.join("runner.lock"),
+            true,
+        )?);
+    }
+    let mut resume_state_path = None;
+    if let Some(bytes) = &resume_checkpoint {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let path = run_directory.join(format!("resume-{}.ckpt", uuid::Uuid::new_v4()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        resume_state_path = Some(path);
+    }
     let learning_rate = format!(
         "{}.{:06}",
         learning_rate_micros / 1_000_000,
@@ -1848,6 +2010,9 @@ async fn execute_praxis_training_job(
         "--expected-test-split-sha256",
         &job.spec.test_split_sha256,
     ];
+    let job_spec_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&job.spec)?));
+    let job_id = job.id.clone();
+    let runner_sha256 = runner.sha256.clone();
     let mut command = tokio::process::Command::new(&runner.executable);
     command
         .args([
@@ -1866,6 +2031,20 @@ async fn execute_praxis_training_job(
             &learning_rate,
         ])
         .args(expected_hashes)
+        .args([
+            "--training-job-id",
+            &job_id,
+            "--training-job-spec-sha256",
+            &job_spec_sha256,
+            "--training-runner-sha256",
+            &runner_sha256,
+            "--checkpoint-state",
+        ])
+        .arg(&checkpoint_path);
+    if let Some(path) = &resume_state_path {
+        command.arg("--resume-state").arg(path);
+    }
+    command
         .current_dir(&run_directory)
         .env_clear()
         .stdin(Stdio::null())
@@ -1880,7 +2059,13 @@ async fn execute_praxis_training_job(
             cpu_seconds: u64::from(job.spec.max_wall_seconds.min(3600)),
         }),
     )?;
-    let running = store.start_training_job_with_runner(id, expected_revision, &runner.sha256)?;
+    let running = if job.state == TrainingJobState::Interrupted || resume_checkpoint.is_some() {
+        store.resume_training_job_with_runner(id, job.revision, &runner.sha256, &checkpoint_root)?
+    } else {
+        store.start_training_job_with_runner(id, expected_revision, &runner.sha256)?
+    };
+    let run_lease = run_lease.ok_or_else(|| anyhow!("Praxis run lease was not acquired"))?;
+    run_lease.inherit_by(&mut command);
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1904,7 +2089,29 @@ async fn execute_praxis_training_job(
             bail!("Praxis training runner exited unsuccessfully")
         }
         cogfabric::training_supervisor::SupervisedRunnerOutcome::TimedOut(_) => {
-            let _ = store.fail_training_job(id, running.revision, "runner_execution_failed");
+            let current = store.training_job(id)?;
+            if current.state == TrainingJobState::Running && current.revision == running.revision {
+                let saved = security::read_regular_bytes(&checkpoint_path, MAX_CHECKPOINT_BYTES)
+                    .and_then(|bytes| {
+                        let checkpoint =
+                            validate_praxis_checkpoint_for_job(&current, &runner.sha256, &bytes)?;
+                        Ok((bytes, checkpoint.metadata.completed_updates))
+                    });
+                match saved {
+                    Ok((bytes, step)) if step > current.checkpoint_step.unwrap_or_default() => {
+                        store.checkpoint_training_job(
+                            id,
+                            running.revision,
+                            step,
+                            &bytes,
+                            &checkpoint_root,
+                        )?;
+                    }
+                    _ => {
+                        store.interrupt_training_job(id, running.revision)?;
+                    }
+                }
+            }
             bail!("Praxis training runner exceeded its wall-time budget and was reaped")
         }
         cogfabric::training_supervisor::SupervisedRunnerOutcome::JobStateChanged {
@@ -1913,7 +2120,26 @@ async fn execute_praxis_training_job(
         cogfabric::training_supervisor::SupervisedRunnerOutcome::Interrupted(_) => {
             let current = store.training_job(id)?;
             if current.state == TrainingJobState::Running && current.revision == running.revision {
-                store.interrupt_training_job(id, running.revision)?;
+                let saved = security::read_regular_bytes(&checkpoint_path, MAX_CHECKPOINT_BYTES)
+                    .and_then(|bytes| {
+                        let checkpoint =
+                            validate_praxis_checkpoint_for_job(&current, &runner.sha256, &bytes)?;
+                        Ok((bytes, checkpoint.metadata.completed_updates))
+                    });
+                match saved {
+                    Ok((bytes, step)) if step > current.checkpoint_step.unwrap_or_default() => {
+                        store.checkpoint_training_job(
+                            id,
+                            running.revision,
+                            step,
+                            &bytes,
+                            &checkpoint_root,
+                        )?;
+                    }
+                    _ => {
+                        store.interrupt_training_job(id, running.revision)?;
+                    }
+                }
             }
             bail!("Praxis training job was interrupted and reaped")
         }
@@ -4702,7 +4928,7 @@ mod training_preparation_tests {
             "format_version":1,
             "experiment":"jev_praxis_outcome_orchestration_dataset_preparation_v1",
             "trainer_id":"jev_lab.praxis_orchestration",
-            "trainer_revision":"0.1.3",
+            "trainer_revision":"0.1.4",
             "architecture_id":"jev_shared_recurrent_graph_v2",
             "architecture_revision":"2",
             "observation_schema_id":"jev.praxis.orchestration.simulator/v1",
@@ -4843,6 +5069,114 @@ mod training_preparation_tests {
             180,
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod praxis_checkpoint_job_validation_tests {
+    use super::{praxis_training_spec_from_preparation, validate_praxis_checkpoint_for_job};
+    use cogfabric::store::training_jobs::{TrainingJob, TrainingJobState};
+    use cogfabric_jev_model::praxis_training_checkpoint::{
+        encode_praxis_training_checkpoint, PraxisTrainingCheckpointMetadata,
+        CHECKPOINT_FORMAT_VERSION,
+    };
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn praxis_checkpoint_must_match_job_spec_and_runner_pin() {
+        let report: super::PraxisDatasetPreparationReport = serde_json::from_value(json!({
+            "format_version":1,
+            "experiment":"jev_praxis_outcome_orchestration_dataset_preparation_v1",
+            "trainer_id":"jev_lab.praxis_orchestration",
+            "trainer_revision":"0.1.4",
+            "architecture_id":"jev_shared_recurrent_graph_v2",
+            "architecture_revision":"2",
+            "observation_schema_id":"jev.praxis.orchestration.simulator/v1",
+            "action_schema_id":"jev.praxis.orchestration.action/v1",
+            "role":"praxis",
+            "training_mode":"outcome",
+            "objective":"actor_critic",
+            "curriculum":false,
+            "pretrain_epochs":0,
+            "seed":7,
+            "train_episodes":16,
+            "validation_episodes":8,
+            "test_episodes":8,
+            "epochs":2,
+            "learning_rate_micros":1000,
+            "max_optimizer_updates":32,
+            "parameter_count":21849,
+            "dataset_identities":{
+                "generator_id":"jev_lab.praxis_orchestration_environment",
+                "generator_revision":"1",
+                "train_split_sha256":"a".repeat(64),
+                "validation_split_sha256":"b".repeat(64),
+                "test_split_sha256":"c".repeat(64),
+                "dataset_sha256":"d".repeat(64)
+            }
+        }))
+        .unwrap();
+        let spec = praxis_training_spec_from_preparation(
+            report,
+            "praxis.orchestration".into(),
+            "fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .unwrap();
+        let job_id = "00000000-0000-4000-8000-000000000001".to_owned();
+        let spec_hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&spec).unwrap()));
+        let runner_hash = "e".repeat(64);
+        let model = b"model-state";
+        let optimizer = b"optimizer-state";
+        let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let checkpoint = encode_praxis_training_checkpoint(
+            &PraxisTrainingCheckpointMetadata {
+                format_version: CHECKPOINT_FORMAT_VERSION,
+                job_id: job_id.clone(),
+                job_spec_sha256: spec_hash.clone(),
+                runner_sha256: runner_hash.clone(),
+                trainer_id: spec.trainer_id.clone(),
+                trainer_revision: spec.trainer_revision.clone(),
+                architecture_id: spec.architecture_id.clone(),
+                architecture_revision: spec.architecture_revision.clone(),
+                seed: spec.seed,
+                episodes: 16,
+                epochs: 2,
+                learning_rate_bits: 0.001_f64.to_bits(),
+                dataset_sha256: spec.dataset_sha256.clone(),
+                train_split_sha256: spec.train_split_sha256.clone(),
+                validation_split_sha256: spec.validation_split_sha256.clone(),
+                test_split_sha256: spec.test_split_sha256.clone(),
+                completed_updates: 1,
+                completed_epoch: 0,
+                next_episode: 1,
+                planned_updates: 32,
+                model_state_sha256: hash(model),
+                optimizer_state_sha256: hash(optimizer),
+            },
+            model,
+            optimizer,
+        )
+        .unwrap();
+        let job = TrainingJob {
+            id: job_id,
+            spec,
+            spec_sha256: spec_hash,
+            state: TrainingJobState::Running,
+            revision: 1,
+            checkpoint_sha256: None,
+            checkpoint_bytes: None,
+            checkpoint_step: None,
+            result_json: None,
+            trainer_sha256: Some(runner_hash.clone()),
+            created: 0.0,
+            updated: 0.0,
+        };
+
+        assert!(validate_praxis_checkpoint_for_job(&job, &runner_hash, &checkpoint).is_ok());
+        assert!(validate_praxis_checkpoint_for_job(&job, &"f".repeat(64), &checkpoint).is_err());
     }
 }
 

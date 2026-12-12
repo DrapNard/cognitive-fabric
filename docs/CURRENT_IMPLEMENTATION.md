@@ -124,12 +124,31 @@ response remain unverified. Praxis output does not yet enter the broader task
 orchestrator. Guarded live replacement requires explicit startup approval and
 the current-selection server option.
 
-Trainer revision 0.1.3 now binds the simulator's 33-value observation layout
+Trainer revision 0.1.4 now binds the simulator's 33-value observation layout
 and 12-action index map through shared typed constants and an encoder in
 `crates/cogfabric-jev-model/src/praxis_schema.rs`. Prepared jobs, runner
 descriptors, and new Praxis artifact manifests must agree on both schema IDs.
 This contract describes the two-task synthetic simulator; it is not an adapter
 for ordinary CGF task inventories or permissions.
+
+Praxis durable actor-critic training now saves an atomic state checkpoint after
+each episode. The versioned record carries both Burn model parameters and Adam
+optimizer state plus an exact update cursor. Its identity includes the job
+UUID and spec digest, pinned runner digest, trainer and architecture revisions,
+seed, learning rate, and all procedural dataset/split hashes. The Rust
+supervisor validates this identity when adopting a state file from an orphaned
+run and when resuming an interrupted or checkpointed job. Checkpoint files are
+size-bounded, content-addressed in the job store, and read without following
+symlinks. This path supports only outcome actor-critic jobs without curriculum
+or heuristic pretraining. PPO, DAgger, and other Praxis profiles still cannot
+resume. A real CPU runner smoke interrupted a 16-episode/100-epoch run after
+its first checkpoint, resumed it, and matched every reported held-out metric
+and count against an uninterrupted run. Artifact hashes differed, so this
+does not establish byte-for-byte weight equivalence. A separate Rust-supervised
+job was interrupted after its first update, adopted as a SQLite checkpoint,
+resumed to completion, and compared with an uninterrupted 160-update job; both
+stored the same evaluation digest and 0.0 held-out success metric. Codec
+integrity and job/runner binding are also covered by tests.
 
 The modular Noesis differentiable training output exposes Arche's projected
 peer message. The lab now supports a joint Solver→Critic training mode with

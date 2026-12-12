@@ -9,6 +9,8 @@ use burn::{
     module::Module,
     nn::loss::CrossEntropyLossConfig,
     optim::{AdamConfig, GradientsParams},
+    store::ModuleRecord,
+    tensor::Bytes,
     tensor::{activation, Device, Int, Tensor, TensorData},
 };
 use clap::{Parser, ValueEnum};
@@ -18,6 +20,10 @@ use cogfabric_jev_model::{
         PraxisAction as Action, PraxisObservation, TaskObservation, ACTION_COUNT as ACTIONS,
         ACTION_SCHEMA_ID, EXPERT_COUNT as EXPERTS, INITIAL_BUDGET, MAX_HORIZON as HORIZON,
         OBSERVATION_SCHEMA_ID, OBSERVATION_WIDTH as OBS, TASK_COUNT as TASKS,
+    },
+    praxis_training_checkpoint::{
+        decode_praxis_training_checkpoint, encode_praxis_training_checkpoint,
+        PraxisTrainingCheckpointMetadata, CHECKPOINT_FORMAT_VERSION,
     },
     ArtifactManifest, PraxisModel, ARTIFACT_ARCHITECTURE_ID,
 };
@@ -33,7 +39,7 @@ const PPO_VALUE_CLIP: f32 = 0.2;
 const PPO_VALUE_COEFFICIENT: f32 = 0.3;
 const MIN_EXPLAINED_VARIANCE_TARGET_VARIANCE: f32 = 1.0e-4;
 const TRAINER_ID: &str = "jev_lab.praxis_orchestration";
-const TRAINER_REVISION: &str = "0.1.3";
+const TRAINER_REVISION: &str = "0.1.4";
 const TRAINER_EXPERIMENT: &str = "jev_praxis_outcome_orchestration_v9";
 const TRAIN_SPLIT_DOMAIN: &[u8] = b"jev-praxis-train-seeds-v1\0";
 const VALIDATION_SPLIT_DOMAIN: &[u8] = b"jev-praxis-validation-seeds-v1\0";
@@ -87,6 +93,17 @@ struct Args {
     expected_validation_split_sha256: Option<String>,
     #[arg(long)]
     expected_test_split_sha256: Option<String>,
+    /// Durable job identity required when saving or restoring optimizer state.
+    #[arg(long)]
+    training_job_id: Option<String>,
+    #[arg(long)]
+    training_job_spec_sha256: Option<String>,
+    #[arg(long)]
+    training_runner_sha256: Option<String>,
+    #[arg(long)]
+    checkpoint_state: Option<PathBuf>,
+    #[arg(long)]
+    resume_state: Option<PathBuf>,
     /// Permit a pre-created empty private output directory from the Rust job supervisor.
     #[arg(long)]
     allow_existing_output: bool,
@@ -776,6 +793,124 @@ fn validate_expected_dataset_pins(args: &Args, identities: &PraxisDatasetIdentit
     Ok(())
 }
 
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn read_checkpoint_state(path: &std::path::Path) -> Result<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let metadata = fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && metadata.len() > 0
+            && metadata.len()
+                <= cogfabric_jev_model::praxis_training_checkpoint::MAX_CHECKPOINT_STATE_BYTES
+                    as u64,
+        "Praxis checkpoint file is outside its bounds"
+    );
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.by_ref()
+        .take(
+            cogfabric_jev_model::praxis_training_checkpoint::MAX_CHECKPOINT_STATE_BYTES as u64 + 1,
+        )
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 == metadata.len(),
+        "Praxis checkpoint changed while read"
+    );
+    Ok(bytes)
+}
+
+fn write_training_checkpoint(
+    path: &std::path::Path,
+    args: &Args,
+    identities: &PraxisDatasetIdentities,
+    completed_updates: usize,
+    model: &PraxisModel,
+    optimizer: &burn::optim::ModuleOptimizer,
+) -> Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let job_id = args
+        .training_job_id
+        .as_deref()
+        .context("missing durable Praxis job ID")?;
+    let job_spec_sha256 = args
+        .training_job_spec_sha256
+        .as_deref()
+        .context("missing durable Praxis job digest")?;
+    let runner_sha256 = args
+        .training_runner_sha256
+        .as_deref()
+        .context("missing Praxis runner digest")?;
+    let model_state = model.clone().into_record().into_bytes()?.to_vec();
+    let optimizer_state = optimizer.clone().into_bytes()?.to_vec();
+    let episodes = u32::try_from(args.episodes)?;
+    let completed_updates = u32::try_from(completed_updates)?;
+    let completed_epoch = completed_updates / episodes;
+    let next_episode = completed_updates % episodes;
+    let metadata = PraxisTrainingCheckpointMetadata {
+        format_version: CHECKPOINT_FORMAT_VERSION,
+        job_id: job_id.into(),
+        job_spec_sha256: job_spec_sha256.into(),
+        runner_sha256: runner_sha256.into(),
+        trainer_id: TRAINER_ID.into(),
+        trainer_revision: TRAINER_REVISION.into(),
+        architecture_id: ARTIFACT_ARCHITECTURE_ID.into(),
+        architecture_revision: "2".into(),
+        seed: args.seed,
+        episodes,
+        epochs: u32::try_from(args.epochs)?,
+        learning_rate_bits: args.learning_rate.to_bits(),
+        dataset_sha256: identities.dataset_sha256.clone(),
+        train_split_sha256: identities.train_split_sha256.clone(),
+        validation_split_sha256: identities.validation_split_sha256.clone(),
+        test_split_sha256: identities.test_split_sha256.clone(),
+        completed_updates,
+        completed_epoch,
+        next_episode,
+        planned_updates: episodes * u32::try_from(args.epochs)?,
+        model_state_sha256: format!("{:x}", Sha256::digest(&model_state)),
+        optimizer_state_sha256: format!("{:x}", Sha256::digest(&optimizer_state)),
+    };
+    let bytes = encode_praxis_training_checkpoint(&metadata, &model_state, &optimizer_state)?;
+    let parent = path
+        .parent()
+        .context("Praxis checkpoint has no parent directory")?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    anyhow::ensure!(
+        parent_metadata.is_dir() && !parent_metadata.file_type().is_symlink(),
+        "Praxis checkpoint parent must be a real directory"
+    );
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("invalid Praxis checkpoint filename")?;
+    let temporary = parent.join(format!(".{name}-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.describe {
@@ -893,14 +1028,83 @@ fn main() -> Result<()> {
         args.curriculum,
     );
     validate_expected_dataset_pins(&args, &dataset_identities)?;
+    let durable_pins = [
+        args.training_job_id.as_deref(),
+        args.training_job_spec_sha256.as_deref(),
+        args.training_runner_sha256.as_deref(),
+        args.checkpoint_state.as_ref().map(|_| "checkpoint"),
+    ];
+    anyhow::ensure!(
+        durable_pins.iter().all(Option::is_some) || durable_pins.iter().all(Option::is_none),
+        "Praxis checkpoint identity and destination must be supplied together"
+    );
+    anyhow::ensure!(
+        args.resume_state.is_none() || args.checkpoint_state.is_some(),
+        "Praxis resume requires an active checkpoint destination"
+    );
+    if args.checkpoint_state.is_some() {
+        anyhow::ensure!(
+            args.training_mode == TrainingMode::Outcome
+                && args.objective == PolicyObjective::ActorCritic
+                && !args.curriculum
+                && args.pretrain_epochs == 0
+                && args.advantage_mode == AdvantageMode::Episode
+                && args
+                    .training_job_id
+                    .as_deref()
+                    .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                && args
+                    .training_job_spec_sha256
+                    .as_deref()
+                    .is_some_and(is_sha256)
+                && args
+                    .training_runner_sha256
+                    .as_deref()
+                    .is_some_and(is_sha256),
+            "Durable Praxis checkpoints support only the pinned outcome actor-critic profile"
+        );
+    }
     let device = cpu_device();
     device.seed(args.seed);
     let train_device = device.clone().autodiff();
     let mut model = PraxisModel::new(OBS, 64, 12, ACTIONS, &train_device)?;
     let mut optimizer = AdamConfig::new().init();
+    let mut resume_epoch = 0usize;
+    let mut resume_episode = 0usize;
+    let mut resume_updates = 0usize;
+    if let Some(path) = &args.resume_state {
+        let bytes = read_checkpoint_state(path)?;
+        let checkpoint = decode_praxis_training_checkpoint(&bytes)?;
+        let metadata = &checkpoint.metadata;
+        anyhow::ensure!(
+            Some(metadata.job_id.as_str()) == args.training_job_id.as_deref()
+                && Some(metadata.job_spec_sha256.as_str())
+                    == args.training_job_spec_sha256.as_deref()
+                && Some(metadata.runner_sha256.as_str()) == args.training_runner_sha256.as_deref()
+                && metadata.trainer_revision == TRAINER_REVISION
+                && metadata.architecture_id == ARTIFACT_ARCHITECTURE_ID
+                && metadata.architecture_revision == "2"
+                && metadata.seed == args.seed
+                && metadata.episodes == args.episodes as u32
+                && metadata.epochs == args.epochs as u32
+                && metadata.learning_rate_bits == args.learning_rate.to_bits()
+                && metadata.dataset_sha256 == dataset_identities.dataset_sha256
+                && metadata.train_split_sha256 == dataset_identities.train_split_sha256
+                && metadata.validation_split_sha256 == dataset_identities.validation_split_sha256
+                && metadata.test_split_sha256 == dataset_identities.test_split_sha256,
+            "Praxis checkpoint does not match the requested durable job"
+        );
+        model = model.try_load_record(ModuleRecord::from_bytes(Bytes::from_bytes_vec(
+            checkpoint.model_state,
+        ))?)?;
+        optimizer = optimizer.from_bytes(Bytes::from_bytes_vec(checkpoint.optimizer_state))?;
+        resume_epoch = metadata.completed_epoch as usize;
+        resume_episode = metadata.next_episode as usize;
+        resume_updates = metadata.completed_updates as usize;
+    }
     let ce = CrossEntropyLossConfig::new().init(&train_device);
     let training_start = Instant::now();
-    let mut updates = 0;
+    let mut updates = resume_updates;
     let mut behavior_cloning_updates = 0;
     let mut dagger_metrics = DaggerMetrics::default();
     let mut imitation_digest = Sha256::new();
@@ -1118,13 +1322,18 @@ fn main() -> Result<()> {
         } else {
             args.epochs
         };
-    for epoch in 0..non_ppo_epochs {
+    for epoch in resume_epoch..non_ppo_epochs {
         let batch_size = if args.advantage_mode == AdvantageMode::Batch {
             8
         } else {
             1
         };
-        for batch_start in (0..args.episodes).step_by(batch_size) {
+        let episode_start = if epoch == resume_epoch {
+            resume_episode
+        } else {
+            0
+        };
+        for batch_start in (episode_start..args.episodes).step_by(batch_size) {
             // Collection is on-policy within each small batch. We retain one
             // optimizer step per trajectory to keep the historical update
             // budget comparable while bounding policy staleness.
@@ -1225,6 +1434,16 @@ fn main() -> Result<()> {
                 let gradients = GradientsParams::from_grads(loss.backward(), &model);
                 model = optimizer.step(args.learning_rate, model, gradients);
                 updates += 1;
+                if let Some(path) = &args.checkpoint_state {
+                    write_training_checkpoint(
+                        path,
+                        &args,
+                        &dataset_identities,
+                        updates,
+                        &model,
+                        &optimizer,
+                    )?;
+                }
             }
         }
     }
@@ -2164,6 +2383,46 @@ fn peak_rss_kib() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_initialization_repeats_after_the_configured_seed_is_reset() {
+        let device = cpu_device();
+        device.seed(828);
+        let autodiff_device = device.clone().autodiff();
+        let first_model = PraxisModel::new(OBS, 64, 12, ACTIONS, &autodiff_device).unwrap();
+        let input = Tensor::from_data(
+            TensorData::new(vec![0.125_f32; OBS], [1, OBS]),
+            &autodiff_device,
+        );
+        let first = first_model
+            .forward(
+                input.clone(),
+                first_model.core.initial_state(1, &autodiff_device).unwrap(),
+                Tensor::zeros([1, 12], &autodiff_device),
+            )
+            .unwrap()
+            .action_logits
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        device.seed(828);
+        let second_model = PraxisModel::new(OBS, 64, 12, ACTIONS, &autodiff_device).unwrap();
+        let second = second_model
+            .forward(
+                input,
+                second_model
+                    .core
+                    .initial_state(1, &autodiff_device)
+                    .unwrap(),
+                Tensor::zeros([1, 12], &autodiff_device),
+            )
+            .unwrap()
+            .action_logits
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(first, second);
+    }
 
     #[test]
     fn environment_uses_the_shared_versioned_observation_contract() {

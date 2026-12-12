@@ -1,5 +1,37 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Praxis durable optimizer checkpoint recovery — 2026-12-12
+
+**Praxis checkpoint recovery: Implemented experimentally for the bounded
+outcome actor-critic job profile.** Trainer revision 0.1.4 writes an atomic,
+versioned state file at each episode boundary containing the Burn model record,
+Adam optimizer record, and a checked cursor. The checkpoint binds the job UUID,
+canonical job-spec digest, exact runner digest, trainer/architecture revisions,
+seed, learning rate, dataset and split hashes, and planned update count. The
+Rust supervisor validates these pins before adopting orphan state or resuming
+checkpointed/interrupted jobs; invalid, stale, oversized, or mismatched state
+is rejected. Recovery holds the per-run lease, validates regular files without
+following symlinks, and stores adopted checkpoints through the existing
+content-addressed SQLite lifecycle.
+
+Coverage: codec round-trip, tamper/trailing-byte/cursor rejection, supervisor
+job/runner pin validation, and all-target checks. A real CPU runner smoke
+interrupted a 16-episode/100-epoch run after its first checkpoint, resumed it,
+and compared its full held-out report with an uninterrupted run; every metric
+and count matched. The serialized artifact hashes differed, so this is not
+claimed as byte-for-byte equivalence. This is limited to the exact durable
+actor-critic profile (outcome mode, no curriculum/pretraining, episode
+updates); PPO, DAgger, heuristic pretraining, and other Praxis training modes
+do not support resume. A Rust-supervised CPU job was also interrupted after
+its first update, adopted into SQLite as `checkpointed`, resumed to completion,
+and compared with an uninterrupted 160-update job: both stored an identical
+same-runner evaluation digest and 0.0 held-out success metric. Their serialized
+artifact hashes differed, so byte-for-byte artifact equivalence is not claimed.
+These runs prove checkpoint mechanics only, not policy quality.
+
+**Status:** Implemented experimentally for one pinned trainer profile; broader
+Praxis trainer resume and cross-process equivalence validation remain open.
+
 ## Authenticated Engine task API — 2026-12-12
 
 **General task submission: Implemented experimentally.** Authenticated
@@ -154,7 +186,7 @@ state. The authenticated loopback API creates sessions and advances them
 without client-managed memory; tests cover persistence progression, replay
 denial, wrong-artifact rejection and HTTP execution.
 
-Trainer revision 0.1.3, the prepared-job contract, and newly trained Praxis
+Trainer revision 0.1.4, the prepared-job contract, and newly trained Praxis
 artifact manifests share explicit simulator observation/action schema IDs and
 the typed encoder in `crates/cogfabric-jev-model/src/praxis_schema.rs`.
 Artifact loading rejects a mismatched or missing paired schema. This is a

@@ -28,7 +28,7 @@ pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.4";
 pub const NOESIS_ROLE_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
 pub const NOESIS_ROLE_PARAMETER_COUNT: u32 = 9_912;
 pub const PRAXIS_ORCHESTRATION_TRAINER_ID: &str = "jev_lab.praxis_orchestration";
-pub const PRAXIS_ORCHESTRATION_TRAINER_REVISION: &str = "0.1.3";
+pub const PRAXIS_ORCHESTRATION_TRAINER_REVISION: &str = "0.1.4";
 pub const PRAXIS_ORCHESTRATION_ARCHITECTURE_ID: &str = "jev_shared_recurrent_graph_v2";
 pub const PRAXIS_ORCHESTRATION_PARAMETER_COUNT: u32 = 21_849;
 
