@@ -5424,3 +5424,20 @@ nor verifies capability. The operator must review and explicitly load an exact
 candidate through the existing guarded native Noesis startup path. Current
 native candidate execution remains limited to Solver; capability labels do not
 drive general expert routing.
+
+## Native selection and rollback history — 2026-12-12
+
+Schema 17 adds append-only selection pins for exact native candidate ID,
+capability, role, version and artifact hash. `native-candidate select` and
+`native-candidate rollback` require `model.select`, explicit `--approve`, and
+the expected current revision; rollback appends a new pin referencing an
+earlier selection. The CLI exposes current pin, bounded history and individual
+selection inspection.
+
+`cogfabric-server --native-noesis-current-selection CAPABILITY@ROLE
+--approve-native-noesis-candidates` resolves the current pin and revalidates the
+candidate's job provenance and content-addressed bundle before loading. This is
+an operator-managed experimental startup choice: candidate rows remain
+`inactive`, task outputs remain unverified, and pins do not establish quality,
+neural safety, promotion or dynamic unloading. Only registered Solver
+candidates are currently produced by the durable trainer.

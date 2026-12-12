@@ -16,7 +16,14 @@ fn native_candidate_startup_requires_pinned_selection_and_explicit_approval() {
     assert!(String::from_utf8_lossy(&missing_approval.stderr)
         .contains("approve-native-noesis-candidates"));
 
+    let missing_current_approval =
+        run(&["--native-noesis-current-selection", "noesis.solver@solver"]);
+    assert!(!missing_current_approval.status.success());
+    assert!(String::from_utf8_lossy(&missing_current_approval.stderr)
+        .contains("approve-native-noesis-candidates"));
+
     let missing_selection = run(&["--approve-native-noesis-candidates"]);
     assert!(!missing_selection.status.success());
-    assert!(String::from_utf8_lossy(&missing_selection.stderr).contains("native-noesis-candidate"));
+    assert!(String::from_utf8_lossy(&missing_selection.stderr)
+        .contains("Native Noesis loading requires"));
 }

@@ -286,6 +286,15 @@ state, grant permissions or participate in routing. Loading remains an explicit
 operator action through the existing guarded Solver startup path; general
 native-expert routing is not implemented.
 
+Schema 17 adds persistent operator selection history. `native-candidate select`
+and `rollback` append exact candidate ID/version/artifact pins using a
+compare-and-swap revision; a rollback points to an earlier immutable selection.
+The server can load the current `CAPABILITY@ROLE` pin only with its explicit
+candidate-loading approval and revalidates the candidate bundle at startup.
+Candidates remain registry-inactive, and the selection ledger is not a
+promotion, safety or competence decision. Dynamic load/unload, task migration,
+and durable training for Praxis or general experts remain unimplemented.
+
 ## Rust ownership reference draft
 
 `examples/rust_ownership_reference.md` is original explanatory text linked to three

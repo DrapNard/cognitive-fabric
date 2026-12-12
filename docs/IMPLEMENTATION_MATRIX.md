@@ -9069,7 +9069,7 @@ and operator approval.
 | Durable bounded job specifications, revisions and audit | Partial | `src/store/training_jobs.rs`, schema-13 migration, supervised `training-job execute`; `research/jev-lab/src/bin/noesis_roles.rs`; migration, descriptor, hash-pin, output-bundle, transition and audit tests | Supervised execution currently covers Solver only under pinned hashes, job limits and report/artifact checks. It has no compatible optimizer/RNG recovery; same-runner held-out metrics are not independent; outputs remain inactive and unregistered. |
 | Checkpoint and output artifact persistence | Implemented as content-addressed file storage | Private job directories, SHA-256 checks, no-follow reads, immutable SQL inventory, 64 MB per-file and 1 GB total limits | This is local integrity/quota accounting, not hostile-owner isolation or host filesystem quotas; crash or audit failure may leave unreferenced files. |
 | Explicit checkpoint continuation and cancellation state | Partial | Revision-checked state transitions; resume verifies saved checkpoint bytes; `src/training_supervisor.rs` polls durable revisions and kills/reaps the owned runner child after an external operator state change; `tests/training_supervisor_cancel.rs` exercises a separate CLI cancellation process | No optimizer/RNG/schema compatibility loader is connected; process-tree isolation and hard filesystem/GPU bounds remain incomplete. |
-| Held-out report recording and candidate handoff | Partial | `TrainingResult` binds trainer report/artifact hashes; separate research evaluator now loads a pinned native Solver artifact against an input-only snapshot; completed output is separately registered as inactive | The durable supervisor still records same-runner metrics only; external evaluator executable/report are not registered or bound into candidate lifecycle. |
+| Held-out report recording and candidate handoff | Partial | `TrainingResult` binds same-runner report/artifact hashes; schema 16 separately records the pinned native Solver evaluator report against an inactive candidate and artifact | Evaluator executable SHA is self-declared; the evaluator remains semantically non-independent and is not an approval or safety gate. |
 
 Focused validation passes six training-job store tests and one CLI workflow test.
 The full `cargo test --workspace --all-targets --quiet` run passes 916 root-library
@@ -9193,3 +9193,14 @@ not evidence that an expert is active, usable or verified.
 
 Cancellation uses the live `Child` handle owned by the supervisor. No PID from
 SQLite, a model report or user-supplied payload is signaled.
+
+## Native model selection and rollback pins — 2026-12-12
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Persist exact native candidate selection history | Partial | Schema 17 `native_model_selections` is append-only and bounded; operator `select` pins candidate ID/version/artifact SHA under capability+role with compare-and-swap revision; `current-selection`/`selection-history` inspection and startup loading resolve the current pin | Pins are per Store rather than a transactional engine routing state; model remains marked inactive; dynamic load/unload, task-level selection migration and production approval are absent |
+| Roll back to an earlier native selection | Partial | `native-candidate rollback` appends a new revision referencing an earlier exact selection; Store revalidates the candidate bundle and rejects stale revisions, mismatched capability/role, wrong artifact, and non-earlier targets | Only Solver candidates can currently be produced by the durable trainer; no trained Praxis/general expert registry route; rollback is an experimental startup pin, not candidate activation or neural safety approval |
+| Guard selected-candidate startup loading | Implemented | Server requires `--approve-native-noesis-candidates`, resolves the current `CAPABILITY@ROLE` pin, rechecks candidate version/hash and full artifact bundle, and feeds the existing explicit Engine loader; responses remain unverified | One startup-bound set only; runtime changes require restart; no general API, asynchronous unloading or live task migration |
+
+Schema 17 selection history is a reversible operator deployment choice. It does
+not mutate the immutable candidate record or declare the artifact safe.

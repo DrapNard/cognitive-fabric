@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 16;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 17;
 
 const NATIVE_CANDIDATES_SCHEMA_V14: &str = r#"
 CREATE TABLE native_model_candidates (
@@ -161,6 +161,40 @@ CREATE TRIGGER native_model_candidate_evaluation_events_no_delete BEFORE DELETE 
  SELECT RAISE(ABORT,'native candidate evaluation events are append-only');
 END;
 PRAGMA user_version=16;
+"#;
+
+const NATIVE_CANDIDATE_SELECTIONS_SCHEMA_V17: &str = r#"
+CREATE TABLE native_model_selections (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ capability TEXT NOT NULL CHECK(length(CAST(capability AS BLOB)) BETWEEN 1 AND 96),
+ role TEXT NOT NULL CHECK(length(CAST(role AS BLOB)) BETWEEN 1 AND 32),
+ revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 1000000),
+ action TEXT NOT NULL CHECK(action IN ('select','rollback')),
+ candidate_id TEXT NOT NULL REFERENCES native_model_candidates(id) ON DELETE RESTRICT,
+ candidate_version INTEGER NOT NULL CHECK(candidate_version BETWEEN 1 AND 1000000),
+ artifact_sha256 TEXT NOT NULL CHECK(length(artifact_sha256)=64 AND artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ previous_selection_id TEXT REFERENCES native_model_selections(id) ON DELETE RESTRICT,
+ rollback_target_selection_id TEXT REFERENCES native_model_selections(id) ON DELETE RESTRICT,
+ created REAL NOT NULL,
+ UNIQUE(capability,role,revision),
+ CHECK((action='select' AND rollback_target_selection_id IS NULL)
+    OR (action='rollback' AND rollback_target_selection_id IS NOT NULL))
+);
+CREATE INDEX native_model_selections_current
+ ON native_model_selections(capability,role,revision DESC);
+CREATE INDEX native_model_selections_candidate
+ ON native_model_selections(candidate_id,revision DESC);
+CREATE TRIGGER native_model_selections_quota BEFORE INSERT ON native_model_selections
+WHEN (SELECT count(*) FROM native_model_selections)>=8192
+ OR (SELECT count(*) FROM native_model_selections WHERE capability=NEW.capability AND role=NEW.role)>=1024
+BEGIN SELECT RAISE(ABORT,'native model selection history capacity exhausted'); END;
+CREATE TRIGGER native_model_selections_no_update BEFORE UPDATE ON native_model_selections BEGIN
+ SELECT RAISE(ABORT,'native model selection history is append-only');
+END;
+CREATE TRIGGER native_model_selections_no_delete BEFORE DELETE ON native_model_selections BEGIN
+ SELECT RAISE(ABORT,'native model selection history is retained');
+END;
+PRAGMA user_version=17;
 "#;
 
 const MANAGED_RESIDENCY_SCHEMA: &str = r#"
@@ -863,6 +897,9 @@ impl Store {
         }
         if version < 16 {
             tx.execute_batch(NATIVE_CANDIDATE_EVALUATIONS_SCHEMA_V16)?;
+        }
+        if version < 17 {
+            tx.execute_batch(NATIVE_CANDIDATE_SELECTIONS_SCHEMA_V17)?;
         }
         tx.commit()?;
         Ok(Self {

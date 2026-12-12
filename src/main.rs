@@ -845,6 +845,36 @@ enum NativeCandidateAction {
     EvaluationReport {
         evaluation_id: String,
     },
+    /// Append an operator-approved exact native candidate pin.
+    Select {
+        candidate_id: String,
+        #[arg(long)]
+        expected_current_revision: u32,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// Roll the current pin back to an earlier immutable selection.
+    Rollback {
+        selection_id: String,
+        #[arg(long)]
+        expected_current_revision: u32,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// Inspect the current native selection for one capability and role.
+    CurrentSelection {
+        capability: String,
+        role: String,
+    },
+    /// List immutable selection history for one capability and role.
+    SelectionHistory {
+        capability: String,
+        role: String,
+    },
+    /// Inspect one immutable selection record.
+    Selection {
+        selection_id: String,
+    },
     List,
 }
 
@@ -1807,7 +1837,6 @@ async fn run_cli() -> Result<()> {
     }
     let cfg = Config::load(cli.home, cli.backend)?;
     if let Command::NativeCandidate { action } = &cli.command {
-        security::authorize("human-cli", "model.register")?;
         cfg.prepare()?;
         let store = Store::open_with_limit(&cfg.db(), cfg.max_database_bytes)?;
         let value = match action {
@@ -1842,7 +1871,63 @@ async fn run_cli() -> Result<()> {
                 std::io::stdout().write_all(&bytes)?;
                 return Ok(());
             }
-            NativeCandidateAction::List => serde_json::to_value(store.native_model_candidates()?)?,
+            NativeCandidateAction::Select {
+                candidate_id,
+                expected_current_revision,
+                approve,
+            } => {
+                if !approve {
+                    anyhow::bail!("Selecting a native candidate requires --approve");
+                }
+                security::authorize("human-cli", "model.select")?;
+                let candidate = store
+                    .native_model_candidates()?
+                    .into_iter()
+                    .find(|candidate| candidate.id == *candidate_id)
+                    .ok_or_else(|| anyhow!("Unknown native candidate"))?;
+                serde_json::to_value(store.select_native_candidate(
+                    &candidate.id,
+                    &candidate.capability,
+                    &candidate.role,
+                    candidate.version,
+                    &candidate.artifact_sha256,
+                    *expected_current_revision,
+                    *approve,
+                    &cfg.home.join("training-artifacts"),
+                )?)?
+            }
+            NativeCandidateAction::Rollback {
+                selection_id,
+                expected_current_revision,
+                approve,
+            } => {
+                if !approve {
+                    anyhow::bail!("Rolling back a native selection requires --approve");
+                }
+                security::authorize("human-cli", "model.select")?;
+                let target = store.native_candidate_selection(selection_id)?;
+                serde_json::to_value(store.rollback_native_candidate_selection(
+                    &target.capability,
+                    &target.role,
+                    selection_id,
+                    *expected_current_revision,
+                    *approve,
+                    &cfg.home.join("training-artifacts"),
+                )?)?
+            }
+            NativeCandidateAction::CurrentSelection { capability, role } => {
+                serde_json::to_value(store.native_candidate_selection_current(capability, role)?)?
+            }
+            NativeCandidateAction::SelectionHistory { capability, role } => {
+                serde_json::to_value(store.native_candidate_selection_history(capability, role)?)?
+            }
+            NativeCandidateAction::Selection { selection_id } => {
+                serde_json::to_value(store.native_candidate_selection(selection_id)?)?
+            }
+            NativeCandidateAction::List => {
+                security::authorize("human-cli", "model.select")?;
+                serde_json::to_value(store.native_model_candidates()?)?
+            }
         };
         return output(value, cli.json);
     }

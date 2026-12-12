@@ -58,6 +58,24 @@ pub struct NativeCandidateEvaluation {
     pub created: f64,
 }
 
+/// Durable operator pin for an inactive native candidate. This is a startup
+/// selection record, not candidate activation or a safety approval.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeModelSelection {
+    pub id: String,
+    pub capability: String,
+    pub role: String,
+    pub revision: u32,
+    pub action: String,
+    pub candidate_id: String,
+    pub candidate_version: u32,
+    pub artifact_sha256: String,
+    pub previous_selection_id: Option<String>,
+    pub rollback_target_selection_id: Option<String>,
+    pub created: f64,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SolverEvaluationReport {
@@ -149,6 +167,64 @@ fn validate_solver_evaluation_report(report: &SolverEvaluationReport) -> Result<
         }) && score_count == report.successes as usize,
         "Report case scores are inconsistent or contain duplicate IDs"
     );
+    Ok(())
+}
+
+fn validate_selection_key(capability: &str, role: &str) -> Result<()> {
+    ensure!(
+        crate::registry::identifier(capability)
+            && matches!(
+                role,
+                "praxis"
+                    | "planner"
+                    | "solver"
+                    | "explorer"
+                    | "critic"
+                    | "verifier"
+                    | "reflector"
+                    | "expert"
+            ),
+        "Invalid native candidate capability or role"
+    );
+    Ok(())
+}
+
+fn selection_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NativeModelSelection> {
+    Ok(NativeModelSelection {
+        id: row.get(0)?,
+        capability: row.get(1)?,
+        role: row.get(2)?,
+        revision: row.get(3)?,
+        action: row.get(4)?,
+        candidate_id: row.get(5)?,
+        candidate_version: row.get(6)?,
+        artifact_sha256: row.get(7)?,
+        previous_selection_id: row.get(8)?,
+        rollback_target_selection_id: row.get(9)?,
+        created: row.get(10)?,
+    })
+}
+
+fn insert_native_model_selection(
+    tx: &rusqlite::Transaction<'_>,
+    selection: &NativeModelSelection,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO native_model_selections(id,capability,role,revision,action,candidate_id,candidate_version,artifact_sha256,previous_selection_id,rollback_target_selection_id,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            selection.id,
+            selection.capability,
+            selection.role,
+            selection.revision,
+            selection.action,
+            selection.candidate_id,
+            selection.candidate_version,
+            selection.artifact_sha256,
+            selection.previous_selection_id,
+            selection.rollback_target_selection_id,
+            selection.created,
+        ],
+    )?;
     Ok(())
 }
 
@@ -268,6 +344,211 @@ impl Store {
             "Stored report hash mismatch"
         );
         Ok(bytes)
+    }
+
+    /// Append an operator-approved selection pin for one exact inactive
+    /// candidate. The history does not change candidate state or prove safety.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_native_candidate(
+        &self,
+        candidate_id: &str,
+        capability: &str,
+        role: &str,
+        candidate_version: u32,
+        artifact_sha256: &str,
+        expected_revision: u32,
+        human_approve: bool,
+        artifact_root: &Path,
+    ) -> Result<NativeModelSelection> {
+        crate::security::authorize("human-cli", "model.select")?;
+        ensure!(human_approve, "Native model selection requires --approve");
+        validate_selection_key(capability, role)?;
+
+        // Verify the exact candidate, its completed job provenance and its
+        // content-addressed artifact before making a durable selection record.
+        let (candidate, _) = self.native_candidate_bundle(candidate_id, artifact_root)?;
+        ensure!(
+            candidate.capability == capability
+                && candidate.role == role
+                && candidate.version == candidate_version
+                && candidate.artifact_sha256 == artifact_sha256,
+            "Native candidate does not match the requested capability, role, version and artifact"
+        );
+
+        let created = now();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<(String, u32)> = tx
+            .query_row(
+                "SELECT id,revision FROM native_model_selections WHERE capability=?1 AND role=?2 ORDER BY revision DESC LIMIT 1",
+                params![capability, role],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (previous_selection_id, current_revision) = match current {
+            Some((id, revision)) => (Some(id), revision),
+            None => (None, 0),
+        };
+        ensure!(
+            expected_revision == current_revision,
+            "Native model selection revision changed"
+        );
+        let candidate_matches: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_model_candidates WHERE id=?1 AND capability=?2 AND role=?3 AND version=?4 AND artifact_sha256=?5 AND state='inactive')",
+            params![candidate.id, capability, role, candidate_version, artifact_sha256],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            candidate_matches,
+            "Native candidate changed before selection"
+        );
+        let revision = current_revision
+            .checked_add(1)
+            .filter(|revision| *revision <= 1_000_000)
+            .ok_or_else(|| anyhow!("Native model selection revision exhausted"))?;
+        let selection = NativeModelSelection {
+            id: Uuid::new_v4().to_string(),
+            capability: capability.to_owned(),
+            role: role.to_owned(),
+            revision,
+            action: "select".into(),
+            candidate_id: candidate.id,
+            candidate_version: candidate.version,
+            artifact_sha256: candidate.artifact_sha256,
+            previous_selection_id,
+            rollback_target_selection_id: None,
+            created,
+        };
+        insert_native_model_selection(&tx, &selection)?;
+        tx.commit()?;
+        drop(connection);
+        self.native_candidate_selection(&selection.id)
+    }
+
+    /// Append a new pin to a prior selection for the same capability and role.
+    /// The target bundle is revalidated before the transaction is committed.
+    pub fn rollback_native_candidate_selection(
+        &self,
+        capability: &str,
+        role: &str,
+        target_selection_id: &str,
+        expected_revision: u32,
+        human_approve: bool,
+        artifact_root: &Path,
+    ) -> Result<NativeModelSelection> {
+        crate::security::authorize("human-cli", "model.select")?;
+        ensure!(human_approve, "Native model rollback requires --approve");
+        validate_selection_key(capability, role)?;
+        Uuid::parse_str(target_selection_id)?;
+        let target = self.native_candidate_selection(target_selection_id)?;
+        ensure!(
+            target.capability == capability && target.role == role,
+            "Rollback target belongs to another capability or role"
+        );
+        let (candidate, _) = self.native_candidate_bundle(&target.candidate_id, artifact_root)?;
+        ensure!(
+            candidate.capability == target.capability
+                && candidate.role == target.role
+                && candidate.version == target.candidate_version
+                && candidate.artifact_sha256 == target.artifact_sha256,
+            "Rollback target candidate no longer matches its pinned artifact"
+        );
+
+        let created = now();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<(String, u32)> = tx
+            .query_row(
+                "SELECT id,revision FROM native_model_selections WHERE capability=?1 AND role=?2 ORDER BY revision DESC LIMIT 1",
+                params![capability, role],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (previous_selection_id, current_revision) = current
+            .map(|(id, revision)| (Some(id), revision))
+            .unwrap_or((None, 0));
+        ensure!(
+            expected_revision == current_revision,
+            "Native model selection revision changed"
+        );
+        let target_revision: Option<u32> = tx
+            .query_row(
+                "SELECT revision FROM native_model_selections WHERE id=?1 AND capability=?2 AND role=?3 AND candidate_id=?4 AND candidate_version=?5 AND artifact_sha256=?6",
+                params![target.id, capability, role, target.candidate_id, target.candidate_version, target.artifact_sha256],
+                |row| row.get(0),
+            )
+            .optional()?;
+        ensure!(
+            target_revision.is_some_and(|revision| revision < current_revision),
+            "Rollback target must be an earlier selection for the same capability and role"
+        );
+        let revision = current_revision
+            .checked_add(1)
+            .filter(|revision| *revision <= 1_000_000)
+            .ok_or_else(|| anyhow!("Native model selection revision exhausted"))?;
+        let selection = NativeModelSelection {
+            id: Uuid::new_v4().to_string(),
+            capability: capability.to_owned(),
+            role: role.to_owned(),
+            revision,
+            action: "rollback".into(),
+            candidate_id: target.candidate_id,
+            candidate_version: target.candidate_version,
+            artifact_sha256: target.artifact_sha256,
+            previous_selection_id,
+            rollback_target_selection_id: Some(target.id),
+            created,
+        };
+        insert_native_model_selection(&tx, &selection)?;
+        tx.commit()?;
+        drop(connection);
+        self.native_candidate_selection(&selection.id)
+    }
+
+    pub fn native_candidate_selection_current(
+        &self,
+        capability: &str,
+        role: &str,
+    ) -> Result<Option<NativeModelSelection>> {
+        crate::security::authorize("human-cli", "model.select")?;
+        validate_selection_key(capability, role)?;
+        let db = self.lock()?;
+        let selection = db
+            .query_row(
+                "SELECT id,capability,role,revision,action,candidate_id,candidate_version,artifact_sha256,previous_selection_id,rollback_target_selection_id,created FROM native_model_selections WHERE capability=?1 AND role=?2 ORDER BY revision DESC LIMIT 1",
+                params![capability, role],
+                selection_from_row,
+            )
+            .optional()?;
+        Ok(selection)
+    }
+
+    pub fn native_candidate_selection_history(
+        &self,
+        capability: &str,
+        role: &str,
+    ) -> Result<Vec<NativeModelSelection>> {
+        crate::security::authorize("human-cli", "model.select")?;
+        validate_selection_key(capability, role)?;
+        let db = self.lock()?;
+        let mut statement = db.prepare(
+            "SELECT id,capability,role,revision,action,candidate_id,candidate_version,artifact_sha256,previous_selection_id,rollback_target_selection_id,created FROM native_model_selections WHERE capability=?1 AND role=?2 ORDER BY revision LIMIT 1024",
+        )?;
+        let rows = statement.query_map(params![capability, role], selection_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn native_candidate_selection(&self, selection_id: &str) -> Result<NativeModelSelection> {
+        crate::security::authorize("human-cli", "model.select")?;
+        Uuid::parse_str(selection_id)?;
+        let db = self.lock()?;
+        db.query_row(
+            "SELECT id,capability,role,revision,action,candidate_id,candidate_version,artifact_sha256,previous_selection_id,rollback_target_selection_id,created FROM native_model_selections WHERE id=?1",
+            [selection_id],
+            selection_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| anyhow!("Unknown native model selection"))
     }
 
     /// Validate a completed job artifact and record it as an inactive native
@@ -727,6 +1008,205 @@ mod tests {
         assert!(store
             .record_native_candidate_evaluation(&candidate.id, &independent)
             .is_err());
+
+        assert!(store
+            .native_candidate_selection_current(&candidate.capability, &candidate.role)
+            .unwrap()
+            .is_none());
+        let first = store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.action, "select");
+        assert!(first.previous_selection_id.is_none());
+        assert!(first.rollback_target_selection_id.is_none());
+        assert_eq!(
+            store
+                .native_candidate_selection_current(&candidate.capability, &candidate.role)
+                .unwrap(),
+            Some(first.clone())
+        );
+        assert!(store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .select_native_candidate(
+                &candidate.id,
+                "other.capability",
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                1,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                "critic",
+                candidate.version,
+                &candidate.artifact_sha256,
+                1,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version + 1,
+                &candidate.artifact_sha256,
+                1,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                1,
+                false,
+                &artifact_root,
+            )
+            .is_err());
+        let second = store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                1,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(second.revision, 2);
+        assert_eq!(
+            second.previous_selection_id.as_deref(),
+            Some(first.id.as_str())
+        );
+        assert!(store
+            .rollback_native_candidate_selection(
+                &candidate.capability,
+                "critic",
+                &first.id,
+                2,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .rollback_native_candidate_selection(
+                &candidate.capability,
+                &candidate.role,
+                &first.id,
+                1,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .rollback_native_candidate_selection(
+                &candidate.capability,
+                &candidate.role,
+                &first.id,
+                2,
+                false,
+                &artifact_root,
+            )
+            .is_err());
+        let rolled_back = store
+            .rollback_native_candidate_selection(
+                &candidate.capability,
+                &candidate.role,
+                &first.id,
+                2,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(rolled_back.revision, 3);
+        assert_eq!(rolled_back.action, "rollback");
+        assert_eq!(
+            rolled_back.rollback_target_selection_id.as_deref(),
+            Some(first.id.as_str())
+        );
+        assert_eq!(
+            rolled_back.previous_selection_id.as_deref(),
+            Some(second.id.as_str())
+        );
+        assert_eq!(rolled_back.candidate_id, first.candidate_id);
+        assert_eq!(
+            store
+                .native_candidate_selection_history(&candidate.capability, &candidate.role)
+                .unwrap(),
+            vec![first.clone(), second.clone(), rolled_back.clone()]
+        );
+        assert_eq!(
+            store
+                .native_candidate_selection_current(&candidate.capability, &candidate.role)
+                .unwrap(),
+            Some(rolled_back.clone())
+        );
+        assert_eq!(
+            store.native_model_candidates().unwrap()[0].state,
+            "inactive"
+        );
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch("CREATE TRIGGER native_model_selection_insert_failure BEFORE INSERT ON native_model_selections BEGIN SELECT RAISE(ABORT,'injected selection history failure'); END;")
+                .unwrap();
+        }
+        assert!(store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                3,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch("DROP TRIGGER native_model_selection_insert_failure")
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .native_candidate_selection_current(&candidate.capability, &candidate.role)
+                .unwrap(),
+            Some(rolled_back.clone())
+        );
         let (_, registered_bundle) = store
             .native_candidate_bundle(&candidate.id, &artifact_root)
             .unwrap();
@@ -803,6 +1283,28 @@ mod tests {
         assert!(store
             .native_candidate_bundle(&candidate.id, &artifact_root)
             .is_err());
+        assert!(store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                3,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .rollback_native_candidate_selection(
+                &candidate.capability,
+                &candidate.role,
+                &first.id,
+                3,
+                true,
+                &artifact_root,
+            )
+            .is_err());
         let db = store.lock().unwrap();
         db.execute_batch("DROP TRIGGER native_model_candidate_evaluations_no_update")
             .unwrap();
@@ -829,7 +1331,7 @@ mod tests {
                 "DROP TRIGGER native_model_candidate_evaluation_events_no_delete;
                  DROP TRIGGER native_model_candidate_evaluation_events_no_update;
                  DROP INDEX native_model_candidate_evaluation_events_record;
-                 DROP TABLE native_model_candidate_evaluation_events;
+                 DROP TRIGGER native_model_selections_no_delete; DROP TRIGGER native_model_selections_no_update; DROP TRIGGER native_model_selections_quota; DROP INDEX native_model_selections_candidate; DROP INDEX native_model_selections_current; DROP TABLE native_model_selections; DROP TABLE native_model_candidate_evaluation_events;
                  DROP TRIGGER native_model_candidate_evaluations_no_delete;
                  DROP TRIGGER native_model_candidate_evaluations_no_update;
                  DROP TRIGGER native_model_candidate_evaluations_quota;
@@ -909,7 +1411,7 @@ mod tests {
                 "DROP TRIGGER native_model_candidate_evaluation_events_no_delete;
                  DROP TRIGGER native_model_candidate_evaluation_events_no_update;
                  DROP INDEX native_model_candidate_evaluation_events_record;
-                 DROP TABLE native_model_candidate_evaluation_events;
+                 DROP TRIGGER native_model_selections_no_delete; DROP TRIGGER native_model_selections_no_update; DROP TRIGGER native_model_selections_quota; DROP INDEX native_model_selections_candidate; DROP INDEX native_model_selections_current; DROP TABLE native_model_selections; DROP TABLE native_model_candidate_evaluation_events;
                  DROP TRIGGER native_model_candidate_evaluations_no_delete;
                  DROP TRIGGER native_model_candidate_evaluations_no_update;
                  DROP TRIGGER native_model_candidate_evaluations_quota;
@@ -931,6 +1433,45 @@ mod tests {
         assert!(connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_model_candidate_evaluations')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+        drop(connection);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn schema_sixteen_selection_migration_rolls_back_on_conflict() {
+        let root = std::env::temp_dir().join(format!("native-selection-v16-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let database = root.join("fabric.sqlite3");
+        drop(Store::open(&database).unwrap());
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "DROP TRIGGER native_model_selections_no_delete;
+                 DROP TRIGGER native_model_selections_no_update;
+                 DROP TRIGGER native_model_selections_quota;
+                 DROP INDEX native_model_selections_candidate;
+                 DROP INDEX native_model_selections_current;
+                 DROP TABLE native_model_selections;
+                 CREATE TABLE native_model_selections(conflict INTEGER);
+                 PRAGMA user_version=16;",
+            )
+            .unwrap();
+        drop(connection);
+        assert!(Store::open(&database).is_err());
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            16
+        );
+        assert!(connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_model_selections')",
                 [],
                 |row| row.get::<_, bool>(0),
             )

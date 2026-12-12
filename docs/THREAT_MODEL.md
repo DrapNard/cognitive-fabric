@@ -136,6 +136,17 @@ can prepare the gap report; existing model-selection authority and startup
 approval gates remain separate. Artifact and evaluator hashes provide
 integrity/provenance checks, not attestation, safety or competence evidence.
 
+## Native selection and rollback pins
+
+Selection history is append-only, capability/role scoped and revision checked.
+Only the human CLI with `model.select` and explicit approval may append a pin or
+rollback. Each operation rechecks the inactive candidate ID, version, artifact
+hash and content-addressed bundle; startup resolves the current pin and repeats
+bundle validation. Pins do not change candidate state and cannot grant model or
+tool permissions. They are local provenance, not signed approval or protection
+against a same-owner database/binary replacement. Loaded native outputs remain
+unverified; process restart is required to change the server's pinned set.
+
 ## Local source discovery drafts
 
 Discovery enumerates a selected directory descriptor through trusted Linux procfs,
