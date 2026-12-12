@@ -182,3 +182,76 @@ fn cli_runs_durable_training_job_checkpoint_and_artifact_handoff() {
 
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn cli_creates_a_bounded_role_job_from_a_preparation_report() {
+    let home = std::env::temp_dir().join(format!("cgf-training-prepared-cli-{}", Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+    let report = home.join("critic-preparation.json");
+    fs::write(
+        &report,
+        serde_json::json!({
+            "format_version":1,
+            "experiment":"jev_modular_noesis_dataset_preparation_v1",
+            "trainer_id":"jev_lab.noesis_roles",
+            "trainer_revision":"0.1.3",
+            "architecture_id":"jev.arche.modular_noesis/v2",
+            "architecture_revision":"2",
+            "selected_role":"critic",
+            "seeds":[7],
+            "train_instances_per_seed":8,
+            "validation_instances_per_seed":4,
+            "test_instances_per_seed":4,
+            "epochs":1,
+            "preparation_optimizer_updates":8,
+            "learning_rate":0.001,
+            "dataset_identities":[
+                {
+                    "seed":7,"role":"solver",
+                    "train_split_sha256":"a".repeat(64),
+                    "validation_split_sha256":"b".repeat(64),
+                    "test_split_sha256":"c".repeat(64),
+                    "dataset_sha256":"d".repeat(64),
+                    "teacher_model_sha256":null
+                },
+                {
+                    "seed":7,"role":"critic",
+                    "train_split_sha256":"e".repeat(64),
+                    "validation_split_sha256":"f".repeat(64),
+                    "test_split_sha256":"1".repeat(64),
+                    "dataset_sha256":"2".repeat(64),
+                    "teacher_model_sha256":"3".repeat(64)
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let created = require_success(run(
+        &home,
+        &[
+            "training-job",
+            "create-prepared",
+            report.to_str().unwrap(),
+            "--capability",
+            "noesis.critic.navigation",
+            "--source",
+            "authored-fixture",
+            "--license",
+            "CC0",
+            "--max-wall-seconds",
+            "180",
+        ],
+    ));
+    assert_eq!(created["state"], "queued");
+    assert_eq!(created["spec"]["role"], "critic");
+    assert_eq!(created["spec"]["seed"], 7);
+    assert_eq!(created["spec"]["max_updates"], 16);
+    assert_eq!(created["spec"]["dataset_sha256"], "2".repeat(64));
+    assert_eq!(created["spec"]["max_cuda_vram_bytes"], 0);
+    assert_eq!(
+        require_success(run(&home, &["training-job", "list"]))[0]["id"],
+        created["id"]
+    );
+    fs::remove_dir_all(home).unwrap();
+}

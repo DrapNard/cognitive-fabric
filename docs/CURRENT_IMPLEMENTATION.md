@@ -5370,9 +5370,10 @@ then completed one authenticated native Critic inference cycle. The HTTP result
 included the exact artifact hash and remained `unverified`. This validates the
 Critic training/registry/pin/load/inference mechanics; it is not independent
 evaluation or evidence of useful cognitive competence. Optimizer/RNG recovery,
-independent role evaluators, automated job-spec creation, broader data and
-dynamic replacement remain open. Runner revision 0.1.3 adds a preparation-only
-dataset report; it still leaves spec assembly to the operator. The durable
+independent role evaluators, broader data and dynamic replacement remain open.
+Runner revision 0.1.3 adds a preparation-only dataset report and
+`training-job create-prepared`; the operator still supplies capability, source
+and license explicitly. The durable
 end-to-end smoke exercised Critic; the other four roles pass the same contract
 tests but were not each run through a separate supervised job in this validation.
 
@@ -5386,11 +5387,13 @@ teacher dependency, records its checkpoint hash as lineage metadata, emits the
 selected role's consumed episode split identities, and skips training that
 selected role. Non-Solver preparation writes its temporary Solver-teacher
 bundle under the selected output directory, but does not produce a candidate
-artifact or alter job/candidate state. Operators still copy the emitted values
-into a job spec; the durable job repeats the teacher work. A seed-7 8/4/4 Critic preflight
+artifact or alter job/candidate state. `training-job create-prepared REPORT
+--capability ID --source SOURCE --license LICENSE` validates that report and
+creates the bounded queued job. A seed-7 8/4/4 Critic preflight
 reproduced the exact content hashes used by the revision-0.1.2 durable smoke
-and created no Critic artifact. Hash identity does not establish semantic
-independence or held-out data quality.
+and created no Critic artifact; creating a queued job from that report produced
+the expected 16-update, zero-GPU budget. Hash identity does not establish
+semantic independence or held-out data quality.
 
 ## Hash-only episodic memory — 2026-12-12
 

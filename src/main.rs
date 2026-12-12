@@ -6,7 +6,7 @@ use cogfabric::{
     evaluation, security, service,
     store::{self, Store},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -883,6 +883,18 @@ enum TrainingJobAction {
     Create {
         spec: PathBuf,
     },
+    /// Create a bounded role job directly from a versioned Noesis dataset-preparation report.
+    CreatePrepared {
+        report: PathBuf,
+        #[arg(long)]
+        capability: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        license: String,
+        #[arg(long, default_value_t = 3600)]
+        max_wall_seconds: u32,
+    },
     /// Install immutable, hash-pinned native trainer bytes after operator review.
     RegisterRunner {
         trainer_id: String,
@@ -1456,6 +1468,143 @@ fn noesis_training_metric_name(role: &str) -> &'static str {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoesisDatasetPreparationReport {
+    format_version: u16,
+    experiment: String,
+    trainer_id: String,
+    trainer_revision: String,
+    architecture_id: String,
+    architecture_revision: String,
+    selected_role: String,
+    seeds: Vec<u64>,
+    train_instances_per_seed: u32,
+    validation_instances_per_seed: u32,
+    test_instances_per_seed: u32,
+    epochs: u32,
+    preparation_optimizer_updates: u32,
+    learning_rate: f64,
+    dataset_identities: Vec<NoesisRoleDatasetIdentity>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoesisRoleDatasetIdentity {
+    seed: u64,
+    role: String,
+    train_split_sha256: String,
+    validation_split_sha256: String,
+    test_split_sha256: String,
+    dataset_sha256: String,
+    teacher_model_sha256: Option<String>,
+}
+
+fn noesis_training_spec_from_preparation(
+    report: NoesisDatasetPreparationReport,
+    capability: String,
+    source: String,
+    license: String,
+    max_wall_seconds: u32,
+) -> Result<cogfabric::store::training_jobs::TrainingJobSpec> {
+    use cogfabric::store::training_jobs::{
+        TrainingJobConfig, TrainingJobSpec, NOESIS_ROLE_ARCHITECTURE_ID,
+        NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
+    };
+
+    anyhow::ensure!(
+        report.format_version == 1
+            && report.experiment == "jev_modular_noesis_dataset_preparation_v1"
+            && report.trainer_id == NOESIS_ROLE_TRAINER_ID
+            && report.trainer_revision == NOESIS_ROLE_TRAINER_REVISION
+            && report.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+            && report.architecture_revision == "2"
+            && matches!(
+                report.selected_role.as_str(),
+                "solver" | "critic" | "explorer" | "planner" | "reflector"
+            )
+            && report.seeds.len() == 1,
+        "Dataset-preparation report does not match the pinned Noesis role contract"
+    );
+    let seed = report.seeds[0];
+    let mut identities = report
+        .dataset_identities
+        .into_iter()
+        .filter(|identity| identity.seed == seed && identity.role == report.selected_role);
+    let identity = identities
+        .next()
+        .ok_or_else(|| anyhow!("Dataset-preparation report lacks the selected role identity"))?;
+    anyhow::ensure!(
+        identities.next().is_none(),
+        "Dataset-preparation report has duplicate selected role identities"
+    );
+    if report.selected_role != "solver" {
+        anyhow::ensure!(
+            identity.teacher_model_sha256.is_some(),
+            "Non-Solver preparation report lacks Solver-teacher lineage"
+        );
+    }
+    let expected_preparation_updates = if report.selected_role == "solver" {
+        0
+    } else {
+        report
+            .epochs
+            .checked_mul(report.train_instances_per_seed)
+            .ok_or_else(|| anyhow!("Preparation update count overflow"))?
+    };
+    anyhow::ensure!(
+        report.preparation_optimizer_updates == expected_preparation_updates,
+        "Dataset-preparation update count does not match its role and sizes"
+    );
+    let learning_rate_micros = report.learning_rate * 1_000_000.0;
+    anyhow::ensure!(
+        learning_rate_micros.is_finite()
+            && (1.0..=20_000.0).contains(&learning_rate_micros)
+            && (learning_rate_micros - learning_rate_micros.round()).abs() < 0.001,
+        "Dataset-preparation learning rate cannot be represented by the durable job contract"
+    );
+    let learning_rate_micros = learning_rate_micros.round() as u32;
+    let update_multiplier = if report.selected_role == "solver" {
+        1
+    } else {
+        2
+    };
+    let max_updates = report
+        .epochs
+        .checked_mul(report.train_instances_per_seed)
+        .and_then(|updates| updates.checked_mul(update_multiplier))
+        .ok_or_else(|| anyhow!("Training optimizer update count overflow"))?;
+    let spec = TrainingJobSpec {
+        format_version: 2,
+        capability,
+        role: report.selected_role,
+        architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+        architecture_revision: "2".into(),
+        trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+        trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+        trainer_config: Some(TrainingJobConfig::NoesisRoles {
+            train_instances: report.train_instances_per_seed,
+            validation_instances: report.validation_instances_per_seed,
+            test_instances: report.test_instances_per_seed,
+            learning_rate_micros,
+        }),
+        dataset_sha256: identity.dataset_sha256,
+        train_split_sha256: identity.train_split_sha256,
+        validation_split_sha256: identity.validation_split_sha256,
+        test_split_sha256: identity.test_split_sha256,
+        source,
+        license,
+        seed,
+        max_epochs: report.epochs,
+        max_updates,
+        max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
+        max_wall_seconds,
+        max_cuda_vram_bytes: 0,
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
 fn valid_skill_id(id: &str) -> bool {
     id.len() >= 3
         && id.len() <= 101
@@ -1932,30 +2081,58 @@ async fn run_cli() -> Result<()> {
         return output(value, cli.json);
     }
     if let Command::TrainingJob { action } = &cli.command {
-        let prepared_spec = if let TrainingJobAction::Create { spec } = action {
-            let bytes = security::read_regular_bytes(
-                spec,
-                cogfabric::store::training_jobs::MAX_JOB_SPEC_BYTES,
-            )?;
-            let parsed = cogfabric::strict_json::value(
-                &bytes,
-                cogfabric::store::training_jobs::MAX_JOB_SPEC_BYTES,
-            )?;
-            let spec: cogfabric::store::training_jobs::TrainingJobSpec =
-                serde_json::from_value(parsed)?;
-            spec.validate()?;
-            Some(spec)
-        } else {
-            None
+        let prepared_spec = match action {
+            TrainingJobAction::Create { spec } => {
+                let bytes = security::read_regular_bytes(
+                    spec,
+                    cogfabric::store::training_jobs::MAX_JOB_SPEC_BYTES,
+                )?;
+                let parsed = cogfabric::strict_json::value(
+                    &bytes,
+                    cogfabric::store::training_jobs::MAX_JOB_SPEC_BYTES,
+                )?;
+                let spec: cogfabric::store::training_jobs::TrainingJobSpec =
+                    serde_json::from_value(parsed)?;
+                spec.validate()?;
+                Some(spec)
+            }
+            TrainingJobAction::CreatePrepared {
+                report,
+                capability,
+                source,
+                license,
+                max_wall_seconds,
+            } => {
+                let bytes = security::read_regular_bytes(
+                    report,
+                    cogfabric::store::training_jobs::MAX_JOB_RESULT_BYTES,
+                )?;
+                let parsed = cogfabric::strict_json::value(
+                    &bytes,
+                    cogfabric::store::training_jobs::MAX_JOB_RESULT_BYTES,
+                )?;
+                let report: NoesisDatasetPreparationReport = serde_json::from_value(parsed)?;
+                Some(noesis_training_spec_from_preparation(
+                    report,
+                    capability.clone(),
+                    source.clone(),
+                    license.clone(),
+                    *max_wall_seconds,
+                )?)
+            }
+            _ => None,
         };
         cfg.prepare()?;
         let store = Store::open_with_limit(&cfg.db(), cfg.max_database_bytes)?;
         let artifact_root = cfg.home.join("training-artifacts");
         let runner_root = cfg.home.join("training-runners");
         let value = match action {
-            TrainingJobAction::Create { .. } => serde_json::to_value(
-                store.create_training_job(prepared_spec.expect("create spec was preflighted"))?,
-            )?,
+            TrainingJobAction::Create { .. } | TrainingJobAction::CreatePrepared { .. } => {
+                serde_json::to_value(
+                    store
+                        .create_training_job(prepared_spec.expect("create spec was preflighted"))?,
+                )?
+            }
             TrainingJobAction::RegisterRunner {
                 trainer_id,
                 trainer_revision,
@@ -3748,5 +3925,101 @@ mod training_metric_tests {
             noesis_training_metric_name("critic"),
             "test_candidate_success_rate"
         );
+    }
+}
+
+#[cfg(test)]
+mod training_preparation_tests {
+    use super::{noesis_training_spec_from_preparation, NoesisDatasetPreparationReport};
+    use cogfabric::store::training_jobs::TrainingJobConfig;
+    use serde_json::json;
+
+    fn critic_report() -> NoesisDatasetPreparationReport {
+        serde_json::from_value(json!({
+            "format_version":1,
+            "experiment":"jev_modular_noesis_dataset_preparation_v1",
+            "trainer_id":"jev_lab.noesis_roles",
+            "trainer_revision":"0.1.3",
+            "architecture_id":"jev.arche.modular_noesis/v2",
+            "architecture_revision":"2",
+            "selected_role":"critic",
+            "seeds":[7],
+            "train_instances_per_seed":8,
+            "validation_instances_per_seed":4,
+            "test_instances_per_seed":4,
+            "epochs":1,
+            "preparation_optimizer_updates":8,
+            "learning_rate":0.001,
+            "dataset_identities":[
+                {
+                    "seed":7,"role":"solver",
+                    "train_split_sha256":"a".repeat(64),
+                    "validation_split_sha256":"b".repeat(64),
+                    "test_split_sha256":"c".repeat(64),
+                    "dataset_sha256":"d".repeat(64),
+                    "teacher_model_sha256":null
+                },
+                {
+                    "seed":7,"role":"critic",
+                    "train_split_sha256":"e".repeat(64),
+                    "validation_split_sha256":"f".repeat(64),
+                    "test_split_sha256":"1".repeat(64),
+                    "dataset_sha256":"2".repeat(64),
+                    "teacher_model_sha256":"3".repeat(64)
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn preparation_report_builds_exact_bounded_critic_job() {
+        let spec = noesis_training_spec_from_preparation(
+            critic_report(),
+            "noesis.critic.navigation".into(),
+            "authored-fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .unwrap();
+        assert_eq!(spec.role, "critic");
+        assert_eq!(spec.seed, 7);
+        assert_eq!(spec.dataset_sha256, "2".repeat(64));
+        assert_eq!(spec.max_updates, 16);
+        assert_eq!(spec.max_cuda_vram_bytes, 0);
+        assert_eq!(
+            spec.trainer_config,
+            Some(TrainingJobConfig::NoesisRoles {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+            })
+        );
+    }
+
+    #[test]
+    fn preparation_report_rejects_mismatched_updates_and_ambiguous_seeds() {
+        let mut report = critic_report();
+        report.preparation_optimizer_updates = 7;
+        assert!(noesis_training_spec_from_preparation(
+            report,
+            "noesis.critic.navigation".into(),
+            "fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .is_err());
+
+        let mut report = critic_report();
+        report.seeds.push(8);
+        assert!(noesis_training_spec_from_preparation(
+            report,
+            "noesis.critic.navigation".into(),
+            "fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .is_err());
     }
 }

@@ -54,8 +54,10 @@ manifest/checkpoint bundle.
 `noesis_roles --prepare-only` emits a versioned dataset-preparation report with
 exact role split hashes without training the selected role. Non-Solver
 preparation still trains the bounded Solver teacher to generate episodes and
-records its digest as separate lineage metadata; the job spec is still created
-by the operator, and durable execution repeats the teacher work.
+records its digest as separate lineage metadata. Use `training-job create-prepared
+REPORT --capability ID --source SOURCE --license LICENSE` to validate the report
+and create a queued job; capability and provenance remain explicit operator
+inputs, and durable execution repeats the teacher work.
 
 Execution currently has no compatible optimizer/RNG checkpoint, so it is a
 one-shot lifecycle. A process interrupted by Ctrl-C is marked interrupted but
