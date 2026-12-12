@@ -11,6 +11,15 @@ remain unverified and carry no tool permissions. This supports continuation
 of one loaded role artifact; it does not yet compose Noesis roles into normal
 task execution or provide cross-model hot replacement.
 
+A real seed-101 Critic job exercised the supervised CPU path with 8 train, 4
+validation and 4 test examples, one epoch, and a 16-update job ceiling. Rust
+validated and stored the 9,912-parameter artifact; the same-runner held-out
+metric was 0.28 on four examples and is not independent evaluation. The
+registered inactive candidate was operator-selected, loaded from its current
+pin by the loopback server, and completed one authenticated durable Critic
+session step. The result stayed `unverified`; this validates the lifecycle,
+not critic quality or task-level role composition.
+
 ## Praxis durable training lifecycle — 2026-12-12
 
 `research/jev-lab/src/bin/praxis_orchestration.rs` exposes a versioned CPU

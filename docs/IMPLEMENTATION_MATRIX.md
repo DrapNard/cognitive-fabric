@@ -13,6 +13,15 @@ and the authenticated HTTP path. Outputs remain unverified and cannot grant
 tools. Role composition, integration into ordinary task execution, and dynamic
 model replacement remain incomplete.
 
+**Critic train-register-select-serve smoke: Implemented experimentally.** A
+real seed-101 supervised CPU job used 8/4/4 train/validation/test examples and
+one epoch under a 16-update cap. Rust stored the checked 9,912-parameter
+artifact and same-runner metric (0.28 on four held-out examples). The inactive
+Critic candidate was pinned, loaded by the loopback server from its current
+selection, and completed one durable HTTP session step. The output was
+unverified. This proves lifecycle wiring only; the tiny same-runner split is
+not independent quality evidence.
+
 ## Praxis durable training lifecycle — 2026-12-12
 
 **Praxis preparation and durable job execution: Implemented experimentally.**

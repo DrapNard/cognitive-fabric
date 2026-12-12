@@ -4,11 +4,11 @@ Level A uses persistent task traces and operator-ingested documentation.
 Level B supports RAG candidates with source, license, content hash and version.
 Level C has a durable operator-managed native training-job ledger, an
 immutable, content-addressed native trainer registry, and supervised one-shot
-execution for the fixed Noesis role trainer and one fixed Praxis outcome
+execution for the fixed five-role Noesis trainer and one fixed Praxis outcome
 actor-critic profile. Format-2 job specs pin role, trainer and architecture
 revisions, split identities, configuration, parameter floor, update budget and
-CPU-only device. Completed Noesis Solver bundles can be registered in a
-separate immutable native model registry and subsequently loaded into an
+CPU-only device. Completed Noesis role bundles can be registered in a separate
+immutable native model registry and subsequently loaded into an
 explicitly approved Engine or server process. Completed Praxis job artifacts
 can also be validated, registered as inactive candidates, pinned by an operator
 and loaded at server startup. Praxis exposes one bounded structured inference
@@ -66,6 +66,13 @@ checks the report identities, role-specific update totals, metric, parameter
 count and test counts, then reloads the exact role manifest/checkpoint through
 the Flex model loader. The artifact is stored as a versioned, bounded
 manifest/checkpoint bundle.
+
+A seed-101 Critic lifecycle smoke completed on CPU using 8 train, 4 validation,
+4 test examples and one epoch (16 job updates including bounded teacher
+preparation). The inactive candidate was selected and loaded by the loopback
+server, where a durable authenticated Critic session completed one step. Its
+same-runner metric was 0.28 on four held-out examples; this is not independent
+evaluation or a quality claim.
 
 `noesis_roles --prepare-only` emits a versioned dataset-preparation report with
 exact role split hashes without training the selected role. Non-Solver
