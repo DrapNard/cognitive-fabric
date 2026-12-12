@@ -5618,8 +5618,10 @@ semantic independence and neural safety evaluation are not established.
 Noesis model/Adam recovery is implemented experimentally in trainer revision
 0.1.4 for one pinned role per job; Praxis model/Adam recovery is implemented
 experimentally for its bounded outcome actor-critic profile. Other Praxis
-trainer profiles remain unsupported. Dynamic unload/replacement and activation
-also remain incomplete. Neural promotion is still gated. See
+trainer profiles remain unsupported. Guarded load, replacement and unload now
+exist for selected native Praxis/Noesis candidates; baseline model unloading
+and aggregate memory accounting remain incomplete. Neural activation/promotion
+is still gated. See
 `docs/EVOLUTION.md` and the latest implementation-matrix entries.
 
 ## Durable multi-role Noesis training smoke — 2026-12-12
@@ -5805,9 +5807,9 @@ selection inspection.
 candidate's job provenance and content-addressed bundle before loading. This is
 an operator-managed experimental startup choice: candidate rows remain
 `inactive`, task outputs remain unverified, and pins do not establish quality,
-neural safety, promotion or dynamic unloading. Durable production supports the
-five Noesis roles; a general Praxis or expert artifact registry path is not yet
-implemented.
+neural safety, promotion or physical memory reclamation after unload. Durable
+production supports the five Noesis roles; a general Praxis or expert artifact
+registry path is not yet implemented.
 
 ## Durable Solver→Critic pair sessions — 2026-12-12
 

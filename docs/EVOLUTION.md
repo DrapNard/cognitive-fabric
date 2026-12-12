@@ -147,10 +147,10 @@ required `--approve-native-noesis-candidates` flag. Its existing authenticated
 `/v1/jev/noesis-step` route can call only the mechanisms loaded for that process.
 
 Schema migration, atomic rollback, duplicate registration, immutable inactive
-state, artifact reload and real native Engine inference have focused tests.
-Optimizer/RNG recovery, independent evaluation, dynamic unload, generalized
-cross-role replacement, direct CLI inference, and a production-safe activation
-gate remain incomplete.
+state, artifact reload, native unload and real native Engine inference have
+focused tests. Paired optimizer/RNG recovery, independent evaluation,
+generalized cross-role replacement, direct CLI inference, and a production-safe
+activation gate remain incomplete.
 The Jev research runners remain experimental programs. Do not
 treat registry provenance as proof of model quality or useful capability.
 

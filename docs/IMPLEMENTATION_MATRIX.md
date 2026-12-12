@@ -220,9 +220,11 @@ simulator contract only; the fixed two-task, three-expert encoding is not
 compatible with arbitrary live CGF tasks.
 
 **Remaining lifecycle gap:** Praxis is not yet incorporated into broader task
-orchestration. Dynamic unloading and cross-dimension state migration are absent.
-Generated split identities are not independent data provenance, and
-same-runner evaluation is not independent.
+orchestration. Guarded unload removes the selected native artifact from the
+Engine map after active sessions close, but in-flight snapshots may retain it;
+baseline model unloading, aggregate residency budgets and cross-dimension state
+migration remain absent. Generated split identities are not independent data
+provenance, and same-runner evaluation is not independent.
 
 **Checks:** root `cargo fmt --all -- --check`, `cargo check --all-targets`,
 `cargo test --all-targets` (937 library tests passed, one ignored, and all
