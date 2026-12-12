@@ -33,6 +33,14 @@ continuations before provider dispatch. HTTP is 16/16 and the native-worker
 suite is 8/8. This does not supply learned task-level tool selection or
 server-managed task resume; those remain partial.
 
+The HTTP binary now accepts a shared Jev pair through two explicit
+`--experimental-jev-artifact ROLE=MANIFEST` flags and requires
+`--approve-experimental-jev-artifacts`. Startup rejects missing, duplicate or
+incomplete role pairs; loaded bytes are still validated by Engine, and the
+existing graph route preserves hash-bound state and unverified status. This
+path uses operator-selected files rather than the durable candidate registry
+and requires a service restart to replace either model.
+
 **Candidate confidence and permutation-invariant Solver targets: Experimental.**
 `research/jev-lab/src/bin/jev_modular_noesis.rs` now scores the sampled active
 assignment by normalized log-likelihood, fits calibration only on a separate

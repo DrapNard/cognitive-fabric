@@ -29,6 +29,14 @@ result `unverified`. The pair needed a deterministic message-width adapter
 This verifies checkpoint loading/execution only, not a completed reasoning
 task or a general-purpose Praxis model.
 
+The HTTP server can now expose the same pair workflow with two explicit
+`--experimental-jev-artifact ROLE=MANIFEST` selections and
+`--approve-experimental-jev-artifacts`. Startup requires exactly one Praxis
+and one Noesis artifact; `POST /v1/jev/graph-step` then uses the existing
+authenticated, bounded, hash-bound state contract. The route remains
+experimental and unverified. These file-selected artifacts are not resolved
+from the durable candidate registry, and changing them still requires restart.
+
 ## Reflection mismatch controls and bounded recurrent training — 2026-12-10
 
 The shared multitask Noesis trainer now compares independently trained

@@ -40,6 +40,12 @@ struct Args {
     /// Explicitly approve loading pinned native Noesis candidates into this process.
     #[arg(long)]
     approve_native_noesis_candidates: bool,
+    /// Load an experimental shared Jev artifact as ROLE=MANIFEST (Praxis or Noesis).
+    #[arg(long = "experimental-jev-artifact", value_name = "ROLE=MANIFEST", action = clap::ArgAction::Append, requires = "approve_experimental_jev_artifacts")]
+    experimental_jev_artifact: Vec<String>,
+    /// Explicitly approve the experimental Praxis/Noesis artifact pair for this process.
+    #[arg(long, requires = "experimental_jev_artifact")]
+    approve_experimental_jev_artifacts: bool,
     #[command(subcommand)]
     worker: Option<Worker>,
 }
@@ -100,6 +106,8 @@ async fn main() -> Result<()> {
             || !args.native_noesis_candidate.is_empty()
             || !args.native_noesis_current_selection.is_empty()
             || args.approve_native_noesis_candidates
+            || !args.experimental_jev_artifact.is_empty()
+            || args.approve_experimental_jev_artifacts
             || args.typed_module_worker
         {
             anyhow::bail!("Policy options are not valid for worker commands")
@@ -151,6 +159,9 @@ async fn main() -> Result<()> {
         || !args.native_noesis_current_selection.is_empty();
     if has_native_noesis_selection != args.approve_native_noesis_candidates {
         anyhow::bail!("Native Noesis loading requires a pinned candidate set and explicit approval")
+    }
+    if args.experimental_jev_artifact.is_empty() == args.approve_experimental_jev_artifacts {
+        anyhow::bail!("Experimental Jev artifact loading requires explicit operator approval")
     }
     // Read and validate reviewed policy before configuration or runtime state
     // is loaded. HTTP requests cannot replace this pinned policy.
@@ -243,6 +254,12 @@ async fn main() -> Result<()> {
             candidates,
             args.approve_native_noesis_candidates,
         )?
+    };
+    let engine = if args.experimental_jev_artifact.is_empty() {
+        engine
+    } else {
+        let artifacts = parse_experimental_jev_artifacts(&args.experimental_jev_artifact)?;
+        engine.with_jev_artifacts(artifacts, args.approve_experimental_jev_artifacts)?
     };
     let engine = if args.typed_module_worker {
         engine.with_builtin_module_worker()?
@@ -399,4 +416,68 @@ fn load_current_native_noesis_selections(
         );
     }
     Ok(models)
+}
+
+fn parse_experimental_jev_artifacts(
+    selections: &[String],
+) -> Result<std::collections::BTreeMap<cogfabric::jev::Role, PathBuf>> {
+    anyhow::ensure!(
+        selections.len() == 2,
+        "The HTTP native Jev pair requires exactly one Praxis and one Noesis artifact"
+    );
+    let mut artifacts = std::collections::BTreeMap::new();
+    for selection in selections {
+        let (role, manifest) = selection
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("Experimental Jev artifact must use ROLE=MANIFEST"))?;
+        let role = match role {
+            "praxis" => cogfabric::jev::Role::Praxis,
+            "noesis" => cogfabric::jev::Role::Noesis,
+            _ => anyhow::bail!("Experimental Jev role must be praxis or noesis"),
+        };
+        anyhow::ensure!(
+            !manifest.is_empty() && artifacts.insert(role, PathBuf::from(manifest)).is_none(),
+            "Experimental Jev artifact path is empty or role is duplicated"
+        );
+    }
+    anyhow::ensure!(
+        artifacts.contains_key(&cogfabric::jev::Role::Praxis)
+            && artifacts.contains_key(&cogfabric::jev::Role::Noesis),
+        "The HTTP native Jev pair requires one Praxis and one Noesis artifact"
+    );
+    Ok(artifacts)
+}
+
+#[cfg(test)]
+mod experimental_jev_startup_tests {
+    use super::parse_experimental_jev_artifacts;
+    use cogfabric::jev::Role;
+
+    #[test]
+    fn experimental_jev_startup_requires_exact_role_pair() {
+        let artifacts = parse_experimental_jev_artifacts(&[
+            "praxis=/models/praxis.json".into(),
+            "noesis=/models/noesis.json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            artifacts[&Role::Praxis],
+            std::path::Path::new("/models/praxis.json")
+        );
+        assert_eq!(
+            artifacts[&Role::Noesis],
+            std::path::Path::new("/models/noesis.json")
+        );
+        assert!(parse_experimental_jev_artifacts(&["praxis=/models/praxis.json".into()]).is_err());
+        assert!(parse_experimental_jev_artifacts(&[
+            "praxis=/models/praxis.json".into(),
+            "praxis=/models/other.json".into(),
+        ])
+        .is_err());
+        assert!(parse_experimental_jev_artifacts(&[
+            "praxis=/models/praxis.json".into(),
+            "planner=/models/noesis.json".into(),
+        ])
+        .is_err());
+    }
 }

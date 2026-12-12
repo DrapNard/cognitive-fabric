@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::{process::Command, time::Duration};
 
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_cogfabric-server"))
@@ -26,4 +26,139 @@ fn native_candidate_startup_requires_pinned_selection_and_explicit_approval() {
     assert!(!missing_selection.status.success());
     assert!(String::from_utf8_lossy(&missing_selection.stderr)
         .contains("Native Noesis loading requires"));
+}
+
+#[test]
+fn experimental_jev_startup_requires_artifacts_and_explicit_approval() {
+    let missing_approval = run(&["--experimental-jev-artifact", "praxis=/models/praxis.json"]);
+    assert!(!missing_approval.status.success());
+    assert!(String::from_utf8_lossy(&missing_approval.stderr)
+        .contains("approve-experimental-jev-artifacts"));
+
+    let missing_artifact = run(&["--approve-experimental-jev-artifacts"]);
+    assert!(!missing_artifact.status.success());
+    assert!(String::from_utf8_lossy(&missing_artifact.stderr).contains("experimental-jev-artifact"));
+}
+
+#[tokio::test]
+async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference() {
+    use cogfabric::jev_model::{
+        checkpoint_bytes, cpu_device, ArtifactManifest, CognitiveRole, LoadedJevArtifact,
+        NoesisModel, PersistentCognitiveState, PraxisModel,
+    };
+    use serde_json::{json, Value};
+    use std::{fs, net::TcpListener};
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!("cgf-native-jev-http-{nonce}"));
+    fs::create_dir(&home).unwrap();
+    let praxis_path = home.join("praxis.manifest.json");
+    let noesis_path = home.join("noesis.manifest.json");
+    let device = cpu_device();
+    let praxis = PraxisModel::new(3, 8, 4, 3, &device).unwrap();
+    let noesis = NoesisModel::new(2, 8, 4, &device).unwrap();
+    let praxis_bytes = checkpoint_bytes(&praxis).unwrap();
+    let noesis_bytes = checkpoint_bytes(&noesis).unwrap();
+    let praxis_manifest =
+        ArtifactManifest::for_praxis("praxis.server-fixture.v1", &praxis, 1, &praxis_bytes);
+    let noesis_manifest =
+        ArtifactManifest::for_noesis("noesis.server-fixture.v1", &noesis, 1, &noesis_bytes);
+    fs::write(&praxis_path, praxis_manifest.to_json_bytes().unwrap()).unwrap();
+    fs::write(praxis_path.with_extension("bpk"), &praxis_bytes).unwrap();
+    fs::write(&noesis_path, noesis_manifest.to_json_bytes().unwrap()).unwrap();
+    fs::write(noesis_path.with_extension("bpk"), &noesis_bytes).unwrap();
+    let praxis_loaded = LoadedJevArtifact::load_bytes(
+        &praxis_manifest.to_json_bytes().unwrap(),
+        &praxis_bytes,
+        CognitiveRole::Praxis,
+        device.clone(),
+    )
+    .unwrap();
+    let noesis_loaded = LoadedJevArtifact::load_bytes(
+        &noesis_manifest.to_json_bytes().unwrap(),
+        &noesis_bytes,
+        CognitiveRole::Noesis,
+        device,
+    )
+    .unwrap();
+    let state = PersistentCognitiveState::initialize_graph(
+        &praxis_loaded,
+        &noesis_loaded,
+        vec!["task-a".into(), "task-b".into()],
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let key = "0123456789abcdef0123456789abcdef";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cogfabric-server"))
+        .env("COGFABRIC_SERVER_API_KEY", key)
+        .arg("--home")
+        .arg(&home)
+        .arg("--bind")
+        .arg(address.to_string())
+        .arg("--experimental-jev-artifact")
+        .arg(format!("praxis={}", praxis_path.display()))
+        .arg("--experimental-jev-artifact")
+        .arg(format!("noesis={}", noesis_path.display()))
+        .arg("--approve-experimental-jev-artifacts")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let base = format!("http://{address}");
+    let client = reqwest::Client::new();
+    let mut ready = false;
+    for _ in 0..100 {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let response: Option<Value> = if ready {
+        match client
+            .post(format!("{base}/v1/jev/graph-step"))
+            .bearer_auth(key)
+            .json(&json!({
+                "schema_version":1,
+                "praxis_observation":[0.1,0.2,0.3],
+                "noesis_observations":[0.2,0.3,0.4,-0.1],
+                "entity_ids":["task-a","task-b"],
+                "attention_mask":[1,1,1,1],
+                "state":state,
+                "stream":false
+            }))
+            .send()
+            .await
+        {
+            Ok(response) => match response.error_for_status() {
+                Ok(response) => response.json::<Value>().await.ok(),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&home);
+    let response = response.expect("approved Jev pair service should complete graph inference");
+    assert_eq!(response["status"], "unverified");
+    assert_eq!(response["verified"], false);
+    assert_eq!(response["calls"], 2);
+    assert_eq!(response["state"]["cycle"], 1);
 }
