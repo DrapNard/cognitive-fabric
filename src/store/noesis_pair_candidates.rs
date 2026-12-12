@@ -1,0 +1,589 @@
+//! Atomic inactive registry entries for paired Solver→Critic artifacts.
+use super::Store;
+use crate::store::training_jobs::{
+    self, TrainingJob, TrainingJobConfig, TrainingJobState, TrainingResult,
+    NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
+};
+use anyhow::{ensure, Result};
+use cogfabric_jev_model::modular_noesis::{
+    decode_artifact_bundle, LoadedModularNoesis, ModularNoesisPairContract, NoesisMechanism,
+};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+use uuid::Uuid;
+
+pub const NOESIS_PAIR_CAPABILITY: &str = "noesis.solver_critic_pair.maze4x4.v1";
+const MAX_PAIR_CANDIDATES: usize = 256;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PairArtifactBundle {
+    format_version: u16,
+    pair_run_sha256: String,
+    solver_artifact_bundle: Vec<u8>,
+    critic_artifact_bundle: Vec<u8>,
+    pair_contract_json: Vec<u8>,
+    pair_contract_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct NoesisPairCandidate {
+    pub id: String,
+    pub version: u32,
+    pub job_id: String,
+    pub spec_sha256: String,
+    pub trainer_sha256: String,
+    pub artifact_sha256: String,
+    pub artifact_bytes: u64,
+    pub pair_run_sha256: String,
+    pub pair_contract_sha256: String,
+    pub state: String,
+    pub created: f64,
+}
+
+fn validate_bundle(bytes: &[u8], expected_pair_run_sha256: &str) -> Result<PairArtifactBundle> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= training_jobs::MAX_CHECKPOINT_BYTES,
+        "Noesis pair artifact bundle is empty or oversized"
+    );
+    let value = crate::strict_json::value(bytes, training_jobs::MAX_CHECKPOINT_BYTES)?;
+    let bundle: PairArtifactBundle = serde_json::from_value(value)?;
+    ensure!(
+        bundle.format_version == 1 && bundle.pair_run_sha256 == expected_pair_run_sha256,
+        "Noesis pair artifact bundle does not match the pinned training run"
+    );
+    let (solver_manifest_bytes, solver_checkpoint_bytes) =
+        decode_artifact_bundle(&bundle.solver_artifact_bundle)?;
+    let (critic_manifest_bytes, critic_checkpoint_bytes) =
+        decode_artifact_bundle(&bundle.critic_artifact_bundle)?;
+    let solver =
+        LoadedModularNoesis::load_bytes_flex(&solver_manifest_bytes, &solver_checkpoint_bytes)?;
+    let critic =
+        LoadedModularNoesis::load_bytes_flex(&critic_manifest_bytes, &critic_checkpoint_bytes)?;
+    ensure!(
+        solver.manifest.mechanism == NoesisMechanism::Solver
+            && critic.manifest.mechanism == NoesisMechanism::Critic
+            && solver.manifest.training_steps > 0
+            && critic.manifest.training_steps > 0,
+        "Noesis pair bundle requires trained Solver and Critic roles"
+    );
+    let contract = ModularNoesisPairContract::from_json_bytes(&bundle.pair_contract_json)?;
+    contract.validate(&solver.manifest, &critic.manifest)?;
+    ensure!(
+        contract.pair_training_run_sha256 == expected_pair_run_sha256
+            && contract.contract_sha256()? == bundle.pair_contract_sha256,
+        "Noesis pair contract identity does not match the pinned artifacts"
+    );
+    Ok(bundle)
+}
+
+fn pair_job_details(
+    store: &Store,
+    job_id: &str,
+    artifact_root: &Path,
+) -> Result<(TrainingJob, String, String, String, u64)> {
+    let job = store.training_job(job_id)?;
+    ensure!(
+        job.state == TrainingJobState::Completed
+            && job.spec.format_version == 2
+            && job.spec.capability == NOESIS_PAIR_CAPABILITY
+            && job.spec.role == "solver_critic_pair"
+            && job.spec.trainer_id == NOESIS_ROLE_TRAINER_ID
+            && job.spec.trainer_revision == NOESIS_ROLE_TRAINER_REVISION
+            && job.spec.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+            && job.spec.architecture_revision == "2",
+        "Only a completed pinned Solver→Critic pair job can register"
+    );
+    ensure!(
+        matches!(
+            job.spec.trainer_config.as_ref(),
+            Some(TrainingJobConfig::NoesisSolverCriticPair { .. })
+        ),
+        "Training job does not contain a pair configuration"
+    );
+    let (pair_run_sha256, teacher_sha256) = match job.spec.trainer_config.as_ref().unwrap() {
+        TrainingJobConfig::NoesisSolverCriticPair {
+            pair_run_sha256,
+            teacher_model_sha256,
+            ..
+        } => (pair_run_sha256.clone(), teacher_model_sha256.as_str()),
+        _ => unreachable!(),
+    };
+    let trainer_sha256 = job
+        .trainer_sha256
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("Pair job has no pinned trainer binary"))?;
+    let result: TrainingResult = serde_json::from_value(crate::strict_json::value(
+        job.result_json
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Completed pair job has no result"))?
+            .as_bytes(),
+        training_jobs::MAX_JOB_RESULT_BYTES,
+    )?)?;
+    ensure!(
+        result.evaluator_id == "noesis_roles.paired_test_ablation.v1"
+            && result.metric_name == "learned_message_selected_success_rate"
+            && result.held_out_examples > 0,
+        "Pair job result does not match the paired evaluator contract"
+    );
+    let artifact = store.read_training_job_blob(&job, "artifact", artifact_root)?;
+    ensure!(
+        artifact.len() as u64 == result.artifact_bytes,
+        "Pair artifact size differs from the completed job result"
+    );
+    let evaluation = store.read_training_job_blob(&job, "evaluation", artifact_root)?;
+    let report: Value =
+        crate::strict_json::value(&evaluation, training_jobs::MAX_JOB_RESULT_BYTES)?;
+    let identity = report.get("dataset_identity");
+    let train_instances = match job.spec.trainer_config.as_ref().unwrap() {
+        TrainingJobConfig::NoesisSolverCriticPair {
+            train_instances, ..
+        } => *train_instances,
+        _ => unreachable!(),
+    };
+    let expected_updates = u64::from(job.spec.max_epochs)
+        .checked_mul(u64::from(train_instances))
+        .and_then(|updates| updates.checked_mul(3))
+        .ok_or_else(|| anyhow::anyhow!("Pair update count overflow"))?;
+    ensure!(
+        report.get("experiment").and_then(Value::as_str)
+            == Some("jev_modular_noesis_solver_critic_pair_v1")
+            && report.get("selected_role").and_then(Value::as_str) == Some("solver_critic_pair")
+            && report.get("pair_run_sha256").and_then(Value::as_str)
+                == Some(pair_run_sha256.as_str())
+            && report.get("evaluator_independent").and_then(Value::as_bool) == Some(false)
+            && report.get("trainer_sha256").and_then(Value::as_str)
+                == Some(trainer_sha256.as_str())
+            && report.get("optimizer_updates").and_then(Value::as_u64) == Some(expected_updates)
+            && identity
+                .and_then(|value| value.get("role"))
+                .and_then(Value::as_str)
+                == Some("solver_critic_pair")
+            && identity
+                .and_then(|value| value.get("seed"))
+                .and_then(Value::as_u64)
+                == Some(job.spec.seed)
+            && identity
+                .and_then(|value| value.get("dataset_sha256"))
+                .and_then(Value::as_str)
+                == Some(job.spec.dataset_sha256.as_str())
+            && identity
+                .and_then(|value| value.get("train_split_sha256"))
+                .and_then(Value::as_str)
+                == Some(job.spec.train_split_sha256.as_str())
+            && identity
+                .and_then(|value| value.get("validation_split_sha256"))
+                .and_then(Value::as_str)
+                == Some(job.spec.validation_split_sha256.as_str())
+            && identity
+                .and_then(|value| value.get("test_split_sha256"))
+                .and_then(Value::as_str)
+                == Some(job.spec.test_split_sha256.as_str())
+            && identity
+                .and_then(|value| value.get("teacher_model_sha256"))
+                .and_then(Value::as_str)
+                == Some(teacher_sha256),
+        "Pair evaluation report does not match its durable training-job pins"
+    );
+    let bundle = validate_bundle(&artifact, &pair_run_sha256)?;
+    ensure!(
+        bundle.pair_contract_sha256.len() == 64,
+        "Pair contract digest is malformed"
+    );
+    Ok((
+        job,
+        trainer_sha256,
+        result.artifact_sha256,
+        bundle.pair_contract_sha256,
+        artifact.len() as u64,
+    ))
+}
+
+fn candidate_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoesisPairCandidate> {
+    Ok(NoesisPairCandidate {
+        id: row.get(0)?,
+        version: row.get(1)?,
+        job_id: row.get(2)?,
+        spec_sha256: row.get(3)?,
+        trainer_sha256: row.get(4)?,
+        artifact_sha256: row.get(5)?,
+        artifact_bytes: row.get(6)?,
+        pair_run_sha256: row.get(7)?,
+        pair_contract_sha256: row.get(8)?,
+        state: row.get(9)?,
+        created: row.get(10)?,
+    })
+}
+
+impl Store {
+    /// Validate a completed paired job and record its two roles plus contract
+    /// as one immutable inactive object. This never selects or loads it.
+    pub fn register_noesis_pair_candidate(
+        &self,
+        job_id: &str,
+        artifact_root: &Path,
+    ) -> Result<NoesisPairCandidate> {
+        crate::security::authorize("human-cli", "model.register")?;
+        let (job, trainer_sha256, artifact_sha256, pair_contract_sha256, artifact_bytes) =
+            pair_job_details(self, job_id, artifact_root)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let duplicate: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM noesis_pair_candidates WHERE job_id=?1)",
+            [&job.id],
+            |row| row.get(0),
+        )?;
+        ensure!(!duplicate, "This pair job is already registered");
+        let count: u64 =
+            tx.query_row("SELECT count(*) FROM noesis_pair_candidates", [], |row| {
+                row.get(0)
+            })?;
+        ensure!(
+            count < MAX_PAIR_CANDIDATES as u64,
+            "Noesis pair candidate capacity exhausted"
+        );
+        let version: u32 = tx.query_row(
+            "SELECT coalesce(max(version),0)+1 FROM noesis_pair_candidates",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            version <= 1_000_000,
+            "Noesis pair candidate version limit reached"
+        );
+        let candidate = NoesisPairCandidate {
+            id: Uuid::new_v4().to_string(),
+            version,
+            job_id: job.id,
+            spec_sha256: job.spec_sha256,
+            trainer_sha256,
+            artifact_sha256,
+            artifact_bytes,
+            pair_run_sha256: match job.spec.trainer_config.as_ref().unwrap() {
+                TrainingJobConfig::NoesisSolverCriticPair {
+                    pair_run_sha256, ..
+                } => pair_run_sha256.clone(),
+                _ => unreachable!(),
+            },
+            pair_contract_sha256,
+            state: "inactive".into(),
+            created: super::now(),
+        };
+        tx.execute(
+            "INSERT INTO noesis_pair_candidates(id,version,job_id,spec_sha256,trainer_sha256,artifact_kind,artifact_sha256,artifact_bytes,pair_run_sha256,pair_contract_sha256,state,created) VALUES(?1,?2,?3,?4,?5,'artifact',?6,?7,?8,?9,'inactive',?10)",
+            params![candidate.id,candidate.version,candidate.job_id,candidate.spec_sha256,candidate.trainer_sha256,candidate.artifact_sha256,candidate.artifact_bytes,candidate.pair_run_sha256,candidate.pair_contract_sha256,candidate.created],
+        )?;
+        tx.execute(
+            "INSERT INTO noesis_pair_candidate_events(candidate_id,kind,payload_json,created) VALUES(?1,'registered_inactive',?2,?3)",
+            params![candidate.id,serde_json::to_string(&json!({"job_id":candidate.job_id,"state":"inactive","pair_run_sha256":candidate.pair_run_sha256,"pair_contract_sha256":candidate.pair_contract_sha256,"artifact_sha256":candidate.artifact_sha256}))?,candidate.created],
+        )?;
+        tx.commit()?;
+        Ok(candidate)
+    }
+
+    pub fn noesis_pair_candidate(&self, id: &str) -> Result<NoesisPairCandidate> {
+        crate::security::authorize("human-cli", "model.select")?;
+        Uuid::parse_str(id)?;
+        let db = self.lock()?;
+        db.query_row(
+            "SELECT id,version,job_id,spec_sha256,trainer_sha256,artifact_sha256,artifact_bytes,pair_run_sha256,pair_contract_sha256,state,created FROM noesis_pair_candidates WHERE id=?1",
+            [id], candidate_from_row,
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("Unknown Noesis pair candidate"))
+    }
+
+    pub fn noesis_pair_candidates(&self) -> Result<Vec<NoesisPairCandidate>> {
+        crate::security::authorize("human-cli", "model.select")?;
+        let db = self.lock()?;
+        let mut statement = db.prepare(
+            "SELECT id,version,job_id,spec_sha256,trainer_sha256,artifact_sha256,artifact_bytes,pair_run_sha256,pair_contract_sha256,state,created FROM noesis_pair_candidates ORDER BY version DESC LIMIT 256",
+        )?;
+        let rows = statement
+            .query_map([], candidate_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::sha256;
+    use crate::store::training_jobs::{
+        TrainingJobSpec, TrainingResult, NOESIS_PAIR_PARAMETER_COUNT,
+    };
+    use cogfabric_jev_model::modular_noesis::{
+        encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel,
+    };
+    use cogfabric_jev_model::{checkpoint_bytes, cpu_device};
+
+    fn pair_artifact(pair_run_sha256: &str, wrong_critic_role: bool) -> Vec<u8> {
+        let device = cpu_device();
+        let solver =
+            ModularNoesisModel::new(NoesisMechanism::Solver, 3, 2, 16, 4, 3, &device).unwrap();
+        let critic_mechanism = if wrong_critic_role {
+            NoesisMechanism::Explorer
+        } else {
+            NoesisMechanism::Critic
+        };
+        let critic = ModularNoesisModel::new(critic_mechanism, 3, 2, 16, 4, 3, &device).unwrap();
+        let solver_checkpoint = checkpoint_bytes(&solver).unwrap();
+        let critic_checkpoint = checkpoint_bytes(&critic).unwrap();
+        let solver_manifest = ModularNoesisManifest::for_model(
+            "pair-test-solver",
+            NoesisMechanism::Solver,
+            &solver,
+            1,
+            &solver_checkpoint,
+        );
+        let critic_manifest = ModularNoesisManifest::for_model(
+            "pair-test-critic",
+            critic_mechanism,
+            &critic,
+            1,
+            &critic_checkpoint,
+        );
+        let contract = ModularNoesisPairContract::solver_to_critic(
+            &solver_manifest,
+            &critic_manifest,
+            pair_run_sha256,
+        );
+        let (contract_json, contract_sha256) = match contract {
+            Ok(contract) => (
+                contract.to_json_bytes().unwrap(),
+                contract.contract_sha256().unwrap(),
+            ),
+            Err(_) => (b"{}".to_vec(), "0".repeat(64)),
+        };
+        serde_json::to_vec(&PairArtifactBundle {
+            format_version: 1,
+            pair_run_sha256: pair_run_sha256.into(),
+            solver_artifact_bundle: encode_artifact_bundle(
+                &solver_manifest.to_json_bytes().unwrap(),
+                &solver_checkpoint,
+            )
+            .unwrap(),
+            critic_artifact_bundle: encode_artifact_bundle(
+                &critic_manifest.to_json_bytes().unwrap(),
+                &critic_checkpoint,
+            )
+            .unwrap(),
+            pair_contract_json: contract_json,
+            pair_contract_sha256: contract_sha256,
+        })
+        .unwrap()
+    }
+
+    fn completed_pair_job(wrong_critic_role: bool) -> (Store, TrainingJob, std::path::PathBuf) {
+        let store = Store::in_memory().unwrap();
+        let root = std::env::temp_dir().join(format!("cgf-pair-candidate-{}", Uuid::new_v4()));
+        let runner_root = root.join("runners");
+        let artifact_root = root.join("artifacts");
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&runner_root)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&artifact_root)
+            .unwrap();
+        let runner = store
+            .register_training_runner(
+                NOESIS_ROLE_TRAINER_ID,
+                NOESIS_ROLE_TRAINER_REVISION,
+                b"\x7fELF-reviewed-pair-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let pair_run_sha256 = sha256(b"pair-run");
+        let teacher_sha256 = sha256(b"teacher");
+        let job = store
+            .create_training_job(TrainingJobSpec {
+                format_version: 2,
+                capability: NOESIS_PAIR_CAPABILITY.into(),
+                role: "solver_critic_pair".into(),
+                architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+                architecture_revision: "2".into(),
+                trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+                trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+                trainer_config: Some(TrainingJobConfig::NoesisSolverCriticPair {
+                    train_instances: 8,
+                    validation_instances: 4,
+                    test_instances: 4,
+                    learning_rate_micros: 1_000,
+                    pair_run_sha256: pair_run_sha256.clone(),
+                    teacher_model_sha256: teacher_sha256.clone(),
+                }),
+                dataset_sha256: sha256(b"dataset"),
+                train_split_sha256: sha256(b"train"),
+                validation_split_sha256: sha256(b"validation"),
+                test_split_sha256: sha256(b"test"),
+                source: "fixture".into(),
+                license: "CC0".into(),
+                seed: 7,
+                max_epochs: 1,
+                max_updates: 24,
+                max_trainable_parameters: NOESIS_PAIR_PARAMETER_COUNT,
+                max_wall_seconds: 30,
+                max_cuda_vram_bytes: 0,
+            })
+            .unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+            .unwrap();
+        let artifact = if wrong_critic_role {
+            pair_artifact(&pair_run_sha256, true)
+        } else {
+            pair_artifact(&pair_run_sha256, false)
+        };
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"noesis_roles.paired_test_ablation.v1",
+            "held_out_examples":4,
+            "metric_name":"learned_message_selected_success_rate",
+            "metric_value":0.25,
+            "experiment":"jev_modular_noesis_solver_critic_pair_v1",
+            "selected_role":"solver_critic_pair",
+            "pair_run_sha256":pair_run_sha256,
+            "evaluator_independent":false,
+            "trainer_sha256":runner.sha256,
+            "optimizer_updates":24,
+            "dataset_identity":{
+                "role":"solver_critic_pair","seed":7,"dataset_sha256":sha256(b"dataset"),
+                "train_split_sha256":sha256(b"train"),
+                "validation_split_sha256":sha256(b"validation"),
+                "test_split_sha256":sha256(b"test"),"teacher_model_sha256":teacher_sha256
+            }
+        }))
+        .unwrap();
+        let result = TrainingResult {
+            artifact_sha256: sha256(&artifact),
+            artifact_bytes: artifact.len() as u64,
+            evaluation_sha256: sha256(&evaluation),
+            evaluation_bytes: evaluation.len() as u64,
+            evaluator_id: "noesis_roles.paired_test_ablation.v1".into(),
+            held_out_examples: 4,
+            metric_name: "learned_message_selected_success_rate".into(),
+            metric_value: 0.25,
+        };
+        let completed = store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                result,
+                &artifact,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+        (store, completed, artifact_root)
+    }
+
+    #[test]
+    fn pair_candidate_registration_is_atomic_inactive_and_pinned_to_one_completed_job() {
+        let (store, job, artifact_root) = completed_pair_job(false);
+        let candidate = store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .unwrap();
+        assert_eq!(candidate.state, "inactive");
+        assert_eq!(candidate.version, 1);
+        assert_eq!(candidate.job_id, job.id);
+        assert_eq!(
+            candidate.artifact_sha256,
+            sha256(
+                &store
+                    .read_training_job_blob(&job, "artifact", &artifact_root)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            candidate.pair_run_sha256,
+            match job.spec.trainer_config.as_ref().unwrap() {
+                TrainingJobConfig::NoesisSolverCriticPair {
+                    pair_run_sha256, ..
+                } => pair_run_sha256.clone(),
+                _ => unreachable!(),
+            }
+        );
+        assert_eq!(
+            store.noesis_pair_candidates().unwrap(),
+            vec![candidate.clone()]
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE noesis_pair_candidates SET state='active' WHERE id=?1",
+                [&candidate.id],
+            )
+            .is_err());
+        assert!(store
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM noesis_pair_candidates WHERE id=?1",
+                [&candidate.id],
+            )
+            .is_err());
+        assert!(store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .is_err());
+        std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pair_candidate_registration_rejects_mixed_role_bundle_without_writing_a_row() {
+        let (store, job, artifact_root) = completed_pair_job(true);
+        assert!(store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .is_err());
+        assert!(store.noesis_pair_candidates().unwrap().is_empty());
+        std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn schema_twenty_migrates_pair_candidate_tables_transactionally() {
+        let root = std::env::temp_dir().join(format!("cgf-pair-migration-{}", Uuid::new_v4()));
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let path = root.join("fabric.sqlite3");
+        drop(Store::open(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER noesis_pair_candidate_events_no_delete;
+             DROP TRIGGER noesis_pair_candidate_events_no_update;
+             DROP TRIGGER noesis_pair_candidates_no_delete;
+             DROP TRIGGER noesis_pair_candidates_no_update;
+             DROP TRIGGER noesis_pair_candidates_quota;
+             DROP INDEX noesis_pair_candidate_events_candidate;
+             DROP TABLE noesis_pair_candidate_events;
+             DROP TABLE noesis_pair_candidates;
+             PRAGMA user_version=20;",
+        )
+        .unwrap();
+        drop(db);
+        drop(Store::open(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            21
+        );
+        let table_exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='noesis_pair_candidates')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(table_exists);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

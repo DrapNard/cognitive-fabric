@@ -866,6 +866,12 @@ enum NativeCandidateAction {
     Register {
         job_id: String,
     },
+    /// Validate and register one Solver→Critic job as an atomic inactive pair.
+    RegisterPair {
+        job_id: String,
+    },
+    /// List immutable inactive Solver→Critic pair candidates.
+    Pairs,
     /// Record a bounded separate Solver evaluator report; this never activates a candidate.
     RecordEvaluation {
         candidate_id: String,
@@ -3433,6 +3439,11 @@ async fn run_cli() -> Result<()> {
             NativeCandidateAction::Register { job_id } => serde_json::to_value(
                 store.register_native_candidate(job_id, &cfg.home.join("training-artifacts"))?,
             )?,
+            NativeCandidateAction::RegisterPair { job_id } => serde_json::to_value(
+                store
+                    .register_noesis_pair_candidate(job_id, &cfg.home.join("training-artifacts"))?,
+            )?,
+            NativeCandidateAction::Pairs => serde_json::to_value(store.noesis_pair_candidates()?)?,
             NativeCandidateAction::RecordEvaluation {
                 candidate_id,
                 report,

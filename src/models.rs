@@ -519,6 +519,8 @@ mod tests {
         store
             .finish_task(&existing, "unverified", "existing result")
             .unwrap();
+        crate::store::drop_pair_candidate_schema_for_migration_fixture(&store.lock().unwrap())
+            .unwrap();
         store
             .lock()
             .unwrap()

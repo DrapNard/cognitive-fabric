@@ -64,6 +64,8 @@ fn native_candidate_cli_lists_registry_and_refuses_unknown_jobs() {
     fs::create_dir(&home).unwrap();
     let listed = require_success(run(&home, &["native-candidate", "list"]));
     assert_eq!(listed.as_array().unwrap().len(), 0);
+    let pairs = require_success(run(&home, &["native-candidate", "pairs"]));
+    assert_eq!(pairs.as_array().unwrap().len(), 0);
     let unknown = run(
         &home,
         &[

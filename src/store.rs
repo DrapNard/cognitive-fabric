@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[path = "store/agent_sessions_migration_tests.rs"]
 mod agent_sessions_migration_tests;
 pub mod native_candidates;
+pub mod noesis_pair_candidates;
 pub mod noesis_pair_sessions;
 pub mod noesis_sessions;
 pub mod praxis_sessions;
@@ -59,7 +60,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 20;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 21;
 
 const PRAXIS_SESSIONS_SCHEMA_V18: &str = r#"
 CREATE TABLE praxis_sessions (
@@ -123,6 +124,51 @@ CREATE TRIGGER IF NOT EXISTS noesis_pair_sessions_quota BEFORE INSERT ON noesis_
 WHEN (SELECT count(*) FROM noesis_pair_sessions)>=4096
 BEGIN SELECT RAISE(ABORT,'Noesis pair session capacity exhausted'); END;
 PRAGMA user_version=20;
+"#;
+
+const NOESIS_PAIR_CANDIDATES_SCHEMA_V21: &str = r#"
+CREATE TABLE noesis_pair_candidates (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ version INTEGER NOT NULL CHECK(version BETWEEN 1 AND 1000000),
+ job_id TEXT NOT NULL UNIQUE REFERENCES training_jobs(id) ON DELETE RESTRICT,
+ spec_sha256 TEXT NOT NULL CHECK(length(spec_sha256)=64 AND spec_sha256 NOT GLOB '*[^0-9a-f]*'),
+ trainer_sha256 TEXT NOT NULL CHECK(length(trainer_sha256)=64 AND trainer_sha256 NOT GLOB '*[^0-9a-f]*'),
+ artifact_kind TEXT NOT NULL CHECK(artifact_kind='artifact'),
+ artifact_sha256 TEXT NOT NULL CHECK(length(artifact_sha256)=64 AND artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ artifact_bytes INTEGER NOT NULL CHECK(artifact_bytes BETWEEN 1 AND 64000000),
+ pair_run_sha256 TEXT NOT NULL CHECK(length(pair_run_sha256)=64 AND pair_run_sha256 NOT GLOB '*[^0-9a-f]*'),
+ pair_contract_sha256 TEXT NOT NULL CHECK(length(pair_contract_sha256)=64 AND pair_contract_sha256 NOT GLOB '*[^0-9a-f]*'),
+ state TEXT NOT NULL CHECK(state='inactive'),
+ created REAL NOT NULL,
+ UNIQUE(version),
+ FOREIGN KEY(job_id,artifact_kind,artifact_sha256)
+   REFERENCES training_job_blobs(job_id,kind,sha256) ON DELETE RESTRICT
+);
+CREATE TRIGGER noesis_pair_candidates_quota BEFORE INSERT ON noesis_pair_candidates
+WHEN (SELECT count(*) FROM noesis_pair_candidates)>=256
+BEGIN SELECT RAISE(ABORT,'Noesis pair candidate registry capacity exhausted'); END;
+CREATE TRIGGER noesis_pair_candidates_no_update BEFORE UPDATE ON noesis_pair_candidates BEGIN
+ SELECT RAISE(ABORT,'Noesis pair candidates are immutable');
+END;
+CREATE TRIGGER noesis_pair_candidates_no_delete BEFORE DELETE ON noesis_pair_candidates BEGIN
+ SELECT RAISE(ABORT,'Noesis pair candidates are retained');
+END;
+CREATE TABLE noesis_pair_candidate_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ candidate_id TEXT NOT NULL REFERENCES noesis_pair_candidates(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind='registered_inactive'),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE INDEX noesis_pair_candidate_events_candidate
+ ON noesis_pair_candidate_events(candidate_id,id);
+CREATE TRIGGER noesis_pair_candidate_events_no_update BEFORE UPDATE ON noesis_pair_candidate_events BEGIN
+ SELECT RAISE(ABORT,'Noesis pair candidate events are append-only');
+END;
+CREATE TRIGGER noesis_pair_candidate_events_no_delete BEFORE DELETE ON noesis_pair_candidate_events BEGIN
+ SELECT RAISE(ABORT,'Noesis pair candidate events are append-only');
+END;
+PRAGMA user_version=21;
 "#;
 
 const NATIVE_CANDIDATES_SCHEMA_V14: &str = r#"
@@ -659,6 +705,21 @@ pub fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+#[cfg(test)]
+pub(crate) fn drop_pair_candidate_schema_for_migration_fixture(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS noesis_pair_candidate_events_no_delete;
+         DROP TRIGGER IF EXISTS noesis_pair_candidate_events_no_update;
+         DROP TRIGGER IF EXISTS noesis_pair_candidates_no_delete;
+         DROP TRIGGER IF EXISTS noesis_pair_candidates_no_update;
+         DROP TRIGGER IF EXISTS noesis_pair_candidates_quota;
+         DROP INDEX IF EXISTS noesis_pair_candidate_events_candidate;
+         DROP TABLE IF EXISTS noesis_pair_candidate_events;
+         DROP TABLE IF EXISTS noesis_pair_candidates;",
+    )?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Skill {
     pub id: String,
@@ -976,6 +1037,9 @@ impl Store {
         }
         if version < 20 {
             tx.execute_batch(NOESIS_PAIR_SESSIONS_SCHEMA_V20)?;
+        }
+        if version < 21 {
+            tx.execute_batch(NOESIS_PAIR_CANDIDATES_SCHEMA_V21)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -2342,6 +2406,7 @@ mod tests {
             "INSERT INTO praxis_sessions(id,model_id,artifact_sha256,candidate_id,candidate_version,memory_json,cycle,revision,steps,status,created,updated) VALUES('00000000-0000-4000-8000-000000000001','praxis.test','artifact',NULL,NULL,'[0.0]',1,1,1,'active',1.0,1.0)",
             [],
         ).unwrap();
+        drop_pair_candidate_schema_for_migration_fixture(&store.lock().unwrap()).unwrap();
         drop(store);
         let legacy = Connection::open(&path).unwrap();
         legacy

@@ -54,7 +54,9 @@ supervisor. Trainer revision 0.1.5 supports exact pair dataset and run pins,
 checkpoints both models and Adam every eight updates, and restores from a
 validated checkpoint. The pair job uses a 3× model-update budget and combined
 19,824 parameter ceiling; completion validates both artifact manifests and the
-contract, then stores a bounded bundle without registering or activating it.
+contract, then stores a bounded bundle. A pair-specific schema 21 registry now
+accepts validated completed jobs as one immutable inactive object; selection and
+server loading are not implemented.
 A real CPU pair job completed end to end through the CLI; standalone SIGTERM
 resume at update 8/64 and deterministic resumed/uninterrupted loss tests pass.
 A supervisor-owned SIGINT after checkpoint step 8 persisted the job as

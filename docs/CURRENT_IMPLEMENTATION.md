@@ -183,6 +183,14 @@ pair checkpoint step 8 left the job `checkpointed`; a fresh CLI resumed it to
 was 0.25 over four examples. Independent evaluation and learned competence
 remain open.
 
+Schema 21 adds a pair-specific immutable registry. The command
+`native-candidate register-pair JOB_ID` accepts only a completed, runner-pinned format-2
+Solver→Critic job after checking the report pins, both trained role manifests,
+and the run-bound pair contract. It records both roles and their contract as
+one inactive object; `native-candidate pairs` lists registered pairs. Selection
+and server loading remain unimplemented. The same-runner metric does not
+establish independent quality or competence.
+
 The modular Noesis differentiable training output exposes Arche's projected
 peer message. The lab now supports a joint Solver→Critic training mode with
 receiver loss flowing through the sender projection. Solver message inputs

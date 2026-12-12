@@ -2104,6 +2104,7 @@ mod tests {
         let store = Store::open(&database).unwrap();
         drop(store);
         let connection = rusqlite::Connection::open(&database).unwrap();
+        crate::store::drop_pair_candidate_schema_for_migration_fixture(&connection).unwrap();
         connection
             .execute_batch(
                 "DROP TRIGGER native_model_candidate_evaluation_events_no_delete;
@@ -2150,6 +2151,7 @@ mod tests {
         let store = Store::open(&database).unwrap();
         drop(store);
         let connection = rusqlite::Connection::open(&database).unwrap();
+        crate::store::drop_pair_candidate_schema_for_migration_fixture(&connection).unwrap();
         connection
             .execute_batch(
                 "DROP TRIGGER native_model_candidate_events_no_delete;
@@ -2184,6 +2186,7 @@ mod tests {
         let database = root.join("fabric.sqlite3");
         drop(Store::open(&database).unwrap());
         let connection = rusqlite::Connection::open(&database).unwrap();
+        crate::store::drop_pair_candidate_schema_for_migration_fixture(&connection).unwrap();
         connection
             .execute_batch(
                 "DROP TRIGGER native_model_candidate_evaluation_events_no_delete;
@@ -2226,6 +2229,7 @@ mod tests {
         let database = root.join("fabric.sqlite3");
         drop(Store::open(&database).unwrap());
         let connection = rusqlite::Connection::open(&database).unwrap();
+        crate::store::drop_pair_candidate_schema_for_migration_fixture(&connection).unwrap();
         connection
             .execute_batch(
                 "DROP TRIGGER native_model_selections_no_delete;

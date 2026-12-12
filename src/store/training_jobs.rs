@@ -2262,6 +2262,8 @@ mod tests {
         drop(reopened);
 
         let migration = Store::open(&database).unwrap();
+        crate::store::drop_pair_candidate_schema_for_migration_fixture(&migration.lock().unwrap())
+            .unwrap();
         migration
             .lock()
             .unwrap()
@@ -2375,6 +2377,7 @@ mod tests {
         drop(store);
 
         let connection = rusqlite::Connection::open(&database).unwrap();
+        crate::store::drop_pair_candidate_schema_for_migration_fixture(&connection).unwrap();
         connection
             .execute_batch(
                 "DROP TRIGGER training_jobs_runner_pin;
