@@ -810,6 +810,24 @@ pretraining, expert routing and transfer to unrelated domains remain open.
 Training took about 2.5 seconds/seed on CPU. The run reports/checkpoints are
 under `praxis-task-dag-finalv2-*`.
 
+A later integration pilot used seed 88721, 64 generated train episodes, one
+epoch and 32-example batches (two optimizer updates) on CPU. The 14,351-parameter
+pair had finite nonzero gradients in all 24 parameter tensors. On 256 validation
+episodes, latent-plus-structured communication and zero-message controls both
+reached 20.7% critical-task success; shuffled messages were also 20.7%. On the
+256-episode denser shifted set, the modes ranged from 6.6% to 7.4%, with no
+consistent gain from communication. This is a deliberately tiny lifecycle
+smoke, not a competence result. Both generated artifacts were then loaded via
+the authenticated experimental server option and completed one two-role
+`/v1/jev/graph-step` cycle from zero-valued schema-shaped observations. The
+server returned `unverified`; this proves load and message transport only, not
+that the inputs represented a real task or that the messages improved a
+decision. CPU artifacts and report are in
+`/tmp/cgf-task-dag-communication-2026-12-12` and were not registered as
+candidates. Report identity: dataset `eff47bf66d582e1755cf4afe100c67345412fdcc4f89851d56cccc2aa3e5bf89`,
+Praxis artifact `ac65c50db89fbc32f06fd2d50b8ca1ab40bbd55f4dd2c244b2aa062dde889eec`,
+Noesis artifact `9261a6c38cd9462c10de10463264ab3dd8f1851854c2cdd8697aed1ee5debaa4`.
+
 ### Isolated Engine inference boundary
 
 The Engine now exposes a versioned opt-in path to load operator-approved,

@@ -82,6 +82,18 @@ descriptors, and new Praxis artifact manifests must agree on both schema IDs.
 This contract describes the two-task synthetic simulator; it is not an adapter
 for ordinary CGF task inventories or permissions.
 
+A separate Praxis–Noesis task-DAG communication pilot trained a pair of
+14,351-parameter artifacts on CPU with 64 generated episodes, one epoch and
+two updates. The authenticated server loaded those artifacts through the
+experimental pair path and completed one `/v1/jev/graph-step` cycle with two
+entities; both roles exchanged recurrent messages and the result remained
+`unverified`. The protocol smoke used zero-valued schema-shaped observations,
+so it establishes artifact loading and pair execution only. The tiny run's
+validation success was 20.7% across message ablations and shifted-test success
+was 6.6–7.4%; it showed no useful communication or task competence. Artifacts
+and reports remain in `/tmp/cgf-task-dag-communication-2026-12-12` and were not
+registered as native candidates.
+
 The runner is constrained by fixed profile bounds, an operator-approved
 executable, the existing child time/address-space limits and CPU-only device.
 Those process limits are not a same-user sandbox or VRAM enforcement. Split
