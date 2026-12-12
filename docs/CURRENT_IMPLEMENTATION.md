@@ -5577,6 +5577,13 @@ scratch. The trainer equivalence tests exercise deterministic synthetic data;
 hard machine crashes, detached descendants, Praxis recovery and broad training
 competence remain unverified.
 
+A separate seed-113 CPU Solver smoke used 8/4/4 generated examples for one
+epoch. It wrote a version-1 checkpoint after all eight planned updates, then a
+second trainer invocation loaded that exact checkpoint with matching dataset
+pins and emitted a report. This confirms real Burn serialization and loading at
+the planned boundary; mid-run continuation remains covered by the deterministic
+trainer test rather than a live process interruption.
+
 ## All-role Noesis training and durable serving smoke — 2026-12-12
 
 Five separate format-2 jobs used trainer revision `0.1.3`, the same pinned

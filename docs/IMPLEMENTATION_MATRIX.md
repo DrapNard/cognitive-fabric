@@ -9222,7 +9222,11 @@ durable job's immutable trainer, role, seed, learning-rate, budget and data
 identities before restoring it, and records the last completed update on
 supervisor interruption. Checkpoints are written every eight optimizer updates;
 an interruption before the first checkpoint leaves the job interrupted without
-resume state. Automated supervisor restart and Praxis recovery remain open.
+resume state. A seed-113 CPU Solver smoke wrote a checkpoint after 8/8 updates
+and a second invocation loaded it using the same dataset pins; the completed
+step required no additional updates, so this is serialization/load evidence,
+not an interrupted-process recovery test. Automated supervisor restart and
+Praxis recovery remain open.
 
 A real local CPU Critic workflow used trainer revision 0.1.2, seed 7, 8/4/4
 instances, one epoch, 16 updates and 9,912 parameters. The durable job completed,
