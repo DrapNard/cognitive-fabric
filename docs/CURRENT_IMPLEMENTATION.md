@@ -1,5 +1,16 @@
 # Current Rust implementation
 
+## Server-owned Noesis sessions — 2026-12-12
+
+SQLite schema 19 adds bounded, durable sessions for the separately loaded
+Noesis mechanisms. The authenticated loopback API creates a session pinned to
+the mechanism, model, artifact hash, and current native candidate; each step
+claims one writer, persists recurrent state, and enforces a 64-step limit.
+Interrupted or failed inference marks the session non-replayable. Proposals
+remain unverified and carry no tool permissions. This supports continuation
+of one loaded role artifact; it does not yet compose Noesis roles into normal
+task execution or provide cross-model hot replacement.
+
 ## Praxis durable training lifecycle — 2026-12-12
 
 `research/jev-lab/src/bin/praxis_orchestration.rs` exposes a versioned CPU

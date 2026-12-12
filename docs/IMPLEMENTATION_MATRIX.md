@@ -1,5 +1,18 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Server-owned Noesis sessions — 2026-12-12
+
+**Durable recurrent sessions: Implemented experimentally.** SQLite schema 19
+stores bounded per-mechanism Noesis state, exact loaded model/artifact identity,
+optional native-candidate pin, revision, step count, and fail-closed status.
+Authenticated loopback routes create sessions and advance a claimed session
+without caller-managed latent state. Claims are single-writer, inference
+failure/interruption prevents replay, and each session is capped at 64 steps.
+Tests cover identity drift, concurrent/replayed claims, persistence progression,
+and the authenticated HTTP path. Outputs remain unverified and cannot grant
+tools. Role composition, integration into ordinary task execution, and dynamic
+model replacement remain incomplete.
+
 ## Praxis durable training lifecycle — 2026-12-12
 
 **Praxis preparation and durable job execution: Implemented experimentally.**

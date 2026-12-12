@@ -14,6 +14,7 @@ use uuid::Uuid;
 #[path = "store/agent_sessions_migration_tests.rs"]
 mod agent_sessions_migration_tests;
 pub mod native_candidates;
+pub mod noesis_sessions;
 pub mod praxis_sessions;
 #[cfg(test)]
 mod skill_inventory_tests;
@@ -57,7 +58,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 18;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 19;
 
 const PRAXIS_SESSIONS_SCHEMA_V18: &str = r#"
 CREATE TABLE praxis_sessions (
@@ -79,6 +80,29 @@ CREATE TRIGGER praxis_sessions_quota BEFORE INSERT ON praxis_sessions
 WHEN (SELECT count(*) FROM praxis_sessions)>=4096
 BEGIN SELECT RAISE(ABORT,'Praxis session capacity exhausted'); END;
 PRAGMA user_version=18;
+"#;
+
+const NOESIS_SESSIONS_SCHEMA_V19: &str = r#"
+CREATE TABLE noesis_sessions (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ mechanism TEXT NOT NULL CHECK(mechanism IN ('solver','critic','explorer','planner','reflector')),
+ model_id TEXT NOT NULL CHECK(length(CAST(model_id AS BLOB)) BETWEEN 1 AND 128),
+ artifact_sha256 TEXT NOT NULL CHECK(length(CAST(artifact_sha256 AS BLOB)) BETWEEN 1 AND 160),
+ candidate_id TEXT CHECK(candidate_id IS NULL OR length(CAST(candidate_id AS BLOB))=36),
+ candidate_version INTEGER CHECK(candidate_version IS NULL OR candidate_version BETWEEN 1 AND 1000000),
+ state_json TEXT NOT NULL CHECK(length(CAST(state_json AS BLOB)) BETWEEN 2 AND 262144),
+ cycle INTEGER NOT NULL CHECK(cycle BETWEEN 0 AND 4096),
+ revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 4096),
+ steps INTEGER NOT NULL CHECK(steps BETWEEN 0 AND 64),
+ status TEXT NOT NULL CHECK(status IN ('active','running','interrupted','closed')),
+ created REAL NOT NULL, updated REAL NOT NULL,
+ CHECK((candidate_id IS NULL)=(candidate_version IS NULL))
+);
+CREATE INDEX noesis_sessions_status_updated ON noesis_sessions(status,updated);
+CREATE TRIGGER noesis_sessions_quota BEFORE INSERT ON noesis_sessions
+WHEN (SELECT count(*) FROM noesis_sessions)>=4096
+BEGIN SELECT RAISE(ABORT,'Noesis session capacity exhausted'); END;
+PRAGMA user_version=19;
 "#;
 
 const NATIVE_CANDIDATES_SCHEMA_V14: &str = r#"
@@ -926,6 +950,9 @@ impl Store {
         }
         if version < 18 {
             tx.execute_batch(PRAXIS_SESSIONS_SCHEMA_V18)?;
+        }
+        if version < 19 {
+            tx.execute_batch(NOESIS_SESSIONS_SCHEMA_V19)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -2281,6 +2308,44 @@ mod tests {
             .unwrap();
         drop(store);
         assert!(Store::open(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_nineteen_migrates_existing_praxis_sessions_without_rewriting_them() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        store.lock().unwrap().execute(
+            "INSERT INTO praxis_sessions(id,model_id,artifact_sha256,candidate_id,candidate_version,memory_json,cycle,revision,steps,status,created,updated) VALUES('00000000-0000-4000-8000-000000000001','praxis.test','artifact',NULL,NULL,'[0.0]',1,1,1,'active',1.0,1.0)",
+            [],
+        ).unwrap();
+        drop(store);
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch("DROP TABLE noesis_sessions; PRAGMA user_version=18;")
+            .unwrap();
+        drop(legacy);
+
+        let migrated = Store::open(&path).unwrap();
+        let (version, count): (i64, i64) = {
+            let db = migrated.lock().unwrap();
+            (
+                db.pragma_query_value(None, "user_version", |row| row.get(0))
+                    .unwrap(),
+                db.query_row("SELECT count(*) FROM praxis_sessions", [], |row| row.get(0))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(version, 19);
+        assert_eq!(count, 1);
+        migrated
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM noesis_sessions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        drop(migrated);
         std::fs::remove_file(path).unwrap();
     }
 

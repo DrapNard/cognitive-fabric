@@ -1791,7 +1791,7 @@ mod tests {
                  DROP TRIGGER native_model_candidates_no_delete;
                  DROP TRIGGER native_model_candidates_no_update;
                  DROP INDEX native_model_candidates_role_version;
-                 DROP TABLE native_model_candidates; DROP TABLE praxis_sessions;
+                 DROP TABLE native_model_candidates; DROP TABLE noesis_sessions; DROP TABLE praxis_sessions;
                  PRAGMA user_version=13;",
             )
             .unwrap();

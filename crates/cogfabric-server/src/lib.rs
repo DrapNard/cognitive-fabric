@@ -73,6 +73,11 @@ impl Server {
             .route("/v1/chat/completions", post(chat))
             .route("/v1/jev/graph-step", post(jev_graph_step))
             .route("/v1/jev/noesis-step", post(jev_noesis_step))
+            .route("/v1/jev/noesis-sessions", post(create_noesis_session))
+            .route(
+                "/v1/jev/noesis-sessions/{id}/step",
+                post(step_noesis_session),
+            )
             .route("/v1/jev/praxis-step", post(jev_praxis_step))
             .route("/v1/jev/praxis-sessions", post(create_praxis_session))
             .route(
@@ -137,6 +142,26 @@ struct PraxisStepRequest {
 struct PraxisSessionStepRequest {
     schema_version: u16,
     features: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoesisSessionCreateRequest {
+    schema_version: u16,
+    mechanism: cogfabric::jev_model::modular_noesis::NoesisMechanism,
+    entity_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoesisSessionStepRequest {
+    schema_version: u16,
+    mechanism: cogfabric::jev_model::modular_noesis::NoesisMechanism,
+    input: cogfabric::jev_model::modular_noesis::ModularNoesisInput,
+    attention_mask: Vec<u8>,
+    peer_message: Vec<f32>,
+    max_steps: usize,
+    halt_threshold: f32,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -680,6 +705,168 @@ async fn step_praxis_session(
             error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "Native Praxis inference failed; session was interrupted",
+            )
+        }
+    }
+}
+
+async fn create_noesis_session(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 64 * 1024)
+        .and_then(|value| Ok(serde_json::from_value::<NoesisSessionCreateRequest>(value)?))
+    {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => return error(StatusCode::BAD_REQUEST, "Invalid Noesis session request"),
+    };
+    let state = match server
+        .engine
+        .initialize_modular_noesis_state(request.mechanism, request.entity_ids)
+    {
+        Ok(state) => state,
+        Err(_) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "No approved Noesis mechanism is enabled",
+            )
+        }
+    };
+    let identity = match server.engine.modular_noesis_identity(request.mechanism) {
+        Ok(identity) => identity,
+        Err(_) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "No approved Noesis mechanism is enabled",
+            )
+        }
+    };
+    match server.engine.store.create_noesis_session(
+        request.mechanism,
+        &identity.model_id,
+        &identity.artifact_sha256,
+        identity.native_candidate,
+        state,
+    ) {
+        Ok(session) => (
+            StatusCode::CREATED,
+            Json(json!({"schema_version":1,"session":session})),
+        )
+            .into_response(),
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Unable to create Noesis session",
+        ),
+    }
+}
+
+async fn step_noesis_session(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 512 * 1024)
+        .and_then(|value| Ok(serde_json::from_value::<NoesisSessionStepRequest>(value)?))
+    {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid Noesis session step request",
+            )
+        }
+    };
+    let _permit = match server.admission.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server request capacity exhausted",
+            )
+        }
+    };
+    let identity = match server.engine.modular_noesis_identity(request.mechanism) {
+        Ok(identity) => identity,
+        Err(_) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "No approved Noesis mechanism is enabled",
+            )
+        }
+    };
+    let claimed = match server.engine.store.claim_noesis_session(
+        &id,
+        identity.mechanism,
+        &identity.model_id,
+        &identity.artifact_sha256,
+        &identity.native_candidate,
+    ) {
+        Ok(session) => session,
+        Err(_) => {
+            return error(
+                StatusCode::CONFLICT,
+                "Noesis session is unavailable or pinned to another artifact",
+            )
+        }
+    };
+    match server
+        .engine
+        .infer_modular_noesis(
+            claimed.mechanism,
+            request.input,
+            request.attention_mask,
+            request.peer_message,
+            claimed.state.clone(),
+            request.max_steps,
+            request.halt_threshold,
+            stop_signal(&server),
+        )
+        .await
+    {
+        Ok(result) => match server
+            .engine
+            .store
+            .finish_noesis_session_step(&claimed, result.state.clone())
+        {
+            Ok(session) => Json(
+                json!({"schema_version":1,"result":jev_noesis_response(result),"session":session}),
+            )
+            .into_response(),
+            Err(_) => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Noesis session persistence failed",
+            ),
+        },
+        Err(_) => {
+            let _ = server
+                .engine
+                .store
+                .interrupt_noesis_session(&id, claimed.revision);
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Native Noesis inference failed; session was interrupted",
             )
         }
     }

@@ -89,6 +89,15 @@ external-action authority. The registry row remains `inactive`; per-process
 loading is not promotion, independent evaluation or evidence of useful model
 competence. Supervised native loading supports Solver, Critic, Explorer, Planner
 and Reflector candidates; external evaluator reports currently cover Solver only.
+For server-owned recurrent state, `POST /v1/jev/noesis-sessions` accepts
+`{ "schema_version": 1, "mechanism": "critic", "entity_ids": ["a"] }`.
+Advance the returned session with
+`POST /v1/jev/noesis-sessions/{id}/step`, providing `schema_version`, the same
+`mechanism`, and the ordinary typed Noesis `input`, `attention_mask`,
+`peer_message`, `max_steps`, and `halt_threshold` fields. The server persists
+the returned recurrent state and pins the session to the loaded artifact and
+candidate. Sessions allow at most 64 calls; concurrent claims conflict and
+failed/interrupted inference prevents replay. The response remains unverified.
 
 Praxis candidates use the separate `--native-praxis-candidate ID@VERSION` or
 `--native-praxis-current-selection CAPABILITY@praxis` option, with required

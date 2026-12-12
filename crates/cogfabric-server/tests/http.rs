@@ -320,6 +320,51 @@ async fn modular_noesis_http_loads_critic_and_resumes_hash_bound_state() {
     assert!(second.status().is_success());
     let second: Value = second.json().await.unwrap();
     assert_eq!(second["state"]["cycle"], 4);
+
+    let created = client
+        .post(format!("{base}/v1/jev/noesis-sessions"))
+        .bearer_auth(KEY)
+        .json(
+            &json!({"schema_version":1,"mechanism":"critic","entity_ids":["entity-a","entity-b"]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+    let created: Value = created.json().await.unwrap();
+    let session_id = created["session"]["id"].as_str().unwrap();
+    let step_body = json!({
+        "schema_version":1,
+        "mechanism":"critic",
+        "input":modular_noesis_body(None)["input"],
+        "attention_mask":[1,1,1,1],
+        "peer_message":[0.0,0.0,0.0,0.0],
+        "max_steps":2,
+        "halt_threshold":1.0
+    });
+    let session_url = format!("{base}/v1/jev/noesis-sessions/{session_id}/step");
+    let session_step = client
+        .post(&session_url)
+        .bearer_auth(KEY)
+        .json(&step_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(session_step.status(), reqwest::StatusCode::OK);
+    let session_step: Value = session_step.json().await.unwrap();
+    assert_eq!(session_step["session"]["steps"], 1);
+    assert_eq!(session_step["session"]["cycle"], 2);
+    let resumed = client
+        .post(&session_url)
+        .bearer_auth(KEY)
+        .json(&step_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resumed.status(), reqwest::StatusCode::OK);
+    let resumed: Value = resumed.json().await.unwrap();
+    assert_eq!(resumed["session"]["steps"], 2);
+    assert_eq!(resumed["session"]["cycle"], 4);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     let _ = stop.send(());
     handle.await.unwrap().unwrap();

@@ -58,6 +58,15 @@ pub struct ExperimentalJevIdentity {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModularNoesisIdentity {
+    pub mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+    pub model_id: String,
+    pub artifact_sha256: String,
+    pub native_candidate: Option<(String, u32)>,
+    pub hidden_width: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExperimentalJevPairOutcome {
     pub format_version: u16,
     pub task_id: String,
@@ -756,6 +765,26 @@ impl Engine {
             .with_context(|| format!("No approved {:?} artifact is loaded", mechanism))?
             .model
             .initialize_state(entity_ids)
+    }
+
+    /// Return the exact loaded identity needed to pin a server-owned session.
+    pub fn modular_noesis_identity(
+        &self,
+        mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+    ) -> Result<ModularNoesisIdentity> {
+        let pinned = self
+            .modular_noesis_models
+            .as_ref()
+            .context("Modular Noesis artifacts are not enabled on this Engine")?
+            .get(&mechanism)
+            .with_context(|| format!("No approved {:?} artifact is loaded", mechanism))?;
+        Ok(ModularNoesisIdentity {
+            mechanism,
+            model_id: pinned.model.manifest.model_id.clone(),
+            artifact_sha256: pinned.artifact_sha256.clone(),
+            native_candidate: pinned.native_candidate.clone(),
+            hidden_width: pinned.model.dimensions().hidden_width,
+        })
     }
 
     /// Run one bounded native inference against a structured state. The API

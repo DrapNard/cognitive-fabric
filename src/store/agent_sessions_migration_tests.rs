@@ -27,7 +27,7 @@ fn create_schema_nine(path: &Path) -> String {
              DROP TRIGGER project_memory_records_no_update;
              DROP TRIGGER project_memory_records_no_delete;
              DROP INDEX project_memory_project_revision;
-             DROP TABLE project_memory_records; DROP TABLE praxis_sessions;
+             DROP TABLE project_memory_records; DROP TABLE noesis_sessions; DROP TABLE praxis_sessions;
              PRAGMA user_version=9;",
         )
         .unwrap();
