@@ -5495,9 +5495,37 @@ evaluation or evidence of useful cognitive competence. Optimizer/RNG recovery,
 independent role evaluators, broader data and dynamic replacement remain open.
 Runner revision 0.1.3 adds a preparation-only dataset report and
 `training-job create-prepared`; the operator still supplies capability, source
-and license explicitly. The durable
-end-to-end smoke exercised Critic; the other four roles pass the same contract
-tests but were not each run through a separate supervised job in this validation.
+and license explicitly. The initial durable end-to-end smoke exercised Critic.
+A subsequent validation ran every role through its own format-2 CPU job,
+registered each result, loaded all five exact candidate pins in one
+authenticated server process, and advanced one durable session per role. This
+confirms lifecycle plumbing for every role; the tiny same-runner held-out
+metrics remain diagnostics only, not competence evidence or independent
+evaluation.
+
+## All-role Noesis training and durable serving smoke — 2026-12-12
+
+Five separate format-2 jobs used trainer revision `0.1.3`, the same pinned
+runner SHA, procedural synthetic 4x4 maze data, 8/4/4 train/validation/test
+instances, one epoch, 9,912 trainable parameters and zero GPU memory. Seeds
+were Solver 111, Critic 222, Explorer 333, Planner 444 and Reflector 555. The
+same-runner held-out metrics were Solver trajectory success 0.25, Critic
+candidate success 0.2979, Explorer 0.2115, Planner 0.2292 and Reflector
+0.2353. These tiny samples and shared generation method are not independent
+evaluation or useful-competence claims.
+
+Each completed job registered as inactive v1: Solver
+`41732550-e23b-4ef3-b093-41307a7b5905`, Critic
+`94e0d6c7-bfc2-49bc-aef9-9aa15fdd6c85`, Explorer
+`671fe142-e349-4285-8166-0fff61a9e828`, Planner
+`96ca5a6c-6bdf-4305-9166-11012c3c87f8`, and Reflector
+`bdf6a780-c30f-422c-8869-582c1fa382a1`. A server process loaded those exact
+operator-approved candidate versions. Authenticated requests created, stepped
+and closed one durable session for every role; every response advanced two
+recurrent cycles and remained `unverified`. The temporary validation database
+and artifacts are under `/tmp/cgf-noesis-all-roles-2026-12-12`; they are not
+repository artifacts. This still does not compose roles into a Noesis reasoning
+loop or connect them to normal Engine task execution.
 
 ## Noesis dataset preparation report — 2026-12-12
 
