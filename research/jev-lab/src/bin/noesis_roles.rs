@@ -22,6 +22,7 @@ use cogfabric_jev_model::{
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, time::Instant};
 
 const SIDE: usize = 4;
@@ -58,7 +59,7 @@ struct Args {
     learning_rate: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 struct Maze {
     start: usize,
     goal: usize,
@@ -71,7 +72,7 @@ struct Maze {
     solver_reachable_mask: Vec<f32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 struct Candidate {
     path: Vec<usize>,
     features: Vec<f32>,
@@ -84,7 +85,7 @@ struct Candidate {
     source: &'static str,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 struct Episode {
     maze: Maze,
     candidates: Vec<Candidate>,
@@ -140,9 +141,71 @@ struct Report {
     test_instances_per_seed: usize,
     epochs: usize,
     learning_rate: f64,
+    dataset_identities: Vec<RoleDatasetIdentity>,
     roles: Vec<RoleResult>,
     controls: &'static str,
     limitations: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct RoleDatasetIdentity {
+    seed: u64,
+    role: String,
+    train_split_sha256: String,
+    validation_split_sha256: String,
+    test_split_sha256: String,
+    dataset_sha256: String,
+    teacher_model_sha256: Option<String>,
+}
+
+fn dataset_identity<T: Serialize>(
+    seed: u64,
+    role: &str,
+    train: &T,
+    validation: &T,
+    test: &T,
+    teacher_model_sha256: Option<String>,
+) -> Result<RoleDatasetIdentity> {
+    dataset_identity_from_hashes(
+        seed,
+        role,
+        serialized_sha256(train)?,
+        serialized_sha256(validation)?,
+        serialized_sha256(test)?,
+        teacher_model_sha256,
+    )
+}
+
+fn dataset_identity_from_hashes(
+    seed: u64,
+    role: &str,
+    train_split_sha256: String,
+    validation_split_sha256: String,
+    test_split_sha256: String,
+    teacher_model_sha256: Option<String>,
+) -> Result<RoleDatasetIdentity> {
+    let dataset_sha256 = serialized_sha256(&(
+        "jev_modular_noesis_roles_dataset_v1",
+        seed,
+        role,
+        &train_split_sha256,
+        &validation_split_sha256,
+        &test_split_sha256,
+        &teacher_model_sha256,
+    ))?;
+    Ok(RoleDatasetIdentity {
+        seed,
+        role: role.to_owned(),
+        train_split_sha256,
+        validation_split_sha256,
+        test_split_sha256,
+        dataset_sha256,
+        teacher_model_sha256,
+    })
+}
+
+fn serialized_sha256<T: Serialize>(value: &T) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
 fn main() -> Result<()> {
@@ -164,6 +227,7 @@ fn main() -> Result<()> {
     fs::create_dir_all(&args.output_dir)?;
     let device = Device::flex();
     let mut role_results = Vec::new();
+    let mut dataset_identities = Vec::new();
 
     for seed in args.seeds.iter().copied() {
         device.clone().seed(seed);
@@ -173,6 +237,15 @@ fn main() -> Result<()> {
             args.test_instances,
             seed,
         )?;
+
+        dataset_identities.push(dataset_identity(
+            seed,
+            NoesisMechanism::Solver.canonical_name(),
+            &train_mazes,
+            &validation_mazes,
+            &test_mazes,
+            None,
+        )?);
 
         let (solver, solver_training) = train_solver(&args, seed, &train_mazes, &device)?;
         let train_episodes = make_episodes(&train_mazes, &solver, seed ^ 0x534f_4c56);
@@ -196,7 +269,17 @@ fn main() -> Result<()> {
             &device,
             Some(majority_solver_action(&train_mazes)),
         )?;
+        let teacher_model_sha256 = solver_result.checkpoint_sha256.clone();
         role_results.push(solver_result);
+
+        let role_dataset_splits = dataset_identity(
+            seed,
+            "role_episodes",
+            &train_episodes,
+            &validation_episodes,
+            &test_episodes,
+            Some(teacher_model_sha256.clone()),
+        )?;
 
         for mechanism in [
             NoesisMechanism::Critic,
@@ -204,6 +287,14 @@ fn main() -> Result<()> {
             NoesisMechanism::Planner,
             NoesisMechanism::Reflector,
         ] {
+            dataset_identities.push(dataset_identity_from_hashes(
+                seed,
+                mechanism.canonical_name(),
+                role_dataset_splits.train_split_sha256.clone(),
+                role_dataset_splits.validation_split_sha256.clone(),
+                role_dataset_splits.test_split_sha256.clone(),
+                Some(teacher_model_sha256.clone()),
+            )?);
             let result = train_and_evaluate_role(
                 &args,
                 seed,
@@ -226,6 +317,7 @@ fn main() -> Result<()> {
         test_instances_per_seed: args.test_instances,
         epochs: args.epochs,
         learning_rate: args.learning_rate,
+        dataset_identities,
         roles: role_results,
         controls: "random/majority control baselines and fixed-pool random, Solver-confidence, shortest-complete-route, learned Critic, and oracle selection",
         limitations: vec![
@@ -1437,6 +1529,47 @@ mod tests {
         let walls = vec![false; CELLS];
         let shortest = shortest_path(&walls, START, GOAL, None).unwrap();
         make_maze(walls, shortest, START, GOAL)
+    }
+
+    #[test]
+    fn role_dataset_identity_binds_serialized_splits_and_teacher() {
+        let (train, validation, test) = make_distinct_maze_splits(8, 4, 4, 17).unwrap();
+        let first = dataset_identity(17, "solver", &train, &validation, &test, None).unwrap();
+        let repeated = dataset_identity(17, "solver", &train, &validation, &test, None).unwrap();
+        assert_eq!(first.train_split_sha256, repeated.train_split_sha256);
+        assert_eq!(
+            first.validation_split_sha256,
+            repeated.validation_split_sha256
+        );
+        assert_eq!(first.test_split_sha256, repeated.test_split_sha256);
+        assert_eq!(first.dataset_sha256, repeated.dataset_sha256);
+
+        let mut changed_train = train.clone();
+        changed_train[0].observation[0] += 1.0;
+        let changed =
+            dataset_identity(17, "solver", &changed_train, &validation, &test, None).unwrap();
+        assert_ne!(first.train_split_sha256, changed.train_split_sha256);
+        assert_ne!(first.dataset_sha256, changed.dataset_sha256);
+
+        let teacher_bound = dataset_identity(
+            17,
+            "critic",
+            &train,
+            &validation,
+            &test,
+            Some("a".repeat(64)),
+        )
+        .unwrap();
+        let other_teacher = dataset_identity(
+            17,
+            "critic",
+            &train,
+            &validation,
+            &test,
+            Some("b".repeat(64)),
+        )
+        .unwrap();
+        assert_ne!(teacher_bound.dataset_sha256, other_teacher.dataset_sha256);
     }
 
     #[test]

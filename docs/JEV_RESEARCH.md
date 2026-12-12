@@ -1855,3 +1855,20 @@ run. The green server suite validates authenticated language-only requests,
 structured single-step endpoints, and denial of cognitive provider calls; it
 does not validate complete native multi-role task orchestration, durable
 server-managed cognitive sessions, or real backend execution.
+
+## Content-bound Noesis role datasets — 12 December 2026
+
+`noesis_roles.rs` reports SHA-256 identities for the exact serialized
+train/validation/test values consumed by each role. The Solver identity covers
+the generated maze observations, masks, shortest-path targets and reachability
+labels. Critic, Explorer, Planner and Reflector identities cover generated
+episode/candidate values and include the Solver checkpoint digest used to
+produce their trajectories. These are reproducibility identities for the
+procedural generator; they do not establish independent-source data or held-out
+semantic independence.
+
+The focused identity regression verifies deterministic repeated hashes, changed
+hashes after a row mutation, and changed role-dataset identity when the teacher
+checkpoint changes. A real CPU smoke run (seed 991, 8/4/4 instances, one epoch)
+produced five role artifacts and five dataset identities. Its tiny held-out
+sample is only a report/serialization check and is not a capability result.

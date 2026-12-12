@@ -9085,3 +9085,17 @@ The next milestone is a fixed trusted native trainer supervisor that consumes th
 pinned descriptors, enforces wall/resource limits, writes compatible optimizer/RNG
 checkpoints, executes the held-out evaluator, and registers output only as an
 inactive candidate.
+
+## Content-bound Noesis training data — 2026-12-12
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Reproducible role-level train/validation/test data identities | Implemented experimentally | `research/jev-lab/src/bin/noesis_roles.rs`; serialized split hashes; non-Solver dataset identity includes the Solver checkpoint digest; mutation and teacher-binding regression | The current generator is synthetic and fixed-size. This records data identity but does not prove semantic independence, external provenance, or independent evaluation. |
+
+Verification: `cargo fmt --manifest-path research/jev-lab/Cargo.toml -- --check`,
+the focused identity test, all `noesis_roles` binary tests, and strict Clippy for
+that binary pass. A real CPU smoke run with seed 991 and 8/4/4 maze instances at
+one epoch emitted five role artifacts and corresponding identities. This run
+only verified trainer/report integration; its small sample is not a capability
+result. The persistent job ledger still does not launch or supervise this
+trainer.
