@@ -27,6 +27,13 @@ steps. Interrupted inference leaves the session non-replayable. Dispatch and
 response remain unverified. Praxis output does not yet enter the broader task
 orchestrator, and selection changes require a server restart.
 
+Trainer revision 0.1.3 now binds the simulator's 33-value observation layout
+and 12-action index map through shared typed constants and an encoder in
+`crates/cogfabric-jev-model/src/praxis_schema.rs`. Prepared jobs, runner
+descriptors, and new Praxis artifact manifests must agree on both schema IDs.
+This contract describes the two-task synthetic simulator; it is not an adapter
+for ordinary CGF task inventories or permissions.
+
 The runner is constrained by fixed profile bounds, an operator-approved
 executable, the existing child time/address-space limits and CPU-only device.
 Those process limits are not a same-user sandbox or VRAM enforcement. Split

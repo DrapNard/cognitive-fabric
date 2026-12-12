@@ -12,28 +12,28 @@ use burn::{
     tensor::{activation, Device, Int, Tensor, TensorData},
 };
 use clap::{Parser, ValueEnum};
-use cogfabric_jev_model::{cpu_device, ArtifactManifest, PraxisModel, ARTIFACT_ARCHITECTURE_ID};
+use cogfabric_jev_model::{
+    cpu_device,
+    praxis_schema::{
+        PraxisAction as Action, PraxisObservation, TaskObservation, ACTION_COUNT as ACTIONS,
+        ACTION_SCHEMA_ID, EXPERT_COUNT as EXPERTS, INITIAL_BUDGET, MAX_HORIZON as HORIZON,
+        OBSERVATION_SCHEMA_ID, OBSERVATION_WIDTH as OBS, TASK_COUNT as TASKS,
+    },
+    ArtifactManifest, PraxisModel, ARTIFACT_ARCHITECTURE_ID,
+};
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{fs, path::PathBuf, time::Instant};
 
-const TASKS: usize = 2;
-const EXPERTS: usize = 3;
-const HEADER: usize = 17;
-const TASK_FEATURES: usize = 8;
-const OBS: usize = HEADER + TASKS * TASK_FEATURES;
-const ACTIONS: usize = 12;
-const HORIZON: usize = 28;
-const INITIAL_BUDGET: u8 = 12;
 const PPO_COLLECTION_BATCH_SIZE: usize = 8;
 const PPO_POLICY_CLIP: f32 = 0.2;
 const PPO_VALUE_CLIP: f32 = 0.2;
 const PPO_VALUE_COEFFICIENT: f32 = 0.3;
 const MIN_EXPLAINED_VARIANCE_TARGET_VARIANCE: f32 = 1.0e-4;
 const TRAINER_ID: &str = "jev_lab.praxis_orchestration";
-const TRAINER_REVISION: &str = "0.1.2";
+const TRAINER_REVISION: &str = "0.1.3";
 const TRAINER_EXPERIMENT: &str = "jev_praxis_outcome_orchestration_v9";
 const TRAIN_SPLIT_DOMAIN: &[u8] = b"jev-praxis-train-seeds-v1\0";
 const VALIDATION_SPLIT_DOMAIN: &[u8] = b"jev-praxis-validation-seeds-v1\0";
@@ -114,42 +114,6 @@ enum TrainingMode {
     Outcome,
     BehaviorCloning,
     Dagger,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Action {
-    Decompose = 0,
-    RouteExpert0 = 1,
-    RouteExpert1 = 2,
-    RouteExpert2 = 3,
-    AllocateSmall = 4,
-    AllocateLarge = 5,
-    UseTool = 6,
-    Execute = 7,
-    Verify = 8,
-    Recover = 9,
-    SelectOtherTask = 10,
-    Stop = 11,
-}
-
-impl Action {
-    fn from(index: usize) -> Self {
-        match index {
-            0 => Self::Decompose,
-            1 => Self::RouteExpert0,
-            2 => Self::RouteExpert1,
-            3 => Self::RouteExpert2,
-            4 => Self::AllocateSmall,
-            5 => Self::AllocateLarge,
-            6 => Self::UseTool,
-            7 => Self::Execute,
-            8 => Self::Verify,
-            9 => Self::Recover,
-            10 => Self::SelectOtherTask,
-            _ => Self::Stop,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -240,45 +204,46 @@ impl Environment {
     }
 
     fn observation(&self) -> Vec<f32> {
-        let mut out = vec![0.0; OBS];
-        out[0] = self.decomposed as u8 as f32;
-        out[1] = self.allocated_slots as f32 / 4.0;
-        out[2] = self.compute_left as f32 / 4.0;
-        out[3] = self.budget as f32 / INITIAL_BUDGET as f32;
-        out[4] = self.tool_calls_left as f32 / 2.0;
-        out[5] = self.evidence as f32 / TASKS as f32;
-        out[6] = self.active as f32 / (TASKS - 1) as f32;
-        out[7] = self.invalid_actions as f32 / HORIZON as f32;
-        out[8] = self.tasks.iter().filter(|task| task.verified).count() as f32 / TASKS as f32;
-        out[9] = self
-            .tasks
-            .iter()
-            .filter(|task| task.outcome == Some(false))
-            .count() as f32
-            / TASKS as f32;
-        if let Some(expert) = self.tasks[self.active].expert {
-            out[10 + expert] = 1.0;
+        let current = &self.tasks[self.active];
+        PraxisObservation {
+            decomposed: self.decomposed,
+            allocated_slots: self.allocated_slots,
+            compute_left: self.compute_left,
+            budget: self.budget,
+            tool_calls_left: self.tool_calls_left,
+            evidence_count: self.evidence,
+            active_task: self.active,
+            invalid_actions: self.invalid_actions,
+            verified_tasks: self.tasks.iter().filter(|task| task.verified).count() as u8,
+            failed_tasks: self
+                .tasks
+                .iter()
+                .filter(|task| task.outcome == Some(false))
+                .count() as u8,
+            active_expert: current.expert,
+            active_outcome: match current.outcome {
+                None => 1.0,
+                Some(false) => -1.0,
+                Some(true) => 0.5,
+            },
+            active_attempts: current.attempts,
+            active_tool_used: current.tool_used,
+            active_verification_completed: current.verification_completed,
+            tasks: std::array::from_fn(|index| {
+                let task = &self.tasks[index];
+                TaskObservation {
+                    required_expert: task.kind,
+                    difficulty: task.difficulty,
+                    uncertainty: task.uncertainty,
+                    tool_available: task.tool_available,
+                    verified: task.verified,
+                    dependency: task.dependency,
+                }
+            }),
         }
-        out[13] = match self.tasks[self.active].outcome {
-            None => 1.0,
-            Some(false) => -1.0,
-            Some(true) => 0.5,
-        };
-        out[14] = self.tasks[self.active].attempts as f32 / 2.0;
-        out[15] = self.tasks[self.active].tool_used as u8 as f32;
-        out[16] = self.tasks[self.active].verification_completed as u8 as f32;
-        for (index, task) in self.tasks.iter().enumerate() {
-            let start = HEADER + index * TASK_FEATURES;
-            out[start + task.kind] = 1.0;
-            out[start + 3] = task.difficulty;
-            out[start + 4] = task.uncertainty;
-            out[start + 5] = task.tool_available as u8 as f32;
-            out[start + 6] = task.verified as u8 as f32;
-            out[start + 7] = task
-                .dependency
-                .map_or(0.0, |dependency| 1.0 + dependency as f32);
-        }
-        out
+        .encode()
+        .expect("simulator state satisfies the versioned Praxis observation contract")
+        .to_vec()
     }
 
     fn valid_actions(&self) -> Vec<usize> {
@@ -623,6 +588,8 @@ struct PraxisDatasetPreparationReport {
     trainer_revision: &'static str,
     architecture_id: &'static str,
     architecture_revision: &'static str,
+    observation_schema_id: &'static str,
+    action_schema_id: &'static str,
     role: &'static str,
     training_mode: &'static str,
     objective: &'static str,
@@ -760,6 +727,8 @@ fn prepare_praxis_dataset(args: &Args) -> Result<PraxisDatasetPreparationReport>
         trainer_revision: TRAINER_REVISION,
         architecture_id: ARTIFACT_ARCHITECTURE_ID,
         architecture_revision: "2",
+        observation_schema_id: OBSERVATION_SCHEMA_ID,
+        action_schema_id: ACTION_SCHEMA_ID,
         role: "praxis",
         training_mode: "outcome",
         objective: "actor_critic",
@@ -820,9 +789,11 @@ fn main() -> Result<()> {
             role: &'static str,
             device: &'static str,
             observation_width: usize,
+            observation_schema_id: &'static str,
             hidden_width: usize,
             message_width: usize,
             action_count: usize,
+            action_schema_id: &'static str,
             parameter_count: usize,
             max_episodes: usize,
             max_epochs: usize,
@@ -840,9 +811,11 @@ fn main() -> Result<()> {
                 role: "praxis",
                 device: "cpu",
                 observation_width: OBS,
+                observation_schema_id: OBSERVATION_SCHEMA_ID,
                 hidden_width: 64,
                 message_width: 12,
                 action_count: ACTIONS,
+                action_schema_id: ACTION_SCHEMA_ID,
                 parameter_count: praxis_parameter_count()?,
                 max_episodes: 4096,
                 max_epochs: 100,
@@ -1412,12 +1385,12 @@ fn main() -> Result<()> {
         let checkpoint_path = directory.join("praxis-orchestration.bpk");
         model.clone().save_file(&checkpoint_path)?;
         let checkpoint = fs::read(&checkpoint_path)?;
-        let manifest = ArtifactManifest::for_praxis(
+        let manifest = ArtifactManifest::for_praxis_orchestration(
             "praxis.outcome-orchestration.v9.64",
             &model,
             updates as u64,
             &checkpoint,
-        );
+        )?;
         fs::write(
             directory.join("praxis.manifest.json"),
             manifest.to_json_bytes()?,
@@ -2191,6 +2164,15 @@ fn peak_rss_kib() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_uses_the_shared_versioned_observation_contract() {
+        let observation = Environment::new(17).observation();
+        assert_eq!(observation.len(), OBS);
+        assert_eq!(OBS, 33);
+        assert_eq!(ACTIONS, 12);
+        assert!(observation.iter().all(|value| value.is_finite()));
+    }
 
     fn probability_after_sgd_step(advantage: f32) -> f32 {
         let device = Device::flex();

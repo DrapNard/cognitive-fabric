@@ -29,6 +29,13 @@ state. The authenticated loopback API creates sessions and advances them
 without client-managed memory; tests cover persistence progression, replay
 denial, wrong-artifact rejection and HTTP execution.
 
+Trainer revision 0.1.3, the prepared-job contract, and newly trained Praxis
+artifact manifests share explicit simulator observation/action schema IDs and
+the typed encoder in `crates/cogfabric-jev-model/src/praxis_schema.rs`.
+Artifact loading rejects a mismatched or missing paired schema. This is a
+simulator contract only; the fixed two-task, three-expert encoding is not
+compatible with arbitrary live CGF tasks.
+
 **Remaining lifecycle gap:** Praxis is not yet incorporated into broader task
 orchestration. Candidate changes require process restart; dynamic
 replacement/unloading is absent. Generated split identities are not independent

@@ -1097,9 +1097,11 @@ struct PraxisRunnerDescriptor {
     role: String,
     device: String,
     observation_width: usize,
+    observation_schema_id: String,
     hidden_width: usize,
     message_width: usize,
     action_count: usize,
+    action_schema_id: String,
     parameter_count: usize,
     max_episodes: usize,
     max_epochs: usize,
@@ -1192,9 +1194,13 @@ async fn validate_training_runner_descriptor(binary: &std::path::Path) -> Result
                     && descriptor.role == "praxis"
                     && descriptor.device == "cpu"
                     && descriptor.observation_width == 33
+                    && descriptor.observation_schema_id
+                        == cogfabric_jev_model::praxis_schema::OBSERVATION_SCHEMA_ID
                     && descriptor.hidden_width == 64
                     && descriptor.message_width == 12
                     && descriptor.action_count == 12
+                    && descriptor.action_schema_id
+                        == cogfabric_jev_model::praxis_schema::ACTION_SCHEMA_ID
                     && descriptor.parameter_count
                         == cogfabric::store::training_jobs::PRAXIS_ORCHESTRATION_PARAMETER_COUNT
                             as usize
@@ -1736,9 +1742,13 @@ async fn execute_praxis_training_job(
                 && loaded.manifest.architecture_revision == "2"
                 && loaded.manifest.role == cogfabric_jev_model::CognitiveRole::Praxis
                 && loaded.manifest.observation_width == 33
+                && loaded.manifest.observation_schema_id
+                    == cogfabric_jev_model::praxis_schema::OBSERVATION_SCHEMA_ID
                 && loaded.manifest.hidden_width == 64
                 && loaded.manifest.message_width == 12
                 && loaded.manifest.action_count == 12
+                && loaded.manifest.action_schema_id.as_deref()
+                    == Some(cogfabric_jev_model::praxis_schema::ACTION_SCHEMA_ID)
                 && loaded.manifest.parameter_count <= job.spec.max_trainable_parameters as usize
                 && number(&report, "parameter_count")? == loaded.manifest.parameter_count as u64
                 && number(&report, "optimizer_updates")? == loaded.manifest.training_steps,
@@ -1856,6 +1866,8 @@ struct PraxisDatasetPreparationReport {
     trainer_revision: String,
     architecture_id: String,
     architecture_revision: String,
+    observation_schema_id: String,
+    action_schema_id: String,
     role: String,
     training_mode: String,
     objective: String,
@@ -1898,6 +1910,9 @@ fn praxis_training_spec_from_preparation(
             && report.trainer_revision == PRAXIS_ORCHESTRATION_TRAINER_REVISION
             && report.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
             && report.architecture_revision == "2"
+            && report.observation_schema_id
+                == cogfabric_jev_model::praxis_schema::OBSERVATION_SCHEMA_ID
+            && report.action_schema_id == cogfabric_jev_model::praxis_schema::ACTION_SCHEMA_ID
             && report.role == "praxis"
             && report.training_mode == "outcome"
             && report.objective == "actor_critic"
@@ -4442,9 +4457,11 @@ mod training_preparation_tests {
             "format_version":1,
             "experiment":"jev_praxis_outcome_orchestration_dataset_preparation_v1",
             "trainer_id":"jev_lab.praxis_orchestration",
-            "trainer_revision":"0.1.2",
+            "trainer_revision":"0.1.3",
             "architecture_id":"jev_shared_recurrent_graph_v2",
             "architecture_revision":"2",
+            "observation_schema_id":"jev.praxis.orchestration.simulator/v1",
+            "action_schema_id":"jev.praxis.orchestration.action/v1",
             "role":"praxis",
             "training_mode":"outcome",
             "objective":"actor_critic",
@@ -4511,6 +4528,17 @@ mod training_preparation_tests {
 
         let mut report = praxis_report();
         report.test_episodes = 7;
+        assert!(praxis_training_spec_from_preparation(
+            report,
+            "praxis.orchestration".into(),
+            "fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .is_err());
+
+        let mut report = praxis_report();
+        report.action_schema_id = "jev.praxis.action/unknown".into();
         assert!(praxis_training_spec_from_preparation(
             report,
             "praxis.orchestration".into(),

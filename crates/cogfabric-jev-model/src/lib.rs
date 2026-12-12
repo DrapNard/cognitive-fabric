@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod modular_noesis;
+pub mod praxis_schema;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -710,6 +711,8 @@ pub struct ArtifactManifest {
     pub role: CognitiveRole,
     #[serde(default = "default_observation_schema_id")]
     pub observation_schema_id: String,
+    #[serde(default)]
+    pub action_schema_id: Option<String>,
     pub observation_width: usize,
     pub hidden_width: usize,
     pub message_width: usize,
@@ -739,6 +742,7 @@ impl ArtifactManifest {
             } else {
                 LEGACY_OBSERVATION_SCHEMA_ID.into()
             },
+            action_schema_id: None,
             observation_width: model.core.observation_width(),
             hidden_width: model.core.hidden_width(),
             message_width: model.core.message_width(),
@@ -762,6 +766,7 @@ impl ArtifactManifest {
             architecture_revision: "2".into(),
             role: CognitiveRole::Praxis,
             observation_schema_id: LEGACY_OBSERVATION_SCHEMA_ID.into(),
+            action_schema_id: None,
             observation_width: model.core.observation_width(),
             hidden_width: model.core.hidden_width(),
             message_width: model.core.message_width(),
@@ -770,6 +775,25 @@ impl ArtifactManifest {
             parameter_count: model.parameter_count(),
             checkpoint_sha256: format!("{:x}", Sha256::digest(checkpoint)),
         }
+    }
+
+    /// Create a manifest bound to the exact experimental two-task Praxis
+    /// simulator observation and action contract.
+    pub fn for_praxis_orchestration(
+        model_id: impl Into<String>,
+        model: &PraxisModel,
+        training_steps: u64,
+        checkpoint: &[u8],
+    ) -> Result<Self> {
+        ensure!(
+            model.core.observation_width() == praxis_schema::OBSERVATION_WIDTH
+                && model.action_count() == praxis_schema::ACTION_COUNT,
+            "Praxis orchestration model dimensions do not match its schema"
+        );
+        let mut manifest = Self::for_praxis(model_id, model, training_steps, checkpoint);
+        manifest.observation_schema_id = praxis_schema::OBSERVATION_SCHEMA_ID.into();
+        manifest.action_schema_id = Some(praxis_schema::ACTION_SCHEMA_ID.into());
+        Ok(manifest)
     }
 
     pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
@@ -792,10 +816,18 @@ impl ArtifactManifest {
                     .bytes()
                     .all(|byte| { byte.is_ascii_alphanumeric() || b"._-".contains(&byte) })
                 && self.role == expected_role
-                && ((self.observation_schema_id == LEGACY_OBSERVATION_SCHEMA_ID)
+                && ((self.observation_schema_id == LEGACY_OBSERVATION_SCHEMA_ID
+                    && self.action_schema_id.is_none())
+                    || (self.observation_schema_id == praxis_schema::OBSERVATION_SCHEMA_ID
+                        && expected_role == CognitiveRole::Praxis
+                        && self.observation_width == praxis_schema::OBSERVATION_WIDTH
+                        && self.action_count == praxis_schema::ACTION_COUNT
+                        && self.action_schema_id.as_deref()
+                            == Some(praxis_schema::ACTION_SCHEMA_ID))
                     || (self.observation_schema_id == NOESIS_OBSERVATION_SCHEMA_V2_ID
                         && expected_role == CognitiveRole::Noesis
-                        && self.observation_width == NOESIS_OBSERVATION_SCHEMA_V2_WIDTH))
+                        && self.observation_width == NOESIS_OBSERVATION_SCHEMA_V2_WIDTH
+                        && self.action_schema_id.is_none()))
                 && (1..=4096).contains(&self.observation_width)
                 && (1..=2048).contains(&self.hidden_width)
                 && (1..=512).contains(&self.message_width)
@@ -1686,6 +1718,58 @@ mod tests {
         assert_eq!(actual.peer_message.len(), 3);
         assert_eq!(loaded.manifest.model_id, "praxis.test.v1");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn praxis_orchestration_artifacts_require_paired_typed_schemas() {
+        let device = Device::flex();
+        let model = PraxisModel::new(
+            praxis_schema::OBSERVATION_WIDTH,
+            16,
+            12,
+            praxis_schema::ACTION_COUNT,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = checkpoint_bytes(&model).unwrap();
+        let manifest = ArtifactManifest::for_praxis_orchestration(
+            "praxis.orchestration.schema-test",
+            &model,
+            1,
+            &checkpoint,
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.observation_schema_id,
+            praxis_schema::OBSERVATION_SCHEMA_ID
+        );
+        assert_eq!(
+            manifest.action_schema_id.as_deref(),
+            Some(praxis_schema::ACTION_SCHEMA_ID)
+        );
+        assert!(manifest
+            .validate(CognitiveRole::Praxis, &checkpoint)
+            .is_ok());
+
+        let mut mismatched_action = manifest.clone();
+        mismatched_action.action_schema_id = Some("jev.praxis.action/unknown".into());
+        assert!(mismatched_action
+            .validate(CognitiveRole::Praxis, &checkpoint)
+            .is_err());
+
+        let mut missing_action = manifest;
+        missing_action.action_schema_id = None;
+        assert!(missing_action
+            .validate(CognitiveRole::Praxis, &checkpoint)
+            .is_err());
+
+        assert!(ArtifactManifest::for_praxis_orchestration(
+            "praxis.orchestration.wrong-dimensions",
+            &PraxisModel::new(8, 16, 12, 12, &device).unwrap(),
+            1,
+            &checkpoint,
+        )
+        .is_err());
     }
 
     #[test]
