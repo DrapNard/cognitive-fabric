@@ -22,6 +22,43 @@ fn require_success(output: std::process::Output) -> Value {
 }
 
 #[test]
+fn cli_requires_approval_and_rejects_a_runner_with_an_invalid_descriptor() {
+    let home = std::env::temp_dir().join(format!("cgf-training-runner-cli-{}", Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+    let binary = home.join("runner");
+    fs::write(&binary, b"\x7fELF-reviewed-fixture").unwrap();
+    let args = [
+        "training-job",
+        "register-runner",
+        "jev_lab.noesis_roles",
+        "0.1.0",
+        binary.to_str().unwrap(),
+    ];
+    let denied = run(&home, &args);
+    assert!(!denied.status.success());
+    let unknown = run(
+        &home,
+        &[
+            "training-job",
+            "register-runner",
+            "unreviewed.trainer",
+            "0.1.0",
+            binary.to_str().unwrap(),
+            "--approve",
+        ],
+    );
+    assert!(!unknown.status.success());
+
+    let mut approved = args.to_vec();
+    approved.push("--approve");
+    let invalid_descriptor = run(&home, &approved);
+    assert!(!invalid_descriptor.status.success());
+    let runners = require_success(run(&home, &["training-job", "runners"]));
+    assert_eq!(runners.as_array().unwrap().len(), 0);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn cli_runs_durable_training_job_checkpoint_and_artifact_handoff() {
     let home = std::env::temp_dir().join(format!("cgf-training-job-cli-{}", Uuid::new_v4()));
     fs::create_dir(&home).unwrap();

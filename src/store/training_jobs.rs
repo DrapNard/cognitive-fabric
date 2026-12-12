@@ -20,6 +20,13 @@ pub const MAX_JOB_SPEC_BYTES: usize = 16_384;
 pub const MAX_JOB_RESULT_BYTES: usize = 16_384;
 pub const MAX_CUDA_VRAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MAX_JOB_REVISIONS: u32 = 1_000;
+pub const MAX_TRAINER_BINARY_BYTES: usize = 512_000_000;
+pub const MAX_TRAINER_REGISTRY_BYTES: u64 = 1_000_000_000;
+pub const MAX_TRAINER_REGISTRY_ENTRIES: u64 = 64;
+pub const NOESIS_ROLE_TRAINER_ID: &str = "jev_lab.noesis_roles";
+pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.0";
+pub const NOESIS_ROLE_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
+pub const NOESIS_ROLE_PARAMETER_COUNT: u32 = 9_912;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +38,8 @@ pub struct TrainingJobSpec {
     pub architecture_revision: String,
     pub trainer_id: String,
     pub trainer_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trainer_config: Option<TrainingJobConfig>,
     pub dataset_sha256: String,
     pub train_split_sha256: String,
     pub validation_split_sha256: String,
@@ -45,9 +54,23 @@ pub struct TrainingJobSpec {
     pub max_cuda_vram_bytes: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TrainingJobConfig {
+    NoesisRoles {
+        train_instances: u32,
+        validation_instances: u32,
+        test_instances: u32,
+        learning_rate_micros: u32,
+    },
+}
+
 impl TrainingJobSpec {
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.format_version == 1, "Unsupported training job format");
+        ensure!(
+            matches!(self.format_version, 1 | 2),
+            "Unsupported training job format"
+        );
         for (name, value, max) in [
             ("capability", self.capability.as_str(), 96),
             ("role", self.role.as_str(), 32),
@@ -111,6 +134,54 @@ impl TrainingJobSpec {
                 && self.max_cuda_vram_bytes <= MAX_CUDA_VRAM_BYTES,
             "Training resource budget exceeds supported bounds"
         );
+        match (self.format_version, self.trainer_config.as_ref()) {
+            (1, None) => {}
+            (
+                2,
+                Some(TrainingJobConfig::NoesisRoles {
+                    train_instances,
+                    validation_instances,
+                    test_instances,
+                    learning_rate_micros,
+                }),
+            ) => {
+                ensure!(
+                    self.trainer_id == NOESIS_ROLE_TRAINER_ID
+                        && self.trainer_revision == NOESIS_ROLE_TRAINER_REVISION
+                        && self.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                        && self.architecture_revision == "2"
+                        && matches!(
+                            self.role.as_str(),
+                            "solver" | "critic" | "explorer" | "planner" | "reflector"
+                        ),
+                    "Training runner does not support this trainer, architecture, or role"
+                );
+                ensure!(
+                    *train_instances >= 8
+                        && *train_instances <= 10_000
+                        && (4..=10_000).contains(validation_instances)
+                        && (4..=10_000).contains(test_instances)
+                        && (1..=20_000).contains(learning_rate_micros),
+                    "Noesis training configuration exceeds supported bounds"
+                );
+                ensure!(
+                    self.max_cuda_vram_bytes == 0
+                        && self.max_trainable_parameters >= NOESIS_ROLE_PARAMETER_COUNT,
+                    "This Noesis trainer requires CPU mode and sufficient parameter capacity"
+                );
+                let trained_models_per_seed = if self.role == "solver" { 1_u32 } else { 2_u32 };
+                let updates = self
+                    .max_epochs
+                    .checked_mul(*train_instances)
+                    .and_then(|value| value.checked_mul(trained_models_per_seed))
+                    .ok_or_else(|| anyhow::anyhow!("Noesis optimizer update estimate overflow"))?;
+                ensure!(
+                    updates <= self.max_updates,
+                    "Noesis training configuration exceeds the pinned update budget"
+                );
+            }
+            _ => bail!("Training job format and trainer configuration do not match"),
+        }
         let encoded = serde_json::to_vec(self)?;
         ensure!(
             encoded.len() <= MAX_JOB_SPEC_BYTES,
@@ -171,8 +242,20 @@ pub struct TrainingJob {
     pub checkpoint_bytes: Option<u64>,
     pub checkpoint_step: Option<u32>,
     pub result_json: Option<String>,
+    pub trainer_sha256: Option<String>,
     pub created: f64,
     pub updated: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredTrainingRunner {
+    pub trainer_id: String,
+    pub trainer_revision: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub installed: f64,
+    pub executable: PathBuf,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -237,6 +320,7 @@ struct JobTransition<'a> {
     payload: serde_json::Value,
     checkpoint: Option<(&'a str, u64, u32)>,
     result: Option<String>,
+    runner_sha256: Option<&'a str>,
     blobs: Vec<(&'a str, &'a str, u64)>,
 }
 
@@ -249,6 +333,7 @@ struct TrainingJobRecord {
     checkpoint_bytes: Option<u64>,
     checkpoint_step: Option<u32>,
     result_json: Option<String>,
+    trainer_sha256: Option<String>,
     created: f64,
     updated: f64,
 }
@@ -282,6 +367,113 @@ impl Store {
         tx.commit()?;
         drop(connection);
         self.training_job(&id)
+    }
+
+    /// Register immutable native trainer bytes under a human-controlled identity.
+    pub fn register_training_runner(
+        &self,
+        trainer_id: &str,
+        trainer_revision: &str,
+        bytes: &[u8],
+        runner_root: &Path,
+    ) -> Result<RegisteredTrainingRunner> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        validate_runner_identity(trainer_id, trainer_revision)?;
+        ensure!(
+            !bytes.is_empty()
+                && bytes.len() <= MAX_TRAINER_BINARY_BYTES
+                && bytes.starts_with(b"\x7fELF"),
+            "Training runner must be a bounded native ELF executable"
+        );
+        let digest = sha256(bytes);
+        let executable = publish_runner(runner_root, &digest, bytes)?;
+        let timestamp = now();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO training_runners(trainer_id,trainer_revision,sha256,bytes,installed) VALUES(?1,?2,?3,?4,?5)",
+            params![trainer_id, trainer_revision, digest, bytes.len() as u64, timestamp],
+        )?;
+        let existing: (String, u64, f64) = tx.query_row(
+            "SELECT sha256,bytes,installed FROM training_runners WHERE trainer_id=?1 AND trainer_revision=?2",
+            params![trainer_id, trainer_revision],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        ensure!(
+            existing.0 == digest && existing.1 == bytes.len() as u64,
+            "Trainer identity is already pinned to different bytes"
+        );
+        tx.commit()?;
+        drop(connection);
+        Ok(RegisteredTrainingRunner {
+            trainer_id: trainer_id.to_owned(),
+            trainer_revision: trainer_revision.to_owned(),
+            sha256: digest,
+            bytes: existing.1,
+            installed: existing.2,
+            executable,
+        })
+    }
+
+    pub fn training_runners(&self, runner_root: &Path) -> Result<Vec<RegisteredTrainingRunner>> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        let db = self.lock()?;
+        let mut statement = db.prepare(
+            "SELECT trainer_id,trainer_revision,sha256,bytes,installed FROM training_runners ORDER BY trainer_id,trainer_revision LIMIT 64",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, u64>(3)?,
+                    row.get::<_, f64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(trainer_id, trainer_revision, digest, bytes, installed)| {
+                validate_runner_identity(&trainer_id, &trainer_revision)?;
+                let executable = verify_runner(runner_root, &digest, bytes)?;
+                Ok(RegisteredTrainingRunner {
+                    trainer_id,
+                    trainer_revision,
+                    sha256: digest,
+                    bytes,
+                    installed,
+                    executable,
+                })
+            })
+            .collect()
+    }
+
+    pub fn training_runner(
+        &self,
+        trainer_id: &str,
+        trainer_revision: &str,
+        runner_root: &Path,
+    ) -> Result<RegisteredTrainingRunner> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        validate_runner_identity(trainer_id, trainer_revision)?;
+        let db = self.lock()?;
+        let record = db
+            .query_row(
+                "SELECT sha256,bytes,installed FROM training_runners WHERE trainer_id=?1 AND trainer_revision=?2",
+                params![trainer_id, trainer_revision],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, f64>(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("No registered binary for the pinned trainer"))?;
+        let executable = verify_runner(runner_root, &record.0, record.1)?;
+        Ok(RegisteredTrainingRunner {
+            trainer_id: trainer_id.to_owned(),
+            trainer_revision: trainer_revision.to_owned(),
+            sha256: record.0,
+            bytes: record.1,
+            installed: record.2,
+            executable,
+        })
     }
 
     pub fn training_job(&self, id: &str) -> Result<TrainingJob> {
@@ -374,6 +566,51 @@ impl Store {
             _ => bail!("Training job cannot be started from its current state"),
         };
         self.transition(id, expected_revision, next_state, event_kind, payload)
+    }
+
+    /// Begin a format-2 run only with a registered, hash-pinned trainer binary.
+    pub fn start_training_job_with_runner(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        runner_sha256: &str,
+    ) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        ensure!(is_sha256(runner_sha256), "Invalid training runner hash");
+        let current = self.training_job(id)?;
+        ensure!(
+            current.revision == expected_revision
+                && current.state == TrainingJobState::Queued
+                && current.spec.format_version == 2
+                && current.trainer_sha256.is_none(),
+            "Only a queued, executable training job can be launched"
+        );
+        // The caller verifies the artifact file under the configured runner root;
+        // this database lookup independently binds the expected content digest.
+        let db = self.lock()?;
+        let expected: Option<String> = db
+            .query_row(
+                "SELECT sha256 FROM training_runners WHERE trainer_id=?1 AND trainer_revision=?2",
+                params![current.spec.trainer_id, current.spec.trainer_revision],
+                |row| row.get(0),
+            )
+            .optional()?;
+        ensure!(
+            expected.as_deref() == Some(runner_sha256),
+            "Training runner hash does not match the registered identity"
+        );
+        drop(db);
+        self.transition_record(JobTransition {
+            id,
+            expected_revision,
+            next: TrainingJobState::Running,
+            event: "started",
+            payload: serde_json::json!({"resume":false,"runner_sha256":runner_sha256}),
+            checkpoint: None,
+            result: None,
+            runner_sha256: Some(runner_sha256),
+            blobs: Vec::new(),
+        })
     }
 
     /// Persist an immutable checkpoint before atomically advancing the job revision.
@@ -525,8 +762,12 @@ impl Store {
         );
         let current = self.training_job(id)?;
         ensure!(
-            current.revision == expected_revision && current.state == TrainingJobState::Running,
-            "Training job is not running at the expected revision"
+            current.revision == expected_revision
+                && matches!(
+                    current.state,
+                    TrainingJobState::Running | TrainingJobState::Checkpointed
+                ),
+            "Training job is not running or checkpointed at the expected revision"
         );
         ensure!(
             current.checkpoint_sha256.is_some(),
@@ -622,6 +863,7 @@ impl Store {
             payload,
             checkpoint: None,
             result: None,
+            runner_sha256: None,
             blobs: Vec::new(),
         })
     }
@@ -642,6 +884,7 @@ impl Store {
             payload: serde_json::json!({"checkpoint_sha256":digest,"bytes":bytes,"step":step}),
             checkpoint: Some((digest, bytes, step)),
             result: None,
+            runner_sha256: None,
             blobs: vec![("checkpoint", digest, bytes)],
         })
     }
@@ -666,6 +909,7 @@ impl Store {
             }),
             checkpoint: None,
             result: Some(result_json),
+            runner_sha256: None,
             blobs: vec![
                 (
                     "artifact",
@@ -690,6 +934,7 @@ impl Store {
             payload,
             checkpoint,
             result,
+            runner_sha256,
             blobs,
         } = transition;
         let raw_payload = serde_json::to_string(&payload)?;
@@ -708,6 +953,14 @@ impl Store {
             allowed_transition(&current.state, &next),
             "Invalid training job state transition"
         );
+        if let Some(runner_sha256) = runner_sha256 {
+            ensure!(
+                is_sha256(runner_sha256)
+                    && current.trainer_sha256.is_none()
+                    && current.spec.format_version == 2,
+                "Training runner cannot be pinned for this job"
+            );
+        }
         for (kind, digest, bytes) in &blobs {
             ensure!(
                 is_sha256(digest) && *bytes > 0 && *bytes <= MAX_CHECKPOINT_BYTES as u64,
@@ -736,6 +989,8 @@ impl Store {
             tx.execute("UPDATE training_jobs SET state=?1,revision=?2,checkpoint_sha256=?3,checkpoint_bytes=?4,checkpoint_step=?5,updated=?6 WHERE id=?7 AND revision=?8",params![next.as_str(),revision,digest,bytes,step,timestamp,id,expected_revision])?
         } else if let Some(result) = result {
             tx.execute("UPDATE training_jobs SET state=?1,revision=?2,result_json=?3,updated=?4 WHERE id=?5 AND revision=?6",params![next.as_str(),revision,result,timestamp,id,expected_revision])?
+        } else if let Some(runner_sha256) = runner_sha256 {
+            tx.execute("UPDATE training_jobs SET state=?1,revision=?2,trainer_sha256=?3,updated=?4 WHERE id=?5 AND revision=?6",params![next.as_str(),revision,runner_sha256,timestamp,id,expected_revision])?
         } else {
             tx.execute("UPDATE training_jobs SET state=?1,revision=?2,updated=?3 WHERE id=?4 AND revision=?5",params![next.as_str(),revision,timestamp,id,expected_revision])?
         };
@@ -762,7 +1017,10 @@ fn allowed_transition(from: &TrainingJobState, to: &TrainingJobState) -> bool {
                 | TrainingJobState::Cancelled
         ) | (
             TrainingJobState::Checkpointed,
-            TrainingJobState::Running | TrainingJobState::Cancelled | TrainingJobState::Failed
+            TrainingJobState::Running
+                | TrainingJobState::Completed
+                | TrainingJobState::Cancelled
+                | TrainingJobState::Failed
         ) | (
             TrainingJobState::Interrupted,
             TrainingJobState::Running | TrainingJobState::Cancelled | TrainingJobState::Failed
@@ -779,7 +1037,7 @@ fn is_sha256(value: &str) -> bool {
 
 fn read_job(db: &rusqlite::Connection, id: &str) -> Result<Option<TrainingJob>> {
     let raw: Option<TrainingJobRecord> = db.query_row(
-        "SELECT spec_json,spec_sha256,state,revision,checkpoint_sha256,checkpoint_bytes,checkpoint_step,result_json,created,updated FROM training_jobs WHERE id=?1",[id],
+        "SELECT spec_json,spec_sha256,state,revision,checkpoint_sha256,checkpoint_bytes,checkpoint_step,result_json,trainer_sha256,created,updated FROM training_jobs WHERE id=?1",[id],
         |row| Ok(TrainingJobRecord {
             spec_json: row.get(0)?,
             spec_sha256: row.get(1)?,
@@ -789,8 +1047,9 @@ fn read_job(db: &rusqlite::Connection, id: &str) -> Result<Option<TrainingJob>> 
             checkpoint_bytes: row.get(5)?,
             checkpoint_step: row.get(6)?,
             result_json: row.get(7)?,
-            created: row.get(8)?,
-            updated: row.get(9)?,
+            trainer_sha256: row.get(8)?,
+            created: row.get(9)?,
+            updated: row.get(10)?,
         })
     ).optional()?;
     raw.map(|record| {
@@ -810,6 +1069,7 @@ fn read_job(db: &rusqlite::Connection, id: &str) -> Result<Option<TrainingJob>> 
             checkpoint_bytes: record.checkpoint_bytes,
             checkpoint_step: record.checkpoint_step,
             result_json: record.result_json,
+            trainer_sha256: record.trainer_sha256,
             created: record.created,
             updated: record.updated,
         })
@@ -913,6 +1173,141 @@ fn publish_blob(
     result
 }
 
+fn validate_runner_identity(trainer_id: &str, trainer_revision: &str) -> Result<()> {
+    ensure!(
+        trainer_id == NOESIS_ROLE_TRAINER_ID && trainer_revision == NOESIS_ROLE_TRAINER_REVISION,
+        "Only the reviewed Noesis role trainer identity is supported"
+    );
+    for (name, value, maximum) in [
+        ("trainer id", trainer_id, 96),
+        ("trainer revision", trainer_revision, 64),
+    ] {
+        ensure!(
+            !value.trim().is_empty()
+                && value.len() <= maximum
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-+/".contains(&byte)),
+            "Invalid {name}"
+        );
+    }
+    Ok(())
+}
+
+fn publish_runner(root: &Path, digest: &str, bytes: &[u8]) -> Result<PathBuf> {
+    ensure!(
+        is_sha256(digest)
+            && sha256(bytes) == digest
+            && !bytes.is_empty()
+            && bytes.len() <= MAX_TRAINER_BINARY_BYTES
+            && bytes.starts_with(b"\x7fELF"),
+        "Training runner content identity is invalid"
+    );
+    if !root.exists() {
+        fs::DirBuilder::new().mode(0o700).create(root)?;
+    }
+    ensure_real_directory(root)?;
+    let target = root.join(format!("{digest}.runner"));
+    if target.exists() {
+        let old = crate::security::read_regular_bytes(&target, MAX_TRAINER_BINARY_BYTES)?;
+        ensure!(
+            sha256(&old) == digest && old == bytes,
+            "Stored training runner is corrupt"
+        );
+        ensure_runner_mode(&target)?;
+        return Ok(target);
+    }
+    check_runner_quota(root, bytes.len() as u64)?;
+    let temporary = root.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        file.set_permissions(fs::Permissions::from_mode(0o500))?;
+        file.sync_all()?;
+        match fs::hard_link(&temporary, &target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let old = crate::security::read_regular_bytes(&target, MAX_TRAINER_BINARY_BYTES)?;
+                ensure!(
+                    sha256(&old) == digest && old == bytes,
+                    "Training runner publication race had conflicting content"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+        fs::File::open(root)?.sync_all()?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(temporary);
+    result?;
+    ensure_runner_mode(&target)?;
+    Ok(target)
+}
+
+fn check_runner_quota(root: &Path, additional_bytes: u64) -> Result<()> {
+    let mut total = 0u64;
+    let mut entries = 0u64;
+    for item in fs::read_dir(root)? {
+        entries += 1;
+        ensure!(
+            entries <= MAX_TRAINER_REGISTRY_ENTRIES,
+            "Training runner artifact count exceeds bound"
+        );
+        let path = item?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "Unexpected entry in training runner storage"
+        );
+        total = total.saturating_add(metadata.len());
+        ensure!(
+            total <= MAX_TRAINER_REGISTRY_BYTES,
+            "Training runner storage exceeds its byte ceiling"
+        );
+    }
+    ensure!(
+        total.saturating_add(additional_bytes) <= MAX_TRAINER_REGISTRY_BYTES,
+        "Training runner storage capacity exhausted"
+    );
+    Ok(())
+}
+
+fn verify_runner(root: &Path, digest: &str, expected_bytes: u64) -> Result<PathBuf> {
+    ensure!(is_sha256(digest), "Stored training runner hash is invalid");
+    ensure_real_directory(root)?;
+    let path = root.join(format!("{digest}.runner"));
+    ensure_runner_mode(&path)?;
+    let bytes = crate::security::read_regular_bytes(&path, MAX_TRAINER_BINARY_BYTES)?;
+    ensure!(
+        bytes.len() as u64 == expected_bytes
+            && sha256(&bytes) == digest
+            && bytes.starts_with(b"\x7fELF"),
+        "Stored training runner failed integrity validation"
+    );
+    Ok(path)
+}
+
+fn ensure_runner_mode(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o077 == 0
+            && metadata.mode() & 0o222 == 0
+            && metadata.mode() & 0o111 != 0,
+        "Training runner must be an owner-only executable owned by the current user"
+    );
+    Ok(())
+}
+
 fn check_training_artifact_quota(root: &Path, additional_bytes: u64) -> Result<()> {
     let mut total = 0u64;
     let mut entries = 0usize;
@@ -963,6 +1358,7 @@ mod tests {
             architecture_revision: "0.1.0".into(),
             trainer_id: "jev_lab.noesis_roles".into(),
             trainer_revision: "0.1.0".into(),
+            trainer_config: None,
             dataset_sha256: sha256(b"dataset"),
             train_split_sha256: sha256(b"train"),
             validation_split_sha256: sha256(b"validation"),
@@ -1070,6 +1466,117 @@ mod tests {
     }
 
     #[test]
+    fn noesis_job_format_pins_runner_configuration_and_optimizer_budget() {
+        let valid = TrainingJobSpec {
+            format_version: 2,
+            role: "critic".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_config: Some(TrainingJobConfig::NoesisRoles {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+            }),
+            max_epochs: 2,
+            max_updates: 32,
+            max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
+            max_cuda_vram_bytes: 0,
+            ..spec()
+        };
+        valid.validate().unwrap();
+        assert!(TrainingJobSpec {
+            max_updates: 31,
+            ..valid.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(TrainingJobSpec {
+            max_cuda_vram_bytes: 1,
+            ..valid.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(TrainingJobSpec {
+            role: "verifier".into(),
+            ..valid.clone()
+        }
+        .validate()
+        .is_err());
+
+        let mut unknown: serde_json::Value = serde_json::to_value(valid).unwrap();
+        unknown["trainer_config"]["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<TrainingJobSpec>(unknown).is_err());
+    }
+
+    #[test]
+    fn registered_runner_is_content_pinned_and_bound_to_a_job_before_launch() {
+        let store = Store::in_memory().unwrap();
+        let runner_root =
+            std::env::temp_dir().join(format!("training-runners-{}", uuid::Uuid::new_v4()));
+        let runner_bytes = b"\x7fELF-native-runner-fixture";
+        assert!(store
+            .register_training_runner(
+                "unreviewed.trainer",
+                NOESIS_ROLE_TRAINER_REVISION,
+                runner_bytes,
+                &runner_root,
+            )
+            .is_err());
+        let runner = store
+            .register_training_runner(NOESIS_ROLE_TRAINER_ID, "0.1.0", runner_bytes, &runner_root)
+            .unwrap();
+        assert_eq!(runner.sha256, sha256(runner_bytes));
+        assert_eq!(
+            store
+                .training_runner(NOESIS_ROLE_TRAINER_ID, "0.1.0", &runner_root)
+                .unwrap()
+                .executable,
+            runner.executable
+        );
+        assert!(store
+            .register_training_runner(
+                NOESIS_ROLE_TRAINER_ID,
+                "0.1.0",
+                b"\x7fELF-replacement",
+                &runner_root,
+            )
+            .is_err());
+
+        let job_spec = TrainingJobSpec {
+            format_version: 2,
+            role: "solver".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_config: Some(TrainingJobConfig::NoesisRoles {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+            }),
+            max_epochs: 2,
+            max_updates: 16,
+            max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
+            max_cuda_vram_bytes: 0,
+            ..spec()
+        };
+        let job = store.create_training_job(job_spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+            .unwrap();
+        assert_eq!(running.state, TrainingJobState::Running);
+        assert_eq!(
+            running.trainer_sha256.as_deref(),
+            Some(runner.sha256.as_str())
+        );
+        assert!(store
+            .start_training_job_with_runner(&job.id, running.revision, &runner.sha256)
+            .is_err());
+        assert!(crate::security::authorize("noesis", "training.job.manage").is_err());
+        fs::remove_dir_all(runner_root).unwrap();
+    }
+
+    #[test]
     fn corrupted_checkpoint_cannot_be_resumed() {
         let store = Store::in_memory().unwrap();
         let root =
@@ -1133,7 +1640,7 @@ mod tests {
         migration
             .lock()
             .unwrap()
-            .execute_batch("DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs; PRAGMA user_version=11;")
+            .execute_batch("DROP TABLE training_runners; DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs; PRAGMA user_version=11;")
             .unwrap();
         drop(migration);
         let migrated = Store::open(&database).unwrap();
@@ -1143,7 +1650,7 @@ mod tests {
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            12
+            crate::store::CURRENT_SCHEMA_VERSION
         );
         assert!(migrated.training_job(&job.id).is_err());
         drop(migrated);
@@ -1230,6 +1737,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved.state, TrainingJobState::Checkpointed);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn schema_twelve_migration_preserves_existing_jobs_without_runner_pins() {
+        let root = std::env::temp_dir().join(format!("training-v12-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let database = root.join("fabric.sqlite3");
+        let store = Store::open(&database).unwrap();
+        let job = store.create_training_job(spec()).unwrap();
+        drop(store);
+
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "DROP TRIGGER training_jobs_runner_pin;
+                 DROP TABLE training_runners;
+                 ALTER TABLE training_jobs DROP COLUMN trainer_sha256;
+                 PRAGMA user_version=12;",
+            )
+            .unwrap();
+        drop(connection);
+
+        let migrated = Store::open(&database).unwrap();
+        let existing = migrated.training_job(&job.id).unwrap();
+        assert_eq!(existing.spec.format_version, 1);
+        assert_eq!(existing.state, TrainingJobState::Queued);
+        assert_eq!(existing.trainer_sha256, None);
+        assert!(migrated
+            .training_runners(&root.join("training-runners"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            migrated
+                .lock()
+                .unwrap()
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            crate::store::CURRENT_SCHEMA_VERSION
+        );
+        drop(migrated);
         fs::remove_dir_all(root).unwrap();
     }
 }

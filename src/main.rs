@@ -9,7 +9,7 @@ use cogfabric::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 #[derive(Parser)]
 #[command(
@@ -791,6 +791,16 @@ enum TrainingJobAction {
     Create {
         spec: PathBuf,
     },
+    /// Install immutable, hash-pinned native trainer bytes after operator review.
+    RegisterRunner {
+        trainer_id: String,
+        trainer_revision: String,
+        binary: PathBuf,
+        /// Confirm that this reviewed executable is allowed to run as the current user.
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    Runners,
     List {
         #[arg(long, default_value_t = 64)]
         limit: u32,
@@ -946,6 +956,91 @@ enum CandidateAction {
         #[arg(long)]
         human_approve: bool,
     },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoesisRunnerDescriptor {
+    format_version: u16,
+    trainer_id: String,
+    trainer_revision: String,
+    architecture_id: String,
+    architecture_revision: String,
+    roles: Vec<String>,
+    device: String,
+    parameter_count: usize,
+    max_optimizer_updates: usize,
+    max_train_instances: usize,
+    max_evaluation_instances: usize,
+}
+
+async fn validate_noesis_runner_descriptor(binary: &std::path::Path) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .arg("--describe")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    cogfabric::process_limits::apply(
+        &mut command,
+        Some(cogfabric::process_limits::Limits {
+            address_space_bytes: 4 * 1024 * 1024 * 1024,
+            cpu_seconds: 5,
+        }),
+    )?;
+    let mut child = command.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("Training runner descriptor output is unavailable"))?;
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut bytes = Vec::new();
+        stdout.take(4097).read_to_end(&mut bytes).await?;
+        if bytes.len() > 4096 {
+            let _ = child.kill().await;
+            bail!("Training runner descriptor exceeds its output limit")
+        }
+        let status = child.wait().await?;
+        anyhow::ensure!(
+            status.success(),
+            "Training runner descriptor command failed"
+        );
+        Ok::<_, anyhow::Error>(bytes)
+    })
+    .await;
+    let bytes = match result {
+        Ok(result) => result?,
+        Err(_) => {
+            let _ = child.kill().await;
+            bail!("Training runner descriptor timed out")
+        }
+    };
+    let value = cogfabric::strict_json::value(&bytes, 4096)?;
+    let descriptor: NoesisRunnerDescriptor = serde_json::from_value(value)?;
+    let mut roles = descriptor.roles;
+    roles.sort();
+    anyhow::ensure!(
+        descriptor.format_version == 1
+            && descriptor.trainer_id == cogfabric::store::training_jobs::NOESIS_ROLE_TRAINER_ID
+            && descriptor.trainer_revision
+                == cogfabric::store::training_jobs::NOESIS_ROLE_TRAINER_REVISION
+            && descriptor.architecture_id
+                == cogfabric::store::training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+            && descriptor.architecture_revision == "2"
+            && roles == ["critic", "explorer", "planner", "reflector", "solver"]
+            && descriptor.device == "flex-cpu"
+            && descriptor.parameter_count
+                == cogfabric::store::training_jobs::NOESIS_ROLE_PARAMETER_COUNT as usize
+            && descriptor.max_optimizer_updates == 20_000
+            && descriptor.max_train_instances == 10_000
+            && descriptor.max_evaluation_instances == 10_000,
+        "Training runner descriptor does not match the reviewed Noesis contract"
+    );
+    Ok(())
 }
 
 fn valid_skill_id(id: &str) -> bool {
@@ -1348,10 +1443,43 @@ async fn run_cli() -> Result<()> {
         cfg.prepare()?;
         let store = Store::open_with_limit(&cfg.db(), cfg.max_database_bytes)?;
         let artifact_root = cfg.home.join("training-artifacts");
+        let runner_root = cfg.home.join("training-runners");
         let value = match action {
             TrainingJobAction::Create { .. } => serde_json::to_value(
                 store.create_training_job(prepared_spec.expect("create spec was preflighted"))?,
             )?,
+            TrainingJobAction::RegisterRunner {
+                trainer_id,
+                trainer_revision,
+                binary,
+                approve: true,
+            } => {
+                let bytes = security::read_regular_bytes(
+                    binary,
+                    cogfabric::store::training_jobs::MAX_TRAINER_BINARY_BYTES,
+                )?;
+                validate_noesis_runner_descriptor(binary).await?;
+                let after_descriptor = security::read_regular_bytes(
+                    binary,
+                    cogfabric::store::training_jobs::MAX_TRAINER_BINARY_BYTES,
+                )?;
+                anyhow::ensure!(
+                    bytes == after_descriptor,
+                    "Training runner changed while its descriptor was checked"
+                );
+                serde_json::to_value(store.register_training_runner(
+                    trainer_id,
+                    trainer_revision,
+                    &bytes,
+                    &runner_root,
+                )?)?
+            }
+            TrainingJobAction::RegisterRunner { .. } => {
+                bail!("Registering a native trainer requires --approve")
+            }
+            TrainingJobAction::Runners => {
+                serde_json::to_value(store.training_runners(&runner_root)?)?
+            }
             TrainingJobAction::List { limit } => {
                 serde_json::to_value(store.training_jobs(*limit)?)?
             }

@@ -16,7 +16,8 @@ use cogfabric_jev_model::{
     checkpoint_bytes,
     modular_noesis::{
         LoadedModularNoesis, ModularNoesisInput, ModularNoesisManifest, ModularNoesisModel,
-        ModularNoesisTrainInput, NoesisMechanism,
+        ModularNoesisTrainInput, NoesisMechanism, MODULAR_NOESIS_ARCHITECTURE_ID,
+        MODULAR_NOESIS_ARTIFACT_VERSION,
     },
 };
 use rand_chacha::ChaCha8Rng;
@@ -35,12 +36,18 @@ const OUTPUTS: usize = 5; // up, right, down, left, stop
 const CONTROL_CLASSES: usize = 5; // continue, revise, explore, backtrack, terminate
 const REASON_STEPS: usize = 3;
 const LEARNED_PROPOSALS_PER_MAZE: usize = 8;
+const MAX_OPTIMIZER_UPDATES: usize = 20_000;
+const MAX_TRAIN_INSTANCES: usize = 10_000;
+const MAX_EVALUATION_INSTANCES: usize = 10_000;
 
 #[derive(Parser, Debug)]
 #[command(
     about = "Train/evaluate independent Noesis role models on search-generated maze trajectories"
 )]
 struct Args {
+    /// Print the immutable trainer contract without starting a training run.
+    #[arg(long)]
+    describe: bool,
     #[arg(long, default_value = "/tmp/jev-noesis-role-artifacts")]
     output_dir: PathBuf,
     #[arg(long, default_value = "/tmp/jev-noesis-role-report.json")]
@@ -102,6 +109,7 @@ struct RoleResult {
     train_loss_end: f64,
     validation_loss: f64,
     parameters: usize,
+    optimizer_updates: usize,
     training_seconds: f64,
     test_instances: usize,
     test_candidates: usize,
@@ -144,11 +152,27 @@ struct Report {
     validation_instances_per_seed: usize,
     test_instances_per_seed: usize,
     epochs: usize,
+    optimizer_updates: usize,
     learning_rate: f64,
     dataset_identities: Vec<RoleDatasetIdentity>,
     roles: Vec<RoleResult>,
     controls: &'static str,
     limitations: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct TrainerDescriptor {
+    format_version: u16,
+    trainer_id: &'static str,
+    trainer_revision: &'static str,
+    architecture_id: &'static str,
+    architecture_revision: String,
+    roles: Vec<&'static str>,
+    device: &'static str,
+    parameter_count: usize,
+    max_optimizer_updates: usize,
+    max_train_instances: usize,
+    max_evaluation_instances: usize,
 }
 
 #[derive(Serialize)]
@@ -216,19 +240,66 @@ fn role_selected(selection: &str, role: NoesisMechanism) -> bool {
     selection == "all" || selection == role.canonical_name()
 }
 
+fn planned_optimizer_updates(args: &Args) -> Result<usize> {
+    let models_per_seed = match args.role.as_str() {
+        "solver" => 1,
+        "critic" | "explorer" | "planner" | "reflector" => 2,
+        "all" => 5,
+        _ => bail!("Unsupported Noesis role selection"),
+    };
+    let updates = args
+        .seeds
+        .len()
+        .checked_mul(args.train_instances)
+        .and_then(|value| value.checked_mul(args.epochs))
+        .and_then(|value| value.checked_mul(models_per_seed))
+        .ok_or_else(|| anyhow::anyhow!("Noesis optimizer update estimate overflow"))?;
+    ensure!(
+        updates > 0 && updates <= MAX_OPTIMIZER_UPDATES,
+        "Noesis training exceeds the {MAX_OPTIMIZER_UPDATES} optimizer-update limit"
+    );
+    Ok(updates)
+}
+
+fn trainer_descriptor() -> Result<TrainerDescriptor> {
+    let model = new_model(NoesisMechanism::Solver, &Device::flex())?;
+    Ok(TrainerDescriptor {
+        format_version: 1,
+        trainer_id: "jev_lab.noesis_roles",
+        trainer_revision: env!("CARGO_PKG_VERSION"),
+        architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID,
+        architecture_revision: MODULAR_NOESIS_ARTIFACT_VERSION.to_string(),
+        roles: vec!["solver", "critic", "explorer", "planner", "reflector"],
+        device: "flex-cpu",
+        parameter_count: model.parameter_count(),
+        max_optimizer_updates: MAX_OPTIMIZER_UPDATES,
+        max_train_instances: MAX_TRAIN_INSTANCES,
+        max_evaluation_instances: MAX_EVALUATION_INSTANCES,
+    })
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.describe {
+        println!("{}", serde_json::to_string(&trainer_descriptor()?)?);
+        return Ok(());
+    }
     ensure!(
         !args.seeds.is_empty()
             && args.seeds.len() <= 8
             && args.train_instances >= 8
+            && args.train_instances <= MAX_TRAIN_INSTANCES
             && args.validation_instances >= 4
+            && args.validation_instances <= MAX_EVALUATION_INSTANCES
             && args.test_instances >= 4
+            && args.test_instances <= MAX_EVALUATION_INSTANCES
             && args.epochs > 0
+            && args.epochs <= 1000
             && (0.0..=0.02).contains(&args.learning_rate)
             && args.learning_rate > 0.0,
         "invalid seed/training configuration"
     );
+    let optimizer_updates = planned_optimizer_updates(&args)?;
     if args.report.exists() {
         bail!("refusing to overwrite report {}", args.report.display());
     }
@@ -327,6 +398,7 @@ fn main() -> Result<()> {
         validation_instances_per_seed: args.validation_instances,
         test_instances_per_seed: args.test_instances,
         epochs: args.epochs,
+        optimizer_updates,
         learning_rate: args.learning_rate,
         selected_role: args.role.clone(),
         dataset_identities,
@@ -831,6 +903,7 @@ fn evaluate_role(
         train_loss_end,
         validation_loss,
         parameters: model.parameter_count(),
+        optimizer_updates: args.epochs * args.train_instances,
         training_seconds,
         test_instances: args.test_instances,
         test_candidates: candidates_total,
@@ -1595,6 +1668,48 @@ mod tests {
     }
 
     #[test]
+    fn update_preflight_counts_teacher_and_selected_role() {
+        let args = |role: &str, seeds: usize, train: usize, epochs: usize| Args {
+            describe: false,
+            output_dir: PathBuf::from("/tmp/noesis-role-budget-artifacts"),
+            report: PathBuf::from("/tmp/noesis-role-budget-report.json"),
+            seeds: (0..seeds as u64).collect(),
+            train_instances: train,
+            validation_instances: 4,
+            test_instances: 4,
+            epochs,
+            learning_rate: 0.001,
+            role: role.to_owned(),
+        };
+        assert_eq!(
+            planned_optimizer_updates(&args("solver", 1, 8, 2)).unwrap(),
+            16
+        );
+        assert_eq!(
+            planned_optimizer_updates(&args("critic", 1, 8, 2)).unwrap(),
+            32
+        );
+        assert_eq!(
+            planned_optimizer_updates(&args("all", 1, 8, 2)).unwrap(),
+            80
+        );
+        assert!(planned_optimizer_updates(&args("all", 8, 10_000, 1000)).is_err());
+    }
+
+    #[test]
+    fn trainer_descriptor_pins_cpu_architecture_roles_and_parameter_bound() {
+        let descriptor = trainer_descriptor().unwrap();
+        assert_eq!(descriptor.trainer_id, "jev_lab.noesis_roles");
+        assert_eq!(descriptor.trainer_revision, env!("CARGO_PKG_VERSION"));
+        assert_eq!(descriptor.architecture_id, MODULAR_NOESIS_ARCHITECTURE_ID);
+        assert_eq!(descriptor.architecture_revision, "2");
+        assert_eq!(descriptor.device, "flex-cpu");
+        assert_eq!(descriptor.parameter_count, 9_912);
+        assert_eq!(descriptor.max_optimizer_updates, 20_000);
+        assert_eq!(descriptor.roles.len(), 5);
+    }
+
+    #[test]
     fn solver_targets_cover_reachable_cells_and_only_stop_at_goal() {
         let maze = open_maze();
         assert!(maze.solver_reachable_mask.iter().all(|value| *value == 1.0));
@@ -1654,6 +1769,7 @@ mod tests {
             candidates: vec![teacher],
         };
         let args = Args {
+            describe: false,
             output_dir: PathBuf::from("/tmp/jev-noesis-test-artifacts"),
             report: PathBuf::from("/tmp/jev-noesis-test-report.json"),
             seeds: vec![3],

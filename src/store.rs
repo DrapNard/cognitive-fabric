@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 12;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 13;
 
 const MANAGED_RESIDENCY_SCHEMA: &str = r#"
 CREATE TABLE managed_residency_receipts (
@@ -350,6 +350,46 @@ CREATE TRIGGER training_job_events_no_delete BEFORE DELETE ON training_job_event
  SELECT RAISE(ABORT,'training job events are append-only');
 END;
 PRAGMA user_version=12;
+"#;
+
+const TRAINING_RUNNERS_SCHEMA_V13: &str = r#"
+ALTER TABLE training_jobs ADD COLUMN trainer_sha256 TEXT
+ CHECK(trainer_sha256 IS NULL OR (length(trainer_sha256)=64 AND trainer_sha256 NOT GLOB '*[^0-9a-f]*'));
+DROP TRIGGER training_jobs_revision_guard;
+CREATE TRIGGER training_jobs_revision_guard
+BEFORE UPDATE ON training_jobs
+WHEN NEW.revision != OLD.revision + 1
+  OR NOT (
+    (OLD.state='queued' AND NEW.state IN ('running','cancelled'))
+    OR (OLD.state='running' AND NEW.state IN ('checkpointed','interrupted','completed','failed','cancelled'))
+    OR (OLD.state='checkpointed' AND NEW.state IN ('running','completed','failed','cancelled'))
+    OR (OLD.state='interrupted' AND NEW.state IN ('running','failed','cancelled'))
+  )
+BEGIN SELECT RAISE(ABORT,'invalid training job transition'); END;
+CREATE TRIGGER training_jobs_runner_pin
+BEFORE UPDATE OF trainer_sha256 ON training_jobs
+WHEN OLD.trainer_sha256 IS NOT NULL AND NEW.trainer_sha256 != OLD.trainer_sha256
+BEGIN SELECT RAISE(ABORT,'training runner identity is immutable'); END;
+CREATE TABLE training_runners (
+ trainer_id TEXT NOT NULL CHECK(length(CAST(trainer_id AS BLOB)) BETWEEN 1 AND 96),
+ trainer_revision TEXT NOT NULL CHECK(length(CAST(trainer_revision AS BLOB)) BETWEEN 1 AND 64),
+ sha256 TEXT NOT NULL UNIQUE CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+ bytes INTEGER NOT NULL CHECK(bytes BETWEEN 1 AND 536870912),
+ installed REAL NOT NULL,
+ PRIMARY KEY(trainer_id,trainer_revision)
+);
+CREATE TRIGGER training_runners_quota
+BEFORE INSERT ON training_runners
+WHEN (SELECT count(*) FROM training_runners)>=64
+ OR (SELECT coalesce(sum(bytes),0) FROM training_runners)+NEW.bytes>1000000000
+BEGIN SELECT RAISE(ABORT,'training runner registry capacity exhausted'); END;
+CREATE TRIGGER training_runners_no_update BEFORE UPDATE ON training_runners BEGIN
+ SELECT RAISE(ABORT,'training runner identities are immutable');
+END;
+CREATE TRIGGER training_runners_no_delete BEFORE DELETE ON training_runners BEGIN
+ SELECT RAISE(ABORT,'training runner identities are retained');
+END;
+PRAGMA user_version=13;
 "#;
 
 pub(crate) const MAX_MANAGED_RESIDENCY_RESOLUTIONS: u64 = 1024;
@@ -705,6 +745,9 @@ impl Store {
         }
         if version < 12 {
             tx.execute_batch(TRAINING_JOBS_SCHEMA_V12)?;
+        }
+        if version < 13 {
+            tx.execute_batch(TRAINING_RUNNERS_SCHEMA_V13)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -2082,7 +2125,7 @@ mod tests {
         {
             let db = store.lock().unwrap();
             db.execute_batch(
-                "DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs;
+                "DROP TABLE training_runners; DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs;
                  DROP TABLE agent_session_calls; DROP TABLE agent_sessions;
                  DROP TRIGGER project_memory_records_no_update; DROP TRIGGER project_memory_records_no_delete; DROP INDEX project_memory_project_revision; DROP TABLE project_memory_records;
                  DROP TRIGGER project_profiles_no_update; DROP TRIGGER project_profiles_no_delete; DROP INDEX project_profiles_inventory; DROP TABLE project_profiles;

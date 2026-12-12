@@ -85,7 +85,7 @@ profile lookup. Missing, duplicate, inconsistent or tampered profile evidence
 refuses continuation. Existing unsupported-checkpoint and uncertain-call gates
 remain in force. Legacy tasks without profiles retain their recovery rules.
 
-Profiles and snapshots are persisted in the local SQLite database (schema 12).
+Profiles and snapshots are persisted in the local SQLite database (schema 13).
 Operator publication/read permissions remain outside model roles. Profiles are
 explicitly stored text, not a secret store. Backup/restore includes this data;
 ordinary task retention does not rewrite immutable profile versions. A hostile

@@ -2,12 +2,16 @@
 
 Level A uses persistent task traces and operator-ingested documentation.
 Level B supports RAG candidates with source, license, content hash and version.
-Level C has a durable operator-managed native training-job ledger, but no
-integrated trusted trainer runner yet. Offline LoRA training remains a separate
+Level C has a durable operator-managed native training-job ledger and an
+immutable, content-addressed native trainer registry. The fixed Noesis role
+trainer exposes a machine-readable descriptor, and format-2 job specs pin its
+role, data split identities, configuration, parameter floor, update budget and
+CPU-only device. Trainer execution, independent evaluation and checkpoint
+recovery are still unintegrated. Offline LoRA training remains a separate
 optional Python experiment; neural promotion is disabled. Level D architecture
 reconstruction remains future research.
 
-## Native training-job ledger (schema 12)
+## Native training-job ledger and runner registry (schema 13)
 
 The operator can create and inspect bounded immutable training descriptors with
 `training-job create SPEC.json`, `training-job list`, and `training-job show ID`.
@@ -16,16 +20,25 @@ dataset and split hashes, source/license, seed, epoch/update/parameter/wall-time
 ceilings, and a CUDA ceiling no higher than 4 GiB. Specs reject unknown JSON
 fields, invalid split identities, oversized values, and unsupported roles.
 
-The current CLI lifecycle records operator-supplied run state and artifacts; it
-does not launch a trainer. `training-job start ID REVISION` records the operator's
-start declaration, `checkpoint` copies a bounded checkpoint into the private
-content-addressed store, `start` from `checkpointed`/`interrupted` verifies its
-hash before explicit continuation, and `complete` records an artifact plus a
-strict JSON evaluation report. The evaluation identity and reported metric are
-consistent with that report, but the runtime does not execute or independently
-attest the evaluator. Completion is an audit record, not candidate registration,
-quality approval, or promotion. `cancel`, `interrupt`, and `fail` append bounded
-state transitions.
+`training-job register-runner ID REVISION BINARY --approve` installs a reviewed
+ELF under an immutable trainer identity; `training-job runners` verifies and
+lists those registered hashes. Registration requires explicit operator approval.
+During registration the CLI runs `--describe` with a 10-second wall limit, a
+5-second CPU limit, 4 GiB address-space ceiling and 4 KiB output cap, then checks
+the fixed identity, architecture, role set, parameter count and trainer limits.
+The runner registry uses owner-only files and immutable SQLite identities, but
+does not sandbox code running as the same owner. The CLI currently does not
+launch a registered runner.
+
+The operator-managed lifecycle can still record run state and artifacts:
+`training-job start ID REVISION` records a start declaration, `checkpoint` copies
+a bounded checkpoint into the private content-addressed store, `start` from
+`checkpointed`/`interrupted` verifies its hash before explicit continuation, and
+`complete` records an artifact plus a strict JSON evaluation report. The
+evaluation identity and reported metric are consistent with that report, but
+the runtime does not execute or independently attest the evaluator. Completion
+is an audit record, not candidate registration, quality approval, or promotion.
+`cancel`, `interrupt`, and `fail` append bounded state transitions.
 
 SQLite stores immutable spec snapshots, compare-and-set revisions, append-only
 events and a content-addressed blob inventory. Checkpoint, artifact and report
@@ -39,8 +52,8 @@ database or files.
 This foundation does not yet execute/recover a live training process, persist
 optimizer/RNG state compatibility metadata, independently run held-out evaluation,
 automatically register the output as an inactive model candidate, or connect a
-new expert into Praxis/Noesis. The existing Jev research runners remain separate
-experimental programs. Do not treat this ledger as proof that a model was trained
+new expert into Praxis/Noesis. The Jev research runners remain experimental
+programs. Do not treat this ledger or registry as proof that a model was trained
 or acquired a useful capability.
 
 ## Offline training experiment validation
