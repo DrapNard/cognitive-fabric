@@ -71,11 +71,13 @@ duplicate fields, and dispatches to `Engine::run_until` under the server's
 bounded admission. The Engine retains mode limits, per-task permissions,
 resource accounting, deadlines, cancellation on server shutdown, and
 verification. A pending Language Interface regression disconnects its HTTP
-client and confirms that the handler drops the pending Engine/backend future;
-a subsequent arithmetic task still succeeds. Deterministic API coverage checks
-auth, malformed schema denial, verified result and zero LLM calls. The endpoint
-exposes the general Engine lifecycle; it does not prove broad language quality
-or native Jev competence.
+client and confirms that the handler signals Engine cancellation, drops the
+pending backend call, and permits a subsequent arithmetic task to succeed.
+The Engine's cancellation path persists a terminal `cancelled` state and the
+handler retains its admission permit until cleanup completes. Deterministic API
+coverage checks auth, malformed schema denial, verified result and zero LLM
+calls. The endpoint exposes the general Engine lifecycle; it does not prove
+broad language quality or native Jev competence.
 
 **Status:** Implemented experimentally; ordinary Engine tasks are now reachable
 over the authenticated server API, including cancellation of pending work when

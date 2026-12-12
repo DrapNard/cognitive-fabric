@@ -83,6 +83,18 @@ struct NoesisSessionClaimGuard<'a> {
     armed: bool,
 }
 
+/// Keeps Engine work alive long enough to persist its terminal cancellation
+/// state when an HTTP client drops the response future.
+struct TaskDisconnectSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for TaskDisconnectSignal {
+    fn drop(&mut self) {
+        if let Some(signal) = self.0.take() {
+            let _ = signal.send(());
+        }
+    }
+}
+
 impl<'a> NoesisSessionClaimGuard<'a> {
     fn new(store: &'a cogfabric::store::Store, id: &str, revision: u32) -> Self {
         Self {
@@ -476,7 +488,7 @@ async fn run_task(State(server): State<Server>, headers: HeaderMap, bytes: Bytes
         }
         _ => return error(StatusCode::BAD_REQUEST, "Invalid task request"),
     };
-    let _permit = match server.admission.clone().try_acquire_owned() {
+    let permit = match server.admission.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
             return error(
@@ -485,13 +497,26 @@ async fn run_task(State(server): State<Server>, headers: HeaderMap, bytes: Bytes
             )
         }
     };
-    match server
-        .engine
-        .run_until(&request.goal, &request.mode, stop_signal(&server))
-        .await
-    {
-        Ok(outcome) => Json(outcome).into_response(),
-        Err(_) => error(
+    let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
+    let _disconnect_signal = TaskDisconnectSignal(Some(disconnect_tx));
+    let engine = server.engine.clone();
+    let stopped = stop_signal(&server);
+    let goal = request.goal;
+    let mode = request.mode;
+    let execution = tokio::spawn(async move {
+        let _permit = permit;
+        engine
+            .run_until(&goal, &mode, async move {
+                tokio::select! {
+                    _ = disconnect_rx => (),
+                    _ = stopped => (),
+                }
+            })
+            .await
+    });
+    match execution.await {
+        Ok(Ok(outcome)) => Json(outcome).into_response(),
+        Err(_) | Ok(Err(_)) => error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Cognitive task execution failed",
         ),
