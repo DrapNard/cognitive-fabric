@@ -1,5 +1,22 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Authenticated Engine task API — 2026-12-12
+
+**General task submission: Implemented experimentally.** Authenticated
+`POST /v1/tasks` validates a versioned goal/mode envelope, rejects unknown or
+duplicate fields, and dispatches to `Engine::run_until` under the server's
+bounded admission. The Engine retains mode limits, per-task permissions,
+resource accounting, deadlines, cancellation on server shutdown, and
+verification. A deterministic arithmetic regression checks auth, malformed
+schema denial, verified result and zero LLM calls. The endpoint exposes the
+general Engine lifecycle; it does not prove broad language quality or native
+Jev competence.
+
+**Status:** Implemented experimentally; ordinary Engine tasks are now reachable
+over the authenticated server API. Client disconnect cancellation, streamed
+progress, and broad end-to-end language-to-native cognitive quality remain
+open.
+
 ## Native Noesis task routing for a bounded maze contract — 2026-12-12
 
 **Task-specific native routing: Implemented experimentally.** The Solver trainer

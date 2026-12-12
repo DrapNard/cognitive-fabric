@@ -1,5 +1,17 @@
 # Current Rust implementation
 
+## Authenticated Engine task endpoint — 2026-12-12
+
+`POST /v1/tasks` submits a bounded goal and one of the configured FAST,
+STANDARD, DEEP or RESEARCH modes to the ordinary Rust Engine. It requires the
+server bearer token, rejects unknown or duplicate JSON members, caps goal size
+and request admission, and uses the Engine's original deadlines, task policy,
+resource budgets, verifier and cancellation on server shutdown. It returns the
+Engine outcome and audit task ID. A deterministic arithmetic HTTP regression
+verifies the checked result and confirms that no language-model call was made.
+Language interpretation remains an Engine concern and any cognitive work and
+permissions continue through the existing Rust routes and Security Kernel.
+
 ## Native Solver route for versioned 4×4 maze tasks — 2026-12-12
 
 The Noesis Solver trainer now pins the `jev.noesis.maze4x4-solver/v1` task

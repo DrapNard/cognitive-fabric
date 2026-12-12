@@ -109,6 +109,7 @@ impl Server {
         Router::new()
             .route("/v1/models", get(models))
             .route("/v1/chat/completions", post(chat))
+            .route("/v1/tasks", post(run_task))
             .route("/v1/tasks/maze4x4/solve", post(solve_maze4x4_task))
             .route("/v1/jev/graph-step", post(jev_graph_step))
             .route("/v1/jev/noesis-step", post(jev_noesis_step))
@@ -372,6 +373,63 @@ async fn models() -> Json<Value> {
     .map(|id| json!({"id":id,"object":"model","created":0,"owned_by":"cognitive-fabric"}))
     .collect::<Vec<_>>();
     Json(json!({"object":"list","data":models}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskRequest {
+    schema_version: u16,
+    goal: String,
+    mode: String,
+}
+
+async fn run_task(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 16 * 1024)
+        .and_then(|value| Ok(serde_json::from_value::<TaskRequest>(value)?))
+    {
+        Ok(request)
+            if request.schema_version == 1
+                && !request.goal.trim().is_empty()
+                && request.goal.len() <= 8192
+                && matches!(
+                    request.mode.as_str(),
+                    "fast" | "standard" | "deep" | "research"
+                ) =>
+        {
+            request
+        }
+        _ => return error(StatusCode::BAD_REQUEST, "Invalid task request"),
+    };
+    let _permit = match server.admission.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server request capacity exhausted",
+            )
+        }
+    };
+    match server
+        .engine
+        .run_until(&request.goal, &request.mode, stop_signal(&server))
+        .await
+    {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(_) => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Cognitive task execution failed",
+        ),
+    }
 }
 
 #[derive(Deserialize)]

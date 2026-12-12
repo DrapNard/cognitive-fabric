@@ -1397,6 +1397,54 @@ async fn tool_selection_is_rejected_before_language_provider_dispatch() {
     handle.await.unwrap().unwrap();
 }
 #[tokio::test]
+async fn authenticated_task_endpoint_runs_the_bounded_engine_without_llm_cognition() {
+    let (base, store, fixture, stop, handle) = setup(false).await;
+    let client = reqwest::Client::new();
+    let url = format!("{base}/v1/tasks");
+    assert_eq!(
+        client
+            .post(&url)
+            .json(&json!({"schema_version":1,"goal":"calc:6*7","mode":"fast"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(&url)
+            .bearer_auth(KEY)
+            .json(&json!({"schema_version":2,"goal":"calc:6*7","mode":"fast"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    let response = client
+        .post(&url)
+        .bearer_auth(KEY)
+        .json(&json!({"schema_version":1,"goal":"calc:6*7","mode":"fast"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let outcome: Value = response.json().await.unwrap();
+    assert_eq!(outcome["status"], "completed");
+    assert_eq!(outcome["answer"], "42");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    let task = store.task(outcome["task_id"].as_str().unwrap()).unwrap();
+    assert!(task["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["kind"] == "verification"));
+    let _ = stop.send(());
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn unauthorized_invalid_and_oversized_requests_never_reach_inference() {
     let (base, _store, fixture, stop, handle) = setup(false).await;
     let client = reqwest::Client::new();
