@@ -24,7 +24,7 @@ pub const MAX_TRAINER_BINARY_BYTES: usize = 512_000_000;
 pub const MAX_TRAINER_REGISTRY_BYTES: u64 = 1_000_000_000;
 pub const MAX_TRAINER_REGISTRY_ENTRIES: u64 = 64;
 pub const NOESIS_ROLE_TRAINER_ID: &str = "jev_lab.noesis_roles";
-pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.2";
+pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.3";
 pub const NOESIS_ROLE_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
 pub const NOESIS_ROLE_PARAMETER_COUNT: u32 = 9_912;
 

@@ -24,7 +24,11 @@ use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{fs, path::PathBuf, time::Instant};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 const SIDE: usize = 4;
 const CELLS: usize = SIDE * SIDE;
@@ -48,6 +52,9 @@ struct Args {
     /// Print the immutable trainer contract without starting a training run.
     #[arg(long)]
     describe: bool,
+    /// Emit exact train/validation/test identities without training the selected role.
+    #[arg(long)]
+    prepare_only: bool,
     #[arg(long, default_value = "/tmp/jev-noesis-role-artifacts")]
     output_dir: PathBuf,
     #[arg(long, default_value = "/tmp/jev-noesis-role-report.json")]
@@ -167,6 +174,25 @@ struct Report {
     roles: Vec<RoleResult>,
     controls: &'static str,
     limitations: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct DatasetPreparationReport {
+    format_version: u16,
+    experiment: &'static str,
+    trainer_id: &'static str,
+    trainer_revision: &'static str,
+    architecture_id: &'static str,
+    architecture_revision: String,
+    selected_role: String,
+    seeds: Vec<u64>,
+    train_instances_per_seed: usize,
+    validation_instances_per_seed: usize,
+    test_instances_per_seed: usize,
+    epochs: usize,
+    preparation_optimizer_updates: usize,
+    learning_rate: f64,
+    dataset_identities: Vec<RoleDatasetIdentity>,
 }
 
 #[derive(Serialize)]
@@ -318,6 +344,10 @@ fn main() -> Result<()> {
             || expected_hashes.iter().all(|hash| hash.is_none()),
         "expected dataset pins must be supplied together"
     );
+    ensure!(
+        !args.prepare_only || args.role != "all",
+        "dataset preparation requires one selected role"
+    );
     if expected_hashes.iter().any(|hash| hash.is_some()) {
         ensure!(
             args.seeds.len() == 1 && args.role != "all",
@@ -363,6 +393,9 @@ fn main() -> Result<()> {
             verify_expected_dataset_identity(&args, &solver_dataset_identity)?;
         }
         dataset_identities.push(solver_dataset_identity);
+        if args.prepare_only && args.role == "solver" {
+            continue;
+        }
 
         let (solver, solver_training) = train_solver(&args, seed, &train_mazes, &device)?;
         let train_episodes = make_episodes(&train_mazes, &solver, seed ^ 0x534f_4c56);
@@ -419,6 +452,9 @@ fn main() -> Result<()> {
                 verify_expected_dataset_identity(&args, &role_dataset_identity)?;
             }
             dataset_identities.push(role_dataset_identity);
+            if args.prepare_only {
+                continue;
+            }
             let result = train_and_evaluate_role(
                 &args,
                 seed,
@@ -430,6 +466,32 @@ fn main() -> Result<()> {
             )?;
             role_results.push(result);
         }
+    }
+
+    if args.prepare_only {
+        let preparation = DatasetPreparationReport {
+            format_version: 1,
+            experiment: "jev_modular_noesis_dataset_preparation_v1",
+            trainer_id: "jev_lab.noesis_roles",
+            trainer_revision: env!("CARGO_PKG_VERSION"),
+            architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID,
+            architecture_revision: MODULAR_NOESIS_ARTIFACT_VERSION.to_string(),
+            selected_role: args.role.clone(),
+            seeds: args.seeds.clone(),
+            train_instances_per_seed: args.train_instances,
+            validation_instances_per_seed: args.validation_instances,
+            test_instances_per_seed: args.test_instances,
+            epochs: args.epochs,
+            preparation_optimizer_updates: if args.role == "solver" {
+                0
+            } else {
+                args.seeds.len() * args.epochs * args.train_instances
+            },
+            learning_rate: args.learning_rate,
+            dataset_identities,
+        };
+        write_report(&args.report, &preparation)?;
+        return Ok(());
     }
 
     let report = Report {
@@ -455,12 +517,16 @@ fn main() -> Result<()> {
             "CPU-first Flex backend; no GPU memory or latency claim",
         ],
     };
-    let bytes = serde_json::to_vec_pretty(&report)?;
-    if let Some(parent) = args.report.parent() {
+    write_report(&args.report, &report)
+}
+
+fn write_report(path: &Path, report: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(report)?;
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&args.report, bytes)?;
-    println!("wrote {}", args.report.display());
+    fs::write(path, bytes)?;
+    println!("wrote {}", path.display());
     Ok(())
 }
 
@@ -1751,6 +1817,7 @@ mod tests {
     fn update_preflight_counts_teacher_and_selected_role() {
         let args = |role: &str, seeds: usize, train: usize, epochs: usize| Args {
             describe: false,
+            prepare_only: false,
             output_dir: PathBuf::from("/tmp/noesis-role-budget-artifacts"),
             report: PathBuf::from("/tmp/noesis-role-budget-report.json"),
             seeds: (0..seeds as u64).collect(),
@@ -1793,6 +1860,7 @@ mod tests {
         };
         let args = Args {
             describe: false,
+            prepare_only: false,
             output_dir: PathBuf::from("/tmp/noesis-role-budget-artifacts"),
             report: PathBuf::from("/tmp/noesis-role-budget-report.json"),
             seeds: vec![991],
@@ -1887,6 +1955,7 @@ mod tests {
         };
         let args = Args {
             describe: false,
+            prepare_only: false,
             output_dir: PathBuf::from("/tmp/jev-noesis-test-artifacts"),
             report: PathBuf::from("/tmp/jev-noesis-test-report.json"),
             seeds: vec![3],

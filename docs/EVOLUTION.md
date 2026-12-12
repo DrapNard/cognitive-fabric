@@ -51,10 +51,11 @@ count and test counts, then reloads the exact role manifest/checkpoint through
 the Flex model loader. The artifact is stored as a versioned, bounded
 manifest/checkpoint bundle.
 
-Exact role hashes can be reproduced by running the same pinned trainer without
-expected-hash arguments and copying that report identity into a job spec. There
-is not yet a dedicated dataset-preparation/export command, so this preflight is
-operator-driven and repeats the bounded Solver-teacher work during execution.
+`noesis_roles --prepare-only` emits a versioned dataset-preparation report with
+exact role split hashes without training the selected role. Non-Solver
+preparation still trains the bounded Solver teacher to generate episodes and
+records its digest as separate lineage metadata; the job spec is still created
+by the operator, and durable execution repeats the teacher work.
 
 Execution currently has no compatible optimizer/RNG checkpoint, so it is a
 one-shot lifecycle. A process interrupted by Ctrl-C is marked interrupted but

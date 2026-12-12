@@ -9066,7 +9066,7 @@ and operator approval.
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Durable bounded job specifications, revisions and audit | Partial | `src/store/training_jobs.rs`, schema-13 migration, supervised `training-job execute`; `research/jev-lab/src/bin/noesis_roles.rs`; migration, descriptor, hash-pin, output-bundle, transition and audit tests | All five Noesis roles are accepted under pinned hashes and enforced update counts; only Critic received a real supervised lifecycle smoke in this validation. There is no dataset-preparation command or compatible optimizer/RNG recovery; same-runner metrics are not independent; outputs remain inactive until operator selection. |
+| Durable bounded job specifications, revisions and audit | Partial | `src/store/training_jobs.rs`, schema-13 migration, supervised `training-job execute`; `research/jev-lab/src/bin/noesis_roles.rs`; migration, descriptor, hash-pin, output-bundle, transition and audit tests | All five Noesis roles are accepted under pinned hashes and enforced update counts; only Critic received a real supervised lifecycle smoke in this validation. Operators must still assemble job specs; compatible optimizer/RNG recovery is absent; same-runner metrics are not independent; outputs remain inactive until operator selection. |
 | Checkpoint and output artifact persistence | Implemented as content-addressed file storage | Private job directories, SHA-256 checks, no-follow reads, immutable SQL inventory, 64 MB per-file and 1 GB total limits | This is local integrity/quota accounting, not hostile-owner isolation or host filesystem quotas; crash or audit failure may leave unreferenced files. |
 | Explicit checkpoint continuation and cancellation state | Partial | Revision-checked state transitions; resume verifies saved checkpoint bytes; `src/training_supervisor.rs` polls durable revisions and kills/reaps the owned runner child after an external operator state change; `tests/training_supervisor_cancel.rs` exercises a separate CLI cancellation process | No optimizer/RNG/schema compatibility loader is connected; process-tree isolation and hard filesystem/GPU bounds remain incomplete. |
 | Held-out report recording and candidate handoff | Partial | `TrainingResult` binds same-runner report/artifact hashes; schema 16 separately records the pinned native Solver evaluator report against an inactive candidate and artifact | Evaluator executable SHA is self-declared; the evaluator remains semantically non-independent and is not an approval or safety gate. |
@@ -9099,12 +9099,14 @@ verified both all-role mode (five artifacts/identities) and `--role critic`
 (Solver teacher plus Critic only). These runs only verified trainer/report
 integration; the tiny held-out sample is not a capability result. The durable
 format-2 supervisor now supports each role. Non-Solver role hashes bind the
-Solver teacher lineage and derived episode split. A focused Critic
+Solver teacher lineage and derived episode split. Revision 0.1.3 adds
+`--prepare-only`, which writes a versioned identity report without training the
+selected role; non-Solver preparation trains only its Solver teacher. A seed-7
+8/4/4 Critic preflight reproduced the exact split hashes used by the earlier
+durable run. Operators still assemble the job spec from the report. A focused Critic
 job-to-inactive-candidate-to-approved-Engine-inference test covers the new
 registration/execution path. Same-runner held-out metrics remain
-non-independent. Dataset identity preflight remains operator-driven: run the
-pinned trainer once without expected hashes and copy the report identity into
-the job specification; no dedicated dataset-preparation command exists yet.
+non-independent.
 
 A real local CPU Critic workflow used trainer revision 0.1.2, seed 7, 8/4/4
 instances, one epoch, 16 updates and 9,912 parameters. The durable job completed,
