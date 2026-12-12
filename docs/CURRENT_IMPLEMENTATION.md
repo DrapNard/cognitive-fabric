@@ -36,6 +36,15 @@ Praxis registry startup accepts `--native-praxis-candidate ID@VERSION` or
 bundle before Engine loading. Selection and rollback remain pins; they do not
 change the immutable candidate state or prove model safety.
 
+A separate local CPU smoke trained seed 7 (16 train, 8 validation, 8 test,
+one epoch, 16 updates), registered and selected candidate
+`13959cc9-3988-441c-a040-2ff68e00e740@1`, then started the server from its
+current selection. Two authenticated `/v1/jev/praxis-step` calls completed;
+the 64-value latent memory resumed under the same candidate and artifact hash.
+The model's same-runner test score was 0/8. This verifies trained-artifact load
+and recurrent execution, not learned orchestration quality or independent
+evaluation.
+
 ## Candidate-conditioned Noesis evaluation — 2026-12-10
 
 The Noesis experiment now conditions criticism on the sampled candidate and

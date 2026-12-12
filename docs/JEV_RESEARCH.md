@@ -50,6 +50,12 @@ orchestrator, durable sessions, tools or independent verification; a new pin
 requires a server restart. The procedural split hashes are not external dataset
 provenance, and same-user process limits are not a complete sandbox.
 
+A later seed-7 CPU smoke registered and selected the trained Praxis candidate
+`13959cc9-3988-441c-a040-2ff68e00e740@1`. Server startup loaded the current
+pin; two consecutive authenticated HTTP steps reused its artifact-bound 64-wide
+latent memory. The same-runner held-out score remained 0/8, so this validates
+checkpoint compatibility and runtime wiring only.
+
 ## Corrected Praxis policy gradient and Noesis maze supervision — 11 December 2026
 
 The earlier Praxis policy-gradient results are invalid: multiplying cross-
