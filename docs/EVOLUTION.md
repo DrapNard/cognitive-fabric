@@ -12,9 +12,11 @@ separate immutable native model registry and subsequently loaded into an
 explicitly approved Engine or server process. Completed Praxis job artifacts
 can also be validated, registered as inactive candidates, pinned by an operator
 and loaded at server startup. Praxis exposes one bounded structured inference
-step through the loopback server; it is not integrated into the broader task
-orchestrator. Registered candidates remain inactive, their same-runner
-evaluation is not independent, and model selection changes require a restart. A
+step through the loopback server with caller-persisted recurrent memory bound to
+the exact model and candidate pin; it is not integrated into the broader task
+orchestrator or durable CGF sessions. Registered candidates remain inactive,
+their same-runner evaluation is not independent, and model selection changes
+require a restart. A
 separate-process native Solver evaluator scores a hash-pinned input-only Maze
 snapshot, but its report is not stored with the candidate and does not claim
 semantic independence. Praxis runtime selection, neural activation/promotion

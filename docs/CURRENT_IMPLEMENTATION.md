@@ -18,8 +18,9 @@ immutable inactive native candidate after Rust reloads its bundle and checks
 same-runner evaluation provenance. Native selection and Engine loading accept
 operator-approved Praxis pins for a server process. The loopback server exposes
 `/v1/jev/praxis-step` for one bounded feature vector matching the loaded
-artifact's observation width; dispatch and response identify the pinned
-candidate and remain unverified. Praxis output
+artifact's observation width. The response returns caller-persistable latent
+memory bound to the model ID, artifact hash, and candidate pin; changed pins
+reject continuation. Dispatch and response remain unverified. Praxis output
 does not yet enter the broader task orchestrator, and selection changes require
 a server restart.
 

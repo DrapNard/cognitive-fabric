@@ -90,6 +90,17 @@ loading is not promotion, independent evaluation or evidence of useful model
 competence. Supervised native loading supports Solver, Critic, Explorer, Planner
 and Reflector candidates; external evaluator reports currently cover Solver only.
 
+Praxis candidates use the separate `--native-praxis-candidate ID@VERSION` or
+`--native-praxis-current-selection CAPABILITY@praxis` option, with required
+`--approve-native-praxis-candidates`. The authenticated
+`POST /v1/jev/praxis-step` endpoint accepts a bounded `features` vector whose
+length must equal the pinned artifact's observation width. The response returns
+the new latent `memory` plus model ID, artifact SHA-256, candidate pin and cycle
+in a caller-persisted `state`; send that state with the next request to continue.
+State from a different model, artifact or candidate pin is rejected. Each call
+executes one native step, remains unverified, and cannot invoke tools or external
+actions. The server does not persist this Praxis state as a durable session.
+
 Native conversations support direct inference and opt-in managed inference.
 Enable the latter before starting the server:
 

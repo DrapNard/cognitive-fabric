@@ -49,6 +49,15 @@ pub struct ExperimentalJevOutcome {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExperimentalJevIdentity {
+    pub model_id: String,
+    pub artifact_sha256: String,
+    pub native_candidate: Option<(String, u32)>,
+    pub observation_width: usize,
+    pub hidden_width: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExperimentalJevPairOutcome {
     pub format_version: u16,
     pub task_id: String,
@@ -772,6 +781,7 @@ impl Engine {
         &self,
         role: crate::jev::Role,
         features: Vec<f32>,
+        memory: Vec<f32>,
     ) -> Result<ExperimentalJevOutcome> {
         if features.is_empty()
             || features.len() > 512
@@ -781,9 +791,30 @@ impl Engine {
         {
             bail!("Invalid or out-of-bounds Jev feature vector")
         }
-        let input_bytes = serde_json::to_vec(&features)?;
-        self.infer_experimental_jev_input(role, features, Vec::new(), input_bytes)
+        let input_bytes = serde_json::to_vec(&(&features, &memory))?;
+        self.infer_experimental_jev_input(role, features, memory, input_bytes)
             .await
+    }
+
+    /// Return immutable identity and dimensions for the artifact pinned to this
+    /// Engine. Callers use it to bind caller-persisted recurrent state.
+    pub fn experimental_jev_identity(
+        &self,
+        role: crate::jev::Role,
+    ) -> Result<ExperimentalJevIdentity> {
+        let model = self
+            .experimental_jev_models
+            .as_ref()
+            .context("Experimental Jev inference is not enabled on this Engine")?
+            .get(&role)
+            .with_context(|| format!("No approved experimental {:?} artifact is loaded", role))?;
+        Ok(ExperimentalJevIdentity {
+            model_id: model.model.manifest.model_id.clone(),
+            artifact_sha256: model.artifact_sha256.clone(),
+            native_candidate: model.native_candidate.clone(),
+            observation_width: model.model.manifest.observation_width,
+            hidden_width: model.model.manifest.hidden_width,
+        })
     }
 
     async fn infer_experimental_jev_input(
@@ -806,6 +837,7 @@ impl Engine {
             .with_context(|| format!("No approved experimental {:?} artifact is loaded", role))?
             .clone();
         if features.len() != pinned.model.manifest.observation_width
+            || (!memory.is_empty() && memory.len() != pinned.model.manifest.hidden_width)
             || memory.len() > 2048
             || memory
                 .iter()
@@ -906,9 +938,6 @@ impl Engine {
         )?;
         let started = Instant::now();
         let hidden_width = pinned.model.manifest.hidden_width;
-        if !memory.is_empty() && memory.len() != hidden_width {
-            bail!("Persistent Jev state does not match the loaded model's latent width")
-        }
         let mut recurrent_state = vec![0.0; hidden_width];
         recurrent_state[..memory.len()].copy_from_slice(&memory);
         let peer_message = vec![0.0; pinned.model.manifest.message_width];

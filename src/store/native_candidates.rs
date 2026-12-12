@@ -1266,7 +1266,7 @@ mod tests {
         .with_registered_praxis_candidate(candidate.clone(), registered_bundle, true)
         .unwrap();
         let result = engine
-            .infer_experimental_jev_vector(crate::jev::Role::Praxis, vec![0.2; 33])
+            .infer_experimental_jev_vector(crate::jev::Role::Praxis, vec![0.2; 33], Vec::new())
             .await
             .unwrap();
         assert_eq!(

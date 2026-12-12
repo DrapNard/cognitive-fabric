@@ -123,6 +123,19 @@ struct ModularNoesisStepRequest {
 struct PraxisStepRequest {
     schema_version: u16,
     features: Vec<f32>,
+    #[serde(default)]
+    state: Option<PraxisStepState>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PraxisStepState {
+    format_version: u16,
+    cycle: u32,
+    model_id: String,
+    artifact_sha256: String,
+    native_candidate: Option<(String, u32)>,
+    memory: Vec<f32>,
 }
 pub fn validate_bind(addr: SocketAddr) -> anyhow::Result<()> {
     if !addr.ip().is_loopback() {
@@ -450,6 +463,41 @@ async fn jev_praxis_step(
     {
         return error(StatusCode::BAD_REQUEST, "Invalid Praxis feature vector");
     }
+    let identity = match server
+        .engine
+        .experimental_jev_identity(cogfabric::jev::Role::Praxis)
+    {
+        Ok(identity) => identity,
+        Err(_) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "No native Praxis artifact is enabled",
+            )
+        }
+    };
+    let (cycle, memory) = match request.state {
+        None => (0, vec![0.0; identity.hidden_width]),
+        Some(state)
+            if state.format_version == 1
+                && state.cycle < 4096
+                && state.model_id == identity.model_id
+                && state.artifact_sha256 == identity.artifact_sha256
+                && state.native_candidate == identity.native_candidate
+                && state.memory.len() == identity.hidden_width
+                && state
+                    .memory
+                    .iter()
+                    .all(|value| value.is_finite() && value.abs() <= 1.0) =>
+        {
+            (state.cycle, state.memory)
+        }
+        Some(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Praxis recurrent state is incompatible with the loaded artifact",
+            )
+        }
+    };
     let _permit = match server.admission.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -461,10 +509,20 @@ async fn jev_praxis_step(
     };
     match server
         .engine
-        .infer_experimental_jev_vector(cogfabric::jev::Role::Praxis, request.features)
+        .infer_experimental_jev_vector(cogfabric::jev::Role::Praxis, request.features, memory)
         .await
     {
-        Ok(result) => Json(json!({"schema_version":1,"result":result})).into_response(),
+        Ok(result) => {
+            let next_state = PraxisStepState {
+                format_version: 1,
+                cycle: cycle + 1,
+                model_id: result.model_id.clone(),
+                artifact_sha256: result.artifact_sha256.clone(),
+                native_candidate: result.native_candidate.clone(),
+                memory: result.cognition.latent.clone(),
+            };
+            Json(json!({"schema_version":1,"result":result,"state":next_state})).into_response()
+        }
         Err(_) => error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Native Praxis inference failed",

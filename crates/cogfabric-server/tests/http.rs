@@ -571,6 +571,42 @@ async fn native_jev_graph_step_is_authenticated_structured_and_persistent() {
     assert_eq!(praxis_output["result"]["status"], "unverified");
     assert_eq!(praxis_output["result"]["verified"], false);
     assert_eq!(praxis_output["result"]["native_candidate"], Value::Null);
+    assert_eq!(praxis_output["state"]["cycle"], 1);
+    assert_eq!(
+        praxis_output["state"]["memory"].as_array().unwrap().len(),
+        8
+    );
+    let praxis_continuation = client
+        .post(format!("{base}/v1/jev/praxis-step"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "schema_version":1,
+            "features":[0.2,0.1,-0.1],
+            "state":praxis_output["state"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(praxis_continuation.status(), reqwest::StatusCode::OK);
+    let continued: Value = praxis_continuation.json().await.unwrap();
+    assert_eq!(continued["state"]["cycle"], 2);
+    let mut stale_state = praxis_output["state"].clone();
+    stale_state["artifact_sha256"] = json!("0".repeat(64));
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/jev/praxis-step"))
+            .bearer_auth(KEY)
+            .json(&json!({
+                "schema_version":1,
+                "features":[0.2,0.1,-0.1],
+                "state":stale_state
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
 
     assert_eq!(
         client
