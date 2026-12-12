@@ -60,7 +60,7 @@ impl NoesisTrainingCheckpointMetadata {
         ensure!(
             matches!(
                 self.role.as_str(),
-                "solver" | "critic" | "explorer" | "planner" | "reflector"
+                "solver" | "critic" | "explorer" | "planner" | "reflector" | "solver_critic_pair"
             ),
             "Invalid Noesis training checkpoint role"
         );

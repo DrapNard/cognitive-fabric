@@ -6,7 +6,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use burn::{
-    module::Module,
+    module::{Module, ModuleVisitor, Param},
     nn::loss::{BinaryCrossEntropyLossConfig, CrossEntropyLossConfig},
     optim::{AdamConfig, GradientsParams},
     store::ModuleRecord,
@@ -51,7 +51,7 @@ const MAX_TRAIN_INSTANCES: usize = 10_000;
 const MAX_EVALUATION_INSTANCES: usize = 10_000;
 const CHECKPOINT_INTERVAL_UPDATES: usize = 8;
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 #[command(
     about = "Train/evaluate independent Noesis role models on search-generated maze trajectories"
 )]
@@ -184,13 +184,18 @@ struct PairTrainingRunIdentity<'a> {
     seed: u64,
     epochs: usize,
     learning_rate: f64,
-    initial_solver_checkpoint_sha256: &'a str,
+    initial_solver_weights_sha256: &'a str,
     train_split_sha256: &'a str,
     validation_split_sha256: &'a str,
     test_split_sha256: &'a str,
     train_candidate_pool_sha256: &'a str,
     validation_candidate_pool_sha256: &'a str,
     test_candidate_pool_sha256: &'a str,
+}
+
+struct PairCheckpointIdentity<'a> {
+    dataset: &'a RoleDatasetIdentity,
+    run_sha256: &'a str,
 }
 
 #[derive(Serialize)]
@@ -354,6 +359,65 @@ fn serialized_sha256<T: Serialize>(value: &T) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
+/// Hash canonical Noesis parameter values without Burn's process-local ParamIds.
+/// This pins the actual warm-start weights across trainer process restarts.
+fn noesis_model_weight_sha256(model: &ModularNoesisModel) -> Result<String> {
+    struct WeightHasher {
+        hasher: Sha256,
+        parameter_count: usize,
+        error: Option<String>,
+    }
+
+    impl ModuleVisitor for WeightHasher {
+        fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<D>>) {
+            if self.error.is_some() {
+                return;
+            }
+            let tensor = parameter.val();
+            let dimensions = tensor.dims();
+            let values = match tensor.into_data().try_to_vec::<f32>() {
+                Ok(values) => values,
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    return;
+                }
+            };
+            if !values.iter().all(|value| value.is_finite()) {
+                self.error = Some("Noesis model contains a non-finite parameter".into());
+                return;
+            }
+            self.parameter_count = self.parameter_count.saturating_add(1);
+            self.hasher.update((D as u64).to_le_bytes());
+            for dimension in dimensions {
+                self.hasher.update((dimension as u64).to_le_bytes());
+            }
+            self.hasher.update((values.len() as u64).to_le_bytes());
+            for value in values {
+                self.hasher.update(value.to_bits().to_le_bytes());
+            }
+        }
+    }
+
+    let mut visitor = WeightHasher {
+        hasher: Sha256::new(),
+        parameter_count: 0,
+        error: None,
+    };
+    visitor.hasher.update(MODULAR_NOESIS_ARCHITECTURE_ID.as_bytes());
+    visitor
+        .hasher
+        .update(MODULAR_NOESIS_ARTIFACT_VERSION.to_le_bytes());
+    model.visit(&mut visitor);
+    if let Some(error) = visitor.error {
+        bail!("Could not fingerprint Noesis model weights: {error}");
+    }
+    ensure!(
+        visitor.parameter_count > 0,
+        "Noesis model has no hashable parameters"
+    );
+    Ok(format!("{:x}", visitor.hasher.finalize()))
+}
+
 fn role_selected(selection: &str, role: NoesisMechanism) -> bool {
     selection == "all" || selection == role.canonical_name()
 }
@@ -449,9 +513,12 @@ fn main() -> Result<()> {
             !args.prepare_only
                 && args.seeds.len() == 1
                 && args.role != "all"
-                && args.role != "solver_critic_pair"
-                && expected_hashes.iter().all(|hash| hash.is_some()),
-            "Noesis training checkpoints require pinned single-seed, single-role execution"
+                && (if args.role == "solver_critic_pair" {
+                    expected_hashes.iter().all(|hash| hash.is_none())
+                } else {
+                    expected_hashes.iter().all(|hash| hash.is_some())
+                }),
+            "Noesis checkpoints require one seed and either pinned single-role or internally identified pair execution"
         );
     }
     if expected_hashes.iter().any(|hash| hash.is_some()) {
@@ -504,8 +571,15 @@ fn main() -> Result<()> {
             continue;
         }
 
+        let mut solver_args = args.clone();
+        if args.role == "solver_critic_pair" {
+            // Pair recovery replays the deterministic teacher warm start, then
+            // restores only the joint pair optimizer checkpoint.
+            solver_args.checkpoint_state = None;
+            solver_args.resume_state = None;
+        }
         let (solver, solver_training) = train_solver(
-            &args,
+            &solver_args,
             seed,
             &train_mazes,
             &device,
@@ -515,7 +589,7 @@ fn main() -> Result<()> {
         let validation_episodes =
             make_episodes(&validation_mazes, &solver, seed ^ 0x0056_414c_4944);
         let test_episodes = make_episodes(&test_mazes, &solver, seed ^ 0x5445_5354);
-        let teacher_model_sha256 = format!("{:x}", Sha256::digest(checkpoint_bytes(&solver)?));
+        let teacher_model_sha256 = noesis_model_weight_sha256(&solver)?;
         let role_dataset_splits = dataset_identity(
             seed,
             "role_episodes",
@@ -534,7 +608,7 @@ fn main() -> Result<()> {
                 role_dataset_splits.test_split_sha256.clone(),
                 Some(teacher_model_sha256.clone()),
             )?;
-            dataset_identities.push(pair_dataset_identity);
+            dataset_identities.push(pair_dataset_identity.clone());
             let train_pool_sha256 = serialized_sha256(&train_episodes)?;
             let validation_pool_sha256 = serialized_sha256(&validation_episodes)?;
             let test_pool_sha256 = serialized_sha256(&test_episodes)?;
@@ -548,7 +622,7 @@ fn main() -> Result<()> {
                 seed,
                 epochs: args.epochs,
                 learning_rate: args.learning_rate,
-                initial_solver_checkpoint_sha256: &teacher_model_sha256,
+                initial_solver_weights_sha256: &teacher_model_sha256,
                 train_split_sha256: &role_dataset_splits.train_split_sha256,
                 validation_split_sha256: &role_dataset_splits.validation_split_sha256,
                 test_split_sha256: &role_dataset_splits.test_split_sha256,
@@ -557,8 +631,19 @@ fn main() -> Result<()> {
                 test_candidate_pool_sha256: &test_pool_sha256,
             };
             let pair_training_run_sha256 = serialized_sha256(&run_identity)?;
-            let (pair, training) =
-                train_solver_critic_pair(&args, seed, solver.clone(), &train_episodes, &device)?;
+            let pair_checkpoint_identity = PairCheckpointIdentity {
+                dataset: &pair_dataset_identity,
+                run_sha256: &pair_training_run_sha256,
+            };
+            let (pair, training) = train_solver_critic_pair(
+                &args,
+                seed,
+                solver.clone(),
+                &train_episodes,
+                &device,
+                &pair_checkpoint_identity,
+                None,
+            )?;
             let validation_ablation =
                 evaluate_pair_ablations(&pair.solver, &pair.critic, &validation_episodes, &device)?;
             let test_ablation =
@@ -1150,6 +1235,8 @@ fn train_solver_critic_pair(
     initial_solver: ModularNoesisModel,
     episodes: &[Episode],
     device: &Device,
+    identity: &PairCheckpointIdentity<'_>,
+    stop_after_updates: Option<usize>,
 ) -> Result<(SolverCriticPair, (f64, f64, f64))> {
     let train_device = device.clone().autodiff();
     train_device.seed(seed ^ 0x5041_4952);
@@ -1162,17 +1249,64 @@ fn train_solver_critic_pair(
         .with_logits(true)
         .init(&train_device);
     let mut optimizer = AdamConfig::new().init();
+    let planned_updates = args
+        .epochs
+        .checked_mul(episodes.len())
+        .ok_or_else(|| anyhow::anyhow!("paired Noesis update count overflow"))?;
+    ensure!(
+        episodes.len() == args.train_instances,
+        "paired checkpoint train count does not match the dataset"
+    );
+    let target_updates = stop_after_updates.unwrap_or(planned_updates);
+    ensure!(
+        target_updates <= planned_updates,
+        "paired training stop point exceeds its pinned update count"
+    );
+    let mut completed_updates = 0;
+    if let Some(resume_path) = &args.resume_state {
+        let checkpoint =
+            decode_noesis_training_checkpoint(&read_checkpoint_state(resume_path)?)?;
+        validate_pair_checkpoint_identity(
+            &checkpoint.metadata,
+            args,
+            seed,
+            identity,
+            planned_updates,
+        )?;
+        pair = pair.try_load_record(ModuleRecord::from_bytes(Bytes::from_bytes_vec(
+            checkpoint.model_state,
+        ))?)?;
+        optimizer = optimizer.from_bytes(Bytes::from_bytes_vec(checkpoint.optimizer_state))?;
+        completed_updates = checkpoint.metadata.completed_updates as usize;
+    }
     let start_loss = pair_mean_loss(&pair, episodes, &ce, &bce, &train_device)?;
     let started = Instant::now();
-    for _ in 0..args.epochs {
-        for episode in episodes {
-            let loss = pair_episode_loss(&pair, episode, &ce, &bce, &train_device)?;
-            ensure!(
-                loss.clone().into_scalar::<f32>().is_finite(),
-                "non-finite Solver-Critic pair loss"
-            );
-            let gradients = GradientsParams::from_grads(loss.backward(), &pair);
-            pair = optimizer.step(args.learning_rate, pair, gradients);
+    ensure!(
+        completed_updates <= target_updates,
+        "paired checkpoint is past the requested stop point"
+    );
+    for update in completed_updates..target_updates {
+        let episode = &episodes[update % episodes.len()];
+        let loss = pair_episode_loss(&pair, episode, &ce, &bce, &train_device)?;
+        ensure!(
+            loss.clone().into_scalar::<f32>().is_finite(),
+            "non-finite Solver-Critic pair loss"
+        );
+        let gradients = GradientsParams::from_grads(loss.backward(), &pair);
+        pair = optimizer.step(args.learning_rate, pair, gradients);
+        let completed = update + 1;
+        if args.checkpoint_state.is_some()
+            && (completed % CHECKPOINT_INTERVAL_UPDATES == 0 || completed == target_updates)
+        {
+            write_pair_training_checkpoint(
+                args.checkpoint_state.as_deref().unwrap(),
+                args,
+                seed,
+                identity,
+                completed,
+                &pair,
+                &optimizer,
+            )?;
         }
     }
     let final_loss = pair_mean_loss(&pair, episodes, &ce, &bce, &train_device)?;
@@ -1180,6 +1314,80 @@ fn train_solver_critic_pair(
         pair.valid(),
         (start_loss, final_loss, started.elapsed().as_secs_f64()),
     ))
+}
+
+fn validate_pair_checkpoint_identity(
+    metadata: &NoesisTrainingCheckpointMetadata,
+    args: &Args,
+    seed: u64,
+    identity: &PairCheckpointIdentity<'_>,
+    planned_updates: usize,
+) -> Result<()> {
+    ensure!(
+        identity.dataset.role == "solver_critic_pair"
+            && metadata.trainer_id == "jev_lab.noesis_roles"
+            && metadata.trainer_revision == env!("CARGO_PKG_VERSION")
+            && metadata.architecture_id == MODULAR_NOESIS_ARCHITECTURE_ID
+            && metadata.architecture_revision == MODULAR_NOESIS_ARTIFACT_VERSION.to_string()
+            && metadata.role == "solver_critic_pair"
+            && metadata.seed == seed
+            && metadata.max_epochs == args.epochs as u32
+            && metadata.train_instances == args.train_instances as u32
+            && metadata.learning_rate_bits == args.learning_rate.to_bits()
+            && metadata.dataset_sha256 == identity.run_sha256
+            && metadata.train_split_sha256 == identity.dataset.train_split_sha256
+            && metadata.validation_split_sha256 == identity.dataset.validation_split_sha256
+            && metadata.test_split_sha256 == identity.dataset.test_split_sha256
+            && metadata.teacher_model_sha256 == identity.dataset.teacher_model_sha256
+            && metadata.planned_updates as usize == planned_updates,
+        "paired Noesis checkpoint does not match this run, pair contract, or dataset"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_pair_training_checkpoint(
+    path: &Path,
+    args: &Args,
+    seed: u64,
+    identity: &PairCheckpointIdentity<'_>,
+    completed_updates: usize,
+    pair: &SolverCriticPair,
+    optimizer: &burn::optim::ModuleOptimizer,
+) -> Result<()> {
+    ensure!(
+        identity.dataset.role == "solver_critic_pair",
+        "paired checkpoint dataset identity has the wrong role"
+    );
+    let model_state = pair.clone().into_record().into_bytes()?.to_vec();
+    let optimizer_state = optimizer.clone().into_bytes()?.to_vec();
+    let planned_updates = args
+        .epochs
+        .checked_mul(args.train_instances)
+        .ok_or_else(|| anyhow::anyhow!("paired Noesis update count overflow"))?;
+    let metadata = NoesisTrainingCheckpointMetadata {
+        format_version: CHECKPOINT_FORMAT_VERSION,
+        trainer_id: "jev_lab.noesis_roles".into(),
+        trainer_revision: env!("CARGO_PKG_VERSION").into(),
+        architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID.into(),
+        architecture_revision: MODULAR_NOESIS_ARTIFACT_VERSION.to_string(),
+        role: "solver_critic_pair".into(),
+        seed,
+        max_epochs: args.epochs as u32,
+        train_instances: args.train_instances as u32,
+        learning_rate_bits: args.learning_rate.to_bits(),
+        dataset_sha256: identity.run_sha256.to_owned(),
+        train_split_sha256: identity.dataset.train_split_sha256.clone(),
+        validation_split_sha256: identity.dataset.validation_split_sha256.clone(),
+        test_split_sha256: identity.dataset.test_split_sha256.clone(),
+        teacher_model_sha256: identity.dataset.teacher_model_sha256.clone(),
+        completed_updates: completed_updates as u32,
+        planned_updates: planned_updates as u32,
+        model_state_sha256: format!("{:x}", Sha256::digest(&model_state)),
+        optimizer_state_sha256: format!("{:x}", Sha256::digest(&optimizer_state)),
+    };
+    let bytes = encode_noesis_training_checkpoint(&metadata, &model_state, &optimizer_state)?;
+    atomic_write_checkpoint(path, &bytes)
 }
 
 fn pair_episode_loss(
@@ -2711,6 +2919,196 @@ mod tests {
             &episodes,
             &incompatible_device,
             Some(&identity),
+        )
+        .is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_pair_training_restores_both_models_and_adam_state() {
+        let seed = 620;
+        let (train, validation, test) = make_distinct_maze_splits(8, 4, 4, seed).unwrap();
+        let root = std::env::temp_dir().join(format!("noesis-pair-resume-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let checkpoint_path = root.join("pair.state");
+        let mut args = Args {
+            describe: false,
+            prepare_only: false,
+            output_dir: root.join("artifacts"),
+            report: root.join("report.json"),
+            seeds: vec![seed],
+            train_instances: 8,
+            validation_instances: 4,
+            test_instances: 4,
+            epochs: 2,
+            learning_rate: 0.001,
+            checkpoint_state: None,
+            resume_state: None,
+            expected_dataset_sha256: None,
+            expected_train_split_sha256: None,
+            expected_validation_split_sha256: None,
+            expected_test_split_sha256: None,
+            role: "solver_critic_pair".into(),
+        };
+        let warm_device = Device::flex();
+        let (warm_solver, _) = train_solver(&args, seed, &train, &warm_device, None).unwrap();
+        let teacher_sha256 = noesis_model_weight_sha256(&warm_solver).unwrap();
+        let train_episodes = make_episodes(&train, &warm_solver, seed ^ 0x534f_4c56);
+        let validation_episodes = make_episodes(&validation, &warm_solver, seed ^ 0x0056_414c_4944);
+        let test_episodes = make_episodes(&test, &warm_solver, seed ^ 0x5445_5354);
+        let role_splits = dataset_identity(
+            seed,
+            "role_episodes",
+            &train_episodes,
+            &validation_episodes,
+            &test_episodes,
+            Some(teacher_sha256.clone()),
+        )
+        .unwrap();
+        let pair_dataset = dataset_identity_from_hashes(
+            seed,
+            "solver_critic_pair",
+            role_splits.train_split_sha256.clone(),
+            role_splits.validation_split_sha256.clone(),
+            role_splits.test_split_sha256.clone(),
+            Some(teacher_sha256.clone()),
+        )
+        .unwrap();
+        let run_identity = PairTrainingRunIdentity {
+            format_version: 1,
+            trainer_revision: env!("CARGO_PKG_VERSION"),
+            direction: "solver_to_critic",
+            message_schema_id: MODULAR_NOESIS_PAIR_SCHEMA_ID,
+            message_width: MESSAGE_WIDTH,
+            ablation_protocol: "learned_zero_next_case_shuffled_over_identical_ordered_pools",
+            seed,
+            epochs: args.epochs,
+            learning_rate: args.learning_rate,
+            initial_solver_weights_sha256: &teacher_sha256,
+            train_split_sha256: &role_splits.train_split_sha256,
+            validation_split_sha256: &role_splits.validation_split_sha256,
+            test_split_sha256: &role_splits.test_split_sha256,
+            train_candidate_pool_sha256: &serialized_sha256(&train_episodes).unwrap(),
+            validation_candidate_pool_sha256: &serialized_sha256(&validation_episodes).unwrap(),
+            test_candidate_pool_sha256: &serialized_sha256(&test_episodes).unwrap(),
+        };
+        let run_sha256 = serialized_sha256(&run_identity).unwrap();
+        let identity = PairCheckpointIdentity {
+            dataset: &pair_dataset,
+            run_sha256: &run_sha256,
+        };
+
+        let uninterrupted_device = Device::flex();
+        let (uninterrupted, uninterrupted_metrics) = train_solver_critic_pair(
+            &args,
+            seed,
+            warm_solver.clone(),
+            &train_episodes,
+            &uninterrupted_device,
+            &identity,
+            None,
+        )
+        .unwrap();
+
+        args.checkpoint_state = Some(checkpoint_path.clone());
+        let interrupted_device = Device::flex();
+        train_solver_critic_pair(
+            &args,
+            seed,
+            warm_solver.clone(),
+            &train_episodes,
+            &interrupted_device,
+            &identity,
+            Some(8),
+        )
+        .unwrap();
+        let saved = decode_noesis_training_checkpoint(
+            &read_checkpoint_state(&checkpoint_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.metadata.role, "solver_critic_pair");
+        assert_eq!(saved.metadata.completed_updates, 8);
+        assert_eq!(saved.metadata.planned_updates, 16);
+        assert_eq!(saved.metadata.dataset_sha256, run_sha256);
+        assert_eq!(saved.metadata.teacher_model_sha256, Some(teacher_sha256));
+
+        args.resume_state = Some(checkpoint_path.clone());
+        let resumed_device = Device::flex();
+        let (resumed, resumed_metrics) = train_solver_critic_pair(
+            &args,
+            seed,
+            warm_solver.clone(),
+            &train_episodes,
+            &resumed_device,
+            &identity,
+            None,
+        )
+        .unwrap();
+        assert!(
+            (uninterrupted_metrics.1 - resumed_metrics.1).abs() < 1e-8,
+            "resumed pair loss {} differs from uninterrupted {}",
+            resumed_metrics.1,
+            uninterrupted_metrics.1
+        );
+        for mechanism in [NoesisMechanism::Solver, NoesisMechanism::Critic] {
+            let uninterrupted_loss = mean_loss(
+                match mechanism {
+                    NoesisMechanism::Solver => &uninterrupted.solver,
+                    NoesisMechanism::Critic => &uninterrupted.critic,
+                    _ => unreachable!(),
+                },
+                mechanism,
+                &train_episodes,
+                &Device::flex(),
+            )
+            .unwrap();
+            let resumed_loss = mean_loss(
+                match mechanism {
+                    NoesisMechanism::Solver => &resumed.solver,
+                    NoesisMechanism::Critic => &resumed.critic,
+                    _ => unreachable!(),
+                },
+                mechanism,
+                &train_episodes,
+                &Device::flex(),
+            )
+            .unwrap();
+            assert!(
+                (uninterrupted_loss - resumed_loss).abs() < 1e-8,
+                "resumed {:?} loss {} differs from uninterrupted {}",
+                mechanism,
+                resumed_loss,
+                uninterrupted_loss
+            );
+        }
+
+        let changed_run = PairCheckpointIdentity {
+            dataset: &pair_dataset,
+            run_sha256: &"0".repeat(64),
+        };
+        assert!(train_solver_critic_pair(
+            &args,
+            seed,
+            warm_solver.clone(),
+            &train_episodes,
+            &Device::flex(),
+            &changed_run,
+            None,
+        )
+        .is_err());
+
+        let mut tampered = fs::read(&checkpoint_path).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        fs::write(&checkpoint_path, tampered).unwrap();
+        assert!(train_solver_critic_pair(
+            &args,
+            seed,
+            warm_solver,
+            &train_episodes,
+            &Device::flex(),
+            &identity,
+            None,
         )
         .is_err());
         fs::remove_dir_all(root).unwrap();

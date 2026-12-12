@@ -87,11 +87,13 @@ inputs, and durable execution repeats the teacher work.
 
 Noesis role jobs persist model-and-Adam state every eight optimizer updates and
 can resume or adopt a newer orphan checkpoint after the inherited run lease is
-released. This is experimentally verified for one pinned role at a time; the
-Solver→Critic paired optimizer is not resumable. A real CPU run resumed after
-Ctrl-C, and a separate process-death smoke adopted orphan step 8 and completed
-with the same held-out metrics as an uninterrupted 400-update run. The
-same-runner metric is not an independent evaluator. The supervisor polls the
+released. This is integrated for one pinned role at a time. The standalone
+Solver→Critic lab trainer also persists both role models and Adam state: a CPU
+SIGTERM smoke resumed a pair checkpoint at update 8/64 in a fresh CLI process.
+Pair recovery is not integrated with the durable job supervisor. A separate
+single-role process-death smoke adopted orphan step 8 and completed with the
+same held-out metrics as an uninterrupted 400-update run. The same-runner
+metric is not an independent evaluator. The supervisor polls the
 durable job revision while its runner is live and kills/reaps its owned child
 when a separate operator CLI cancels or otherwise changes the running job
 state. It does not signal PIDs read from SQLite. Registration supports all five
@@ -148,9 +150,9 @@ required `--approve-native-noesis-candidates` flag. Its existing authenticated
 
 Schema migration, atomic rollback, duplicate registration, immutable inactive
 state, artifact reload, native unload and real native Engine inference have
-focused tests. Paired optimizer/RNG recovery, independent evaluation,
-generalized cross-role replacement, direct CLI inference, and a production-safe
-activation gate remain incomplete.
+focused tests. Pair checkpoint adoption through the durable supervisor,
+independent evaluation, generalized cross-role replacement, direct CLI
+inference, and a production-safe activation gate remain incomplete.
 The Jev research runners remain experimental programs. Do not
 treat registry provenance as proof of model quality or useful capability.
 

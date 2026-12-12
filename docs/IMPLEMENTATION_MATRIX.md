@@ -50,9 +50,18 @@ held-out metrics matched an uninterrupted 400-update run; serialized artifact
 hashes differed, so byte-for-byte parameter equivalence is not claimed.
 
 **Status:** Implemented experimentally for the exact single-role trainer
-profile. Solver→Critic paired training has no resumable pair optimizer state;
-independent evaluation, multi-seed recovery comparisons, and useful cognitive
-competence remain unestablished.
+profile. Solver→Critic paired trainer recovery is implemented experimentally
+in the standalone lab trainer. It checkpoints both role models and Adam state
+every eight updates; the envelope binds trainer/architecture revision, seed,
+budget, learning rate, dataset and split hashes, deterministic Solver teacher
+weights, and pair run identity. A CPU SIGTERM smoke stopped at update 8/64 and
+a fresh CLI process restored the checkpoint and completed. A deterministic
+unit regression compares resumed and uninterrupted pair losses and rejects
+changed run identity and tampered state.
+
+Paired recovery is not integrated with the durable format-2 supervisor. Pair
+supervisor adoption/resume, independent evaluation, multi-seed recovery
+comparisons, and useful cognitive competence remain unestablished.
 
 ## Authenticated Engine task API — 2026-12-12
 
@@ -9337,7 +9346,7 @@ remains open.
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
 | Role-scoped Noesis training and reproducible train/validation/test identities | Implemented experimentally | `research/jev-lab/src/bin/noesis_roles.rs`; `--role` trains one selected role plus the Solver teacher dependency; serialized split hashes bind consumed maze/episode values, with teacher checkpoint digest retained as separate lineage metadata; mutation and role-selection regressions | The current generator is synthetic and fixed-size. This records data identity but does not prove semantic independence, external provenance, or independent evaluation. |
-| Durable Noesis optimizer checkpoint and exact-update recovery | Implemented experimentally | `crates/cogfabric-jev-model/src/training_checkpoint.rs`; format-1 bounded envelope pins trainer/architecture revision, role, seed, budget, learning rate, dataset/split/teacher identities, model/Adam hashes and completed update; revision 0.1.4 trainer writes every 8 updates and restores Burn model/Adam state; the durable runner validates job identity before resume and adopts a newer run-local checkpoint after the inherited OS lease is free; real CPU Ctrl-C and abrupt supervisor+runner death smokes both resumed from step 8 and completed, with the latter matching every held-out metric in an uninterrupted run | Limited to one pinned role per job; paired Solver→Critic recovery, independent evaluation, multi-seed recovery comparisons and byte-for-byte artifact equivalence remain unestablished. Praxis optimizer recovery is implemented experimentally for its bounded outcome actor-critic profile; other Praxis trainers remain unsupported. |
+| Noesis optimizer checkpoint and exact-update recovery | Implemented experimentally | `crates/cogfabric-jev-model/src/training_checkpoint.rs`; format-1 bounded envelope pins trainer/architecture revision, role, seed, budget, learning rate, dataset/split/teacher identities, model/Adam hashes and completed update; revision 0.1.4 single-role trainer is resumed/adopted by the durable runner; paired Solver→Critic trainer checkpoints both models and Adam, pins deterministic teacher weights and pair run identity, and passed CPU SIGTERM recovery at update 8/64 plus deterministic resumed/uninterrupted loss regression | Supervisor-managed resume/adoption remains single-role only; pair recovery is standalone trainer functionality. Independent evaluation, multi-seed recovery comparisons and byte-for-byte artifact equivalence remain unestablished. Praxis optimizer recovery is implemented experimentally for its bounded outcome actor-critic profile; other Praxis trainers remain unsupported. |
 
 Verification: research-lab `cargo test --manifest-path research/jev-lab/Cargo.toml
 --bin noesis_roles` passes all 17 role-runner tests; research-lab format check

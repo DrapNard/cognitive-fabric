@@ -169,8 +169,13 @@ fresh CLI adopted orphan step 8 and completed the same job. The latter's
 held-out metrics matched an uninterrupted 400-update run (including validation
 loss 4.3521 and test candidate success 0.22); serialized checkpoint hashes
 differed, so byte-for-byte model equivalence is not claimed. This profile covers
-one pinned role per run; paired Solver→Critic training, other multi-role
-combinations, independent evaluation and learned competence remain open.
+one pinned role per durable job; other multi-role combinations, independent
+evaluation and learned competence remain open. The standalone lab trainer now
+also checkpoints paired Solver→Critic model and Adam state every eight updates.
+A CPU SIGTERM smoke stopped the pair run at update 8/64, then a fresh trainer
+process resumed the checkpoint and completed. Pair recovery is not yet wired
+through the durable format-2 job supervisor, and the recovered run has not been
+compared with an uninterrupted run across multiple seeds.
 
 The modular Noesis differentiable training output exposes Arche's projected
 peer message. The lab now supports a joint Solver→Critic training mode with
