@@ -87,7 +87,8 @@ they cannot select another candidate or alter global model configuration. The
 native `/v1/jev/noesis-step` result remains unverified and grants no tool or
 external-action authority. The registry row remains `inactive`; per-process
 loading is not promotion, independent evaluation or evidence of useful model
-competence. Candidate selection currently supports supervised Solver artifacts.
+competence. Supervised native loading supports Solver, Critic, Explorer, Planner
+and Reflector candidates; external evaluator reports currently cover Solver only.
 
 Native conversations support direct inference and opt-in managed inference.
 Enable the latter before starting the server:

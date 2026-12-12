@@ -24,7 +24,7 @@ pub const MAX_TRAINER_BINARY_BYTES: usize = 512_000_000;
 pub const MAX_TRAINER_REGISTRY_BYTES: u64 = 1_000_000_000;
 pub const MAX_TRAINER_REGISTRY_ENTRIES: u64 = 64;
 pub const NOESIS_ROLE_TRAINER_ID: &str = "jev_lab.noesis_roles";
-pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.1";
+pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.2";
 pub const NOESIS_ROLE_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
 pub const NOESIS_ROLE_PARAMETER_COUNT: u32 = 9_912;
 
@@ -150,8 +150,11 @@ impl TrainingJobSpec {
                         && self.trainer_revision == NOESIS_ROLE_TRAINER_REVISION
                         && self.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
                         && self.architecture_revision == "2"
-                        && self.role == "solver",
-                    "Durable Noesis jobs currently support only the Solver role"
+                        && matches!(
+                            self.role.as_str(),
+                            "solver" | "critic" | "explorer" | "planner" | "reflector"
+                        ),
+                    "Durable Noesis jobs require one of the five supported roles"
                 );
                 ensure!(
                     *train_instances >= 8
@@ -169,6 +172,9 @@ impl TrainingJobSpec {
                 let updates = self
                     .max_epochs
                     .checked_mul(*train_instances)
+                    .and_then(|updates| {
+                        updates.checked_mul(if self.role == "solver" { 1 } else { 2 })
+                    })
                     .ok_or_else(|| anyhow::anyhow!("Noesis optimizer update estimate overflow"))?;
                 ensure!(
                     updates <= self.max_updates,
@@ -1620,8 +1626,21 @@ mod tests {
         }
         .validate()
         .is_err());
+        for role in ["critic", "explorer", "planner", "reflector"] {
+            let role_job = TrainingJobSpec {
+                role: role.into(),
+                ..valid.clone()
+            };
+            role_job.validate().unwrap();
+            assert!(TrainingJobSpec {
+                max_updates: 31,
+                ..role_job
+            }
+            .validate()
+            .is_err());
+        }
         assert!(TrainingJobSpec {
-            role: "critic".into(),
+            role: "verifier".into(),
             ..valid.clone()
         }
         .validate()

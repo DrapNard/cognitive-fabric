@@ -228,7 +228,6 @@ fn dataset_identity_from_hashes(
         &train_split_sha256,
         &validation_split_sha256,
         &test_split_sha256,
-        &teacher_model_sha256,
     ))?;
     Ok(RoleDatasetIdentity {
         seed,
@@ -1731,7 +1730,11 @@ mod tests {
             Some("b".repeat(64)),
         )
         .unwrap();
-        assert_ne!(teacher_bound.dataset_sha256, other_teacher.dataset_sha256);
+        assert_eq!(teacher_bound.dataset_sha256, other_teacher.dataset_sha256);
+        assert_ne!(
+            teacher_bound.teacher_model_sha256,
+            other_teacher.teacher_model_sha256
+        );
     }
 
     #[test]

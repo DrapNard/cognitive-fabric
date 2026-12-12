@@ -1862,10 +1862,11 @@ server-managed cognitive sessions, or real backend execution.
 train/validation/test values consumed by each role. The Solver identity covers
 the generated maze observations, masks, shortest-path targets and reachability
 labels. Critic, Explorer, Planner and Reflector identities cover generated
-episode/candidate values and include the Solver checkpoint digest used to
-produce their trajectories. These are reproducibility identities for the
-procedural generator; they do not establish independent-source data or held-out
-semantic independence.
+episode/candidate values. Their reports retain the Solver checkpoint digest as
+separate lineage metadata; the dataset hash covers the exact serialized split
+contents, not incidental checkpoint serialization bytes. These are
+reproducibility identities for the procedural generator; they do not establish
+independent-source data or held-out semantic independence.
 
 The runner accepts `--role solver|critic|explorer|planner|reflector`; selecting a
 non-Solver role trains and records its Solver teacher artifact plus only the
@@ -1874,8 +1875,9 @@ experiment. This allows one role to be improved without training every role in
 the family, while retaining the Solver dependency explicitly.
 
 The focused identity regression verifies deterministic repeated hashes, changed
-hashes after a row mutation, and changed role-dataset identity when the teacher
-checkpoint changes. A real CPU smoke run (seed 991, 8/4/4 instances, one epoch)
+hashes after a row mutation, and stable dataset identity alongside separately
+changed teacher-lineage hashes when only the teacher digest changes. A real CPU
+smoke run (seed 991, 8/4/4 instances, one epoch)
 produced five role artifacts and five dataset identities. Its tiny held-out
 sample is only a report/serialization check and is not a capability result.
 
@@ -1912,6 +1914,7 @@ The supervisor records the trajectory metric as Solver's primary result; it is
 not independent evidence and is not promoted or registered as an active model.
 Ctrl-C kills/reaps and marks the job interrupted, but compatible training-state
 resume and cancellation from a separate CLI process remain unimplemented. The
-durable format-2 supervisor currently accepts Solver jobs only: non-Solver
-episodes are conditioned on a trained Solver and therefore their exact data
-hashes cannot yet be declared before a one-shot job starts.
+At the time of this earlier Solver run, the durable format-2 supervisor accepted
+Solver jobs only. The role lifecycle has since been extended; its current
+Critic smoke and reproducible dataset identity are recorded in the latest
+implementation-matrix entry.

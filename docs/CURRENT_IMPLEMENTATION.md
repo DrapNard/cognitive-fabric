@@ -5318,14 +5318,15 @@ strict all-feature Clippy pass. Full all-target/reflection tests and live GPU
 benchmarks were not run; exact commands and limits are in the latest matrix entry.
 ## Native training lifecycle update — 2026-12-12
 
-Schema 13 adds typed format-2 Noesis Solver jobs and an immutable hash-pinned
+Schema 13 adds typed format-2 Noesis role jobs and an immutable hash-pinned
 trainer registry. `training-job register-runner ... --approve` runs a bounded
 descriptor check and records the reviewed Noesis trainer bytes. `training-job
 execute ID REVISION --approve` launches that fixed runner without a shell or
 inherited environment, enforces 4 GiB virtual address space plus job CPU/wall
-limits, compares generated dataset hashes with the job before Solver training,
-validates reports and parameters, reloads the manifest/checkpoint through the
-Flex loader, and stores a versioned artifact bundle under the completed job.
+limits, compares generated dataset hashes with the job before training the
+selected role, validates reports and parameters, reloads the role-matched
+manifest/checkpoint through the Flex loader, and stores a versioned artifact
+bundle under the completed job.
 Human CLI authority, per-file/storage quotas, no-follow reads and audit events
 remain in force.
 
@@ -5334,9 +5335,11 @@ state or resume interrupted training. The supervisor now polls the durable job
 revision while its runner is live; when another operator process cancels or
 otherwise changes the job state, it kills and reaps only its owned child handle.
 The same trainer supplies the held-out metric, so it is not independent
-evaluation. Durable format-2 execution currently supports Solver jobs only;
-Critic/Explorer/Planner/Reflector remain direct experimental runner modes because
-their datasets depend on a trained Solver output. Schema 14 adds a separate
+evaluation. Durable format-2 execution, candidate registration and approved
+startup loading support Solver, Critic, Explorer, Planner and Reflector.
+Non-Solver jobs train the bounded Solver teacher dependency and bind their role
+dataset hashes to its artifact and derived episode split. Same-runner metrics
+remain non-independent. Schema 14 adds a separate
 immutable native candidate registry and explicit Engine loading for registered
 artifact bundles. Registration always records `inactive`; in-memory or
 server-startup loading requires operator approval and leaves results unverified.
@@ -5349,6 +5352,28 @@ semantic independence and neural safety evaluation are not established.
 Optimizer/RNG recovery, dynamic unload/replacement, and activation remain
 incomplete. Neural promotion is still gated. See `docs/EVOLUTION.md` and the
 latest implementation-matrix entries.
+
+## Durable multi-role Noesis training smoke — 2026-12-12
+
+Format-2 supervised jobs now accept all five modular Noesis roles. The research
+runner contract advanced to revision `0.1.2`: role dataset digests cover exact
+serialized train/validation/test splits, while the Solver teacher checkpoint
+digest remains separate lineage metadata. This avoids changing the dataset pin
+when checkpoint serialization bytes change but consumed episodes do not.
+
+A local CPU Critic smoke used 8/4/4 generated instances, seed 7, one epoch,
+16 bounded optimizer updates and 9,912 parameters. The supervised runner
+completed; its same-runner `test_candidate_success_rate` was 0.2157 on this tiny
+generated sample. The 45,490-byte artifact registered as inactive v1, was
+explicitly selected and loaded by server startup from the durable current pin,
+then completed one authenticated native Critic inference cycle. The HTTP result
+included the exact artifact hash and remained `unverified`. This validates the
+Critic training/registry/pin/load/inference mechanics; it is not independent
+evaluation or evidence of useful cognitive competence. Optimizer/RNG recovery,
+independent role evaluators, an automated dataset-preparation command, broader
+data and dynamic replacement remain open. The durable end-to-end smoke exercised
+Critic; the other four roles pass the same contract tests but were not each run
+through a separate supervised job in this validation.
 
 ## Hash-only episodic memory — 2026-12-12
 
@@ -5421,9 +5446,9 @@ These records remain distinct from `available_now`, which is computed only from
 reviewed skill/provider registries. Listing a native candidate neither loads it,
 registers it as a provider, changes task or candidate state, grants permissions,
 nor verifies capability. The operator must review and explicitly load an exact
-candidate through the existing guarded native Noesis startup path. Current
-native candidate execution remains limited to Solver; capability labels do not
-drive general expert routing.
+candidate through the existing guarded native Noesis startup path, which now
+supports all five Noesis roles. Capability labels do not drive general expert
+routing.
 
 ## Native selection and rollback history — 2026-12-12
 
@@ -5439,5 +5464,6 @@ selection inspection.
 candidate's job provenance and content-addressed bundle before loading. This is
 an operator-managed experimental startup choice: candidate rows remain
 `inactive`, task outputs remain unverified, and pins do not establish quality,
-neural safety, promotion or dynamic unloading. Only registered Solver
-candidates are currently produced by the durable trainer.
+neural safety, promotion or dynamic unloading. Durable production supports the
+five Noesis roles; a general Praxis or expert artifact registry path is not yet
+implemented.

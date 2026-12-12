@@ -9066,7 +9066,7 @@ and operator approval.
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Durable bounded job specifications, revisions and audit | Partial | `src/store/training_jobs.rs`, schema-13 migration, supervised `training-job execute`; `research/jev-lab/src/bin/noesis_roles.rs`; migration, descriptor, hash-pin, output-bundle, transition and audit tests | Supervised execution currently covers Solver only under pinned hashes, job limits and report/artifact checks. It has no compatible optimizer/RNG recovery; same-runner held-out metrics are not independent; outputs remain inactive and unregistered. |
+| Durable bounded job specifications, revisions and audit | Partial | `src/store/training_jobs.rs`, schema-13 migration, supervised `training-job execute`; `research/jev-lab/src/bin/noesis_roles.rs`; migration, descriptor, hash-pin, output-bundle, transition and audit tests | All five Noesis roles are accepted under pinned hashes and enforced update counts; only Critic received a real supervised lifecycle smoke in this validation. There is no dataset-preparation command or compatible optimizer/RNG recovery; same-runner metrics are not independent; outputs remain inactive until operator selection. |
 | Checkpoint and output artifact persistence | Implemented as content-addressed file storage | Private job directories, SHA-256 checks, no-follow reads, immutable SQL inventory, 64 MB per-file and 1 GB total limits | This is local integrity/quota accounting, not hostile-owner isolation or host filesystem quotas; crash or audit failure may leave unreferenced files. |
 | Explicit checkpoint continuation and cancellation state | Partial | Revision-checked state transitions; resume verifies saved checkpoint bytes; `src/training_supervisor.rs` polls durable revisions and kills/reaps the owned runner child after an external operator state change; `tests/training_supervisor_cancel.rs` exercises a separate CLI cancellation process | No optimizer/RNG/schema compatibility loader is connected; process-tree isolation and hard filesystem/GPU bounds remain incomplete. |
 | Held-out report recording and candidate handoff | Partial | `TrainingResult` binds same-runner report/artifact hashes; schema 16 separately records the pinned native Solver evaluator report against an inactive candidate and artifact | Evaluator executable SHA is self-declared; the evaluator remains semantically non-independent and is not an approval or safety gate. |
@@ -9090,16 +9090,29 @@ remains open.
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Role-scoped Noesis training and reproducible train/validation/test identities | Implemented experimentally | `research/jev-lab/src/bin/noesis_roles.rs`; `--role` trains one selected role plus the Solver teacher dependency; serialized split hashes bind all consumed maze/episode values and the teacher checkpoint; mutation and role-selection regressions | The current generator is synthetic and fixed-size. This records data identity but does not prove semantic independence, external provenance, or independent evaluation. |
+| Role-scoped Noesis training and reproducible train/validation/test identities | Implemented experimentally | `research/jev-lab/src/bin/noesis_roles.rs`; `--role` trains one selected role plus the Solver teacher dependency; serialized split hashes bind consumed maze/episode values, with teacher checkpoint digest retained as separate lineage metadata; mutation and role-selection regressions | The current generator is synthetic and fixed-size. This records data identity but does not prove semantic independence, external provenance, or independent evaluation. |
 
-Verification: research-lab `cargo test --all-targets` passes, including all ten
-`noesis_roles` binary tests; research-lab format check and strict all-target
-Clippy pass. CPU smoke runs with seed 991 and 8/4/4 maze instances at one epoch
+Verification: research-lab `cargo test --manifest-path research/jev-lab/Cargo.toml
+--bin noesis_roles` passes all 13 role-runner tests; research-lab format check
+and strict all-target Clippy pass. CPU smoke runs with seed 991 and 8/4/4 maze instances at one epoch
 verified both all-role mode (five artifacts/identities) and `--role critic`
 (Solver teacher plus Critic only). These runs only verified trainer/report
 integration; the tiny held-out sample is not a capability result. The durable
-format-2 job supervisor currently executes Solver jobs only; other role datasets
-depend on trained Solver outputs and cannot yet be pinned before execution.
+format-2 supervisor now supports each role. Non-Solver role hashes bind the
+Solver teacher lineage and derived episode split. A focused Critic
+job-to-inactive-candidate-to-approved-Engine-inference test covers the new
+registration/execution path. Same-runner held-out metrics remain
+non-independent. Dataset identity preflight remains operator-driven: run the
+pinned trainer once without expected hashes and copy the report identity into
+the job specification; no dedicated dataset-preparation command exists yet.
+
+A real local CPU Critic workflow used trainer revision 0.1.2, seed 7, 8/4/4
+instances, one epoch, 16 updates and 9,912 parameters. The durable job completed,
+registered a 45,490-byte artifact as inactive v1, pinned it with operator
+approval, loaded that pin in `cogfabric-server`, and completed one authenticated
+Critic `/v1/jev/noesis-step` cycle. The response was unverified and included the
+artifact hash. The same-runner candidate metric was 0.2157; it is a tiny
+procedural diagnostic, not independent evaluation or a capability result.
 
 ## Solver metric and artifact consistency — 2026-12-12
 
@@ -9115,8 +9128,8 @@ artifact/report validation remains part of the end-to-end training-job tests.
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Versioned native Noesis artifact registration | Partial | Schema-14 `native_model_candidates`, `Store::register_native_candidate`, `native-candidate register/list`; validates completed runner-pinned v2 job, result hashes, bundle, Flex-loaded role/architecture/parameter cap; immutable inactive rows and append-only audit | Same-runner evaluation is non-independent; separate evaluator reports are not stored with candidates; no activation or promotion |
-| Execution of a registered bundle | Partial | `Store::native_candidate_bundle` revalidates provenance/content; `Engine::with_registered_modular_noesis_candidates` requires `model.select` and explicit approval; real native HTTP route returns `unverified` and audits candidate ID/version | Fixed startup selection only; no dynamic unload/replacement, evaluator-backed result verification, or active registry state |
+| Versioned native Noesis artifact registration | Partial | Schema-14 `native_model_candidates`, `Store::register_native_candidate`, `native-candidate register/list`; validates completed runner-pinned v2 Solver, Critic, Explorer, Planner or Reflector job, role-specific metric, result hashes, bundle, Flex-loaded role/architecture/parameter cap; immutable inactive rows and append-only audit | Same-runner evaluation is non-independent; separate evaluator reports are Solver-only; no activation or promotion |
+| Execution of a registered bundle | Partial | `Store::native_candidate_bundle` revalidates provenance/content; `Engine::with_registered_modular_noesis_candidates` requires `model.select` and explicit approval; focused Critic Engine inference and Solver HTTP path return `unverified` and audit candidate ID/version | Fixed startup selection only; no dynamic unload/replacement, evaluator-backed result verification, or active registry state |
 | Schema migration and registry integrity | Implemented | v13→14 migration, atomic conflict rollback, duplicate job rejection, immutable/inactive-state triggers, artifact tamper checks and role/architecture validation | Same-user DB/file modification remains detectable integrity failure, not hostile-owner isolation |
 
 Focused verification: `cargo test --lib store::native_candidates::tests` and
@@ -9199,7 +9212,7 @@ SQLite, a model report or user-supplied payload is signaled.
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
 | Persist exact native candidate selection history | Partial | Schema 17 `native_model_selections` is append-only and bounded; operator `select` pins candidate ID/version/artifact SHA under capability+role with compare-and-swap revision; `current-selection`/`selection-history` inspection and startup loading resolve the current pin | Pins are per Store rather than a transactional engine routing state; model remains marked inactive; dynamic load/unload, task-level selection migration and production approval are absent |
-| Roll back to an earlier native selection | Partial | `native-candidate rollback` appends a new revision referencing an earlier exact selection; Store revalidates the candidate bundle and rejects stale revisions, mismatched capability/role, wrong artifact, and non-earlier targets | Only Solver candidates can currently be produced by the durable trainer; no trained Praxis/general expert registry route; rollback is an experimental startup pin, not candidate activation or neural safety approval |
+| Roll back to an earlier native selection | Partial | `native-candidate rollback` appends a new revision referencing an earlier exact selection; Store revalidates the candidate bundle and rejects stale revisions, mismatched capability/role, wrong artifact, and non-earlier targets | Five Noesis roles can be produced by the durable trainer; no Praxis/general expert registry route; rollback is an experimental startup pin, not candidate activation or neural safety approval |
 | Guard selected-candidate startup loading | Implemented | Server requires `--approve-native-noesis-candidates`, resolves the current `CAPABILITY@ROLE` pin, rechecks candidate version/hash and full artifact bundle, and feeds the existing explicit Engine loader; responses remain unverified | One startup-bound set only; runtime changes require restart; no general API, asynchronous unloading or live task migration |
 
 Schema 17 selection history is a reversible operator deployment choice. It does

@@ -38,17 +38,23 @@ The runner registry uses owner-only files and immutable SQLite identities, but
 does not sandbox code running as the same owner.
 
 `training-job execute ID REVISION --approve` runs a queued format-2 job with the
-pinned trainer; durable execution currently supports the Solver role only.
-The role runner itself still offers other roles to direct research experiments,
-but their Solver-generated datasets cannot yet be predeclared as stable job
-inputs. Rust rechecks the binary hash and descriptor, passes fixed
+pinned trainer for Solver, Critic, Explorer, Planner, or Reflector. Non-Solver
+jobs also train the bounded Solver teacher needed to produce their candidate
+episodes; their dataset hash binds the consumed serialized role splits, while
+the teacher artifact digest remains separate lineage metadata. Rust rechecks the binary hash and descriptor, passes fixed
 arguments without a shell or inherited environment, enforces a 4 GiB virtual
 address-space limit, the job's wall deadline and a CPU-time ceiling, and kills
 and reaps the child on timeout or Ctrl-C. The runner checks the job's exact
 dataset and split hashes before training the selected role; Rust independently
-checks the report identities, update totals, parameter count and test counts,
-then reloads the role manifest/checkpoint through the Flex model loader. The
-artifact is stored as a versioned, bounded manifest/checkpoint bundle.
+checks the report identities, role-specific update totals, metric, parameter
+count and test counts, then reloads the exact role manifest/checkpoint through
+the Flex model loader. The artifact is stored as a versioned, bounded
+manifest/checkpoint bundle.
+
+Exact role hashes can be reproduced by running the same pinned trainer without
+expected-hash arguments and copying that report identity into a job spec. There
+is not yet a dedicated dataset-preparation/export command, so this preflight is
+operator-driven and repeats the bounded Solver-teacher work during execution.
 
 Execution currently has no compatible optimizer/RNG checkpoint, so it is a
 one-shot lifecycle. A process interrupted by Ctrl-C is marked interrupted but
@@ -56,9 +62,12 @@ cannot resume; a wall timeout or invalid output fails the job. The supervisor
 polls the durable job revision and kills/reaps its owned child when a separate
 operator CLI cancels or otherwise changes the running job state. It does not
 signal PIDs read from SQLite. The test metric is emitted by the same trainer on
-its held-out split and is not an independent evaluator. Completion does not
-activate a model candidate. Process limits are not a complete same-user sandbox
-or process-tree boundary.
+its held-out split and is not an independent evaluator. Registration supports
+all five Noesis roles and keeps every candidate inactive; explicit operator
+selection can load any one through the existing Engine path, which marks
+inference unverified. External standalone evaluator reports are currently
+Solver-only. Completion does not activate a model candidate. Process limits are
+not a complete same-user sandbox or process-tree boundary.
 
 The operator-managed lifecycle can still record run state and artifacts:
 `training-job start ID REVISION` records a start declaration, `checkpoint` copies

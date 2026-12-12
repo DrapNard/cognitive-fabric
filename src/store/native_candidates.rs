@@ -15,6 +15,14 @@ use serde_json::json;
 use std::path::Path;
 use uuid::Uuid;
 
+fn noesis_training_metric_name(role: &str) -> Option<&'static str> {
+    match role {
+        "solver" => Some("solver_trajectory_success_rate"),
+        "critic" | "explorer" | "planner" | "reflector" => Some("test_candidate_success_rate"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeModelCandidate {
@@ -568,9 +576,12 @@ impl Store {
             job.spec.format_version == 2
                 && job.spec.trainer_id == training_jobs::NOESIS_ROLE_TRAINER_ID
                 && job.spec.trainer_revision == training_jobs::NOESIS_ROLE_TRAINER_REVISION
-                && job.spec.role == "solver"
+                && matches!(
+                    job.spec.role.as_str(),
+                    "solver" | "critic" | "explorer" | "planner" | "reflector"
+                )
                 && job.spec.architecture_id == training_jobs::NOESIS_ROLE_ARCHITECTURE_ID,
-            "Native candidates require the supported supervised Noesis Solver job contract"
+            "Native candidates require a supported supervised Noesis role job contract"
         );
         let trainer_sha256 = job
             .trainer_sha256
@@ -593,14 +604,17 @@ impl Store {
             }) => (*train_instances, *test_instances),
             _ => {
                 return Err(anyhow!(
-                    "Native Solver candidate has no pinned role configuration"
+                    "Native Noesis candidate has no pinned role configuration"
                 ))
             }
         };
         let expected_updates = u64::from(job.spec.max_epochs)
             .checked_mul(u64::from(train_instances))
+            .and_then(|updates| updates.checked_mul(if job.spec.role == "solver" { 1 } else { 2 }))
             .ok_or_else(|| anyhow!("Training optimizer update total overflow"))?;
         let identity = evaluation.get("dataset_identity");
+        let expected_metric = noesis_training_metric_name(&job.spec.role)
+            .ok_or_else(|| anyhow!("Unsupported native Noesis candidate role"))?;
         ensure!(
             evaluation
                 .get("evaluator_independent")
@@ -618,7 +632,7 @@ impl Store {
                     .get("metric_name")
                     .and_then(serde_json::Value::as_str)
                     == Some(result.metric_name.as_str())
-                && result.metric_name == "solver_trajectory_success_rate"
+                && result.metric_name == expected_metric
                 && evaluation
                     .get("metric_value")
                     .and_then(serde_json::Value::as_f64)
@@ -655,7 +669,7 @@ impl Store {
                     .and_then(|value| value.get("test_split_sha256"))
                     .and_then(serde_json::Value::as_str)
                     == Some(job.spec.test_split_sha256.as_str()),
-            "Native candidate provenance requires a same-runner Solver evaluation report"
+            "Native candidate provenance requires a same-runner evaluation report for its exact role"
         );
         let (manifest_bytes, checkpoint_bytes) =
             cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&artifact)?;
@@ -829,6 +843,170 @@ mod tests {
 
     fn hash(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[tokio::test]
+    async fn completed_critic_job_registers_inactive_and_executes_through_engine() {
+        let store = std::sync::Arc::new(Store::in_memory().unwrap());
+        let root = std::env::temp_dir().join(format!("native-critic-candidate-{}", Uuid::new_v4()));
+        let runner_root = root.join("runners");
+        let artifact_root = root.join("artifacts");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&runner_root)
+            .unwrap();
+        let runner = store
+            .register_training_runner(
+                NOESIS_ROLE_TRAINER_ID,
+                NOESIS_ROLE_TRAINER_REVISION,
+                b"\x7fELF-reviewed-test-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let job_spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "noesis.critic.navigation".into(),
+            role: "critic".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+            trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisRoles {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+            }),
+            dataset_sha256: hash(b"critic dataset"),
+            train_split_sha256: hash(b"critic train"),
+            validation_split_sha256: hash(b"critic validation"),
+            test_split_sha256: hash(b"critic test"),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            seed: 7,
+            max_epochs: 1,
+            max_updates: 16,
+            max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let job = store.create_training_job(job_spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+            .unwrap();
+
+        let device = cogfabric_jev_model::cpu_device();
+        let model =
+            ModularNoesisModel::new(NoesisMechanism::Critic, 3, 2, 16, 4, 3, &device).unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let manifest = ModularNoesisManifest::for_model(
+            "native-critic-candidate-test",
+            NoesisMechanism::Critic,
+            &model,
+            8,
+            &checkpoint,
+        );
+        let bundle =
+            encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"noesis_roles.same_runner_test_split.v1",
+            "evaluator_independent":false,
+            "held_out_examples":4,
+            "metric_name":"test_candidate_success_rate",
+            "metric_value":0.25,
+            "trainer_sha256":runner.sha256,
+            "optimizer_updates":16,
+            "dataset_identity":{
+                "role":"critic","seed":7,"dataset_sha256":job.spec.dataset_sha256,
+                "train_split_sha256":job.spec.train_split_sha256,
+                "validation_split_sha256":job.spec.validation_split_sha256,
+                "test_split_sha256":job.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        let result = TrainingResult {
+            artifact_sha256: hash(&bundle),
+            artifact_bytes: bundle.len() as u64,
+            evaluation_sha256: hash(&evaluation),
+            evaluation_bytes: evaluation.len() as u64,
+            evaluator_id: "noesis_roles.same_runner_test_split.v1".into(),
+            held_out_examples: 4,
+            metric_name: "test_candidate_success_rate".into(),
+            metric_value: 0.25,
+        };
+        store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                result,
+                &bundle,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+
+        let candidate = store
+            .register_native_candidate(&job.id, &artifact_root)
+            .unwrap();
+        assert_eq!(candidate.state, "inactive");
+        assert_eq!(candidate.role, "critic");
+        let (candidate, registered_bundle) = store
+            .native_candidate_bundle(&candidate.id, &artifact_root)
+            .unwrap();
+        let (manifest_bytes, checkpoint_bytes) =
+            cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&registered_bundle)
+                .unwrap();
+        let loaded = cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes_flex(
+            &manifest_bytes,
+            &checkpoint_bytes,
+        )
+        .unwrap();
+        let state = loaded
+            .initialize_state(vec!["entity-a".into(), "entity-b".into()])
+            .unwrap();
+        let engine = crate::engine::Engine::new(crate::config::Config::default(), store)
+            .with_registered_modular_noesis_candidates(
+                [(
+                    NoesisMechanism::Critic,
+                    (candidate.clone(), registered_bundle),
+                )]
+                .into_iter()
+                .collect(),
+                true,
+            )
+            .unwrap();
+        let loaded = engine
+            .infer_modular_noesis(
+                NoesisMechanism::Critic,
+                cogfabric_jev_model::modular_noesis::ModularNoesisInput::new(
+                    vec![0.1, 0.2, 0.3, -0.1, -0.2, -0.3],
+                    vec![0.4, 0.5, 0.6, 0.7],
+                )
+                .with_candidate(
+                    cogfabric_jev_model::modular_noesis::TypedHypothesis {
+                        id: "critic-candidate".into(),
+                        values: vec![
+                            cogfabric_jev_model::modular_noesis::StructuredValue::IntegerVector(
+                                vec![1, 0],
+                            ),
+                        ],
+                        confidence: 0.5,
+                        origin: NoesisMechanism::Solver,
+                    },
+                ),
+                vec![1, 1, 1, 1],
+                vec![0.0; 4],
+                state,
+                1,
+                0.99,
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(loaded.mechanism, NoesisMechanism::Critic);
+        assert_eq!(loaded.status, "unverified");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
