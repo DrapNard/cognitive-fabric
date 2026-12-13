@@ -125,6 +125,46 @@ pub fn action_from_logits(logits: &[f32]) -> Result<MazeExecutorAction> {
     MazeExecutorAction::try_from(selected)
 }
 
+/// Select the highest-scoring route that is currently feasible. The raw
+/// proposal remains observable so an unavailable model preference is not
+/// hidden by the deterministic execution constraint.
+pub fn select_feasible_action(
+    logits: &[f32],
+    observation: MazeExecutorObservation,
+) -> Result<(
+    MazeExecutorAction,
+    MazeExecutorAction,
+    Vec<MazeExecutorAction>,
+)> {
+    let proposed = action_from_logits(logits)?;
+    observation.encode()?;
+
+    let feasible = [
+        observation.solver_available && observation.remaining_calls >= 1,
+        observation.pair_available && observation.remaining_calls >= PAIR_CALLS,
+        true,
+    ];
+    let mut masked = Vec::new();
+    for (index, is_feasible) in feasible.iter().enumerate() {
+        if !is_feasible {
+            masked.push(MazeExecutorAction::try_from(index)?);
+        }
+    }
+    let selected = logits
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| feasible[*index])
+        .max_by(|(left_index, left), (right_index, right)| {
+            left.total_cmp(right)
+                .then_with(|| right_index.cmp(left_index))
+        })
+        .map(|(index, _)| MazeExecutorAction::try_from(index))
+        .transpose()?
+        .ok_or_else(|| anyhow::anyhow!("Praxis has no feasible maze route"))?;
+    observation.validate_action(selected)?;
+    Ok((proposed, selected, masked))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +251,46 @@ mod tests {
         assert!(no_pair
             .validate_action(MazeExecutorAction::NativeSolver)
             .is_ok());
+    }
+
+    #[test]
+    fn constrained_selection_masks_unavailable_routes_and_preserves_feasible_scores() {
+        let mut pair_only = observation();
+        pair_only.solver_available = false;
+        let (proposed, selected, masked) =
+            select_feasible_action(&[0.9, 0.8, 0.1], pair_only).unwrap();
+        assert_eq!(proposed, MazeExecutorAction::NativeSolver);
+        assert_eq!(selected, MazeExecutorAction::SolverCriticPair);
+        assert_eq!(masked, vec![MazeExecutorAction::NativeSolver]);
+
+        let mut solver_only = observation();
+        solver_only.pair_available = false;
+        let (_, selected, masked) = select_feasible_action(&[0.3, 0.9, 0.2], solver_only).unwrap();
+        assert_eq!(selected, MazeExecutorAction::NativeSolver);
+        assert_eq!(masked, vec![MazeExecutorAction::SolverCriticPair]);
+    }
+
+    #[test]
+    fn constrained_selection_rejects_when_no_executor_fits_the_budget() {
+        let no_executor = MazeExecutorObservation {
+            walls: 0,
+            start: 0,
+            goal: 15,
+            solver_available: false,
+            pair_available: false,
+            remaining_calls: 0,
+            call_limit: 1,
+        };
+        let (proposed, selected, masked) =
+            select_feasible_action(&[0.9, 0.8, 0.1], no_executor).unwrap();
+        assert_eq!(proposed, MazeExecutorAction::NativeSolver);
+        assert_eq!(selected, MazeExecutorAction::Reject);
+        assert_eq!(
+            masked,
+            vec![
+                MazeExecutorAction::NativeSolver,
+                MazeExecutorAction::SolverCriticPair
+            ]
+        );
     }
 }

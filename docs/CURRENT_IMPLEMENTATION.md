@@ -53,6 +53,36 @@ stale pair selection is rejected. This validates the persisted
 Praxis-to-server-to-Engine route, not
 Noesis competence or a successful verified task. The model's 100% same-runner
 teacher agreement on four synthetic cases is not independent evaluation.
+Those earlier route counts predate the mode-budget correction below and do not
+prove compliance with a task's selected reasoning-mode limits.
+
+Praxis route decoding now masks routes that are unavailable under the task's
+actual remaining calls and cycles, then selects the highest-scoring feasible
+action while tracing the raw proposal, masked actions and selected route. The
+Rust availability check remains the final guard. The dispatcher and native
+Solver/pair execution caps now use the FAST/STANDARD/DEEP/RESEARCH task limits,
+not only process-wide ceilings. A STANDARD-mode regression confirms the
+dispatcher cannot spend its single cycle and then overrun that limit with a
+Noesis call.
+
+A later durable CPU job trained Praxis dispatch candidate v2 from 512 generated
+training examples, 128 validation examples and 128 held-out test examples over
+5,120 bounded updates. The same-runner test split reported 126/128 correct
+(98.44%); this is not an independent evaluator. The immutable candidate was
+registered inactive, then selected only in the isolated `/tmp` smoke database.
+With real selected Praxis v2 and the real selected bidirectional Solver/Critic
+pair v2, an authenticated RESEARCH-mode `/v1/tasks` request chose the pair,
+executed Solver→Critic→Solver, and returned `[0,1]` after independent
+`maze4x4/v1` verification (4 calls, 4 cycles). The route trace pinned both
+selection records and the exact artifact/contract hashes. With the actual
+selected standalone Solver v5, Praxis chose the Solver route, but the
+independent checker rejected its proposal. STANDARD mode correctly rejected
+the pair route after the dispatcher consumed its one cycle. This validates
+both route integrations and budget enforcement; it does not establish
+standalone Solver competence or independent Praxis policy quality.
+`POST /v1/tasks/maze4x4/solve` now accepts an optional bounded reasoning mode
+(default `fast`); callers must choose a budget that can cover the loaded route,
+and invalid mode names are rejected.
 
 ## Episode-backed project lessons — 2026-12-12
 

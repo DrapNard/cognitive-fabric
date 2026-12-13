@@ -66,6 +66,18 @@ Ctrl-C stops admission, cancels pending turns and drains native ownership for
 up to ten seconds. Cleanup failure disables further native worker admission and
 makes shutdown exit with an error; inspect its audit before restarting.
 
+## Bounded Maze4x4 task endpoint
+
+Authenticated `POST /v1/tasks/maze4x4/solve` accepts
+`{ "schema_version": 1, "walls": [], "start": 0, "goal": 1 }` and an
+optional `mode` of `fast`, `standard`, `deep` or `research`. The default is
+`fast`. Select a mode whose bounded call/cycle allowance fits the loaded route;
+for example, Praxis plus a bidirectional Solver/Critic pair needs the
+`research` budget. The Engine enforces that mode's remaining limits after
+Praxis dispatch. Completed and rejected task outcomes return HTTP 200 with
+`verified` set only after the independent maze checker succeeds. Invalid
+requests return HTTP 400; unavailable or failed execution returns HTTP 422.
+
 ## Explicit native Noesis candidate selection
 
 After registering a completed supervised artifact with

@@ -238,6 +238,20 @@ enum SettingsRecording {
 }
 
 impl Session {
+    pub(crate) fn call_limit(&self) -> usize {
+        self.call_limit
+    }
+
+    pub(crate) fn remaining_calls(&self) -> usize {
+        self.call_limit
+            .saturating_sub(self.resources.calls as usize)
+    }
+
+    pub(crate) fn remaining_cycles(&self) -> usize {
+        self.cycle_limit
+            .saturating_sub(self.resources.cycles as usize)
+    }
+
     fn original_configuration_digest(&self) -> Result<String> {
         let db = self.store.lock()?;
         let mut statement = db.prepare(

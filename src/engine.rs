@@ -3654,7 +3654,7 @@ impl Engine {
                 };
                 if praxis_dispatch_identity.is_some() {
                     use cogfabric_jev_model::praxis_task_schema::{
-                        action_from_logits, MazeExecutorAction, MazeExecutorObservation,
+                        select_feasible_action, MazeExecutorAction, MazeExecutorObservation,
                         MAX_TASK_CALLS, PAIR_CALLS,
                     };
 
@@ -3668,19 +3668,17 @@ impl Engine {
                                 == cogfabric_jev_model::praxis_task_schema::OBSERVATION_WIDTH,
                         "Loaded Praxis route dispatcher is not pinned to its exact candidate schema"
                     );
-                    let call_limit = self.cfg.max_calls.min(MAX_TASK_CALLS as usize) as u8;
-                    let calls_before_dispatch = session.resources.calls;
+                    let call_limit = session.call_limit().min(MAX_TASK_CALLS as usize) as u8;
                     anyhow::ensure!(
-                        calls_before_dispatch < call_limit as u32,
+                        session.remaining_calls() > 0,
                         "Praxis maze routing has no remaining call budget"
                     );
-                    let remaining_after_dispatch = call_limit
-                        .saturating_sub(calls_before_dispatch.min(u8::MAX as u32) as u8)
-                        .saturating_sub(1);
-                    let cycles_after_dispatch = self
-                        .cfg
-                        .max_cycles
-                        .saturating_sub(session.resources.cycles as usize + 1);
+                    let remaining_after_dispatch = session
+                        .remaining_calls()
+                        .saturating_sub(1)
+                        .min(MAX_TASK_CALLS as usize)
+                        as u8;
+                    let cycles_after_dispatch = session.remaining_cycles().saturating_sub(1);
 
                     let solver = if let Some(models) = &self.modular_noesis_models {
                         let models = models
@@ -3782,7 +3780,8 @@ impl Engine {
                         session.resources.cycles.saturating_add(dispatch.cycles);
                     session.resources.inference_ms += dispatch.elapsed_ms;
                     session.verification_attempted = true;
-                    let action = action_from_logits(&dispatch.cognition.proposal_logits)?;
+                    let (proposed_action, action, masked_actions) =
+                        select_feasible_action(&dispatch.cognition.proposal_logits, observation)?;
                     observation.validate_action(action)?;
                     let route_pin = match action {
                         MazeExecutorAction::NativeSolver => {
@@ -3848,7 +3847,9 @@ impl Engine {
                             "selection_action":praxis_identity.native_selection.as_ref().map(|selection|&selection.action),
                             "inference_task_id":dispatch.task_id,
                             "input_sha256":store::sha256(&serde_json::to_vec(&observation)?),
+                            "proposed_action":proposed_action,
                             "action":action,
+                            "masked_actions":masked_actions,
                             "selected_route":route_pin,
                             "call_limit":call_limit,
                             "calls_after_dispatch":session.resources.calls,
@@ -3917,12 +3918,9 @@ impl Engine {
                     let bidirectional_pair = pair.contract.direction
                         == cogfabric_jev_model::modular_noesis::NoesisMessageDirection::SolverCriticBidirectional;
                     let role_call_count = if bidirectional_pair { 3u32 } else { 2u32 };
-                    let task_call_limit =
-                        u32::try_from(self.cfg.max_calls).context("Task call limit exceeds u32")?;
-                    let remaining_cycles = self
-                        .cfg
-                        .max_cycles
-                        .saturating_sub(session.resources.cycles as usize);
+                    let task_call_limit = u32::try_from(session.call_limit())
+                        .context("Task call limit exceeds u32")?;
+                    let remaining_cycles = session.remaining_cycles();
                     anyhow::ensure!(
                         self.cfg.max_calls >= role_call_count as usize
                             && remaining_cycles >= role_call_count as usize
@@ -3978,7 +3976,7 @@ impl Engine {
                             "max_pair_invocations":1,
                             "communication_direction":if bidirectional_pair {"bidirectional"} else {"solver_to_critic"},
                             "max_pair_calls":role_call_count,
-                            "max_total_role_cycles":self.cfg.max_cycles.min(role_call_count.saturating_mul(3) as usize),
+                            "max_total_role_cycles":remaining_cycles.min(role_call_count.saturating_mul(3) as usize),
                             "verified":false
                         }),
                     )?;
@@ -4290,10 +4288,7 @@ impl Engine {
                         .map(|cell| format!("cell-{cell}"))
                         .collect(),
                 )?;
-                let remaining_cycles = self
-                    .cfg
-                    .max_cycles
-                    .saturating_sub(session.resources.cycles as usize);
+                let remaining_cycles = session.remaining_cycles();
                 anyhow::ensure!(
                     remaining_cycles >= 1,
                     "Maze Solver has no remaining cycle budget"
@@ -7164,7 +7159,7 @@ mod execution_settings_tests {
             .unwrap();
         assert!(matches!(outcome.status.as_str(), "completed" | "rejected"));
         assert!(outcome.calls <= 4);
-        assert!(outcome.cycles <= 9);
+        assert!(outcome.cycles <= 1);
         let trace = store.task(&outcome.task_id).unwrap();
         let events = trace["events"].as_array().unwrap();
         let route = events
@@ -7177,12 +7172,18 @@ mod execution_settings_tests {
             route["payload"]["artifact_sha256"],
             praxis_candidate.artifact_sha256
         );
-        assert!(route["payload"]["selected_route"]["kind"].is_string());
-        assert!(
-            events.iter().any(|event| {
-                event["kind"] == "verification" && event["payload"]["checker"] == "maze4x4/v1"
-            }) || route["payload"]["action"] == "reject"
+        assert_eq!(route["payload"]["action"], "reject");
+        assert_eq!(route["payload"]["selected_route"]["kind"], "reject");
+        assert_eq!(
+            route["payload"]["masked_actions"],
+            json!(["native_solver", "solver_critic_pair"])
         );
+        assert!(!events.iter().any(|event| {
+            matches!(
+                event["kind"].as_str(),
+                Some("native_solver_task_pin" | "native_pair_task_pin")
+            )
+        }));
     }
 
     #[tokio::test]

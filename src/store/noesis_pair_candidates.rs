@@ -2266,7 +2266,7 @@ mod tests {
         )
         .unwrap();
         let outcome = engine
-            .run(r#"maze4x4:{"walls":[],"start":0,"goal":1}"#, "fast")
+            .run(r#"maze4x4:{"walls":[],"start":0,"goal":1}"#, "research")
             .await
             .unwrap();
         assert!(matches!(outcome.status.as_str(), "completed" | "rejected"));

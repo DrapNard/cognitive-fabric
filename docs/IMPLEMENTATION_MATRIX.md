@@ -1,5 +1,37 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Praxis-to-Noesis routing with actual selected artifacts — 2026-12-13
+
+**Status: Implemented experimentally for one versioned maze task contract.**
+Praxis route decoding masks unavailable standalone Solver/pair choices using
+the task's remaining mode-specific calls and cycles, preserves score ordering
+among feasible actions, records the raw proposal/mask/selected route, and keeps
+Rust validation as the final guard. Pair and standalone Solver execution now
+use the task's remaining mode-specific limits rather than only process-wide
+ceilings. A STANDARD-mode regression proves that a dispatcher cannot consume
+its one cycle and exceed that mode's limit with a Noesis call.
+
+A durable CPU training job used seed 20261213, 512/128/128 generated
+train/validation/test examples and 5,120 bounded updates. Its same-runner
+held-out score was 126/128 (98.44%); it is not independent evaluation. Praxis
+candidate v2 was registered inactive and selected only in an isolated `/tmp`
+smoke database. Actual selected Praxis v2 and actual selected bidirectional
+Solver/Critic pair v2 completed an authenticated RESEARCH-mode `/v1/tasks`
+request through Solver→Critic→Solver; `maze4x4/v1` independently verified
+`[0,1]`, with 4 calls and 4 cycles. The trace pins both selection IDs and the
+exact candidate/artifact/contract identities. Actual standalone Solver v5 was
+also dispatched by Praxis; the independent checker rejected its proposal.
+STANDARD mode rejected the pair route once dispatch exhausted its cycle budget.
+The authenticated Maze4x4 HTTP endpoint now accepts an optional validated
+execution mode (default FAST); a direct selected-pair integration test uses
+RESEARCH and confirms the mode's call/cycle ceilings. Invalid modes return
+HTTP 400. This verifies both wiring paths and route-budget enforcement, not
+general Praxis competence or standalone Solver quality.
+
+**Remaining:** create genuinely independent native Praxis evaluation, improve
+standalone Solver results without bypassing verification, and connect the other
+Noesis roles and additional task families to the same bounded orchestration.
+
 ## Praxis durable optimizer checkpoint recovery — 2026-12-12
 
 **Praxis checkpoint recovery: Implemented experimentally for the bounded

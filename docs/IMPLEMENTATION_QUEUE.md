@@ -19,22 +19,32 @@ Praxis candidate together with a selected Solver or pair. The durable CPU
 trainer, orphan checkpoint recovery and inactive registration exist. Other
 Noesis roles do not yet participate in ordinary task orchestration.
 
-The opt-in server smoke now proves current-selection startup and ordinary Engine
-dispatch with the real CPU-trained Praxis candidate. Its route trace records the
-Praxis and selected Solver selection IDs/revisions/actions. It routed to a
-selected fixture Solver, and the independent checker rejected that Solver's
-proposal. The selected pair now carries selection ID/revision/action through
-current-selection startup, reload identity, route trace and pair task pins;
-stale pair selections are rejected. The opt-in Praxis run has not yet exercised
-the pair route, and a separately trained Noesis artifact has not completed this
-persistent workflow.
+The route decoder now masks unavailable routes while preserving learned score
+ordering among feasible choices, and traces the raw proposal, mask and selected
+route. Dispatcher and executor admission use the task mode's remaining calls
+and cycles. A STANDARD-mode regression confirms a one-cycle mode cannot spend
+that cycle on dispatch and then execute a Solver or pair over budget.
 
-**Next verifiable slice:** run the persistent path with separately trained
-Noesis Solver and Solver/Critic pair candidates. Exercise both Praxis routes
-with the real CPU-trained dispatcher, verify only the selected route executes,
-keep calls/cycles bounded, and confirm the independent checker alone controls
-verified status. Keep candidates inactive and require explicit operator
-approval; same-runner scores remain provenance only.
+A durable CPU job trained Praxis v2 from 512/128/128 generated
+train/validation/test examples (5,120 updates); the same-runner held-out
+dispatch accuracy was 126/128 (98.44%). The candidate stayed inactive until an
+operator-selected pin in the isolated smoke database. With current selections
+for this Praxis and an actual trained bidirectional Noesis pair, RESEARCH mode
+completed an authenticated ordinary Engine task through Solver→Critic→Solver;
+the independent `maze4x4/v1` checker verified `[0,1]` in 4 calls and 4 cycles.
+With the actual selected standalone Solver, Praxis chose the Solver route, but
+the checker rejected that Solver's proposal. Thus both selected routes are
+connected through real artifacts, while standalone Solver competence remains
+unproven. The authenticated Maze4x4 endpoint accepts an optional bounded mode;
+its default FAST budget cannot fit a subsequent Noesis call, while RESEARCH
+fits the demonstrated three-role pair. Same-runner dispatch scores are not
+independent evidence.
+
+**Next verifiable slice:** independently evaluate the exact Praxis candidate
+and route-conditioned held-out cases; improve standalone Solver performance
+without weakening the checker; and connect the other Noesis roles and broader
+task families to bounded Praxis orchestration. Keep candidate evaluation and
+approval provenance distinct from task verification.
 
 Evidence to advance: `crates/cogfabric-jev-model/src/praxis_task_schema.rs`,
 `src/engine.rs`, `src/store/native_candidates.rs`,
@@ -47,10 +57,14 @@ training/Engine-integration rows in the matrix.
 durable training jobs, trainer pins, checkpoints, inactive candidate
 registration, evaluation provenance, explicit selection and later Engine use
 exist in bounded profiles. The Solver and Solver/Critic maze paths now have
-CPU-fixture gap-to-subsequent-task coverage. General gap dispatch, automatic
-supervisor restart, several Praxis trainer profiles and independent neural
-evaluation are still absent. A focused Noesis recovery regression now holds an
-actual child on the inherited OS lease, verifies that orphan recovery refuses
+CPU-fixture gap-to-subsequent-task coverage. A larger durable Praxis dispatch
+job also completed and registered an inactive candidate, then exercised
+subsequent execution after an explicit pin in the isolated smoke registry. Its
+held-out metric came from the same runner, not an independent evaluator.
+General gap dispatch, automatic supervisor restart, several Praxis trainer
+profiles and independent neural evaluation are still absent. A focused Noesis
+recovery regression now holds an actual child on the inherited OS lease,
+verifies that orphan recovery refuses
 while it is live, then verifies adoption of the exact newer valid checkpoint
 after it exits.
 

@@ -1329,6 +1329,17 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
             .status(),
         reqwest::StatusCode::BAD_REQUEST
     );
+    assert_eq!(
+        client
+            .post(&maze_url)
+            .bearer_auth(KEY)
+            .json(&json!({"schema_version":1,"walls":[],"start":0,"goal":1,"mode":"unbounded"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
     let maze_response = client
         .post(&maze_url)
         .bearer_auth(KEY)
@@ -1343,7 +1354,7 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
         Some("completed" | "rejected")
     ));
     assert_eq!(maze_outcome["calls"], 1);
-    assert!((1..=3).contains(&maze_outcome["cycles"].as_u64().unwrap()));
+    assert_eq!(maze_outcome["cycles"], 1);
     assert_eq!(
         maze_outcome["verified"],
         maze_outcome["status"] == "completed"

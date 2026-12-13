@@ -541,6 +541,8 @@ struct MazeTaskRequest {
     walls: Vec<usize>,
     start: usize,
     goal: usize,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 async fn solve_maze4x4_task(
@@ -575,7 +577,10 @@ async fn solve_maze4x4_task(
                 && request.start < 16
                 && request.goal < 16
                 && !request.walls.contains(&request.start)
-                && !request.walls.contains(&request.goal) =>
+                && !request.walls.contains(&request.goal)
+                && request.mode.as_deref().is_none_or(|mode| {
+                    matches!(mode, "fast" | "standard" | "deep" | "research")
+                }) =>
         {
             request
         }
@@ -590,6 +595,7 @@ async fn solve_maze4x4_task(
             )
         }
     };
+    let mode = request.mode.as_deref().unwrap_or("fast").to_owned();
     let query = match serde_json::to_string(&json!({
         "walls": request.walls,
         "start": request.start,
@@ -602,7 +608,7 @@ async fn solve_maze4x4_task(
     };
     match server
         .engine
-        .run_until(&query, "fast", stop_signal(&server))
+        .run_until(&query, &mode, stop_signal(&server))
         .await
     {
         Ok(outcome) if matches!(outcome.status.as_str(), "failed" | "unsupported") => error(

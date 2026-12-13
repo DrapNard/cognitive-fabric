@@ -631,7 +631,7 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
     let task = client
         .post(format!("{base}/v1/tasks/maze4x4/solve"))
         .bearer_auth(API_KEY)
-        .json(&json!({"schema_version":1,"walls":[],"start":0,"goal":1}))
+        .json(&json!({"schema_version":1,"walls":[],"start":0,"goal":1,"mode":"research"}))
         .send()
         .await
         .unwrap();
@@ -643,6 +643,8 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
         task["status"].as_str(),
         Some("completed" | "rejected")
     ));
+    assert!(task["calls"].as_u64().unwrap() <= 8);
+    assert!(task["cycles"].as_u64().unwrap() <= 4);
     assert_eq!(task["verified"], task["status"] == "completed");
     let task_id = task["task_id"].as_str().unwrap();
     let store = Store::open(&home.join("fabric.sqlite3")).unwrap();
@@ -764,7 +766,7 @@ async fn selected_trained_praxis_dispatcher_starts_server_and_routes_ordinary_ma
     let response = reqwest::Client::new()
         .post(format!("{base}/v1/tasks/maze4x4/solve"))
         .bearer_auth(API_KEY)
-        .json(&json!({"schema_version":1,"walls":[],"start":0,"goal":1}))
+        .json(&json!({"schema_version":1,"walls":[],"start":0,"goal":1,"mode":"research"}))
         .send()
         .await
         .unwrap();
@@ -777,8 +779,8 @@ async fn selected_trained_praxis_dispatcher_starts_server_and_routes_ordinary_ma
         Some("completed" | "rejected")
     ));
     assert_eq!(outcome["verified"], outcome["status"] == "completed");
-    assert!(outcome["calls"].as_u64().unwrap() <= 32);
-    assert!(outcome["cycles"].as_u64().unwrap() <= 8);
+    assert!(outcome["calls"].as_u64().unwrap() <= 8);
+    assert!(outcome["cycles"].as_u64().unwrap() <= 4);
 
     let task_id = outcome["task_id"].as_str().unwrap();
     let store = Store::open(&home.join("fabric.sqlite3")).unwrap();
