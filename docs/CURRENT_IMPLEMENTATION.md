@@ -34,10 +34,13 @@ checker remains authoritative. An opt-in server smoke loaded the real selected
 CPU-trained Praxis artifact and routed an ordinary maze API task to a selected
 fixture Solver. The route trace includes the Praxis selection ID, revision and
 action alongside its candidate and artifact pins. The task used 2 calls and 4
-cycles; the fixture Solver proposal was rejected by `maze4x4/v1`. This validates
-the persisted Praxis-to-server-to-Engine route, not Noesis competence or a
-successful verified task. The model's 100% same-runner teacher agreement on
-four synthetic cases is not independent evaluation.
+cycles; the fixture Solver proposal was rejected by `maze4x4/v1`. The selected
+Noesis Solver's selection ID and revision are also recorded on the route and
+Solver task pins. The selected-pair route still records its candidate and
+contract but does not yet retain pair-selection log provenance in the task
+trace. This validates the persisted Praxis-to-server-to-Engine route, not
+Noesis competence or a successful verified task. The model's 100% same-runner
+teacher agreement on four synthetic cases is not independent evaluation.
 
 ## Episode-backed project lessons — 2026-12-12
 
@@ -6060,10 +6063,11 @@ Security Kernel scopes `maze.route.select`; Rust rejects unavailable choices,
 keeps call/cycle ceilings, and rechecks the selected Solver or pair candidate,
 artifact and pair contract before dispatch. The trace records the Praxis
 candidate and selection ID/revision/action, input hash, selected route and
-inference child task. Child inference rechecks the loaded selection identity
-along with the model and artifact identity. Direct ID loading remains
-distinguishable because it has no selection record. Reject returns without
-running a Noesis route. Solver and Solver/Critic outcomes still require
+inference child task. Child inference rechecks the loaded Praxis selection
+identity along with the model and artifact identity. The selected Solver route
+also carries the Noesis selection ID/revision/action and validates it at load.
+Direct ID loading remains distinguishable because it has no selection record.
+Reject returns without running a Noesis route. Solver and Solver/Critic outcomes still require
 the independent `maze4x4/v1` checker before an answer is marked verified.
 Server startup supports loading the explicit current Praxis pin together with
 an operator-selected Noesis Solver or pair.

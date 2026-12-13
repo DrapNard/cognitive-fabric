@@ -299,7 +299,7 @@ async fn main() -> Result<()> {
                 &native_candidate_root,
             )?
         };
-        engine.with_registered_modular_noesis_candidates(
+        engine.with_registered_modular_noesis_candidates_with_selections(
             candidates,
             args.approve_native_noesis_candidates,
         )?
@@ -428,19 +428,20 @@ fn load_current_native_praxis_selection(
     Ok((candidate, bundle, pin))
 }
 
+type NativeNoesisStartupModels = std::collections::BTreeMap<
+    cogfabric::jev_model::modular_noesis::NoesisMechanism,
+    (
+        cogfabric::store::native_candidates::NativeModelCandidate,
+        Vec<u8>,
+        Option<cogfabric::store::native_candidates::NativeModelSelection>,
+    ),
+>;
+
 fn load_native_noesis_candidates(
     store: &Store,
     selections: &[String],
     artifact_root: &std::path::Path,
-) -> Result<
-    std::collections::BTreeMap<
-        cogfabric::jev_model::modular_noesis::NoesisMechanism,
-        (
-            cogfabric::store::native_candidates::NativeModelCandidate,
-            Vec<u8>,
-        ),
-    >,
-> {
+) -> Result<NativeNoesisStartupModels> {
     use cogfabric::jev_model::modular_noesis::NoesisMechanism;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -473,7 +474,9 @@ fn load_native_noesis_candidates(
             _ => anyhow::bail!("Unsupported native Noesis candidate role"),
         };
         anyhow::ensure!(
-            models.insert(mechanism, (candidate, bundle)).is_none(),
+            models
+                .insert(mechanism, (candidate, bundle, None))
+                .is_none(),
             "Only one pinned candidate per Noesis mechanism may be loaded"
         );
     }
@@ -484,15 +487,7 @@ fn load_current_native_noesis_selections(
     store: &Store,
     selections: &[String],
     artifact_root: &std::path::Path,
-) -> Result<
-    std::collections::BTreeMap<
-        cogfabric::jev_model::modular_noesis::NoesisMechanism,
-        (
-            cogfabric::store::native_candidates::NativeModelCandidate,
-            Vec<u8>,
-        ),
-    >,
-> {
+) -> Result<NativeNoesisStartupModels> {
     use cogfabric::jev_model::modular_noesis::NoesisMechanism;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -544,7 +539,9 @@ fn load_current_native_noesis_selections(
             _ => unreachable!("selection role was validated"),
         };
         anyhow::ensure!(
-            models.insert(mechanism, (candidate, bundle)).is_none(),
+            models
+                .insert(mechanism, (candidate, bundle, Some(pin)))
+                .is_none(),
             "Only one current candidate per Noesis mechanism may be loaded"
         );
     }

@@ -787,6 +787,14 @@ async fn selected_trained_praxis_dispatcher_starts_server_and_routes_ordinary_ma
     );
     assert_eq!(route["payload"]["action"], "native_solver");
     assert_eq!(route["payload"]["selected_route"]["kind"], "solver");
+    assert_eq!(
+        route["payload"]["selected_route"]["selection_id"],
+        solver_selection.id
+    );
+    assert_eq!(
+        route["payload"]["selected_route"]["selection_revision"],
+        solver_selection.revision
+    );
 
     let solver_pin = events
         .iter()
@@ -799,6 +807,14 @@ async fn selected_trained_praxis_dispatcher_starts_server_and_routes_ordinary_ma
     assert_eq!(
         solver_pin["payload"]["native_candidate_version"],
         solver_selection.candidate_version
+    );
+    assert_eq!(
+        solver_pin["payload"]["native_selection_id"],
+        solver_selection.id
+    );
+    assert_eq!(
+        solver_pin["payload"]["native_selection_revision"],
+        solver_selection.revision
     );
     assert!(events.iter().any(|event| {
         event["kind"] == "verification" && event["payload"]["checker"] == "maze4x4/v1"

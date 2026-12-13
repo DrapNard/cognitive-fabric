@@ -28,6 +28,7 @@ struct LoadedNoesisMechanism {
     artifact_sha256: String,
     native_candidate: Option<(String, u32)>,
     native_capability: Option<String>,
+    native_selection: Option<NativeSelectionIdentity>,
 }
 
 #[derive(Clone)]
@@ -104,6 +105,8 @@ pub struct ModularNoesisIdentity {
     pub artifact_sha256: String,
     pub native_candidate: Option<(String, u32)>,
     pub native_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_selection: Option<NativeSelectionIdentity>,
     pub hidden_width: usize,
 }
 
@@ -624,6 +627,9 @@ impl Engine {
                 "artifact_sha256":pinned.artifact_sha256,
                 "native_candidate_id":pinned.native_candidate.as_ref().map(|candidate| candidate.0.as_str()),
                 "native_candidate_version":pinned.native_candidate.as_ref().map(|candidate| candidate.1),
+                "native_selection_id":pinned.native_selection.as_ref().map(|selection| selection.id.as_str()),
+                "native_selection_revision":pinned.native_selection.as_ref().map(|selection| selection.revision),
+                "native_selection_action":pinned.native_selection.as_ref().map(|selection| selection.action.as_str()),
                 "input_sha256":input_digest,
                 "candidate_conditioned":mechanism == cogfabric_jev_model::modular_noesis::NoesisMechanism::Critic,
                 "max_steps":max_steps,
@@ -940,6 +946,7 @@ impl Engine {
             artifact_sha256: pinned.artifact_sha256.clone(),
             native_candidate: pinned.native_candidate.clone(),
             native_capability: pinned.native_capability.clone(),
+            native_selection: pinned.native_selection.clone(),
             hidden_width: pinned.model.dimensions().hidden_width,
         }
     }
@@ -1003,6 +1010,7 @@ impl Engine {
                     artifact_sha256,
                     native_candidate: None,
                     native_capability: None,
+                    native_selection: None,
                 },
             );
         }
@@ -1045,6 +1053,7 @@ impl Engine {
                     artifact_sha256,
                     native_candidate: None,
                     native_capability: None,
+                    native_selection: None,
                 },
             );
         }
@@ -1131,12 +1140,34 @@ impl Engine {
         >,
         human_approve: bool,
     ) -> Result<Self> {
+        let candidates = candidates
+            .into_iter()
+            .map(|(mechanism, (candidate, bundle))| (mechanism, (candidate, bundle, None)))
+            .collect();
+        self.with_registered_modular_noesis_candidates_with_selections(candidates, human_approve)
+    }
+
+    /// Load registered Noesis roles with their exact current selection records.
+    /// Direct ID loads may omit selection provenance; current-selection loads
+    /// must provide a still-current pin matching the candidate and artifact.
+    pub fn with_registered_modular_noesis_candidates_with_selections(
+        self,
+        candidates: std::collections::BTreeMap<
+            cogfabric_jev_model::modular_noesis::NoesisMechanism,
+            (
+                crate::store::native_candidates::NativeModelCandidate,
+                Vec<u8>,
+                Option<crate::store::native_candidates::NativeModelSelection>,
+            ),
+        >,
+        human_approve: bool,
+    ) -> Result<Self> {
         if candidates.is_empty() || candidates.len() > 5 {
             bail!("Select one to five registered native Noesis candidates")
         }
         let bundles = candidates
             .iter()
-            .map(|(mechanism, (_, bundle))| (*mechanism, bundle.clone()))
+            .map(|(mechanism, (_, bundle, _))| (*mechanism, bundle.clone()))
             .collect();
         let engine = self.with_modular_noesis_bundles(bundles, human_approve)?;
         let mut models = engine
@@ -1145,7 +1176,7 @@ impl Engine {
             .expect("bundle loader populated Noesis models")
             .write()
             .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
-        for (mechanism, (candidate, bundle)) in candidates {
+        for (mechanism, (candidate, bundle, selection)) in candidates {
             if candidate.state != "inactive"
                 || candidate.role != mechanism.canonical_name()
                 || candidate.version == 0
@@ -1160,8 +1191,29 @@ impl Engine {
             if pinned.model.manifest.architecture_id != candidate.architecture_id {
                 bail!("Registered native candidate architecture identity changed")
             }
+            if let Some(selection) = &selection {
+                anyhow::ensure!(
+                    selection.capability == candidate.capability
+                        && selection.role == candidate.role
+                        && selection.candidate_id == candidate.id
+                        && selection.candidate_version == candidate.version
+                        && selection.artifact_sha256 == candidate.artifact_sha256
+                        && selection.revision > 0
+                        && matches!(selection.action.as_str(), "select" | "rollback"),
+                    "Noesis selection record does not match its candidate"
+                );
+                let current = engine
+                    .store
+                    .native_candidate_selection_current(&selection.capability, &selection.role)?
+                    .context("Noesis selection is no longer current")?;
+                anyhow::ensure!(
+                    current.id == selection.id && current.revision == selection.revision,
+                    "Noesis selection changed before the Engine loaded its artifact"
+                );
+            }
             pinned.native_candidate = Some((candidate.id, candidate.version));
             pinned.native_capability = Some(candidate.capability);
+            pinned.native_selection = selection.as_ref().map(NativeSelectionIdentity::from);
         }
         drop(models);
         Ok(engine)
@@ -1206,6 +1258,7 @@ impl Engine {
             artifact_sha256: pinned.artifact_sha256.clone(),
             native_candidate: pinned.native_candidate.clone(),
             native_capability: pinned.native_capability.clone(),
+            native_selection: pinned.native_selection.clone(),
             hidden_width: pinned.model.dimensions().hidden_width,
         })
     }
@@ -1340,6 +1393,7 @@ impl Engine {
                 artifact_sha256: artifact_sha256.clone(),
                 native_candidate: Some((candidate.id.clone(), candidate.version)),
                 native_capability: Some(candidate.capability.clone()),
+                native_selection: Some(NativeSelectionIdentity::from(&selection)),
             },
         );
         if let Err(error) = tx.commit() {
@@ -1354,6 +1408,7 @@ impl Engine {
             artifact_sha256,
             native_candidate: Some((candidate.id, candidate.version)),
             native_capability: Some(candidate.capability),
+            native_selection: Some(NativeSelectionIdentity::from(&selection)),
             hidden_width,
         })
     }
@@ -1493,6 +1548,7 @@ impl Engine {
                 native_capability: Some(
                     crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.to_owned(),
                 ),
+                native_selection: None,
             },
             critic: LoadedNoesisMechanism {
                 model: Arc::new(critic),
@@ -1501,6 +1557,7 @@ impl Engine {
                 native_capability: Some(
                     crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.to_owned(),
                 ),
+                native_selection: None,
             },
             contract,
             contract_sha256: contract_sha256.clone(),
@@ -1621,6 +1678,7 @@ impl Engine {
             artifact_sha256: loaded.artifact_sha256.clone(),
             native_candidate: loaded.native_candidate.clone(),
             native_capability: loaded.native_capability.clone(),
+            native_selection: loaded.native_selection.clone(),
             hidden_width: loaded.model.dimensions().hidden_width,
         })
     }
@@ -3684,7 +3742,10 @@ impl Engine {
                                 "kind":"solver",
                                 "capability":"maze.solve",
                                 "candidate":selected.native_candidate,
-                                "artifact_sha256":selected.artifact_sha256
+                                "artifact_sha256":selected.artifact_sha256,
+                                "selection_id":selected.native_selection.as_ref().map(|selection|&selection.id),
+                                "selection_revision":selected.native_selection.as_ref().map(|selection|selection.revision),
+                                "selection_action":selected.native_selection.as_ref().map(|selection|&selection.action)
                             })
                         }
                         MazeExecutorAction::SolverCriticPair => {
@@ -4147,6 +4208,9 @@ impl Engine {
                         "task_schema_id":manifest.task_schema_id,
                         "native_candidate_id":identity.native_candidate.as_ref().map(|candidate|&candidate.0),
                         "native_candidate_version":identity.native_candidate.as_ref().map(|candidate|candidate.1),
+                        "native_selection_id":identity.native_selection.as_ref().map(|selection|&selection.id),
+                        "native_selection_revision":identity.native_selection.as_ref().map(|selection|selection.revision),
+                        "native_selection_action":identity.native_selection.as_ref().map(|selection|&selection.action),
                         "model_id":identity.model_id,
                         "artifact_sha256":identity.artifact_sha256,
                         "input_sha256":input_sha256,

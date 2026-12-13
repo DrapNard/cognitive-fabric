@@ -21,19 +21,19 @@ Noesis roles do not yet participate in ordinary task orchestration.
 
 The opt-in server smoke now proves current-selection startup and ordinary Engine
 dispatch with the real CPU-trained Praxis candidate. Its route trace records the
-Praxis selection ID/revision/action. It routed to a selected fixture Solver,
-and the independent checker rejected that Solver's proposal. Noesis
-selection-log provenance is not yet propagated into Solver/pair route traces;
-the pair branch and a separately trained Noesis artifact have not completed
-this persistent workflow.
+Praxis and selected Solver selection IDs/revisions/actions. It routed to a
+selected fixture Solver, and the independent checker rejected that Solver's
+proposal. Pair-selection log provenance is not yet propagated into pair route
+traces; the pair branch and a separately trained Noesis artifact have not
+completed this persistent workflow.
 
-**Next verifiable slice:** carry exact current Noesis Solver and pair selection
-IDs/revisions through startup, Engine identities and task traces, including
+**Next verifiable slice:** carry exact current Solver/Critic pair selection
+IDs/revisions through startup, Engine identity and task traces, including
 stale-pin rejection. Then run the persistent path with a separately trained
-`maze.solve` candidate and selected Solver/Critic pair. Verify that only the
-chosen route executes, call and cycle accounting remains bounded, and the
-checker alone controls verified status. Keep candidates inactive and require
-explicit operator approval; same-runner scores remain provenance only.
+Noesis Solver and selected Solver/Critic pair. Verify that only the chosen route
+executes, call and cycle accounting remains bounded, and the checker alone
+controls verified status. Keep candidates inactive and require explicit
+operator approval; same-runner scores remain provenance only.
 
 Evidence to advance: `crates/cogfabric-jev-model/src/praxis_task_schema.rs`,
 `src/engine.rs`, `src/store/native_candidates.rs`,
