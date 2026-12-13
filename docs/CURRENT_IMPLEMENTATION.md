@@ -65,26 +65,30 @@ persisted train-register-select-execute loop. It remains a fixed, reachable 4×4
 maze contract, not general pathfinding or evidence of learned reasoning
 quality. Other candidate task schemas still do not enter ordinary task routing.
 
-## Registered Solver→Critic maze task routing — 2026-12-12
+## Registered Solver–Critic maze task routing — 2026-12-12
 
-When startup explicitly selects a registered Solver→Critic pair, the fixed
-`maze4x4` task route makes one bounded call to each role. The Solver receives
+Trainer revision 0.1.6 adds a version-2 Solver→Critic→Solver contract while
+retaining compatibility with version-1 Solver→Critic candidates. When startup
+selects a version-2 pair, the fixed `maze4x4` task route makes two bounded
+Solver calls and one Critic call. The Solver receives
 the fixed observation without candidate features; its longest legal route
 prefix is encoded with the Critic trainer's candidate features and accompanied
 by the Solver's peer message. The Critic must select its trained terminate
-class before the independent maze checker can accept a complete shortest
-route. Pair, model, artifact, task-input and candidate pins are traced, and
-rejected proposals have no fallback. The registered-pair startup integration
-test exercises this route with fixture artifacts. It establishes composition
-and verification plumbing only; learned pair quality is not established.
-Routing remains limited to this fixed maze contract and one Solver→Critic
-invocation.
+class; its learned reply is passed with the Solver's recurrent state into a
+second Solver pass. The revised proposal goes to the independent maze checker.
+Pair, model, artifact, task-input, message-direction and candidate pins are
+traced, and rejected proposals have no fallback. Pair-session persistence
+stores the feedback Solver state; role cycle counts may differ by one inference
+call, while the scalar session cycle is their lower count. The registered-pair
+startup integration test exercises both directions with fixture artifacts. It
+establishes composition and verification plumbing only; learned pair quality
+is not established. Routing remains limited to this fixed maze contract.
 
 With `--allow-native-noesis-reload`, authenticated
 `POST /v1/jev/noesis-pair/reload` atomically replaces the selected pair at an
 expected selection revision. The Engine keeps both model Arcs and their
 contract in one pair snapshot; one-shot pair inference and the maze route retain
-that snapshot for both role calls, so in-flight work finishes on the old pair.
+that snapshot across all three role calls, so in-flight work finishes on the old pair.
 Reload refuses stale selections and active pair or Solver/Critic sessions.
 Individual Solver/Critic reload and unload routes refuse while a registered
 pair is loaded. Integration coverage verifies active-session and stale-revision
@@ -231,9 +235,11 @@ remain open.
 
 Schema 21 adds a pair-specific immutable registry; schema 22 adds its append-only
 operator selection history with compare-and-swap revisions and rollback.
-`native-candidate register-pair JOB_ID` accepts only a completed, runner-pinned format-2
-Solver→Critic job after checking the report pins, both trained role manifests,
-and the run-bound pair contract. It also requires the Solver's exact 4×4 maze
+`native-candidate register-pair JOB_ID` accepts only a completed, runner-pinned
+format-2 Solver→Critic 0.1.5 job or Solver→Critic→Solver 0.1.6 job after
+checking the report pins, both trained role manifests, direction-specific
+ablations for new jobs, and the run-bound pair contract. It also requires the
+Solver's exact 4×4 maze
 task schema and both roles' trainer dimensions (6 observation, 2 candidate,
 24 hidden, 12 message, 5 output); wrong-schema pairs are rejected before
 registration. It records both roles and their contract as
@@ -252,12 +258,24 @@ quality. Pair outputs remain unverified; the same-runner metric does not
 establish independent quality or competence.
 
 The modular Noesis differentiable training output exposes Arche's projected
-peer message. The lab now supports a joint Solver→Critic training mode with
-receiver loss flowing through the sender projection. Solver message inputs
+peer message. Trainer revision 0.1.6 supports a joint Solver→Critic→Solver
+objective with loss flowing through both message projections; the feedback
+Solver reuses its initial latent and memory state. Solver message inputs
 contain maze observations only; candidate labels/features remain on the Critic
 side. A versioned pair contract binds both role identities and checkpoint
 hashes, direction, width, schema, and run-identity hash. The default independent
-role trainer continues to use zero peer messages.
+role trainer continues to use zero peer messages. The paired report's
+same-runner message ablations are not an independent evaluator or a quality
+gate.
+
+A fresh CPU durable job used seed 991 and 8/4/4 generated mazes for one epoch.
+It completed 24 bounded updates, registered and selected one immutable pair,
+and executed an authenticated native session step using the produced artifact.
+On four held-out test cases, Solver→Critic learned/zero/shuffled candidate
+selection succeeded 0/4 in every condition; Critic→Solver learned/zero/shuffled
+route success was 2/4 in every condition. This validates training, registration
+and execution wiring while showing no measured gain from learned messages. The
+same-runner result is not an independent evaluator or a competence claim.
 
 ## Standalone Solver→Critic pair evaluation — 2026-12-13
 
@@ -5721,7 +5739,8 @@ CLI ingestion. This is hash evidence only; it has no signature or trusted-build
 attestation. Semantic independence and neural safety evaluation are not
 established.
 Noesis model/Adam recovery is implemented experimentally for single roles and
-the Solver→Critic pair (trainer revision 0.1.5 for the pair job profile);
+the Solver→Critic pair (trainer revision 0.1.6 for new pair jobs; 0.1.5
+one-way artifacts remain readable);
 Praxis model/Adam recovery is implemented experimentally for its bounded
 outcome actor-critic profile. Other Praxis
 trainer profiles remain unsupported. Guarded load, replacement and unload now

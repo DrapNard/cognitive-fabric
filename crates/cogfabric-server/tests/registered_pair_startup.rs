@@ -133,7 +133,7 @@ fn prepare_selected_pair(
         1,
         &critic_checkpoint,
     );
-    let pair_contract = ModularNoesisPairContract::solver_to_critic(
+    let pair_contract = ModularNoesisPairContract::solver_critic_bidirectional(
         &solver_manifest,
         &critic_manifest,
         &pair_run_sha256,
@@ -174,7 +174,25 @@ fn prepare_selected_pair(
             "validation_split_sha256":spec.validation_split_sha256,
             "test_split_sha256":spec.test_split_sha256,
             "teacher_model_sha256":teacher_model_sha256
-        }
+        },
+        "pair_communication":[{
+            "format_version":2,
+            "direction":"solver_critic_bidirectional",
+            "message_schema_id":cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID,
+            "message_width":12,
+            "pair_training_run_sha256":pair_run_sha256,
+            "train_candidate_pool_sha256":"a".repeat(64),
+            "validation_candidate_pool_sha256":"b".repeat(64),
+            "test_candidate_pool_sha256":"c".repeat(64),
+            "test":[
+                {"condition":"learned","cases":4,"selected_success_rate":0.25},
+                {"condition":"zero","cases":4,"selected_success_rate":0.25},
+                {"condition":"shuffled_next_case","cases":4,"selected_success_rate":0.25},
+                {"condition":"feedback_learned","cases":4,"selected_success_rate":0.25},
+                {"condition":"feedback_zero","cases":4,"selected_success_rate":0.25},
+                {"condition":"feedback_shuffled_next_case","cases":4,"selected_success_rate":0.25}
+            ]
+        }]
     }))
     .unwrap();
     let result = TrainingResult {
@@ -404,9 +422,15 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
     let step: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(step["result"]["verified"], false);
     assert_eq!(step["result"]["status"], "unverified");
+    assert_eq!(step["result"]["schema_version"], 2);
+    assert!(step["result"]["solver_feedback"].is_object());
     assert_eq!(step["session"]["steps"], 1);
+    assert!(
+        step["session"]["solver_state"]["cycle"].as_u64().unwrap()
+            > step["session"]["critic_state"]["cycle"].as_u64().unwrap()
+    );
     assert_eq!(
-        step["session"]["solver_state"]["cycle"],
+        step["session"]["cycle"],
         step["session"]["critic_state"]["cycle"]
     );
     let (_, replacement_contract) = prepare_selected_pair(&home, "replacement", 1);
@@ -523,8 +547,12 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
             .as_array()
             .unwrap()
             .len(),
-        2
+        3
     );
+    assert!(events.iter().any(|event| {
+        event["kind"] == "native_pair_feedback"
+            && event["payload"]["direction"] == "solver_to_critic_to_solver"
+    }));
     assert!(events.iter().any(|event| {
         event["kind"] == "verification" && event["payload"]["checker"] == "maze4x4/v1"
     }));

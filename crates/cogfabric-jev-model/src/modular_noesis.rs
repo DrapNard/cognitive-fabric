@@ -817,10 +817,13 @@ pub struct ModularNoesisPairContract {
 #[serde(rename_all = "snake_case")]
 pub enum NoesisMessageDirection {
     SolverToCritic,
+    SolverCriticBidirectional,
 }
 
 pub const MODULAR_NOESIS_PAIR_CONTRACT_VERSION: u16 = 1;
 pub const MODULAR_NOESIS_PAIR_SCHEMA_ID: &str = "jev.noesis.solver-critic-message/v1";
+pub const MODULAR_NOESIS_BIDIRECTIONAL_PAIR_CONTRACT_VERSION: u16 = 2;
+pub const MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID: &str = "jev.noesis.solver-critic-message/v2";
 pub const MAX_MODULAR_NOESIS_PAIR_CONTRACT_BYTES: usize = 4096;
 
 impl ModularNoesisPairContract {
@@ -851,12 +854,46 @@ impl ModularNoesisPairContract {
         })
     }
 
+    pub fn solver_critic_bidirectional(
+        solver: &ModularNoesisManifest,
+        critic: &ModularNoesisManifest,
+        pair_training_run_sha256: &str,
+    ) -> Result<Self> {
+        solver.validate_metadata()?;
+        critic.validate_metadata()?;
+        ensure!(
+            solver.mechanism == NoesisMechanism::Solver
+                && critic.mechanism == NoesisMechanism::Critic
+                && solver.message_width == critic.message_width
+                && is_sha256(pair_training_run_sha256),
+            "Bidirectional Solver-Critic roles or message dimensions are incompatible"
+        );
+        Ok(Self {
+            format_version: MODULAR_NOESIS_BIDIRECTIONAL_PAIR_CONTRACT_VERSION,
+            schema_id: MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID.into(),
+            direction: NoesisMessageDirection::SolverCriticBidirectional,
+            sender_model_id: solver.model_id.clone(),
+            sender_artifact_sha256: solver.checkpoint_sha256.clone(),
+            receiver_model_id: critic.model_id.clone(),
+            receiver_artifact_sha256: critic.checkpoint_sha256.clone(),
+            message_width: solver.message_width,
+            pair_training_run_sha256: pair_training_run_sha256.into(),
+        })
+    }
+
     pub fn validate(
         &self,
         sender: &ModularNoesisManifest,
         receiver: &ModularNoesisManifest,
     ) -> Result<()> {
-        let expected = Self::solver_to_critic(sender, receiver, &self.pair_training_run_sha256)?;
+        let expected = match self.direction {
+            NoesisMessageDirection::SolverToCritic => {
+                Self::solver_to_critic(sender, receiver, &self.pair_training_run_sha256)?
+            }
+            NoesisMessageDirection::SolverCriticBidirectional => {
+                Self::solver_critic_bidirectional(sender, receiver, &self.pair_training_run_sha256)?
+            }
+        };
         ensure!(
             self == &expected,
             "Noesis pair contract does not match the pinned role artifacts"
@@ -897,9 +934,12 @@ impl ModularNoesisPairContract {
                     .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
         };
         ensure!(
-            self.format_version == MODULAR_NOESIS_PAIR_CONTRACT_VERSION
+            ((self.format_version == MODULAR_NOESIS_PAIR_CONTRACT_VERSION
                 && self.schema_id == MODULAR_NOESIS_PAIR_SCHEMA_ID
-                && self.direction == NoesisMessageDirection::SolverToCritic
+                && self.direction == NoesisMessageDirection::SolverToCritic)
+                || (self.format_version == MODULAR_NOESIS_BIDIRECTIONAL_PAIR_CONTRACT_VERSION
+                    && self.schema_id == MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID
+                    && self.direction == NoesisMessageDirection::SolverCriticBidirectional))
                 && (1..=MAX_REASONING_PEER_WIDTH).contains(&self.message_width)
                 && valid_model_id(&self.sender_model_id)
                 && valid_model_id(&self.receiver_model_id)
@@ -1177,6 +1217,19 @@ mod tests {
         assert_eq!(contract.schema_id, MODULAR_NOESIS_PAIR_SCHEMA_ID);
         assert_eq!(contract.message_width, 4);
         assert_eq!(contract.contract_sha256().unwrap().len(), 64);
+        let bidirectional =
+            ModularNoesisPairContract::solver_critic_bidirectional(&sender, &receiver, &run_sha256)
+                .unwrap();
+        bidirectional.validate(&sender, &receiver).unwrap();
+        assert_eq!(
+            bidirectional.schema_id,
+            MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID
+        );
+        assert_eq!(
+            ModularNoesisPairContract::from_json_bytes(&bidirectional.to_json_bytes().unwrap())
+                .unwrap(),
+            bidirectional
+        );
         let contract_bytes = contract.to_json_bytes().unwrap();
         assert_eq!(
             ModularNoesisPairContract::from_json_bytes(&contract_bytes).unwrap(),
@@ -1214,6 +1267,9 @@ mod tests {
         let mut mismatched_width = contract.clone();
         mismatched_width.message_width += 1;
         assert!(mismatched_width.validate(&sender, &receiver).is_err());
+        let mut wrong_bidirectional = bidirectional.clone();
+        wrong_bidirectional.schema_id = MODULAR_NOESIS_PAIR_SCHEMA_ID.into();
+        assert!(wrong_bidirectional.validate(&sender, &receiver).is_err());
 
         let mut unknown = serde_json::to_value(&contract).unwrap();
         unknown["allow_unverified"] = serde_json::Value::Bool(true);

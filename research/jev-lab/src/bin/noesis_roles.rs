@@ -19,7 +19,7 @@ use cogfabric_jev_model::{
         LoadedModularNoesis, ModularNoesisInput, ModularNoesisManifest, ModularNoesisModel,
         ModularNoesisPairContract, ModularNoesisTrainInput, NoesisMechanism,
         MODULAR_NOESIS_ARCHITECTURE_ID, MODULAR_NOESIS_ARTIFACT_VERSION,
-        MODULAR_NOESIS_PAIR_SCHEMA_ID,
+        MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID,
     },
     training_checkpoint::{
         decode_noesis_training_checkpoint, encode_noesis_training_checkpoint,
@@ -642,12 +642,12 @@ fn main() -> Result<()> {
             let validation_pool_sha256 = serialized_sha256(&validation_episodes)?;
             let test_pool_sha256 = serialized_sha256(&test_episodes)?;
             let run_identity = PairTrainingRunIdentity {
-                format_version: 1,
+                format_version: 2,
                 trainer_revision: env!("CARGO_PKG_VERSION"),
-                direction: "solver_to_critic",
-                message_schema_id: MODULAR_NOESIS_PAIR_SCHEMA_ID,
+                direction: "solver_critic_bidirectional",
+                message_schema_id: MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID,
                 message_width: MESSAGE_WIDTH,
-                ablation_protocol: "learned_zero_next_case_shuffled_over_identical_ordered_pools",
+                ablation_protocol: "forward_and_feedback_learned_zero_next_case_shuffled_over_identical_ordered_pools",
                 seed,
                 epochs: args.epochs,
                 learning_rate: args.learning_rate,
@@ -729,7 +729,7 @@ fn main() -> Result<()> {
                 serde_json::from_slice(&fs::read(&solver_result.manifest_path)?)?;
             let critic_manifest: ModularNoesisManifest =
                 serde_json::from_slice(&fs::read(&critic_result.manifest_path)?)?;
-            let contract = ModularNoesisPairContract::solver_to_critic(
+            let contract = ModularNoesisPairContract::solver_critic_bidirectional(
                 &solver_manifest,
                 &critic_manifest,
                 &pair_training_run_sha256,
@@ -748,10 +748,10 @@ fn main() -> Result<()> {
             role_results.push(solver_result);
             role_results.push(critic_result);
             pair_communication.push(PairCommunicationSummary {
-                format_version: 1,
+                format_version: 2,
                 seed,
-                direction: "solver_to_critic",
-                message_schema_id: MODULAR_NOESIS_PAIR_SCHEMA_ID,
+                direction: "solver_critic_bidirectional",
+                message_schema_id: MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID,
                 message_width: MESSAGE_WIDTH,
                 pair_training_run_sha256,
                 train_candidate_pool_sha256: train_pool_sha256,
@@ -1454,7 +1454,7 @@ fn pair_episode_loss(
         memory: Tensor::zeros([1, HIDDEN], device),
         steps: REASON_STEPS,
     })?;
-    let received_message = sender.peer_message.repeat_dim(0, CELLS);
+    let received_message = sender.peer_message.clone().repeat_dim(0, CELLS);
     let solver_loss = candidate_loss(
         &pair.solver,
         &episode.maze,
@@ -1465,7 +1465,41 @@ fn pair_episode_loss(
         device,
     )?;
     let mut critic_loss: Option<Tensor<1>> = None;
+    let mut solver_feedback_loss: Option<Tensor<1>> = None;
     for candidate in &episode.candidates {
+        // The Critic's learned reply is consumed by a second Solver pass.
+        // Candidate features remain on the Critic side; the Solver receives
+        // only its original observation and the bounded peer message.
+        let critic_output = pair.critic.forward_training(ModularNoesisTrainInput {
+            observation: tensor2(episode.maze.observation.clone(), [CELLS, OBS_WIDTH], device),
+            candidate_features: tensor2(
+                candidate.features.clone(),
+                [CELLS, CANDIDATE_WIDTH],
+                device,
+            ),
+            attention_mask: tensor2(episode.maze.mask.clone(), [CELLS, CELLS], device),
+            peer_message: received_message.clone(),
+            latent: Tensor::zeros([CELLS, HIDDEN], device),
+            memory: Tensor::zeros([1, HIDDEN], device),
+            steps: REASON_STEPS,
+        })?;
+        let feedback = critic_output.peer_message.repeat_dim(0, CELLS);
+        let solver_feedback = candidate_loss_with_context(
+            &pair.solver,
+            &episode.maze,
+            candidate,
+            NoesisMechanism::Solver,
+            ce,
+            None,
+            feedback,
+            sender.latent.clone(),
+            sender.memory.clone(),
+            device,
+        )?;
+        solver_feedback_loss = Some(match solver_feedback_loss {
+            Some(total) => total + solver_feedback,
+            None => solver_feedback,
+        });
         let loss = candidate_loss_with_peer(
             &pair.critic,
             &episode.maze,
@@ -1484,7 +1518,11 @@ fn pair_episode_loss(
     Ok(
         critic_loss.ok_or_else(|| anyhow::anyhow!("empty Solver-Critic candidate pool"))?
             / episode.candidates.len() as f32
-            + solver_loss * 0.25,
+            + solver_loss * 0.25
+            + solver_feedback_loss
+                .ok_or_else(|| anyhow::anyhow!("empty Solver feedback candidate pool"))?
+                / episode.candidates.len() as f32
+                * 0.25,
     )
 }
 
@@ -1615,11 +1653,145 @@ fn evaluate_pair_ablations(
     } else {
         learned.clone()
     };
-    Ok(vec![
+    let mut metrics = vec![
         evaluate_pair_messages(critic, episodes, &learned, "learned", device)?,
         evaluate_pair_messages(critic, episodes, &zero, "zero", device)?,
         evaluate_pair_messages(critic, episodes, &shuffled, "shuffled_next_case", device)?,
-    ])
+    ];
+    metrics.extend(evaluate_solver_feedback_ablations(
+        solver, critic, episodes, device,
+    )?);
+    Ok(metrics)
+}
+
+fn evaluate_solver_feedback_ablations(
+    solver: &ModularNoesisModel,
+    critic: &ModularNoesisModel,
+    episodes: &[Episode],
+    device: &Device,
+) -> Result<Vec<PairAblationMetrics>> {
+    ensure!(!episodes.is_empty(), "empty Solver feedback evaluation set");
+    let mut feedbacks = Vec::with_capacity(episodes.len());
+    for episode in episodes {
+        let sender = solver.forward_training(ModularNoesisTrainInput {
+            observation: tensor2(episode.maze.observation.clone(), [CELLS, OBS_WIDTH], device),
+            candidate_features: Tensor::zeros([CELLS, CANDIDATE_WIDTH], device),
+            attention_mask: tensor2(episode.maze.mask.clone(), [CELLS, CELLS], device),
+            peer_message: Tensor::zeros([CELLS, MESSAGE_WIDTH], device),
+            latent: Tensor::zeros([CELLS, HIDDEN], device),
+            memory: Tensor::zeros([1, HIDDEN], device),
+            steps: REASON_STEPS,
+        })?;
+        let solver_message = sender.peer_message.clone().repeat_dim(0, CELLS);
+        let mut selected: Option<(f32, Vec<f32>)> = None;
+        for candidate in &episode.candidates {
+            let output = critic.forward_training(ModularNoesisTrainInput {
+                observation: tensor2(episode.maze.observation.clone(), [CELLS, OBS_WIDTH], device),
+                candidate_features: tensor2(
+                    candidate.features.clone(),
+                    [CELLS, CANDIDATE_WIDTH],
+                    device,
+                ),
+                attention_mask: tensor2(episode.maze.mask.clone(), [CELLS, CELLS], device),
+                peer_message: solver_message.clone(),
+                latent: Tensor::zeros([CELLS, HIDDEN], device),
+                memory: Tensor::zeros([1, HIDDEN], device),
+                steps: REASON_STEPS,
+            })?;
+            let score = softmax_at(&output.control_logits.into_data().try_to_vec::<f32>()?, 4);
+            let reply = output.peer_message.into_data().try_to_vec::<f32>()?;
+            ensure!(
+                reply.len() == MESSAGE_WIDTH && reply.iter().all(|value| value.is_finite()),
+                "Critic produced an invalid feedback message"
+            );
+            if selected.as_ref().is_none_or(|(best, _)| score > *best) {
+                selected = Some((score, reply));
+            }
+        }
+        feedbacks.push(
+            selected
+                .ok_or_else(|| anyhow::anyhow!("empty held-out candidate pool"))?
+                .1,
+        );
+    }
+    let zero = vec![vec![0.0; MESSAGE_WIDTH]; episodes.len()];
+    let shuffled = if feedbacks.len() > 1 {
+        (0..feedbacks.len())
+            .map(|index| feedbacks[(index + 1) % feedbacks.len()].clone())
+            .collect()
+    } else {
+        feedbacks.clone()
+    };
+    let learned_metrics = evaluate_solver_feedback_condition(
+        solver,
+        episodes,
+        &feedbacks,
+        "feedback_learned",
+        device,
+    )?;
+    let zero_metrics =
+        evaluate_solver_feedback_condition(solver, episodes, &zero, "feedback_zero", device)?;
+    let shuffled_metrics = evaluate_solver_feedback_condition(
+        solver,
+        episodes,
+        &shuffled,
+        "feedback_shuffled_next_case",
+        device,
+    )?;
+    Ok(vec![learned_metrics, zero_metrics, shuffled_metrics])
+}
+
+fn evaluate_solver_feedback_condition(
+    solver: &ModularNoesisModel,
+    episodes: &[Episode],
+    feedbacks: &[Vec<f32>],
+    condition: &str,
+    device: &Device,
+) -> Result<PairAblationMetrics> {
+    ensure!(
+        episodes.len() == feedbacks.len(),
+        "Solver feedback count does not match evaluation cases"
+    );
+    let mut successes = 0usize;
+    let mut candidate_count = 0usize;
+    let mut total_score = 0.0f64;
+    for (episode, feedback) in episodes.iter().zip(feedbacks) {
+        ensure!(
+            feedback.len() == MESSAGE_WIDTH && feedback.iter().all(|value| value.is_finite()),
+            "Solver feedback message has the wrong width or a non-finite value"
+        );
+        let sender = solver.forward_training(ModularNoesisTrainInput {
+            observation: tensor2(episode.maze.observation.clone(), [CELLS, OBS_WIDTH], device),
+            candidate_features: Tensor::zeros([CELLS, CANDIDATE_WIDTH], device),
+            attention_mask: tensor2(episode.maze.mask.clone(), [CELLS, CELLS], device),
+            peer_message: Tensor::zeros([CELLS, MESSAGE_WIDTH], device),
+            latent: Tensor::zeros([CELLS, HIDDEN], device),
+            memory: Tensor::zeros([1, HIDDEN], device),
+            steps: REASON_STEPS,
+        })?;
+        let output = solver.forward_training(ModularNoesisTrainInput {
+            observation: tensor2(episode.maze.observation.clone(), [CELLS, OBS_WIDTH], device),
+            candidate_features: Tensor::zeros([CELLS, CANDIDATE_WIDTH], device),
+            attention_mask: tensor2(episode.maze.mask.clone(), [CELLS, CELLS], device),
+            peer_message: tensor2(feedback.clone(), [1, MESSAGE_WIDTH], device)
+                .repeat_dim(0, CELLS),
+            latent: sender.latent,
+            memory: sender.memory,
+            steps: REASON_STEPS,
+        })?;
+        let logits = output.candidate_logits.into_data().try_to_vec::<f32>()?;
+        let route = rollout_from_logits(&episode.maze, &logits);
+        successes += usize::from(route_is_success(&episode.maze, &route));
+        total_score += route.len() as f64;
+        candidate_count += episode.candidates.len();
+    }
+    Ok(PairAblationMetrics {
+        condition: condition.to_owned(),
+        cases: episodes.len(),
+        candidates: candidate_count,
+        selected_success_rate: successes as f64 / episodes.len() as f64,
+        mean_success_score: total_score / episodes.len().max(1) as f64,
+    })
 }
 
 fn episode_loss(
@@ -1678,6 +1850,33 @@ fn candidate_loss_with_peer(
     peer_message: Tensor<2>,
     device: &Device,
 ) -> Result<Tensor<1>> {
+    candidate_loss_with_context(
+        model,
+        maze,
+        candidate,
+        mechanism,
+        ce,
+        bce,
+        peer_message,
+        Tensor::zeros([CELLS, HIDDEN], device),
+        Tensor::zeros([1, HIDDEN], device),
+        device,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn candidate_loss_with_context(
+    model: &ModularNoesisModel,
+    maze: &Maze,
+    candidate: &Candidate,
+    mechanism: NoesisMechanism,
+    ce: &burn::nn::loss::CrossEntropyLoss,
+    bce: Option<&burn::nn::loss::BinaryCrossEntropyLoss>,
+    peer_message: Tensor<2>,
+    initial_latent: Tensor<2>,
+    initial_memory: Tensor<2>,
+    device: &Device,
+) -> Result<Tensor<1>> {
     let candidate_features = if mechanism == NoesisMechanism::Solver {
         vec![0.0; CELLS * CANDIDATE_WIDTH]
     } else {
@@ -1688,8 +1887,8 @@ fn candidate_loss_with_peer(
         candidate_features: tensor2(candidate_features, [CELLS, CANDIDATE_WIDTH], device),
         attention_mask: tensor2(maze.mask.clone(), [CELLS, CELLS], device),
         peer_message,
-        latent: Tensor::zeros([CELLS, HIDDEN], device),
-        memory: Tensor::zeros([1, HIDDEN], device),
+        latent: initial_latent,
+        memory: initial_memory,
         steps: REASON_STEPS,
     })?;
     let action_targets = if mechanism == NoesisMechanism::Explorer {
@@ -3033,10 +3232,10 @@ mod tests {
         )
         .unwrap();
         let run_identity = PairTrainingRunIdentity {
-            format_version: 1,
+            format_version: 2,
             trainer_revision: env!("CARGO_PKG_VERSION"),
-            direction: "solver_to_critic",
-            message_schema_id: MODULAR_NOESIS_PAIR_SCHEMA_ID,
+            direction: "solver_critic_bidirectional",
+            message_schema_id: MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID,
             message_width: MESSAGE_WIDTH,
             ablation_protocol: "learned_zero_next_case_shuffled_over_identical_ordered_pools",
             seed,
@@ -3371,7 +3570,7 @@ mod tests {
         let pool_sha256 = serialized_sha256(&episodes).unwrap();
         let messages = pair_messages(&solver, &episodes, &device).unwrap();
         let metrics = evaluate_pair_ablations(&solver, &critic, &episodes, &device).unwrap();
-        assert_eq!(metrics.len(), 3);
+        assert_eq!(metrics.len(), 6);
         assert!(metrics.iter().all(|metric| metric.cases == episodes.len()));
         assert!(metrics.iter().all(|metric| metric.candidates
             == episodes.iter().map(|e| e.candidates.len()).sum::<usize>()));
@@ -3380,7 +3579,14 @@ mod tests {
                 .iter()
                 .map(|m| m.condition.as_str())
                 .collect::<Vec<_>>(),
-            ["learned", "zero", "shuffled_next_case"]
+            [
+                "learned",
+                "zero",
+                "shuffled_next_case",
+                "feedback_learned",
+                "feedback_zero",
+                "feedback_shuffled_next_case"
+            ]
         );
 
         let mut changed_labels = episodes.clone();

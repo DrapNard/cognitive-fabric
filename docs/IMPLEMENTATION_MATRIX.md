@@ -38,7 +38,7 @@ Praxis trainer resume and cross-process equivalence validation remain open.
 ## Durable Noesis optimizer checkpoint recovery — 2026-12-12
 
 **Noesis checkpoint recovery: Implemented experimentally for single roles and
-the Solver→Critic pair.** Trainer revisions 0.1.4 and 0.1.5 write bounded
+the Solver→Critic pair.** Trainer revisions 0.1.4, 0.1.5, and 0.1.6 write bounded
 model and Adam state every eight updates. The Rust supervisor validates role, trainer and architecture
 revisions, seed, learning rate, update budget, dataset and split hashes before
 resuming a checkpointed job or adopting a newer orphan checkpoint. CPU Solver
@@ -50,7 +50,7 @@ held-out metrics matched an uninterrupted 400-update run; serialized artifact
 hashes differed, so byte-for-byte parameter equivalence is not claimed.
 
 **Pair job status:** Implemented experimentally through the durable format-2
-supervisor. Trainer revision 0.1.5 supports exact pair dataset and run pins,
+supervisor. Trainer revision 0.1.6 supports exact pair dataset and run pins,
 checkpoints both models and Adam every eight updates, and restores from a
 validated checkpoint. The pair job uses a 3× model-update budget and combined
 19,824 parameter ceiling; completion validates both artifact manifests and the
@@ -62,11 +62,17 @@ selection. Pair-specific startup loading is implemented experimentally through
 `--native-noesis-pair-current-selection --approve-native-noesis-candidates`.
 The server revalidates the selected job and complete bundle, loads Solver and
 Critic together, and enforces the registered contract digest for pair sessions
-and the fixed maze task route. For `maze4x4` tasks, it runs one bounded Solver
-call and one Critic call; only the Critic terminate class proceeds to the
-independent maze checker. The route and artifact/contract pins are recorded,
-and failed proposals are rejected without fallback. This path is experimental
-and does not establish pair quality.
+and the fixed maze task route. Trainer 0.1.6 adds a versioned
+Solver→Critic→Solver contract while preserving readable 0.1.5 Solver→Critic
+candidates. The pair objective backpropagates through the Critic reply into a
+second recurrent Solver pass. Held-out reports compare learned, zero and
+shuffled messages in both directions; these are same-runner ablations, not
+independent evaluation. For `maze4x4` tasks, the v2 route runs two bounded
+Solver calls and one Critic call; the revised proposal goes to the independent
+maze checker. Pair sessions persist the feedback Solver state and support the
+resulting role-cycle skew. Routes, communication direction and artifact/contract
+pins are recorded, and failed proposals are rejected without fallback. The
+path remains experimental and does not establish pair quality or competence.
 `crates/cogfabric-server/tests/registered_pair_startup.rs` covers the registry
 selection through authenticated durable-session step and the bounded maze task
 route with compact fixture artifacts. Live pair replacement is implemented
@@ -86,10 +92,12 @@ roles (observation 6, candidate 2, hidden 24, message 12, output 5). A pair
 with the correct role names and message contract but an unrelated task schema
 is rejected before an inactive candidate row is written. This prevents a
 mislabelled or dimensionally incompatible artifact from being selected under
-the fixed maze-pair capability. The selected pair now routes the bounded
-`maze4x4` task through one Solver→Critic sequence and the independent checker;
-this experimental execution path does not establish useful learned
-communication.
+the fixed maze-pair capability. Trainer 0.1.6 candidates route the bounded
+`maze4x4` task through Solver→Critic→Solver and the independent checker; older
+0.1.5 candidates retain the Solver→Critic route. The feedback message and
+revised proposal are traced, and held-out zero/shuffled controls are required
+for new registrations. This experimental execution path does not establish
+useful learned communication.
 A real CPU pair job completed end to end through the CLI; standalone SIGTERM
 resume at update 8/64 and deterministic resumed/uninterrupted loss tests pass.
 A supervisor-owned SIGINT after checkpoint step 8 persisted the job as
@@ -97,6 +105,16 @@ A supervisor-owned SIGINT after checkpoint step 8 persisted the job as
 pair bundle. The same-runner metric was 0.25 over four examples. Independent
 evaluation, multi-seed recovery comparisons, and useful cognitive competence
 remain unestablished.
+
+Trainer 0.1.6 was exercised through a fresh CPU durable job (seed 991, 8/4/4
+generated mazes, one epoch), inactive registration, explicit selection and
+native server session inference. It completed 24 bounded model updates and
+produced a 315,853-byte pair bundle. On the four-case held-out test pool,
+Solver→Critic learned/zero/shuffled candidate-selection success was 0/4 in all
+three conditions. Critic→Solver learned/zero/shuffled route success was 2/4 in
+all three conditions. The matched outcomes show the full bidirectional
+training and runtime path, but no measurable message benefit; they do not prove
+competence or independent evaluation.
 
 ## Authenticated Engine task API — 2026-12-12
 
@@ -305,7 +323,7 @@ bounded refinement and learned halting. Critic inference requires an exact
 typed candidate and consumes its separate candidate feature tensor. The
 artifacts are independently hash-pinned and replaceable. `research/jev-lab/src/bin/noesis_roles.rs` now trains all five roles as separate artifacts on procedural 4×4 maze trajectories. Three held-out seeds produced 0% Solver pass@1. Search pass@k and Critic selection were both 100% only because each fixed pool includes a BFS solution and exposes goal membership; treat these as a trivial ceiling, not a reflection result. The trained artifacts were loaded through `LoadedModularNoesis` and executed in the ignored Engine smoke test. They remain research artifacts and have not been promoted. A canonical typed-candidate feature encoder is still outstanding.
 
-`ModularNoesisTensorOutput` exposes the differentiable Arche peer projection. `research/jev-lab/src/bin/noesis_roles.rs --role solver_critic_pair` jointly trains one Solver→Critic direction, keeps candidate labels on the receiver side, and evaluates learned, zero, and rotated-shuffled messages over the same hashed candidate pools. `ModularNoesisPairContract` binds both role/checkpoint identities, direction, message schema/width, and paired run hash. `Engine::infer_modular_noesis_solver_critic` validates that contract against loaded artifacts, refuses candidate-conditioned Solver input, and forwards the emitted message. The authenticated loopback API exposes a bounded one-shot operation at `POST /v1/jev/noesis-pair-step`; it is stateless and does not route ordinary tasks through the pair. Durable sessions use the separate authenticated `POST /v1/jev/noesis-pair-sessions` create/step/close routes, persist both role states atomically under the same contract digest, and interrupt failed calls to prevent replay; see “Durable Solver→Critic pair sessions” below. HTTP tests cover one-shot composition and session auth, persistence, joint state advancement, interruption and closure. Gradient, malformed/mismatched-contract, and random-weight composition tests pass; an actual trained artifact pair also completed the ignored Engine smoke test. The one-seed CPU pilot used eight Solver warm-start updates plus eight joint pair steps (24 model-weight updates total), reducing pair loss 2.6875→2.3875 but test selected-success was 0.25 for learned/zero/shuffled conditions, with mean success scores 0.2209/0.2204/0.2209. The oracle-inclusive maze pools are low-signal and show no useful message gain. Standard independent-role training still sends zero messages; Critic→Solver, broader held-out data, and all other role links remain incomplete. Mark communication Partial; no competence claim.
+`ModularNoesisTensorOutput` exposes the differentiable Arche peer projection. Trainer revision 0.1.6 jointly trains Solver→Critic→Solver: the Critic reply is consumed by a second recurrent Solver pass that reuses the initial Solver latent and memory. Candidate labels and features remain on the Critic side. Version-2 `ModularNoesisPairContract` binds both role/checkpoint identities, direction, message schema/width, and paired run hash; version-1 Solver→Critic contracts remain readable. The Engine validates the contract against loaded artifacts, refuses candidate-conditioned Solver input, forwards both learned messages, and exposes bounded one-shot and durable-session routes. The `maze4x4` task route makes two Solver calls and one Critic call before independent verification. A fresh seed-991 CPU durable run (8/4/4 mazes, one epoch, 24 updates) completed training, registration, explicit selection and native session inference. On four test cases, forward learned/zero/shuffled candidate-selection success was 0/4 in every condition; reverse learned/zero/shuffled route success was 2/4 in every condition. This proves bidirectional training and runtime plumbing, with no measured message benefit. Same-runner ablations are not an independent evaluator; standard single-role training still uses zero peer messages and other role links remain incomplete. Mark communication Partial; no competence claim.
 
 **Engine loading and bounded inference: Implemented experimentally.**
 `Engine::with_modular_noesis_artifacts` loads per-mechanism JSON manifests and
@@ -9402,7 +9420,7 @@ profiles remain unsupported.
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
 | Role-scoped Noesis training and reproducible train/validation/test identities | Implemented experimentally | `research/jev-lab/src/bin/noesis_roles.rs`; `--role` trains one selected role plus the Solver teacher dependency; serialized split hashes bind consumed maze/episode values, with teacher checkpoint digest retained as separate lineage metadata; mutation and role-selection regressions | The current generator is synthetic and fixed-size. This records data identity but does not prove semantic independence, external provenance, or independent evaluation. |
-| Noesis optimizer checkpoint, pair jobs, exact-update recovery, and pair evaluation provenance | Implemented experimentally | `crates/cogfabric-jev-model/src/training_checkpoint.rs`, `src/store/training_jobs.rs`, `src/store/noesis_pair_candidates.rs`, `src/main.rs`, `research/jev-lab/src/bin/noesis_roles.rs`; format-1 checkpoint metadata preserves old single-role decode and adds a distinct pair-run identity; trainer revision 0.1.5 pair profile pins the content-derived dataset, teacher weights, pair run hash, split hashes, 3× update cap and combined 19,824 parameter budget; durable runner validates resume/adoption and report contents, then stores both role artifact bundles plus their pair contract as one inactive bundle. Pair preparation, format-2 create/execute, SIGINT checkpoint/adoption/resume, inactive candidate registration, explicit selection and guarded startup serving completed in CPU CLI/server smokes. Pair-job evidence retains experiment and selected-role pins required by candidate registration. Schema 23 adds a bounded immutable pair-candidate evaluation ledger, exact report retention, explicit approval, integrity-checked read/export, and CLI inspection/record actions. | Training-run and pair evaluation reports are not independent; pair report ledger is provenance only and its supplied evaluator binary digest is not execution attestation; multi-seed recovery and learned competence remain unestablished. Praxis optimizer recovery remains experimental for its bounded outcome actor-critic profile; other Praxis trainers remain unsupported. |
+| Noesis optimizer checkpoint, pair jobs, exact-update recovery, and pair evaluation provenance | Implemented experimentally | `crates/cogfabric-jev-model/src/training_checkpoint.rs`, `src/store/training_jobs.rs`, `src/store/noesis_pair_candidates.rs`, `src/main.rs`, `research/jev-lab/src/bin/noesis_roles.rs`; format-1 checkpoint metadata preserves old single-role decode and adds a distinct pair-run identity; trainer revision 0.1.6 pins the content-derived dataset, teacher weights, pair run hash and split hashes; durable runner caps pair runs at 3× updates/19,824 parameters, validates resume/adoption and direction-specific report contents, and stores both role artifacts plus the versioned pair contract as one inactive bundle. Pair preparation, format-2 create/execute, checkpoint recovery, inactive registration, explicit selection, and actual artifact startup/inference have completed in CPU smokes. The seed-991 four-case ablation measured forward success 0/4 in all message conditions and reverse route success 2/4 in all conditions. Schema 23 retains provenance-only evaluation reports. | Training-run and pair evaluation reports are not independent; pair report ledger is provenance only and its supplied evaluator binary digest is not execution attestation; multi-seed recovery and learned competence remain unestablished. Praxis optimizer recovery remains experimental for its bounded outcome actor-critic profile; other Praxis trainers remain unsupported. |
 
 Verification: research-lab `cargo test --manifest-path research/jev-lab/Cargo.toml
 --bin noesis_roles` passes all 17 role-runner tests; research-lab format check

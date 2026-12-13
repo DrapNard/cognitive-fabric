@@ -39,7 +39,7 @@ fn validate_pair(
         || solver.mechanism != NoesisMechanism::Solver
         || critic.mechanism != NoesisMechanism::Critic
         || solver.entity_ids != critic.entity_ids
-        || solver.cycle != critic.cycle
+        || solver.cycle.abs_diff(critic.cycle) > MAX_PAIR_SESSION_STEPS as u64
     {
         bail!("Noesis pair session identity is invalid")
     }
@@ -63,7 +63,7 @@ impl Store {
             bail!("Noesis pair session state exceeds storage limit")
         }
         let id = Uuid::new_v4().to_string();
-        let cycle = solver_state.cycle as u32;
+        let cycle = solver_state.cycle.min(critic_state.cycle) as u32;
         let timestamp = now()?;
         self.lock()?.execute(
             "INSERT INTO noesis_pair_sessions(id,contract_sha256,solver_state_json,critic_state_json,cycle,revision,steps,status,created,updated) VALUES(?1,?2,?3,?4,?5,0,0,'active',?6,?6)",
@@ -115,7 +115,7 @@ impl Store {
         let critic_state: ModularNoesisState =
             serde_json::from_str(&critic_json).context("Stored Critic session state is invalid")?;
         validate_pair(contract_sha256, &solver_state, &critic_state)?;
-        if solver_state.cycle != cycle as u64 {
+        if solver_state.cycle < cycle as u64 || critic_state.cycle < cycle as u64 {
             bail!("Stored Noesis pair cycle is inconsistent")
         }
         Ok(NoesisPairSession {
@@ -138,8 +138,8 @@ impl Store {
     ) -> Result<NoesisPairSession> {
         crate::security::authorize("human-cli", "jev.noesis.session.step")?;
         validate_pair(&claimed.contract_sha256, &solver_state, &critic_state)?;
-        if solver_state.cycle <= claimed.cycle as u64
-            || solver_state.cycle != critic_state.cycle
+        if solver_state.cycle <= claimed.solver_state.cycle
+            || critic_state.cycle <= claimed.critic_state.cycle
             || solver_state.entity_ids != claimed.solver_state.entity_ids
             || solver_state.model_id != claimed.solver_state.model_id
             || solver_state.artifact_sha256 != claimed.solver_state.artifact_sha256
@@ -154,7 +154,11 @@ impl Store {
         if solver_json.len() > MAX_STATE_BYTES || critic_json.len() > MAX_STATE_BYTES {
             bail!("Noesis pair session state exceeds storage limit")
         }
-        let cycle = solver_state.cycle as u32;
+        // The scalar session cycle is the lower of the two role-local cycle
+        // counts. Bidirectional sessions run Solver twice for each Critic
+        // step, so the role states may legitimately advance by different
+        // amounts while the session revision advances once.
+        let cycle = solver_state.cycle.min(critic_state.cycle) as u32;
         let updated = self.lock()?.execute(
             "UPDATE noesis_pair_sessions SET solver_state_json=?2,critic_state_json=?3,cycle=?4,revision=revision+1,steps=steps+1,status='active',updated=?5 WHERE id=?1 AND revision=?6 AND status='running' AND steps<64",
             params![claimed.id, solver_json, critic_json, cycle, now()?, claimed.revision],
@@ -245,10 +249,10 @@ mod tests {
             .finish_noesis_pair_session_step(
                 &claimed,
                 state(NoesisMechanism::Solver, 2),
-                state(NoesisMechanism::Critic, 2),
+                state(NoesisMechanism::Critic, 1),
             )
             .unwrap();
-        assert_eq!(finished.cycle, 2);
+        assert_eq!(finished.cycle, 1);
         assert_eq!(finished.steps, 1);
         drop(store);
 
@@ -257,7 +261,7 @@ mod tests {
             .claim_noesis_pair_session(&session.id, &contract)
             .unwrap();
         assert_eq!(claimed.solver_state.cycle, 2);
-        assert_eq!(claimed.critic_state.cycle, 2);
+        assert_eq!(claimed.critic_state.cycle, 1);
         store
             .interrupt_noesis_pair_session(&session.id, claimed.revision)
             .unwrap();

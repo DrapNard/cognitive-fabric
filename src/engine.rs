@@ -146,6 +146,8 @@ pub struct ModularNoesisPairOutcome {
     pub pair_contract_sha256: String,
     pub solver: ModularNoesisOutcome,
     pub critic: ModularNoesisOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solver_feedback: Option<ModularNoesisOutcome>,
     pub status: String,
     pub verified: bool,
 }
@@ -708,11 +710,13 @@ impl Engine {
         let pair = self.snapshot_modular_noesis_pair(contract)?;
 
         tokio::pin!(cancel);
+        let bidirectional = contract.direction
+            == cogfabric_jev_model::modular_noesis::NoesisMessageDirection::SolverCriticBidirectional;
         let solver = self
             .infer_modular_noesis_pinned(
                 NoesisMechanism::Solver,
                 pair.solver.clone(),
-                solver_input,
+                solver_input.clone(),
                 attention_mask.clone(),
                 vec![0.0; contract.message_width],
                 solver_state,
@@ -726,7 +730,7 @@ impl Engine {
                 NoesisMechanism::Critic,
                 pair.critic,
                 critic_input,
-                attention_mask,
+                attention_mask.clone(),
                 solver.next_peer_message.clone(),
                 critic_state,
                 max_steps,
@@ -734,11 +738,30 @@ impl Engine {
                 &mut cancel,
             )
             .await?;
+        let solver_feedback = if bidirectional {
+            Some(
+                self.infer_modular_noesis_pinned(
+                    NoesisMechanism::Solver,
+                    pair.solver,
+                    solver_input,
+                    attention_mask,
+                    critic.next_peer_message.clone(),
+                    solver.state.clone(),
+                    max_steps,
+                    halt_threshold,
+                    &mut cancel,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         Ok(ModularNoesisPairOutcome {
-            format_version: 1,
+            format_version: if bidirectional { 2 } else { 1 },
             pair_contract_sha256: contract.contract_sha256()?,
             solver,
             critic,
+            solver_feedback,
             status: "unverified".into(),
             verified: false,
         })
@@ -3437,12 +3460,16 @@ impl Engine {
                         "Loaded Noesis roles are not the exact registered maze4x4 Solver→Critic pair"
                     );
                     let pair_contract_sha256 = pair.contract_sha256.clone();
+                    let bidirectional_pair = pair.contract.direction
+                        == cogfabric_jev_model::modular_noesis::NoesisMessageDirection::SolverCriticBidirectional;
+                    let role_call_count = if bidirectional_pair { 3u32 } else { 2u32 };
                     let task_call_limit =
                         u32::try_from(self.cfg.max_calls).context("Task call limit exceeds u32")?;
                     anyhow::ensure!(
-                        self.cfg.max_calls >= 2
-                            && self.cfg.max_cycles >= 2
-                            && session.resources.calls.saturating_add(2) <= task_call_limit,
+                        self.cfg.max_calls >= role_call_count as usize
+                            && self.cfg.max_cycles >= role_call_count as usize
+                            && session.resources.calls.saturating_add(role_call_count)
+                                <= task_call_limit,
                         "Selected Noesis pair exceeds this task's call or cycle budget"
                     );
                     let task_policy = crate::security::TaskPolicy::native_maze_pair_solver(&id)?;
@@ -3488,7 +3515,9 @@ impl Engine {
                             "pair_contract_sha256":pair_contract_sha256,
                             "input_sha256":input_sha256,
                             "max_pair_invocations":1,
-                            "max_total_role_cycles":self.cfg.max_cycles.min(6),
+                            "communication_direction":if bidirectional_pair {"bidirectional"} else {"solver_to_critic"},
+                            "max_pair_calls":role_call_count,
+                            "max_total_role_cycles":self.cfg.max_cycles.min(role_call_count.saturating_mul(3) as usize),
                             "verified":false
                         }),
                     )?;
@@ -3501,7 +3530,7 @@ impl Engine {
                     )?;
                     let critic_state =
                         self.initialize_modular_noesis_state(NoesisMechanism::Critic, entity_ids)?;
-                    let max_steps = (self.cfg.max_cycles / 2).clamp(1, 3);
+                    let max_steps = (self.cfg.max_cycles / role_call_count as usize).clamp(1, 3);
                     let mut solver_cancel = native_cancel_rx.clone();
                     let solver_cancel_signal = async move {
                         while !*solver_cancel.borrow() {
@@ -3514,7 +3543,7 @@ impl Engine {
                         .infer_modular_noesis_pinned(
                             NoesisMechanism::Solver,
                             pair.solver.clone(),
-                            solver_input,
+                            solver_input.clone(),
                             attention_mask.clone(),
                             vec![0.0; manifest.message_width],
                             solver_state,
@@ -3562,7 +3591,7 @@ impl Engine {
                             NoesisMechanism::Critic,
                             pair.critic,
                             critic_input,
-                            attention_mask,
+                            attention_mask.clone(),
                             solver.next_peer_message.clone(),
                             critic_state,
                             max_steps,
@@ -3587,24 +3616,80 @@ impl Engine {
                         .max_by(|left, right| left.1.total_cmp(right.1))
                         .map(|(index, _)| index)
                         .context("Native Critic returned no maze decision")?;
+                    let mut selected_proposal = proposal.clone();
+                    let mut selected_solver_task_id = solver.task_id.clone();
+                    let mut selected_route_reached_goal = solver_route_reached_goal;
+                    if bidirectional_pair {
+                        let mut feedback_cancel = native_cancel_rx.clone();
+                        let feedback_cancel_signal = async move {
+                            while !*feedback_cancel.borrow() {
+                                if feedback_cancel.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        };
+                        let feedback_solver = self
+                            .infer_modular_noesis_pinned(
+                                NoesisMechanism::Solver,
+                                pair.solver,
+                                solver_input,
+                                attention_mask,
+                                critic.next_peer_message.clone(),
+                                solver.state.clone(),
+                                max_steps,
+                                1.0,
+                                feedback_cancel_signal,
+                            )
+                            .await?;
+                        session.resources.calls = session.resources.calls.saturating_add(1);
+                        session.resources.cycles = session
+                            .resources
+                            .cycles
+                            .saturating_add(feedback_solver.steps as u32);
+                        session.resources.inference_ms += feedback_solver.elapsed_ms;
+                        let (revised_proposal, reached_goal) =
+                            maze.decode_candidate_actions(&feedback_solver.candidate_logits)?;
+                        self.store.event(
+                            &id,
+                            "native_pair_feedback",
+                            "noesis",
+                            json!({
+                                "format_version":1,
+                                "initial_solver_task_id":solver.task_id,
+                                "critic_task_id":critic.task_id,
+                                "feedback_solver_task_id":feedback_solver.task_id,
+                                "initial_candidate_sha256":store::sha256(&serde_json::to_vec(&proposal)?),
+                                "critic_message_sha256":store::sha256(&serde_json::to_vec(&critic.next_peer_message)?),
+                                "revised_candidate_sha256":store::sha256(&serde_json::to_vec(&revised_proposal)?),
+                                "critic_control_class":critic_decision,
+                                "direction":"solver_to_critic_to_solver",
+                                "verified":false
+                            }),
+                        )?;
+                        selected_proposal = revised_proposal;
+                        selected_solver_task_id = feedback_solver.task_id;
+                        selected_route_reached_goal = reached_goal;
+                    }
                     self.store.event(
                         &id,
                         "native_pair_proposal",
                         "noesis",
                         json!({
                             "format_version":1,
-                            "candidate_task_ids":[solver.task_id.clone(),critic.task_id.clone()],
+                            "candidate_task_ids":[solver.task_id.clone(),critic.task_id.clone(),selected_solver_task_id.clone()],
                             "candidate_id":"maze4x4.solver-proposal.v1",
-                            "candidate_sha256":store::sha256(&serde_json::to_vec(&proposal)?),
-                            "solver_route_reached_goal":solver_route_reached_goal,
+                            "candidate_sha256":store::sha256(&serde_json::to_vec(&selected_proposal)?),
+                            "initial_candidate_sha256":store::sha256(&serde_json::to_vec(&proposal)?),
+                            "solver_route_reached_goal":selected_route_reached_goal,
                             "solver_peer_message_sha256":store::sha256(&serde_json::to_vec(&solver.next_peer_message)?),
+                            "communication_direction":if bidirectional_pair {"solver_to_critic_to_solver"} else {"solver_to_critic"},
                             "critic_control_class":critic_decision,
                             "critic_accepted":critic_decision == 4,
                             "verified":false
                         }),
                     )?;
                     session.verification_attempted = true;
-                    if critic_decision != 4 {
+                    if critic_decision != 4 && !bidirectional_pair {
                         self.store.event(
                             &id,
                             "verification",
@@ -3625,7 +3710,7 @@ impl Engine {
                             "rejected".into(),
                         ));
                     }
-                    if let Err(error) = maze.check(&proposal) {
+                    if let Err(error) = maze.check(&selected_proposal) {
                         self.store.event(
                             &id,
                             "verification",
@@ -3651,7 +3736,7 @@ impl Engine {
                     session.verified = true;
                     session.verified_criterion = Some("maze4x4/v1");
                     session.stop_reason = "verified".into();
-                    let answer = serde_json::to_string(&proposal)?;
+                    let answer = serde_json::to_string(&selected_proposal)?;
                     evidence.push(format!(
                         "verified:maze4x4/v1:{}",
                         store::sha256(answer.as_bytes())
@@ -6497,7 +6582,7 @@ mod execution_settings_tests {
             );
             manifests.insert(mechanism, manifest);
         }
-        let contract = ModularNoesisPairContract::solver_to_critic(
+        let contract = ModularNoesisPairContract::solver_critic_bidirectional(
             manifests.get(&NoesisMechanism::Solver).unwrap(),
             manifests.get(&NoesisMechanism::Critic).unwrap(),
             &"a".repeat(64),
@@ -6543,6 +6628,13 @@ mod execution_settings_tests {
         assert_eq!(output.solver.mechanism, NoesisMechanism::Solver);
         assert_eq!(output.critic.mechanism, NoesisMechanism::Critic);
         assert_eq!(
+            output
+                .solver_feedback
+                .as_ref()
+                .map(|feedback| feedback.mechanism),
+            Some(NoesisMechanism::Solver)
+        );
+        assert_eq!(
             output.solver.next_peer_message.len(),
             contract.message_width
         );
@@ -6553,6 +6645,10 @@ mod execution_settings_tests {
         assert_eq!(output.status, "unverified");
         assert!(!output.verified);
         assert_ne!(output.solver.task_id, output.critic.task_id);
+        assert_ne!(
+            output.solver_feedback.as_ref().unwrap().task_id,
+            output.solver.task_id
+        );
         let solver_trace = store.task(&output.solver.task_id).unwrap();
         let critic_trace = store.task(&output.critic.task_id).unwrap();
         assert!(solver_trace["events"]
@@ -6565,6 +6661,46 @@ mod execution_settings_tests {
             .unwrap()
             .iter()
             .any(|event| event["kind"] == "jev_modular_dispatch"));
+
+        let legacy_contract = ModularNoesisPairContract::solver_to_critic(
+            manifests.get(&NoesisMechanism::Solver).unwrap(),
+            manifests.get(&NoesisMechanism::Critic).unwrap(),
+            &"a".repeat(64),
+        )
+        .unwrap();
+        let legacy_output = engine
+            .infer_modular_noesis_solver_critic(
+                &legacy_contract,
+                ModularNoesisInput::new(vec![0.1; 6], vec![0.0; 4]),
+                ModularNoesisInput::new(vec![0.1; 6], vec![0.2; 4]).with_candidate(
+                    TypedHypothesis {
+                        id: "candidate.legacy".into(),
+                        values: vec![StructuredValue::IntegerVector(vec![0, 1])],
+                        confidence: 0.5,
+                        origin: NoesisMechanism::Solver,
+                    },
+                ),
+                vec![1, 1, 1, 1],
+                engine
+                    .initialize_modular_noesis_state(
+                        NoesisMechanism::Solver,
+                        vec!["cell-a".into(), "cell-b".into()],
+                    )
+                    .unwrap(),
+                engine
+                    .initialize_modular_noesis_state(
+                        NoesisMechanism::Critic,
+                        vec!["cell-a".into(), "cell-b".into()],
+                    )
+                    .unwrap(),
+                1,
+                1.0,
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_output.format_version, 1);
+        assert!(legacy_output.solver_feedback.is_none());
 
         let mut wrong_sender = manifests.get(&NoesisMechanism::Solver).unwrap().clone();
         wrong_sender.model_id = "other.solver.v1".into();

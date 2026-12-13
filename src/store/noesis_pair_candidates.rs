@@ -230,7 +230,7 @@ fn pair_job_details(
             && job.spec.capability == NOESIS_PAIR_CAPABILITY
             && job.spec.role == "solver_critic_pair"
             && job.spec.trainer_id == NOESIS_ROLE_TRAINER_ID
-            && job.spec.trainer_revision == NOESIS_ROLE_TRAINER_REVISION
+            && training_jobs::supports_noesis_pair_revision(&job.spec.trainer_revision)
             && job.spec.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
             && job.spec.architecture_revision == "2",
         "Only a completed pinned Solver→Critic pair job can register"
@@ -276,10 +276,12 @@ fn pair_job_details(
     let report: Value =
         crate::strict_json::value(&evaluation, training_jobs::MAX_JOB_RESULT_BYTES)?;
     let identity = report.get("dataset_identity");
-    let train_instances = match job.spec.trainer_config.as_ref().unwrap() {
+    let (train_instances, test_instances) = match job.spec.trainer_config.as_ref().unwrap() {
         TrainingJobConfig::NoesisSolverCriticPair {
-            train_instances, ..
-        } => *train_instances,
+            train_instances,
+            test_instances,
+            ..
+        } => (*train_instances, *test_instances),
         _ => unreachable!(),
     };
     let expected_updates = u64::from(job.spec.max_epochs)
@@ -326,7 +328,113 @@ fn pair_job_details(
                 == Some(teacher_sha256),
         "Pair evaluation report does not match its durable training-job pins"
     );
+    let bidirectional = job.spec.trainer_revision == NOESIS_ROLE_TRAINER_REVISION;
+    let required_conditions: std::collections::BTreeSet<String> = if bidirectional {
+        [
+            "learned",
+            "zero",
+            "shuffled_next_case",
+            "feedback_learned",
+            "feedback_zero",
+            "feedback_shuffled_next_case",
+        ]
+    } else {
+        ["learned", "zero", "shuffled_next_case", "", "", ""]
+    }
+    .into_iter()
+    .filter(|condition| !condition.is_empty())
+    .map(str::to_owned)
+    .collect();
+    let summary = if bidirectional {
+        let pair_runs = report
+            .get("pair_communication")
+            .and_then(Value::as_array)
+            .filter(|runs| runs.len() == 1)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Bidirectional pair report must contain one communication summary")
+            })?;
+        Some(&pair_runs[0])
+    } else {
+        None
+    };
+    let ablation_value = if bidirectional {
+        summary.and_then(|value| value.get("test"))
+    } else {
+        report.get("message_ablations")
+    };
+    let reported_conditions = ablation_value
+        .and_then(Value::as_array)
+        .filter(|ablations| ablations.len() == required_conditions.len())
+        .ok_or_else(|| anyhow::anyhow!("Pair report has an incomplete held-out ablation set"))?
+        .iter()
+        .map(|ablation| {
+            ensure!(
+                ablation.get("cases").and_then(Value::as_u64) == Some(u64::from(test_instances))
+                    && ablation
+                        .get("selected_success_rate")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|value| value.is_finite() && (0.0..=1.0).contains(&value)),
+                "Pair report has an invalid held-out feedback metric"
+            );
+            ablation
+                .get("condition")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("Pair report contains an unnamed ablation"))
+        })
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    let valid_sha = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    if bidirectional {
+        let pair_run = summary.expect("bidirectional summary was validated above");
+        ensure!(
+            pair_run.get("format_version").and_then(Value::as_u64) == Some(2)
+                && pair_run.get("direction").and_then(Value::as_str)
+                    == Some("solver_critic_bidirectional")
+                && pair_run.get("message_schema_id").and_then(Value::as_str)
+                    == Some(cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID)
+                && pair_run.get("message_width").and_then(Value::as_u64) == Some(12)
+                && pair_run
+                    .get("pair_training_run_sha256")
+                    .and_then(Value::as_str)
+                    == Some(pair_run_sha256.as_str())
+                && [
+                "train_candidate_pool_sha256",
+                "validation_candidate_pool_sha256",
+                "test_candidate_pool_sha256",
+            ]
+            .into_iter()
+            .all(|field| {
+                pair_run
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .is_some_and(valid_sha)
+            })
+                && reported_conditions == required_conditions,
+            "Pair communication report does not match its pinned direction or ablation protocol"
+        );
+    } else {
+        ensure!(
+            reported_conditions == required_conditions,
+            "Legacy pair report is missing a required Solver→Critic ablation"
+        );
+    }
     let bundle = validate_bundle(&artifact, &pair_run_sha256)?;
+    let contract = ModularNoesisPairContract::from_json_bytes(&bundle.pair_contract_json)?;
+    let bidirectional = job.spec.trainer_revision == NOESIS_ROLE_TRAINER_REVISION;
+    ensure!(
+        contract.direction
+            == if bidirectional {
+                cogfabric_jev_model::modular_noesis::NoesisMessageDirection::SolverCriticBidirectional
+            } else {
+                cogfabric_jev_model::modular_noesis::NoesisMessageDirection::SolverToCritic
+            },
+        "Pair artifact direction does not match the reviewed trainer revision"
+    );
     ensure!(
         bundle.pair_contract_sha256.len() == 64,
         "Pair contract digest is malformed"
@@ -1056,6 +1164,7 @@ mod tests {
     use crate::store::sha256;
     use crate::store::training_jobs::{
         TrainingJobSpec, TrainingResult, NOESIS_PAIR_PARAMETER_COUNT,
+        NOESIS_PREVIOUS_ROLE_TRAINER_REVISION,
     };
     use cogfabric_jev_model::modular_noesis::{
         encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel,
@@ -1066,6 +1175,7 @@ mod tests {
         pair_run_sha256: &str,
         wrong_critic_role: bool,
         wrong_solver_schema: bool,
+        bidirectional: bool,
     ) -> Vec<u8> {
         let device = cpu_device();
         let solver = ModularNoesisModel::new(
@@ -1112,11 +1222,19 @@ mod tests {
             1,
             &critic_checkpoint,
         );
-        let contract = ModularNoesisPairContract::solver_to_critic(
-            &solver_manifest,
-            &critic_manifest,
-            pair_run_sha256,
-        );
+        let contract = if bidirectional {
+            ModularNoesisPairContract::solver_critic_bidirectional(
+                &solver_manifest,
+                &critic_manifest,
+                pair_run_sha256,
+            )
+        } else {
+            ModularNoesisPairContract::solver_to_critic(
+                &solver_manifest,
+                &critic_manifest,
+                pair_run_sha256,
+            )
+        };
         let (contract_json, contract_sha256) = match contract {
             Ok(contract) => (
                 contract.to_json_bytes().unwrap(),
@@ -1146,6 +1264,7 @@ mod tests {
     fn completed_pair_job(
         wrong_critic_role: bool,
         wrong_solver_schema: bool,
+        legacy: bool,
     ) -> (Store, TrainingJob, std::path::PathBuf) {
         let store = Store::in_memory().unwrap();
         let root = std::env::temp_dir().join(format!("cgf-pair-candidate-{}", Uuid::new_v4()));
@@ -1165,13 +1284,22 @@ mod tests {
         let runner = store
             .register_training_runner(
                 NOESIS_ROLE_TRAINER_ID,
-                NOESIS_ROLE_TRAINER_REVISION,
+                if legacy {
+                    NOESIS_PREVIOUS_ROLE_TRAINER_REVISION
+                } else {
+                    NOESIS_ROLE_TRAINER_REVISION
+                },
                 b"\x7fELF-reviewed-pair-runner",
                 &runner_root,
             )
             .unwrap();
         let pair_run_sha256 = sha256(b"pair-run");
         let teacher_sha256 = sha256(b"teacher");
+        let trainer_revision = if legacy {
+            NOESIS_PREVIOUS_ROLE_TRAINER_REVISION
+        } else {
+            NOESIS_ROLE_TRAINER_REVISION
+        };
         let job = store
             .create_training_job(TrainingJobSpec {
                 format_version: 2,
@@ -1180,7 +1308,7 @@ mod tests {
                 architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
                 architecture_revision: "2".into(),
                 trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
-                trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+                trainer_revision: trainer_revision.into(),
                 trainer_config: Some(TrainingJobConfig::NoesisSolverCriticPair {
                     train_instances: 8,
                     validation_instances: 4,
@@ -1206,26 +1334,85 @@ mod tests {
         let running = store
             .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
             .unwrap();
-        let artifact = pair_artifact(&pair_run_sha256, wrong_critic_role, wrong_solver_schema);
-        let evaluation = serde_json::to_vec(&json!({
-            "evaluator_id":"noesis_roles.paired_test_ablation.v1",
-            "held_out_examples":4,
-            "metric_name":"learned_message_selected_success_rate",
-            "metric_value":0.25,
-            "experiment":"jev_modular_noesis_solver_critic_pair_v1",
-            "selected_role":"solver_critic_pair",
-            "pair_run_sha256":pair_run_sha256,
-            "evaluator_independent":false,
-            "trainer_sha256":runner.sha256,
-            "optimizer_updates":24,
-            "dataset_identity":{
-                "role":"solver_critic_pair","seed":7,"dataset_sha256":sha256(b"dataset"),
-                "train_split_sha256":sha256(b"train"),
-                "validation_split_sha256":sha256(b"validation"),
-                "test_split_sha256":sha256(b"test"),"teacher_model_sha256":teacher_sha256
-            }
-        }))
-        .unwrap();
+        let artifact = pair_artifact(
+            &pair_run_sha256,
+            wrong_critic_role,
+            wrong_solver_schema,
+            !legacy,
+        );
+        let pair_communication = json!({
+            "format_version":if legacy { 1 } else { 2 },
+            "direction":if legacy { "solver_to_critic" } else { "solver_critic_bidirectional" },
+            "message_schema_id":if legacy {
+                cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_PAIR_SCHEMA_ID
+            } else {
+                cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID
+            },
+            "message_width":12,
+            "pair_training_run_sha256":pair_run_sha256,
+            "train_candidate_pool_sha256":sha256(b"train-pool"),
+            "validation_candidate_pool_sha256":sha256(b"validation-pool"),
+            "test_candidate_pool_sha256":sha256(b"test-pool"),
+            "test":[
+                {"condition":"learned","cases":4,"selected_success_rate":0.25},
+                {"condition":"zero","cases":4,"selected_success_rate":0.25},
+                {"condition":"shuffled_next_case","cases":4,"selected_success_rate":0.25},
+                {"condition":"feedback_learned","cases":4,"selected_success_rate":0.25},
+                {"condition":"feedback_zero","cases":4,"selected_success_rate":0.25},
+                {"condition":"feedback_shuffled_next_case","cases":4,"selected_success_rate":0.25}
+            ]
+        });
+        let legacy_ablations = Value::Array(
+            pair_communication["test"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .take(3)
+                .cloned()
+                .collect(),
+        );
+        let evaluation = if legacy {
+            json!({
+                "evaluator_id":"noesis_roles.paired_test_ablation.v1",
+                "held_out_examples":4,
+                "metric_name":"learned_message_selected_success_rate",
+                "metric_value":0.25,
+                "experiment":"jev_modular_noesis_solver_critic_pair_v1",
+                "selected_role":"solver_critic_pair",
+                "pair_run_sha256":pair_run_sha256,
+                "evaluator_independent":false,
+                "trainer_sha256":runner.sha256,
+                "optimizer_updates":24,
+                "dataset_identity":{
+                    "role":"solver_critic_pair","seed":7,"dataset_sha256":sha256(b"dataset"),
+                    "train_split_sha256":sha256(b"train"),
+                    "validation_split_sha256":sha256(b"validation"),
+                    "test_split_sha256":sha256(b"test"),"teacher_model_sha256":teacher_sha256
+                },
+                "message_ablations":legacy_ablations
+            })
+        } else {
+            json!({
+                "evaluator_id":"noesis_roles.paired_test_ablation.v1",
+                "held_out_examples":4,
+                "metric_name":"learned_message_selected_success_rate",
+                "metric_value":0.25,
+                "experiment":"jev_modular_noesis_solver_critic_pair_v1",
+                "selected_role":"solver_critic_pair",
+                "pair_run_sha256":pair_run_sha256,
+                "evaluator_independent":false,
+                "trainer_sha256":runner.sha256,
+                "optimizer_updates":24,
+                "dataset_identity":{
+                    "role":"solver_critic_pair","seed":7,"dataset_sha256":sha256(b"dataset"),
+                    "train_split_sha256":sha256(b"train"),
+                    "validation_split_sha256":sha256(b"validation"),
+                    "test_split_sha256":sha256(b"test"),"teacher_model_sha256":teacher_sha256
+                },
+                "pair_communication":[pair_communication]
+            })
+        };
+        let evaluation = serde_json::to_vec(&evaluation).unwrap();
         let result = TrainingResult {
             artifact_sha256: sha256(&artifact),
             artifact_bytes: artifact.len() as u64,
@@ -1335,8 +1522,36 @@ mod tests {
     }
 
     #[test]
+    fn legacy_one_way_pair_job_and_message_ablations_remain_registerable() {
+        let (store, job, artifact_root) = completed_pair_job(false, false, true);
+        let candidate = store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .unwrap();
+        assert_eq!(
+            job.spec.trainer_revision,
+            NOESIS_PREVIOUS_ROLE_TRAINER_REVISION
+        );
+        assert_eq!(candidate.state, "inactive");
+        assert_eq!(
+            ModularNoesisPairContract::from_json_bytes(
+                &validate_bundle(
+                    &store
+                        .read_training_job_blob(&job, "artifact", &artifact_root)
+                        .unwrap(),
+                    &candidate.pair_run_sha256,
+                )
+                .unwrap()
+                .pair_contract_json
+            )
+            .unwrap()
+            .direction,
+            cogfabric_jev_model::modular_noesis::NoesisMessageDirection::SolverToCritic
+        );
+    }
+
+    #[test]
     fn pair_candidate_registration_is_atomic_inactive_and_pinned_to_one_completed_job() {
-        let (store, job, artifact_root) = completed_pair_job(false, false);
+        let (store, job, artifact_root) = completed_pair_job(false, false, false);
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .unwrap();
@@ -1388,7 +1603,7 @@ mod tests {
 
     #[test]
     fn pair_evaluation_ledger_binds_report_and_is_provenance_only() {
-        let (store, job, artifact_root) = completed_pair_job(false, false);
+        let (store, job, artifact_root) = completed_pair_job(false, false, false);
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .unwrap();
@@ -1503,7 +1718,7 @@ mod tests {
 
     #[test]
     fn pair_evaluation_ledger_rejects_unapproved_mismatched_and_malformed_reports() {
-        let (store, job, artifact_root) = completed_pair_job(false, false);
+        let (store, job, artifact_root) = completed_pair_job(false, false, false);
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .unwrap();
@@ -1576,7 +1791,7 @@ mod tests {
 
     #[test]
     fn pair_candidate_registration_rejects_mixed_role_bundle_without_writing_a_row() {
-        let (store, job, artifact_root) = completed_pair_job(true, false);
+        let (store, job, artifact_root) = completed_pair_job(true, false, false);
         assert!(store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .is_err());
@@ -1586,7 +1801,7 @@ mod tests {
 
     #[test]
     fn pair_candidate_registration_rejects_wrong_solver_task_schema() {
-        let (store, job, artifact_root) = completed_pair_job(false, true);
+        let (store, job, artifact_root) = completed_pair_job(false, true, false);
         assert!(store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .is_err());
@@ -1596,7 +1811,7 @@ mod tests {
 
     #[test]
     fn pair_selection_is_versioned_immutable_and_supports_authorized_rollback() {
-        let (store, job, artifact_root) = completed_pair_job(false, false);
+        let (store, job, artifact_root) = completed_pair_job(false, false, false);
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .unwrap();
@@ -1668,7 +1883,7 @@ mod tests {
 
     #[test]
     fn selected_pair_loads_both_roles_and_rejects_a_different_contract() {
-        let (store, job, artifact_root) = completed_pair_job(false, false);
+        let (store, job, artifact_root) = completed_pair_job(false, false, false);
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .unwrap();

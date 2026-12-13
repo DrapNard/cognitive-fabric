@@ -1616,20 +1616,27 @@ async fn step_noesis_pair_session(
         )
         .await
     {
-        Ok(result) => match server.engine.store.finish_noesis_pair_session_step(
-            &claimed,
-            result.solver.state.clone(),
-            result.critic.state.clone(),
-        ) {
-            Ok(session) => {
-                claim_guard.disarm();
-                Json(json!({"schema_version":1,"result":jev_noesis_pair_response(result),"session":session})).into_response()
+        Ok(result) => {
+            let solver_state = result
+                .solver_feedback
+                .as_ref()
+                .map(|feedback| feedback.state.clone())
+                .unwrap_or_else(|| result.solver.state.clone());
+            match server.engine.store.finish_noesis_pair_session_step(
+                &claimed,
+                solver_state,
+                result.critic.state.clone(),
+            ) {
+                Ok(session) => {
+                    claim_guard.disarm();
+                    Json(json!({"schema_version":1,"result":jev_noesis_pair_response(result),"session":session})).into_response()
+                }
+                Err(_) => error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Noesis pair session persistence failed",
+                ),
             }
-            Err(_) => error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Noesis pair session persistence failed",
-            ),
-        },
+        }
         Err(_) => error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Native Noesis pair inference failed; session was interrupted",
@@ -1921,14 +1928,18 @@ async fn run_jev_noesis_pair_step(
 }
 
 fn jev_noesis_pair_response(result: cogfabric::engine::ModularNoesisPairOutcome) -> Value {
-    json!({
-        "schema_version": 1,
+    let mut response = json!({
+        "schema_version": result.format_version,
         "pair_contract_sha256": result.pair_contract_sha256,
         "status": result.status,
         "verified": result.verified,
         "solver": jev_noesis_response(result.solver),
         "critic": jev_noesis_response(result.critic),
-    })
+    });
+    if let Some(feedback) = result.solver_feedback {
+        response["solver_feedback"] = json!(jev_noesis_response(feedback));
+    }
+    response
 }
 
 #[derive(Deserialize)]

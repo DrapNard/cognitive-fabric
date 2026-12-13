@@ -25,7 +25,8 @@ pub const MAX_TRAINER_REGISTRY_BYTES: u64 = 1_000_000_000;
 pub const MAX_TRAINER_REGISTRY_ENTRIES: u64 = 64;
 pub const NOESIS_ROLE_TRAINER_ID: &str = "jev_lab.noesis_roles";
 pub const NOESIS_LEGACY_TRAINER_REVISION: &str = "0.1.4";
-pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.5";
+pub const NOESIS_PREVIOUS_ROLE_TRAINER_REVISION: &str = "0.1.5";
+pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.6";
 pub const NOESIS_ROLE_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
 pub const NOESIS_ROLE_PARAMETER_COUNT: u32 = 9_912;
 pub const NOESIS_PAIR_PARAMETER_COUNT: u32 = NOESIS_ROLE_PARAMETER_COUNT * 2;
@@ -37,7 +38,16 @@ pub const PRAXIS_ORCHESTRATION_PARAMETER_COUNT: u32 = 21_849;
 pub fn supports_noesis_single_role_revision(revision: &str) -> bool {
     matches!(
         revision,
-        NOESIS_LEGACY_TRAINER_REVISION | NOESIS_ROLE_TRAINER_REVISION
+        NOESIS_LEGACY_TRAINER_REVISION
+            | NOESIS_PREVIOUS_ROLE_TRAINER_REVISION
+            | NOESIS_ROLE_TRAINER_REVISION
+    )
+}
+
+pub fn supports_noesis_pair_revision(revision: &str) -> bool {
+    matches!(
+        revision,
+        NOESIS_PREVIOUS_ROLE_TRAINER_REVISION | NOESIS_ROLE_TRAINER_REVISION
     )
 }
 
@@ -222,7 +232,7 @@ impl TrainingJobSpec {
             ) => {
                 ensure!(
                     self.trainer_id == NOESIS_ROLE_TRAINER_ID
-                        && self.trainer_revision == NOESIS_ROLE_TRAINER_REVISION
+                        && supports_noesis_pair_revision(&self.trainer_revision)
                         && self.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
                         && self.architecture_revision == "2"
                         && self.role == "solver_critic_pair"
