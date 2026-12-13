@@ -67,7 +67,11 @@ Solver→Critic→Solver contract while preserving readable 0.1.5 Solver→Criti
 candidates. The pair objective backpropagates through the Critic reply into a
 second recurrent Solver pass. Held-out reports compare learned, zero and
 shuffled messages in both directions; these are same-runner ablations, not
-independent evaluation. For `maze4x4` tasks, the v2 route runs two bounded
+independent evaluation. `noesis_orphan_recovery_tests::orphan_recovery_waits_for_live_runner_then_adopts_its_checkpoint`
+starts a child inheriting the run lock, verifies recovery is refused while the
+child is live, then kills the child and verifies the exact newer valid
+checkpoint is adopted. This is a focused process/lease regression, not an
+automatic supervisor restart workflow. For `maze4x4` tasks, the v2 route runs two bounded
 Solver calls and one Critic call; the revised proposal goes to the independent
 maze checker. Pair sessions persist the feedback Solver state and support the
 resulting role-cycle skew. Routes, communication direction and artifact/contract

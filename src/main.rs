@@ -7024,8 +7024,8 @@ mod noesis_orphan_recovery_tests {
     };
     use std::{fs, os::unix::fs::DirBuilderExt};
 
-    #[test]
-    fn orphan_recovery_adopts_a_newer_valid_runner_checkpoint() {
+    #[tokio::test]
+    async fn orphan_recovery_waits_for_live_runner_then_adopts_its_checkpoint() {
         let home = std::env::temp_dir().join(format!("cgf-orphan-adopt-{}", uuid::Uuid::new_v4()));
         fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
         let cfg = Config::load(Some(home.clone()), None).unwrap();
@@ -7087,7 +7087,6 @@ mod noesis_orphan_recovery_tests {
             true,
         )
         .unwrap();
-        drop(lease);
 
         let model_state = b"serialized model fixture";
         let optimizer_state = b"serialized Adam fixture";
@@ -7116,6 +7115,17 @@ mod noesis_orphan_recovery_tests {
         let bytes =
             encode_noesis_training_checkpoint(&metadata, model_state, optimizer_state).unwrap();
         fs::write(run_directory.join("training-state.ckpt"), &bytes).unwrap();
+
+        let mut runner_command = tokio::process::Command::new("sleep");
+        runner_command.arg("30");
+        lease.inherit_by(&mut runner_command);
+        let mut runner = runner_command.spawn().unwrap();
+        drop(lease);
+        assert!(
+            recover_orphaned_noesis_training_job(&store, &cfg, &running, running.revision).is_err()
+        );
+        runner.start_kill().unwrap();
+        assert!(!runner.wait().await.unwrap().success());
 
         let (recovered, lease) =
             recover_orphaned_noesis_training_job(&store, &cfg, &running, running.revision).unwrap();

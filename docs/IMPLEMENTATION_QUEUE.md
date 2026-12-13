@@ -49,13 +49,16 @@ registration, evaluation provenance, explicit selection and later Engine use
 exist in bounded profiles. The Solver and Solver/Critic maze paths now have
 CPU-fixture gap-to-subsequent-task coverage. General gap dispatch, automatic
 supervisor restart, several Praxis trainer profiles and independent neural
-evaluation are still absent.
+evaluation are still absent. A focused Noesis recovery regression now holds an
+actual child on the inherited OS lease, verifies that orphan recovery refuses
+while it is live, then verifies adoption of the exact newer valid checkpoint
+after it exits.
 
-**Next verifiable slice:** add supervisor-restart recovery for one already
-supported training profile, proving OS lease ownership, checkpoint adoption,
-exact trainer/data identity, bounded resource accounting and refusal while a
-runner is still live. Keep candidates inactive until a separate reviewed
-selection.
+**Next verifiable slice:** add a cross-process CLI restart regression that
+leaves a runner alive after its supervisor exits, refuses concurrent execution
+while the inherited lease is held, then resumes from the exact adopted
+checkpoint after the runner exits. Keep candidates inactive until a separate
+reviewed selection.
 
 Evidence to advance: `src/training_supervisor.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/`, and the
