@@ -277,16 +277,21 @@ route success was 2/4 in every condition. This validates training, registration
 and execution wiring while showing no measured gain from learned messages. The
 same-runner result is not an independent evaluator or a competence claim.
 
-## Standalone Solver→Critic pair evaluation — 2026-12-13
+## Standalone bidirectional Solver/Critic pair evaluation — 2026-12-13
 
 `research/jev-lab/src/bin/noesis_pair_evaluator.rs` and
 `noesis_pair_evaluation.rs` add a separate bounded evaluator for the selected
-pair's fixed `maze4x4` task route. It validates the exact pair bundle, role
-artifacts, pair contract and input-only held-out snapshot; runs the Solver,
-then the Critic with learned and zero peer messages; and independently checks
-the proposed route for shortest-path legality. Its write-once report binds
-pair, component, contract, snapshot and evaluator hashes. Three CPU fixture
-tests cover successful report binding and pair/snapshot pin denial. Schema 23
+pair's fixed `maze4x4` task route. The outer pair bundle remains format 1;
+the embedded communication contract selects legacy Solver→Critic or
+bidirectional Solver→Critic→Solver execution. V2 evaluation runs the feedback
+Solver with its learned Critic message, a zero message, and a deterministic
+next-case-cyclic shuffled Critic message. Each returned route is checked
+independently for legal moves and shortest length, and the report includes
+per-case candidate hashes and call counts (four Solver and two Critic calls per
+case). Bidirectional shuffling requires at least two held-out cases. Its
+write-once report binds pair, component, contract, snapshot and evaluator hashes.
+Four CPU fixture tests cover both contract paths plus pair/snapshot pin denial.
+Schema 23
 adds an immutable, candidate-linked report ledger exposed by
 `native-candidate record-pair-evaluation`, `pair-evaluations`,
 `pair-evaluation`, and `pair-evaluation-report`. Recording requires explicit
@@ -299,7 +304,18 @@ A fresh seed-991 CPU pair job trained on 8/4/4 generated mazes for one epoch
 completed 24 bounded updates and was registered, evaluated on an 8-case held-out
 input snapshot, recorded in the ledger, and exported with an exact hash match.
 Learned and zero-message verified-route rates were both 0/8; this small
-synthetic result demonstrates the workflow only, not competence.
+synthetic result demonstrates the workflow only, not competence. The current
+v2 evaluator ran the prior CPU-trained bidirectional artifact on a fresh
+8-case generated snapshot (seed 88113): initial Solver/Critic verified routes
+were 0/8, and feedback Solver verified routes were 0/8 under learned, zero and
+shuffled messages. It used the real native artifacts and reported
+`independent_evaluation=false`; this is evaluator compatibility evidence, not
+useful communication or competence evidence. The report SHA-256 was
+`51cbd307ad629f2c60cb09a6c2a2382fbc246b07e6c40c32d999291fef39a0c1`.
+That exact report was recorded against candidate
+`7ec79441-ef67-4adb-98ff-a8ec54b528a6` in the isolated validation home as
+evaluation `f9db5333-1977-4d74-9065-7330f019d4d1`; the registry retained the
+same report hash and kept the candidate inactive.
 
 Engine now also has an experimental Solver→Critic entry point that checks a
 versioned pair contract against the loaded role manifests, rejects candidate

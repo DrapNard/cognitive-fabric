@@ -8,7 +8,10 @@ use cogfabric_jev_lab::noesis_pair_evaluation::{
     evaluate_pair_bundle, EVALUATOR_ID, EVALUATOR_REVISION, MAX_EVALUATION_REPORT_BYTES,
     MAX_PAIR_BUNDLE_BYTES, MAX_PAIR_EVALUATION_CASES,
 };
-use cogfabric_jev_model::MAX_ARTIFACT_BYTES;
+use cogfabric_jev_model::{
+    modular_noesis::{MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID, MODULAR_NOESIS_PAIR_SCHEMA_ID},
+    MAX_ARTIFACT_BYTES,
+};
 use serde::Serialize;
 use std::{
     fs,
@@ -19,7 +22,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     name = "noesis-pair-evaluator",
-    about = "Evaluate a native Solver→Critic pair on a frozen maze snapshot"
+    about = "Evaluate a native Solver/Critic pair on a frozen maze snapshot"
 )]
 struct Args {
     #[command(subcommand)]
@@ -51,8 +54,9 @@ struct Descriptor {
     format_version: u16,
     evaluator_id: &'static str,
     evaluator_revision: &'static str,
-    pair_format_version: u16,
-    pair_contract_schema: &'static str,
+    pair_bundle_format_version: u16,
+    pair_contract_versions: [u16; 2],
+    pair_contract_schemas: [&'static str; 2],
     architecture_id: &'static str,
     architecture_revision: &'static str,
     roles: [&'static str; 2],
@@ -71,11 +75,15 @@ fn main() -> Result<()> {
         Command::Describe => println!(
             "{}",
             serde_json::to_string_pretty(&Descriptor {
-                format_version: 1,
+                format_version: 2,
                 evaluator_id: EVALUATOR_ID,
                 evaluator_revision: EVALUATOR_REVISION,
-                pair_format_version: 1,
-                pair_contract_schema: "jev.noesis.solver-critic-message/v1",
+                pair_bundle_format_version: 1,
+                pair_contract_versions: [1, 2],
+                pair_contract_schemas: [
+                    MODULAR_NOESIS_PAIR_SCHEMA_ID,
+                    MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID,
+                ],
                 architecture_id: "jev.arche.modular_noesis/v2",
                 architecture_revision: "2",
                 roles: ["solver", "critic"],

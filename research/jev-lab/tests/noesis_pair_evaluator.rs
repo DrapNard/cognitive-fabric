@@ -37,6 +37,10 @@ fn role_bundle(role: NoesisMechanism, model_id: &str) -> Vec<u8> {
 }
 
 fn pair_bundle() -> Vec<u8> {
+    pair_bundle_version(1)
+}
+
+fn pair_bundle_version(format_version: u16) -> Vec<u8> {
     let solver_bytes = role_bundle(NoesisMechanism::Solver, "pair-eval.solver");
     let critic_bytes = role_bundle(NoesisMechanism::Critic, "pair-eval.critic");
     let (solver_manifest_bytes, _) =
@@ -48,11 +52,19 @@ fn pair_bundle() -> Vec<u8> {
     let critic_manifest: ModularNoesisManifest =
         serde_json::from_slice(&critic_manifest_bytes).unwrap();
     let pair_run_sha256 = hash(b"pair-evaluator-test-run");
-    let contract = ModularNoesisPairContract::solver_to_critic(
-        &solver_manifest,
-        &critic_manifest,
-        &pair_run_sha256,
-    )
+    let contract = if format_version == 2 {
+        ModularNoesisPairContract::solver_critic_bidirectional(
+            &solver_manifest,
+            &critic_manifest,
+            &pair_run_sha256,
+        )
+    } else {
+        ModularNoesisPairContract::solver_to_critic(
+            &solver_manifest,
+            &critic_manifest,
+            &pair_run_sha256,
+        )
+    }
     .unwrap();
     serde_json::to_vec(&serde_json::json!({
         "format_version":1,
@@ -124,6 +136,68 @@ fn standalone_pair_evaluator_binds_pair_snapshot_report_and_message_ablation() {
         fs::metadata(report_path).unwrap().permissions().mode() & 0o777,
         0o400
     );
+}
+
+#[test]
+fn standalone_pair_evaluator_scores_bidirectional_feedback_ablations() {
+    let root = scratch();
+    let pair = pair_bundle_version(2);
+    let pair_path = root.join("pair-v2.bundle.json");
+    fs::write(&pair_path, &pair).unwrap();
+    let pair_hash = hash(&pair);
+    let snapshot = noesis_maze_snapshot::generate_snapshot(992, 4).unwrap();
+    let snapshot_path = root.join("heldout.json");
+    let (_, snapshot_hash) =
+        noesis_maze_snapshot::write_new_snapshot(&snapshot_path, &snapshot).unwrap();
+    let report_path = root.join("pair-v2-evaluation.json");
+    let output = run(&[
+        "evaluate",
+        "--pair-bundle",
+        pair_path.to_str().unwrap(),
+        "--pair-bundle-sha256",
+        &pair_hash,
+        "--snapshot",
+        snapshot_path.to_str().unwrap(),
+        "--snapshot-sha256",
+        &snapshot_hash,
+        "--report",
+        report_path.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "evaluator failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report_bytes = fs::read(report_path).unwrap();
+    let report: Value = serde_json::from_slice(&report_bytes).unwrap();
+    assert_eq!(report["format_version"], 2);
+    assert_eq!(
+        report["pair_contract_schema"],
+        cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID
+    );
+    assert_eq!(report["case_scores"].as_array().unwrap().len(), 4);
+    assert_eq!(report["inference_calls_by_role"]["solver"], 4);
+    assert_eq!(report["inference_calls_by_role"]["critic"], 2);
+    assert_eq!(report["feedback_message_shuffle"], "next_case_cyclic");
+    let feedback = &report["feedback_summary"];
+    assert!(feedback["learned_verified_routes"].as_u64().unwrap() <= 4);
+    assert!(feedback["zero_message_verified_routes"].as_u64().unwrap() <= 4);
+    assert!(
+        feedback["shuffled_message_verified_routes"]
+            .as_u64()
+            .unwrap()
+            <= 4
+    );
+    assert_eq!(
+        summary["feedback_summary"]["learned_verified_route_rate"],
+        feedback["learned_verified_route_rate"]
+    );
+    for score in report["case_scores"].as_array().unwrap() {
+        assert!(score["feedback"]["learned_candidate_sha256"].is_string());
+        assert!(score["feedback"]["zero_message_candidate_sha256"].is_string());
+        assert!(score["feedback"]["shuffled_message_candidate_sha256"].is_string());
+    }
 }
 
 #[test]

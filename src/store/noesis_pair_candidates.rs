@@ -32,6 +32,33 @@ struct PairEvaluationCaseScore {
     zero_message_critic_class: usize,
     zero_message_critic_accepted: bool,
     zero_message_verified: bool,
+    #[serde(default)]
+    feedback: Option<PairFeedbackCaseScore>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PairFeedbackCaseScore {
+    learned_candidate_sha256: String,
+    learned_reached_goal: bool,
+    learned_verified: bool,
+    zero_message_candidate_sha256: String,
+    zero_message_reached_goal: bool,
+    zero_message_verified: bool,
+    shuffled_message_candidate_sha256: String,
+    shuffled_message_reached_goal: bool,
+    shuffled_message_verified: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PairFeedbackSummary {
+    learned_verified_routes: usize,
+    zero_message_verified_routes: usize,
+    shuffled_message_verified_routes: usize,
+    learned_verified_route_rate: f64,
+    zero_message_verified_route_rate: f64,
+    shuffled_message_verified_route_rate: f64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -65,7 +92,20 @@ struct PairEvaluationReport {
     independent_evaluation: bool,
     independence_limit: String,
     inference_steps_per_role: usize,
+    #[serde(default)]
+    inference_calls_by_role: Option<InferenceCallsByRole>,
+    #[serde(default)]
+    feedback_message_shuffle: Option<String>,
+    #[serde(default)]
+    feedback_summary: Option<PairFeedbackSummary>,
     case_scores: Vec<PairEvaluationCaseScore>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct InferenceCallsByRole {
+    solver: usize,
+    critic: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -529,17 +569,26 @@ fn validate_pair_evaluation_report(
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     };
+    let contract = ModularNoesisPairContract::from_json_bytes(&bundle.pair_contract_json)?;
+    let bidirectional = contract.direction
+        == cogfabric_jev_model::modular_noesis::NoesisMessageDirection::SolverCriticBidirectional;
     ensure!(
-        report.format_version == 1
+        bundle.format_version == 1
+            && report.format_version == if bidirectional { 2 } else { 1 }
             && report.evaluator_id == "jev_lab.noesis_solver_critic_pair_evaluator"
-            && report.evaluator_revision == "0.1.5"
+            && matches!(report.evaluator_revision.as_str(), "0.1.5" | "0.1.6")
             && report.evaluator_execution == "standalone Rust CLI binary"
             && report.evaluator_sha256 == evaluator_sha256
             && report.pair_bundle_sha256 == candidate.artifact_sha256
             && report.pair_run_sha256 == candidate.pair_run_sha256
             && report.pair_contract_sha256 == candidate.pair_contract_sha256
             && report.pair_contract_sha256 == bundle.pair_contract_sha256
-            && report.pair_contract_schema == MODULAR_NOESIS_PAIR_SCHEMA_ID
+            && report.pair_contract_schema
+                == if bidirectional {
+                    cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID
+                } else {
+                    MODULAR_NOESIS_PAIR_SCHEMA_ID
+                }
             && report.architecture_id == MODULAR_NOESIS_ARCHITECTURE_ID
             && report.architecture_revision == "2"
             && report.snapshot_split == "held_out_test"
@@ -548,7 +597,19 @@ fn validate_pair_evaluation_report(
             && report.metric_name == "verified_shortest_route_rate_after_critic_acceptance"
             && !report.independent_evaluation
             && report.inference_steps_per_role == 3
+            && report.feedback_summary.is_some() == bidirectional
+            && report.inference_calls_by_role.is_some() == bidirectional
+            && report.feedback_message_shuffle.as_deref().is_some() == bidirectional
+            && report
+                .feedback_message_shuffle
+                .as_deref()
+                .is_none_or(|shuffle| shuffle == "next_case_cyclic")
+            && report
+                .inference_calls_by_role
+                .as_ref()
+                .is_none_or(|calls| calls.solver == 4 && calls.critic == 2)
             && (1..=1024).contains(&report.cases)
+            && (!bidirectional || report.cases >= 2)
             && report.case_scores.len() == report.cases
             && valid_sha(&report.evaluator_sha256)
             && valid_sha(&report.pair_bundle_sha256)
@@ -581,6 +642,9 @@ fn validate_pair_evaluation_report(
     let mut learned_verified = 0usize;
     let mut zero_accepts = 0usize;
     let mut zero_verified = 0usize;
+    let mut feedback_learned = 0usize;
+    let mut feedback_zero = 0usize;
+    let mut feedback_shuffled = 0usize;
     for score in &report.case_scores {
         ensure!(
             !score.case_id.is_empty()
@@ -598,13 +662,41 @@ fn validate_pair_evaluation_report(
                 && (!score.learned_verified
                     || (score.learned_critic_accepted && score.solver_reached_goal))
                 && (!score.zero_message_verified
-                    || (score.zero_message_critic_accepted && score.solver_reached_goal)),
+                    || (score.zero_message_critic_accepted && score.solver_reached_goal))
+                && score.feedback.is_some() == bidirectional,
             "Pair evaluator report has an invalid or duplicate case score"
         );
         learned_accepts += usize::from(score.learned_critic_accepted);
         learned_verified += usize::from(score.learned_verified);
         zero_accepts += usize::from(score.zero_message_critic_accepted);
         zero_verified += usize::from(score.zero_message_verified);
+        if let Some(feedback) = &score.feedback {
+            for (hash, reached_goal, verified) in [
+                (
+                    &feedback.learned_candidate_sha256,
+                    feedback.learned_reached_goal,
+                    feedback.learned_verified,
+                ),
+                (
+                    &feedback.zero_message_candidate_sha256,
+                    feedback.zero_message_reached_goal,
+                    feedback.zero_message_verified,
+                ),
+                (
+                    &feedback.shuffled_message_candidate_sha256,
+                    feedback.shuffled_message_reached_goal,
+                    feedback.shuffled_message_verified,
+                ),
+            ] {
+                ensure!(
+                    valid_sha(hash) && (!verified || reached_goal),
+                    "Pair feedback report contains an invalid candidate or verification state"
+                );
+            }
+            feedback_learned += usize::from(feedback.learned_verified);
+            feedback_zero += usize::from(feedback.zero_message_verified);
+            feedback_shuffled += usize::from(feedback.shuffled_message_verified);
+        }
     }
     ensure!(
         learned_accepts == report.learned_critic_accepts
@@ -625,6 +717,29 @@ fn validate_pair_evaluation_report(
                 < 1e-12,
         "Pair evaluator report aggregates do not match its case scores"
     );
+    if let Some(summary) = &report.feedback_summary {
+        ensure!(
+            summary.learned_verified_routes == feedback_learned
+                && summary.zero_message_verified_routes == feedback_zero
+                && summary.shuffled_message_verified_routes == feedback_shuffled
+                && summary.learned_verified_route_rate.is_finite()
+                && summary.zero_message_verified_route_rate.is_finite()
+                && summary.shuffled_message_verified_route_rate.is_finite()
+                && (summary.learned_verified_route_rate
+                    - feedback_learned as f64 / report.cases as f64)
+                    .abs()
+                    < 1e-12
+                && (summary.zero_message_verified_route_rate
+                    - feedback_zero as f64 / report.cases as f64)
+                    .abs()
+                    < 1e-12
+                && (summary.shuffled_message_verified_route_rate
+                    - feedback_shuffled as f64 / report.cases as f64)
+                    .abs()
+                    < 1e-12,
+            "Pair feedback report aggregates do not match its case scores"
+        );
+    }
     Ok(())
 }
 
@@ -1452,6 +1567,10 @@ mod tests {
             .unwrap();
         let bundle =
             validate_candidate_artifact_bundle(candidate, &artifacts.artifact_bundle).unwrap();
+        let bidirectional = ModularNoesisPairContract::from_json_bytes(&bundle.pair_contract_json)
+            .unwrap()
+            .direction
+            == cogfabric_jev_model::modular_noesis::NoesisMessageDirection::SolverCriticBidirectional;
         let (solver_manifest_bytes, solver_checkpoint_bytes) =
             decode_artifact_bundle(&bundle.solver_artifact_bundle).unwrap();
         let (critic_manifest_bytes, critic_checkpoint_bytes) =
@@ -1463,16 +1582,20 @@ mod tests {
             LoadedModularNoesis::load_bytes_flex(&critic_manifest_bytes, &critic_checkpoint_bytes)
                 .unwrap();
         let report = PairEvaluationReport {
-            format_version: 1,
+            format_version: if bidirectional { 2 } else { 1 },
             evaluator_id: "jev_lab.noesis_solver_critic_pair_evaluator".into(),
-            evaluator_revision: "0.1.5".into(),
+            evaluator_revision: if bidirectional { "0.1.6" } else { "0.1.5" }.into(),
             evaluator_sha256: sha256(evaluator_bytes),
             evaluator_execution: "standalone Rust CLI binary".into(),
             pair_bundle_sha256: candidate.artifact_sha256.clone(),
             pair_run_sha256: candidate.pair_run_sha256.clone(),
             pair_contract_sha256: candidate.pair_contract_sha256.clone(),
-            pair_contract_schema:
-                cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_PAIR_SCHEMA_ID.into(),
+            pair_contract_schema: if bidirectional {
+                cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID
+                    .into()
+            } else {
+                cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_PAIR_SCHEMA_ID.into()
+            },
             architecture_id: cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID
                 .into(),
             architecture_revision: "2".into(),
@@ -1493,6 +1616,19 @@ mod tests {
             independent_evaluation: false,
             independence_limit: "Separate process; semantic independence is unproven.".into(),
             inference_steps_per_role: 3,
+            inference_calls_by_role: bidirectional.then_some(InferenceCallsByRole {
+                solver: 4,
+                critic: 2,
+            }),
+            feedback_message_shuffle: bidirectional.then(|| "next_case_cyclic".into()),
+            feedback_summary: bidirectional.then_some(PairFeedbackSummary {
+                learned_verified_routes: 1,
+                zero_message_verified_routes: 1,
+                shuffled_message_verified_routes: 0,
+                learned_verified_route_rate: 0.5,
+                zero_message_verified_route_rate: 0.5,
+                shuffled_message_verified_route_rate: 0.0,
+            }),
             case_scores: vec![
                 PairEvaluationCaseScore {
                     case_id: "heldout-1".into(),
@@ -1504,6 +1640,17 @@ mod tests {
                     zero_message_critic_class: 4,
                     zero_message_critic_accepted: true,
                     zero_message_verified: true,
+                    feedback: bidirectional.then_some(PairFeedbackCaseScore {
+                        learned_candidate_sha256: sha256(b"feedback-learned-1"),
+                        learned_reached_goal: true,
+                        learned_verified: true,
+                        zero_message_candidate_sha256: sha256(b"feedback-zero-1"),
+                        zero_message_reached_goal: true,
+                        zero_message_verified: true,
+                        shuffled_message_candidate_sha256: sha256(b"feedback-shuffled-1"),
+                        shuffled_message_reached_goal: false,
+                        shuffled_message_verified: false,
+                    }),
                 },
                 PairEvaluationCaseScore {
                     case_id: "heldout-2".into(),
@@ -1515,6 +1662,17 @@ mod tests {
                     zero_message_critic_class: 4,
                     zero_message_critic_accepted: true,
                     zero_message_verified: false,
+                    feedback: bidirectional.then_some(PairFeedbackCaseScore {
+                        learned_candidate_sha256: sha256(b"feedback-learned-2"),
+                        learned_reached_goal: false,
+                        learned_verified: false,
+                        zero_message_candidate_sha256: sha256(b"feedback-zero-2"),
+                        zero_message_reached_goal: false,
+                        zero_message_verified: false,
+                        shuffled_message_candidate_sha256: sha256(b"feedback-shuffled-2"),
+                        shuffled_message_reached_goal: false,
+                        shuffled_message_verified: false,
+                    }),
                 },
             ],
         };
@@ -1717,6 +1875,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_one_way_pair_evaluation_report_remains_recordable() {
+        let (store, job, artifact_root) = completed_pair_job(false, false, true);
+        let candidate = store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .unwrap();
+        let evaluator_bytes = b"legacy-pair-evaluator-executable";
+        let report = pair_evaluation_report(&store, &candidate, &artifact_root, evaluator_bytes);
+        let evaluation = store
+            .record_noesis_pair_candidate_evaluation(
+                &candidate.id,
+                &report,
+                evaluator_bytes,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(evaluation.evaluator_revision, "0.1.5");
+        assert!(!evaluation.independent_evaluation);
+        assert_eq!(evaluation.report_sha256, sha256(&report));
+        std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn pair_evaluation_ledger_rejects_unapproved_mismatched_and_malformed_reports() {
         let (store, job, artifact_root) = completed_pair_job(false, false, false);
         let candidate = store
@@ -1764,6 +1945,33 @@ mod tests {
             .record_noesis_pair_candidate_evaluation(
                 &candidate.id,
                 &inconsistent,
+                evaluator_bytes,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+
+        let mut inconsistent_feedback = serde_json::from_slice::<Value>(&valid_report).unwrap();
+        inconsistent_feedback["feedback_summary"]["learned_verified_routes"] = json!(2);
+        let inconsistent_feedback = serde_json::to_vec(&inconsistent_feedback).unwrap();
+        assert!(store
+            .record_noesis_pair_candidate_evaluation(
+                &candidate.id,
+                &inconsistent_feedback,
+                evaluator_bytes,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+
+        let mut invalid_feedback_case = serde_json::from_slice::<Value>(&valid_report).unwrap();
+        invalid_feedback_case["case_scores"][0]["feedback"]["learned_verified"] = json!(true);
+        invalid_feedback_case["case_scores"][0]["feedback"]["learned_reached_goal"] = json!(false);
+        let invalid_feedback_case = serde_json::to_vec(&invalid_feedback_case).unwrap();
+        assert!(store
+            .record_noesis_pair_candidate_evaluation(
+                &candidate.id,
+                &invalid_feedback_case,
                 evaluator_bytes,
                 true,
                 &artifact_root,

@@ -7,7 +7,9 @@ use anyhow::{ensure, Context, Result};
 use cogfabric_jev_model::{
     modular_noesis::{
         decode_artifact_bundle, LoadedModularNoesis, ModularNoesisInput, ModularNoesisPairContract,
-        NoesisMechanism, StructuredValue, TypedHypothesis, MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+        NoesisMechanism, NoesisMessageDirection, StructuredValue, TypedHypothesis,
+        MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID, MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+        MODULAR_NOESIS_PAIR_SCHEMA_ID,
     },
     MAX_ARTIFACT_BYTES,
 };
@@ -53,6 +55,40 @@ pub struct PairCaseScore {
     pub zero_message_critic_class: usize,
     pub zero_message_critic_accepted: bool,
     pub zero_message_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<PairFeedbackCaseScore>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairFeedbackCaseScore {
+    pub learned_candidate_sha256: String,
+    pub learned_reached_goal: bool,
+    pub learned_verified: bool,
+    pub zero_message_candidate_sha256: String,
+    pub zero_message_reached_goal: bool,
+    pub zero_message_verified: bool,
+    pub shuffled_message_candidate_sha256: String,
+    pub shuffled_message_reached_goal: bool,
+    pub shuffled_message_verified: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairFeedbackSummary {
+    pub learned_verified_routes: usize,
+    pub zero_message_verified_routes: usize,
+    pub shuffled_message_verified_routes: usize,
+    pub learned_verified_route_rate: f64,
+    pub zero_message_verified_route_rate: f64,
+    pub shuffled_message_verified_route_rate: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceCallsByRole {
+    pub solver: usize,
+    pub critic: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -86,6 +122,12 @@ pub struct PairEvaluationReport {
     pub independent_evaluation: bool,
     pub independence_limit: String,
     pub inference_steps_per_role: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_calls_by_role: Option<InferenceCallsByRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_message_shuffle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_summary: Option<PairFeedbackSummary>,
     pub case_scores: Vec<PairCaseScore>,
 }
 
@@ -102,11 +144,14 @@ pub struct PairEvaluationSummary {
     pub cases: usize,
     pub learned_verified_route_rate: f64,
     pub zero_message_verified_route_rate: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feedback_summary: Option<PairFeedbackSummary>,
     pub independent_evaluation: bool,
 }
 
-/// Evaluate the exact fixed task path used by the registered pair route and
-/// compare learned Solver messages with a zero-message Critic ablation.
+/// Evaluate a fixed-task pair. Legacy v1 pairs retain their original route
+/// metric; v2 pairs additionally evaluate feedback with learned, zero, and
+/// cross-case shuffled Critic messages.
 pub fn evaluate_pair_bundle(
     snapshot_path: &std::path::Path,
     expected_snapshot_sha256: &str,
@@ -162,6 +207,23 @@ pub fn evaluate_pair_bundle(
             && pair_contract_sha256 == pair.pair_contract_sha256,
         "Pair contract does not match the pinned pair bundle"
     );
+    let bidirectional = match contract.direction {
+        NoesisMessageDirection::SolverToCritic => false,
+        NoesisMessageDirection::SolverCriticBidirectional => true,
+    };
+    ensure!(
+        !bidirectional || snapshot.cases.len() >= 2,
+        "Bidirectional feedback ablations require at least two held-out cases"
+    );
+    ensure!(
+        contract.schema_id
+            == if bidirectional {
+                MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID
+            } else {
+                MODULAR_NOESIS_PAIR_SCHEMA_ID
+            },
+        "Pair bundle uses an unsupported communication schema"
+    );
     validate_role(&solver, NoesisMechanism::Solver)?;
     validate_role(&critic, NoesisMechanism::Critic)?;
     ensure!(
@@ -170,10 +232,28 @@ pub fn evaluate_pair_bundle(
     );
 
     let evaluator_sha256 = evaluator_binary_sha256()?;
-    let mut scores = Vec::with_capacity(snapshot.cases.len());
+    let mut intermediates = Vec::with_capacity(snapshot.cases.len());
     for case in &snapshot.cases {
-        scores.push(score_case(case, &solver, &critic)?);
+        intermediates.push(score_case(case, &solver, &critic)?);
     }
+    if bidirectional {
+        for index in 0..intermediates.len() {
+            let shuffled_index = (index + 1) % intermediates.len();
+            let case = &snapshot.cases[index];
+            let feedback = score_feedback(
+                case,
+                &solver,
+                intermediates[index].solver_state.clone(),
+                &intermediates[index].critic_message,
+                &intermediates[shuffled_index].critic_message,
+            )?;
+            intermediates[index].score.feedback = Some(feedback);
+        }
+    }
+    let scores = intermediates
+        .into_iter()
+        .map(|intermediate| intermediate.score)
+        .collect::<Vec<_>>();
     let cases = scores.len();
     ensure!(cases > 0, "Maze snapshot contains no cases");
     let learned_critic_accepts = scores
@@ -189,8 +269,37 @@ pub fn evaluate_pair_bundle(
         .iter()
         .filter(|score| score.zero_message_verified)
         .count();
+    let feedback_summary = if bidirectional {
+        let feedback = scores
+            .iter()
+            .filter_map(|score| score.feedback.as_ref())
+            .collect::<Vec<_>>();
+        ensure!(
+            feedback.len() == cases,
+            "Bidirectional pair evaluation omitted feedback cases"
+        );
+        let learned = feedback.iter().filter(|case| case.learned_verified).count();
+        let zero = feedback
+            .iter()
+            .filter(|case| case.zero_message_verified)
+            .count();
+        let shuffled = feedback
+            .iter()
+            .filter(|case| case.shuffled_message_verified)
+            .count();
+        Some(PairFeedbackSummary {
+            learned_verified_routes: learned,
+            zero_message_verified_routes: zero,
+            shuffled_message_verified_routes: shuffled,
+            learned_verified_route_rate: learned as f64 / cases as f64,
+            zero_message_verified_route_rate: zero as f64 / cases as f64,
+            shuffled_message_verified_route_rate: shuffled as f64 / cases as f64,
+        })
+    } else {
+        None
+    };
     let report = PairEvaluationReport {
-        format_version: 1,
+        format_version: if bidirectional { 2 } else { 1 },
         evaluator_id: EVALUATOR_ID.into(),
         evaluator_revision: EVALUATOR_REVISION.into(),
         evaluator_sha256: evaluator_sha256.clone(),
@@ -220,6 +329,12 @@ pub fn evaluate_pair_bundle(
         independent_evaluation: false,
         independence_limit: "Separate process and pre-generated procedural snapshot do not establish semantic or external-source independence from training; this is not a neural safety evaluation.".into(),
         inference_steps_per_role: REASONING_STEPS,
+        inference_calls_by_role: bidirectional.then_some(InferenceCallsByRole {
+            solver: 4,
+            critic: 2,
+        }),
+        feedback_message_shuffle: bidirectional.then(|| "next_case_cyclic".into()),
+        feedback_summary: feedback_summary.clone(),
         case_scores: scores,
     };
     let report_bytes = serde_json::to_vec_pretty(&report)?;
@@ -239,6 +354,7 @@ pub fn evaluate_pair_bundle(
         cases,
         learned_verified_route_rate: report.learned_verified_route_rate,
         zero_message_verified_route_rate: report.zero_message_verified_route_rate,
+        feedback_summary,
         independent_evaluation: false,
     };
     Ok((report, summary, report_bytes))
@@ -261,7 +377,7 @@ fn score_case(
     case: &MazeCase,
     solver: &LoadedModularNoesis,
     critic: &LoadedModularNoesis,
-) -> Result<PairCaseScore> {
+) -> Result<PairCaseIntermediate> {
     let (observation, attention_mask) = model_inputs(case);
     let solver_input =
         ModularNoesisInput::new(observation.clone(), vec![0.0; CELLS * CANDIDATE_WIDTH]);
@@ -313,10 +429,18 @@ fn score_case(
         &critic_input,
         &[0.0; MESSAGE_WIDTH],
     )?;
+    ensure!(
+        learned_output.next_peer_message.len() == MESSAGE_WIDTH
+            && learned_output
+                .next_peer_message
+                .iter()
+                .all(|value| value.is_finite() && value.abs() <= 1.0),
+        "Critic returned an invalid feedback message"
+    );
     let learned_class = control_class(&learned_output.control_logits)?;
     let zero_class = control_class(&zero_output.control_logits)?;
     let candidate_sha256 = sha256(&serde_json::to_vec(&route)?);
-    Ok(PairCaseScore {
+    let score = PairCaseScore {
         case_id: case.case_id.clone(),
         candidate_sha256,
         solver_reached_goal,
@@ -326,7 +450,101 @@ fn score_case(
         zero_message_critic_class: zero_class,
         zero_message_critic_accepted: zero_class == 4,
         zero_message_verified: zero_class == 4 && shortest_route(case, &route),
+        feedback: None,
+    };
+    Ok(PairCaseIntermediate {
+        score,
+        solver_state: solver_output.state,
+        critic_message: learned_output.next_peer_message,
     })
+}
+
+struct PairCaseIntermediate {
+    score: PairCaseScore,
+    solver_state: cogfabric_jev_model::modular_noesis::ModularNoesisState,
+    critic_message: Vec<f32>,
+}
+
+fn score_feedback(
+    case: &MazeCase,
+    solver: &LoadedModularNoesis,
+    solver_state: cogfabric_jev_model::modular_noesis::ModularNoesisState,
+    learned_message: &[f32],
+    shuffled_message: &[f32],
+) -> Result<PairFeedbackCaseScore> {
+    let (observation, attention_mask) = model_inputs(case);
+    let input = ModularNoesisInput::new(observation, vec![0.0; CELLS * CANDIDATE_WIDTH]);
+    let learned = infer_feedback_solver(
+        solver,
+        &attention_mask,
+        &input,
+        learned_message,
+        solver_state.clone(),
+    )?;
+    let zero = infer_feedback_solver(
+        solver,
+        &attention_mask,
+        &input,
+        &[0.0; MESSAGE_WIDTH],
+        solver_state.clone(),
+    )?;
+    let shuffled = infer_feedback_solver(
+        solver,
+        &attention_mask,
+        &input,
+        shuffled_message,
+        solver_state,
+    )?;
+    for (condition, output) in [
+        ("learned", &learned),
+        ("zero", &zero),
+        ("shuffled", &shuffled),
+    ] {
+        ensure!(
+            output.candidate_logits.len() == CELLS * OUTPUT_WIDTH
+                && output
+                    .candidate_logits
+                    .iter()
+                    .all(|value| value.is_finite()),
+            "Feedback Solver returned invalid {condition} maze logits"
+        );
+    }
+    let (learned_route, learned_reached_goal) = decode_route(case, &learned.candidate_logits);
+    let (zero_route, zero_reached_goal) = decode_route(case, &zero.candidate_logits);
+    let (shuffled_route, shuffled_reached_goal) = decode_route(case, &shuffled.candidate_logits);
+    let learned_verified = learned_reached_goal && shortest_route(case, &learned_route);
+    let zero_verified = zero_reached_goal && shortest_route(case, &zero_route);
+    let shuffled_verified = shuffled_reached_goal && shortest_route(case, &shuffled_route);
+    Ok(PairFeedbackCaseScore {
+        learned_candidate_sha256: sha256(&serde_json::to_vec(&learned_route)?),
+        learned_reached_goal,
+        learned_verified,
+        zero_message_candidate_sha256: sha256(&serde_json::to_vec(&zero_route)?),
+        zero_message_reached_goal: zero_reached_goal,
+        zero_message_verified: zero_verified,
+        shuffled_message_candidate_sha256: sha256(&serde_json::to_vec(&shuffled_route)?),
+        shuffled_message_reached_goal: shuffled_reached_goal,
+        shuffled_message_verified: shuffled_verified,
+    })
+}
+
+fn infer_feedback_solver(
+    solver: &LoadedModularNoesis,
+    attention_mask: &[u8],
+    input: &ModularNoesisInput,
+    peer_message: &[f32],
+    state: cogfabric_jev_model::modular_noesis::ModularNoesisState,
+) -> Result<cogfabric_jev_model::modular_noesis::ModularNoesisOutput> {
+    solver
+        .infer_bounded(
+            attention_mask,
+            peer_message,
+            input,
+            state,
+            REASONING_STEPS,
+            1.0,
+        )
+        .context("Feedback Solver inference failed on fixed maze4x4/v1 input")
 }
 
 fn infer_critic(

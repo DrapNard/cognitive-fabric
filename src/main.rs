@@ -918,7 +918,7 @@ enum NativeCandidateAction {
     EvaluationReport {
         evaluation_id: String,
     },
-    /// Record a bounded separate Solver→Critic pair report; this never activates the candidate.
+    /// Record a bounded separate Solver/Critic pair report; this never activates the candidate.
     RecordPairEvaluation {
         candidate_id: String,
         report: PathBuf,
