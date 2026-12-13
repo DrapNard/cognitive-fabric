@@ -9603,5 +9603,11 @@ as inactive and requires an explicit later operator-controlled Engine load.
 |---|---|---|---|
 | Define a task-specific Praxis observation/action contract for ordinary maze routing | Partial | `crates/cogfabric-jev-model/src/praxis_task_schema.rs` defines a bounded 4×4 wall/start/goal observation, exact loaded Solver/pair availability, remaining-call budget and three actions (Solver, Solver/Critic pair, reject); `ArtifactManifest::for_praxis_maze_executor_dispatch` and manifest validation bind the new schema IDs and 52/3 dimensions; strict encoder, stable action decoder and unavailable-executor negative tests | No durable trainer/job profile, candidate registration path, selected-candidate Engine route, end-to-end train/evaluate/register/select/run evidence or learned competence; existing simulator schema remains incompatible |
 
+Focused Praxis schema/artifact tests pass (10 matching model-crate tests).
+Workspace `cargo fmt --all -- --check`, `cargo check --all-targets`,
+`cargo test --all-targets` (968 root library tests plus enabled workspace
+targets), and strict all-target Clippy pass on 2026-12-13. Ignored artifact and
+installed-client tests were not run.
+
 Schema 17 selection history is a reversible operator deployment choice. It does
 not mutate the immutable candidate record or declare the artifact safe.

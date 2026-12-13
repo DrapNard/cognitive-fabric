@@ -1,6 +1,6 @@
 # Cognitive Fabric v1.0 implementation queue
 
-Last reviewed against `develop/v1.0` at `07f5331` (2026-12-13). This queue
+Last reviewed against `develop/v1.0` at `b7ff609` (2026-12-13). This queue
 prioritizes verifiable work toward the complete architecture; it does not narrow
 the canonical scope in [ARCHITECTURE.md](ARCHITECTURE.md). Status details and
 older evidence remain in [IMPLEMENTATION_MATRIX.md](IMPLEMENTATION_MATRIX.md).

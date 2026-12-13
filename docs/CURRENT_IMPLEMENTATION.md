@@ -6021,3 +6021,9 @@ consumes it yet; the existing Praxis simulator candidate is not compatible.
 The model outputs remain proposals and do not grant capabilities. Focused
 schema/artifact tests cover stable encoding, invalid endpoints/budgets, action
 decoding and unavailable-candidate denials.
+
+Verification on 2026-12-13: `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets` (968 root library tests
+passed and enabled workspace targets passed; external-artifact and installed
+client tests remain ignored), and `cargo clippy --all-targets -- -D warnings`
+pass. The model crate's focused Praxis suite passes all 10 matching tests.
