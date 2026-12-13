@@ -247,6 +247,20 @@ side. A versioned pair contract binds both role identities and checkpoint
 hashes, direction, width, schema, and run-identity hash. The default independent
 role trainer continues to use zero peer messages.
 
+## Standalone Solver→Critic pair evaluation — 2026-12-13
+
+`research/jev-lab/src/bin/noesis_pair_evaluator.rs` and
+`noesis_pair_evaluation.rs` add a separate bounded evaluator for the selected
+pair's fixed `maze4x4` task route. It validates the exact pair bundle, role
+artifacts, pair contract and input-only held-out snapshot; runs the Solver,
+then the Critic with learned and zero peer messages; and independently checks
+the proposed route for shortest-path legality. Its write-once report binds
+pair, component, contract, snapshot and evaluator hashes. Three CPU fixture
+tests cover successful report binding and pair/snapshot pin denial. The report
+deliberately sets `independent_evaluation=false`, does not test Critic ranking
+over candidate pools, and is not connected to a pair-candidate report ledger
+or promotion gate. No real trained-pair evaluation was run in this slice.
+
 Engine now also has an experimental Solver→Critic entry point that checks a
 versioned pair contract against the loaded role manifests, rejects candidate
 features at the Solver input, and forwards the Solver's emitted message to the

@@ -209,7 +209,7 @@ fn is_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn model_inputs(case: &MazeCase) -> (Vec<f32>, Vec<u8>) {
+pub(crate) fn model_inputs(case: &MazeCase) -> (Vec<f32>, Vec<u8>) {
     let mut observation = Vec::with_capacity(CELLS * OBSERVATION_WIDTH);
     let mut mask = vec![0_u8; CELLS * CELLS];
     for cell in 0..CELLS {

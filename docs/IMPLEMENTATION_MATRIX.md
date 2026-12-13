@@ -9397,7 +9397,7 @@ profiles remain unsupported.
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
 | Role-scoped Noesis training and reproducible train/validation/test identities | Implemented experimentally | `research/jev-lab/src/bin/noesis_roles.rs`; `--role` trains one selected role plus the Solver teacher dependency; serialized split hashes bind consumed maze/episode values, with teacher checkpoint digest retained as separate lineage metadata; mutation and role-selection regressions | The current generator is synthetic and fixed-size. This records data identity but does not prove semantic independence, external provenance, or independent evaluation. |
-| Noesis optimizer checkpoint, pair jobs, and exact-update recovery | Implemented experimentally | `crates/cogfabric-jev-model/src/training_checkpoint.rs`, `src/store/training_jobs.rs`, `src/store/noesis_pair_candidates.rs`, `src/main.rs`, `research/jev-lab/src/bin/noesis_roles.rs`; format-1 checkpoint metadata preserves old single-role decode and adds a distinct pair-run identity; trainer revision 0.1.5 pair profile pins the content-derived dataset, teacher weights, pair run hash, split hashes, 3× update cap and combined 19,824 parameter budget; durable runner validates resume/adoption and report contents, then stores both role artifact bundles plus their pair contract as one inactive bundle. Pair preparation, format-2 create/execute, SIGINT checkpoint/adoption/resume, inactive candidate registration, explicit selection and guarded startup serving completed in CPU CLI/server smokes. | Held-out evaluation is same-runner and not independent; pair candidates have no separate evaluator ledger and remain unverified; multi-seed recovery and learned competence remain unestablished. Praxis optimizer recovery remains experimental for its bounded outcome actor-critic profile; other Praxis trainers remain unsupported. |
+| Noesis optimizer checkpoint, pair jobs, and exact-update recovery | Implemented experimentally | `crates/cogfabric-jev-model/src/training_checkpoint.rs`, `src/store/training_jobs.rs`, `src/store/noesis_pair_candidates.rs`, `src/main.rs`, `research/jev-lab/src/bin/noesis_roles.rs`; format-1 checkpoint metadata preserves old single-role decode and adds a distinct pair-run identity; trainer revision 0.1.5 pair profile pins the content-derived dataset, teacher weights, pair run hash, split hashes, 3× update cap and combined 19,824 parameter budget; durable runner validates resume/adoption and report contents, then stores both role artifact bundles plus their pair contract as one inactive bundle. Pair preparation, format-2 create/execute, SIGINT checkpoint/adoption/resume, inactive candidate registration, explicit selection and guarded startup serving completed in CPU CLI/server smokes. A separate bounded pair evaluator now produces task-level, hash-bound reports, but no pair-candidate report ledger exists. | Training-run reports are not independent; standalone evaluator reports are not candidate-linked and correctly retain `independent_evaluation=false`; multi-seed recovery and learned competence remain unestablished. Praxis optimizer recovery remains experimental for its bounded outcome actor-critic profile; other Praxis trainers remain unsupported. |
 
 Verification: research-lab `cargo test --manifest-path research/jev-lab/Cargo.toml
 --bin noesis_roles` passes all 17 role-runner tests; research-lab format check
@@ -9509,6 +9509,16 @@ research-lab all-target tests, strict Clippy and format checks also passed.
 
 The ledger records provenance only. It does not activate, promote, or mark a
 candidate safe or independently evaluated.
+
+## Frozen Solver→Critic pair route evaluator — 2026-12-13
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Separate pair evaluation on a frozen input-only snapshot | Partial | `research/jev-lab/src/bin/noesis_pair_evaluator.rs` and `noesis_pair_evaluation.rs`: validates exact format-1 pair bundle, role dimensions and pair contract; runs bounded Solver inference, Critic inference with learned and zero messages, and an independent shortest-route check; write-once report binds pair, role checkpoint, contract, snapshot and evaluator hashes; three CLI integration tests cover report output and hash/contract denials | Uses the Solver's one greedy route rather than a Critic candidate pool; report says `independent_evaluation=false`; no pair-candidate report ledger, external snapshot provenance or promotion gate; no real trained-pair evaluation has been run through this executable |
+
+The metric is the fixed task's verified route rate after Critic acceptance. It
+does not establish useful communication, arbitrary candidate ranking, neural
+safety, or general reasoning competence.
 
 ## Native candidate options in capability-gap preparation — 2026-12-12
 
