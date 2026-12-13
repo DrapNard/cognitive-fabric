@@ -5,7 +5,7 @@
 
 use crate::{security, store::Store};
 use anyhow::{bail, ensure, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -307,19 +307,25 @@ impl Store {
                 "Invalid episodic memory mode filter"
             );
         }
-        let db = self.lock()?;
-        let mut statement = db.prepare(
-            "SELECT r.id,r.task_id,r.task_status,r.task_mode,r.objective_sha256,r.result_sha256,r.evidence_sha256,r.record_sha256,r.created FROM episodic_memory_records r WHERE (?1 IS NULL OR r.task_status=?1) AND (?2 IS NULL OR r.task_mode=?2) AND (?3 IS NULL OR EXISTS(SELECT 1 FROM episodic_memory_tags t WHERE t.record_id=r.id AND t.tag=?3)) AND NOT EXISTS(SELECT 1 FROM episodic_memory_revocations v WHERE v.record_id=r.id) ORDER BY r.created DESC,r.id LIMIT ?4"
-        )?;
-        let records = statement
-            .query_map(params![status, mode, tag, limit], record_from_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let records = {
+            let mut statement = tx.prepare(
+                "SELECT r.id,r.task_id,r.task_status,r.task_mode,r.objective_sha256,r.result_sha256,r.evidence_sha256,r.record_sha256,r.created FROM episodic_memory_records r WHERE (?1 IS NULL OR r.task_status=?1) AND (?2 IS NULL OR r.task_mode=?2) AND (?3 IS NULL OR EXISTS(SELECT 1 FROM episodic_memory_tags t WHERE t.record_id=r.id AND t.tag=?3)) AND NOT EXISTS(SELECT 1 FROM episodic_memory_revocations v WHERE v.record_id=r.id) ORDER BY r.created DESC,r.id LIMIT ?4"
+            )?;
+            let rows = statement
+                .query_map(params![status, mode, tag, limit], record_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
         let mut verified = Vec::with_capacity(records.len());
         for mut record in records {
-            record.tags = tags_for(&db, &record.id)?;
+            record.tags = tags_for(&tx, &record.id)?;
             record.validate()?;
+            validate_source_snapshot(&tx, &record)?;
             verified.push(record);
         }
+        tx.commit()?;
         Ok(verified)
     }
 
@@ -328,21 +334,26 @@ impl Store {
     pub fn episodic_memory(&self, id: &str) -> Result<Option<EpisodicMemoryRecord>> {
         security::authorize("human-cli", "episodic_memory.search")?;
         ensure!(uuid(id), "Invalid episodic memory identity");
-        let db = self.lock()?;
-        let record = db.query_row(
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let record = tx.query_row(
             "SELECT id,task_id,task_status,task_mode,objective_sha256,result_sha256,evidence_sha256,record_sha256,created FROM episodic_memory_records WHERE id=?1",
             [id], record_from_row,
         ).optional()?;
         let Some(mut record) = record else {
             return Ok(None);
         };
-        record.tags = tags_for(&db, id)?;
-        record.revoked = db.query_row(
+        record.tags = tags_for(&tx, id)?;
+        record.revoked = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM episodic_memory_revocations WHERE record_id=?1)",
             [id],
             |row| row.get(0),
         )?;
         record.validate()?;
+        if !record.revoked {
+            validate_source_snapshot(&tx, &record)?;
+        }
+        tx.commit()?;
         Ok(Some(record))
     }
 }
@@ -398,6 +409,11 @@ pub(crate) fn project_memory_episode_revocations(
             episode.record_sha256 == evidence.sha256,
             "Project memory episodic evidence checksum does not match"
         );
+        if episode.revoked {
+            revoked_ids.insert(episode.id);
+            continue;
+        }
+        validate_source_snapshot(db, &episode)?;
 
         let mut statement = db.prepare(
             "SELECT CASE WHEN length(CAST(payload AS BLOB))<=16000 THEN payload END FROM events WHERE task_id=?1 AND kind='project_profile_snapshot' AND source='interface' ORDER BY id DESC LIMIT 65",
@@ -420,24 +436,60 @@ pub(crate) fn project_memory_episode_revocations(
                 "Episodic evidence belongs to a different project profile"
             );
         }
-        if episode.revoked {
-            revoked_ids.insert(episode.id);
-        }
     }
     Ok(revoked_ids)
 }
 
-fn evidence_digest(tx: &Transaction<'_>, task_id: &str) -> Result<String> {
-    let (count, bytes): (u64, u64) = tx.query_row(
-        "SELECT count(*),coalesce(sum(length(CAST(kind AS BLOB))+length(CAST(source AS BLOB))+length(CAST(payload AS BLOB))),0) FROM events WHERE task_id=?1",
+fn validate_source_snapshot(db: &Connection, record: &EpisodicMemoryRecord) -> Result<()> {
+    let (objective, result, status, mode): (Option<String>, Option<String>, String, String) = db
+        .query_row(
+            "SELECT CASE WHEN length(CAST(query AS BLOB))<=?2 THEN query END, \
+                    CASE WHEN length(CAST(answer AS BLOB))<=?3 THEN answer END,status,mode \
+             FROM tasks WHERE id=?1",
+            params![
+                record.task_id,
+                MAX_EPISODIC_OBJECTIVE_BYTES,
+                MAX_EPISODIC_RESULT_BYTES
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("Episodic source task is missing"))?;
+    let objective =
+        objective.ok_or_else(|| anyhow::anyhow!("Episodic source objective exceeds its bound"))?;
+    let result =
+        result.ok_or_else(|| anyhow::anyhow!("Episodic source result exceeds its bound"))?;
+    ensure!(
+        terminal_status(&status)
+            && status == record.task_status
+            && mode == record.task_mode
+            && crate::store::sha256(objective.as_bytes()) == record.objective_sha256
+            && crate::store::sha256(result.as_bytes()) == record.result_sha256,
+        "Episodic source task snapshot changed after publication"
+    );
+    ensure!(
+        evidence_digest(db, &record.task_id)? == record.evidence_sha256,
+        "Episodic source task evidence changed after publication"
+    );
+    Ok(())
+}
+
+fn evidence_digest(db: &Connection, task_id: &str) -> Result<String> {
+    // Publication and revocation audit markers are bookkeeping for this
+    // subsystem, not task evidence; excluding them keeps the source digest
+    // stable when those markers are appended after publication.
+    let (count, bytes): (u64, u64) = db.query_row(
+        "SELECT count(*),coalesce(sum(length(CAST(kind AS BLOB))+length(CAST(source AS BLOB))+length(CAST(payload AS BLOB))),0) \
+         FROM events WHERE task_id=?1 AND NOT (source='human-cli' AND kind IN ('episodic_memory_publish','episodic_memory_revoke'))",
         [task_id], |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     ensure!(
         count <= MAX_EPISODIC_EVIDENCE_EVENTS && bytes <= MAX_EPISODIC_EVIDENCE_BYTES,
         "Task evidence exceeds episodic memory bounds"
     );
-    let mut statement =
-        tx.prepare("SELECT id,kind,source,payload FROM events WHERE task_id=?1 ORDER BY id")?;
+    let mut statement = db.prepare(
+        "SELECT id,kind,source,payload FROM events WHERE task_id=?1 AND NOT (source='human-cli' AND kind IN ('episodic_memory_publish','episodic_memory_revoke')) ORDER BY id",
+    )?;
     let mut rows = statement.query([task_id])?;
     let mut hasher = sha2::Sha256::new();
     use sha2::Digest;
@@ -803,6 +855,62 @@ mod tests {
         drop(writer);
         drop(reader);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn episode_retrieval_rejects_changed_source_evidence_and_result() {
+        let store = Store::in_memory().unwrap();
+        let profile = project(&store, "maze.source-integrity");
+        let project_ref = format!("{}@{}", profile.id, profile.version);
+
+        let evidence_task = task(&store, "completed");
+        let evidence_episode = store.publish_episodic_memory(&evidence_task, &[]).unwrap();
+        store
+            .event(
+                &evidence_task,
+                "late_evidence_sentinel",
+                "test",
+                serde_json::json!({"value":"private-late-evidence"}),
+            )
+            .unwrap();
+        assert!(store
+            .search_episodic_memories(None, None, None, 10)
+            .is_err());
+        let source_error = store
+            .episodic_memory(&evidence_episode.id)
+            .unwrap_err()
+            .to_string();
+        assert!(!source_error.contains("private-late-evidence"));
+
+        let result_task = store.create_task("private objective text", "fast").unwrap();
+        store
+            .event(
+                &result_task,
+                "project_profile_snapshot",
+                "interface",
+                serde_json::json!({
+                    "format_version":1,
+                    "reference":project_ref,
+                    "profile_sha256":profile.checksum,
+                    "permissions_granted":false
+                }),
+            )
+            .unwrap();
+        store
+            .finish_task(&result_task, "completed", "original private result")
+            .unwrap();
+        let result_episode = store.publish_episodic_memory(&result_task, &[]).unwrap();
+        let memory = lesson_record(
+            format!("{}@{}", profile.id, profile.version),
+            &result_episode,
+        );
+        store.publish_project_memory(&memory).unwrap();
+        store
+            .finish_task(&result_task, "completed", "changed private result")
+            .unwrap();
+        assert!(store
+            .project_task_context_snapshot(&memory.project_ref)
+            .is_err());
     }
 
     #[test]

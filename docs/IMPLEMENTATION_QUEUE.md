@@ -145,11 +145,20 @@ values. A two-connection WAL regression commits a revocation between the first
 snapshot read and memory resolution; the task-context view retains the complete
 pre-revocation state, and a later view observes the revocation.
 
-**Next verifiable slice:** strengthen episode integrity at retrieval by
-rechecking the source task snapshot against its stored objective, result, mode,
-status, and evidence hashes before a project lesson is projected. Define how
-legitimate post-publication task events affect that check, and add mutation and
-privacy regressions without copying raw episode content into memory.
+Active episode retrieval now recomputes the original task's status, mode,
+objective, result, and bounded event-evidence digest. Only the exact human-CLI
+episode publish/revoke markers are excluded from that digest because they are
+added after the original snapshot; any other post-publication task change makes
+the active episode fail closed in search, show, and project-memory retrieval.
+Revoked records remain inspectable and are excluded from lesson context without
+requiring their source tasks to remain unchanged. Mutation and privacy
+regressions cover changed event evidence and result text.
+
+**Next verifiable slice:** build a bounded operator-review proposal workflow
+for reusable lessons from explicitly selected terminal episodes. It should
+preserve source status and provenance, leave proposed claims untrusted, require
+separate publication approval, and refuse automatic promotion or capability
+changes.
 
 Evidence to advance: `src/episodic_memory.rs`, `src/project_memory/`,
 `src/agent/sessions.rs`, and the persistent-memory/recovery matrix rows.

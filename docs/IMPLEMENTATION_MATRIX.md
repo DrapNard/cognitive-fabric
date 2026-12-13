@@ -12,9 +12,15 @@ proposal. Engine task setup now reads the exact project profile, latest memory
 revision, and episode revocation ledger in one deferred SQLite transaction.
 The two-connection WAL regression proves a concurrent revocation yields a
 coherent pre-revocation snapshot for the open transaction and a revoked view for
-the next task snapshot. Focused adversarial and snapshot tests pass. This is a
-focused negative test for one native task path, not proof of memory-policy
-isolation across all tools, task families, or verifier paths.
+the next task snapshot. Active episode search, show, publication, and project
+memory use now recompute source task status, mode, objective, result, and
+bounded event-evidence hashes; post-publication changes fail closed. Only
+human-CLI publish/revoke markers are excluded from the evidence digest because
+they are appended after publication. Revoked records remain inspectable and
+their claims remain excluded without revalidating their source task. Focused
+adversarial, source-mutation, and snapshot tests pass. These are focused checks,
+not proof of memory-policy isolation across all tools, task families, or
+verifier paths.
 
 ## Praxis-to-Noesis routing with actual selected artifacts — 2026-12-13
 
@@ -9551,11 +9557,11 @@ record inactive.
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Typed, durable episode records | Implemented | Schema 15 and `src/episodic_memory.rs`: terminal task ID/status/mode, SHA-256 hashes of objective, result and bounded task-event evidence, operator tags, record checksum; raw task content is never copied | Records are metadata snapshots; evidence hash does not establish evidence truth or task correctness |
+| Typed, durable episode records | Implemented | Schema 15 and `src/episodic_memory.rs`: terminal task ID/status/mode, SHA-256 hashes of objective, result and bounded task-event evidence, operator tags, record checksum; active retrieval rechecks the exact source task snapshot; raw task content is never copied | Hashes detect source changes but do not establish evidence truth or task correctness |
 | Operator publication, search and revocation | Implemented | `episodic-memory-publish/search/show/revoke`; Store methods require `human-cli`, tags/notes and result/evidence bytes are bounded, immutable record/tag/audit tables and separate append-only revocation ledger | Episodes themselves remain metadata-only; useful text must be separately authored as project memory |
-| Reuse operator-authored episode lessons in later task context | Implemented experimentally | `EvidenceKind::EpisodicMemory`, `Store::publish_project_memory`, `Store::latest_project_memory_from`, `project_memory::context`, and `Engine`: episode ID/checksum and exact source-task project-profile snapshot are checked at publish and retrieval; only an explicitly selected matching project revision is projected as bounded untrusted structured data; engine and store regressions cover scope, raw-content exclusion, prompt inclusion and claim-level revocation | Lesson content is operator-authored, not automatically extracted or independently verified; claims citing revoked episodes are filtered from future context, while surviving claims retain the immutable revision checksum |
+| Reuse operator-authored episode lessons in later task context | Implemented experimentally | `EvidenceKind::EpisodicMemory`, `Store::publish_project_memory`, `Store::latest_project_memory_from`, `project_memory::context`, and `Engine`: episode ID/checksum, source-task status/mode/objective/result/evidence digest and exact source-task project-profile snapshot are checked at publish and active retrieval; only an explicitly selected matching project revision is projected as bounded untrusted structured data; engine and store regressions cover scope, raw-content exclusion, prompt inclusion and claim-level revocation | Lesson content is operator-authored, not automatically extracted or independently verified; claims citing revoked episodes are filtered from future context, while surviving claims retain the immutable revision checksum |
 | Memory cannot authorize a capability or verify its own claim | Implemented experimentally for the Maze4x4 Engine route | `src/engine.rs::adversarial_project_memory_cannot_grant_capabilities_or_verify_a_maze_route` supplies a valid false-verification/shell-request claim; the trace records it as untrusted, Rust grants only `maze.solve`, and `maze4x4/v1` rejects the native proposal | Negative coverage is limited to this task family and route; verify source-task snapshot hashes at retrieval before project-memory projection |
-| Project profile, memory revision, and episode revocations share a task snapshot | Implemented experimentally | `Store::project_task_context_snapshot` reads all three from one SQLite transaction; `episodic_memory::tests::project_task_context_keeps_one_sqlite_snapshot_across_episode_revocation` uses two WAL connections to show complete pre- and post-revocation views | Project-memory projection and trace serialization happen after the transaction closes, from immutable values; source episode/objective/result/evidence hashes are not recomputed at later retrieval |
+| Project profile, memory revision, and episode revocations share a task snapshot | Implemented experimentally | `Store::project_task_context_snapshot` reads all three from one SQLite transaction; `episodic_memory::tests::project_task_context_keeps_one_sqlite_snapshot_across_episode_revocation` uses two WAL connections to show complete pre- and post-revocation views | Project-memory projection and trace serialization happen after the transaction closes, from immutable values; the transaction pins which revocations the task observes |
 | Migration, integrity and privacy checks | Implemented | v14→15 migration and atomic rollback test; schema quotas, tamper rejection, revocation immutability, oversized-content refusal, permission denials, and real CLI workflow tests | Local database owner can still alter files; checksums detect accidental/unauthorized edits but are not signatures or hostile-owner isolation |
 
 Retrieval of an episode returns metadata and hashes only. It does not mark a new
