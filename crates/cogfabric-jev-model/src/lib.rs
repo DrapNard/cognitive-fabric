@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub mod modular_noesis;
 pub mod praxis_schema;
+pub mod praxis_task_schema;
 pub mod praxis_training_checkpoint;
 pub mod training_checkpoint;
 
@@ -798,6 +799,25 @@ impl ArtifactManifest {
         Ok(manifest)
     }
 
+    /// Create a manifest bound to the task-specific Maze4x4 executor dispatch
+    /// contract. This schema is separate from the training simulator profile.
+    pub fn for_praxis_maze_executor_dispatch(
+        model_id: impl Into<String>,
+        model: &PraxisModel,
+        training_steps: u64,
+        checkpoint: &[u8],
+    ) -> Result<Self> {
+        ensure!(
+            model.core.observation_width() == praxis_task_schema::OBSERVATION_WIDTH
+                && model.action_count() == praxis_task_schema::ACTION_COUNT,
+            "Praxis maze-dispatch model dimensions do not match its schema"
+        );
+        let mut manifest = Self::for_praxis(model_id, model, training_steps, checkpoint);
+        manifest.observation_schema_id = praxis_task_schema::OBSERVATION_SCHEMA_ID.into();
+        manifest.action_schema_id = Some(praxis_task_schema::ACTION_SCHEMA_ID.into());
+        Ok(manifest)
+    }
+
     pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
         ensure!(
             self.format_version == ARTIFACT_FORMAT_VERSION,
@@ -826,6 +846,12 @@ impl ArtifactManifest {
                         && self.action_count == praxis_schema::ACTION_COUNT
                         && self.action_schema_id.as_deref()
                             == Some(praxis_schema::ACTION_SCHEMA_ID))
+                    || (self.observation_schema_id == praxis_task_schema::OBSERVATION_SCHEMA_ID
+                        && expected_role == CognitiveRole::Praxis
+                        && self.observation_width == praxis_task_schema::OBSERVATION_WIDTH
+                        && self.action_count == praxis_task_schema::ACTION_COUNT
+                        && self.action_schema_id.as_deref()
+                            == Some(praxis_task_schema::ACTION_SCHEMA_ID))
                     || (self.observation_schema_id == NOESIS_OBSERVATION_SCHEMA_V2_ID
                         && expected_role == CognitiveRole::Noesis
                         && self.observation_width == NOESIS_OBSERVATION_SCHEMA_V2_WIDTH
@@ -1768,6 +1794,45 @@ mod tests {
         assert!(ArtifactManifest::for_praxis_orchestration(
             "praxis.orchestration.wrong-dimensions",
             &PraxisModel::new(8, 16, 12, 12, &device).unwrap(),
+            1,
+            &checkpoint,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn praxis_maze_dispatch_artifacts_require_task_specific_dimensions() {
+        let device = Device::flex();
+        let model = PraxisModel::new(
+            praxis_task_schema::OBSERVATION_WIDTH,
+            16,
+            8,
+            praxis_task_schema::ACTION_COUNT,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = checkpoint_bytes(&model).unwrap();
+        let manifest = ArtifactManifest::for_praxis_maze_executor_dispatch(
+            "praxis.maze-dispatch.schema-test",
+            &model,
+            1,
+            &checkpoint,
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.observation_schema_id,
+            praxis_task_schema::OBSERVATION_SCHEMA_ID
+        );
+        assert_eq!(
+            manifest.action_schema_id.as_deref(),
+            Some(praxis_task_schema::ACTION_SCHEMA_ID)
+        );
+        assert!(manifest
+            .validate(CognitiveRole::Praxis, &checkpoint)
+            .is_ok());
+        assert!(ArtifactManifest::for_praxis_maze_executor_dispatch(
+            "praxis.maze-dispatch.wrong-dimensions",
+            &PraxisModel::new(33, 16, 8, 12, &device).unwrap(),
             1,
             &checkpoint,
         )

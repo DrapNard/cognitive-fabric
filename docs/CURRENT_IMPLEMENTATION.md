@@ -6003,3 +6003,21 @@ Verification on 2026-12-13: `cargo fmt --all -- --check`,
 passed; external-artifact and installed-client tests remain intentionally
 ignored), and `cargo clippy --all-targets -- -D warnings` pass. Focused pair
 selection and CLI approval-denial regressions pass as well.
+
+## Task-specific Praxis maze dispatch contract — Partial, 2026-12-13
+
+`crates/cogfabric-jev-model/src/praxis_task_schema.rs` defines a new
+`jev.praxis.maze_executor_dispatch/v1` observation with a 4×4 wall mask,
+start/goal positions, exact Solver/pair availability and bounded remaining-call
+budget. Its three typed actions are native Solver, Solver/Critic pair, and
+reject. The encoder validates endpoints and resource bounds; action validation
+rejects unavailable executors without fallback. This contract is deliberately
+separate from the two-task Praxis training simulator.
+
+This is schema groundwork only. The artifact manifest helper validates its
+schema IDs and dimensions, but no durable trainer/job profile, candidate
+registration path, selection-specific Engine route or trained Praxis artifact
+consumes it yet; the existing Praxis simulator candidate is not compatible.
+The model outputs remain proposals and do not grant capabilities. Focused
+schema/artifact tests cover stable encoding, invalid endpoints/budgets, action
+decoding and unavailable-candidate denials.

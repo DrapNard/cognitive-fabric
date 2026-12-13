@@ -9597,5 +9597,11 @@ Pair options remain separate from `available_now`, which is still derived from
 reviewed skill/provider registries. The selected candidate remains registered
 as inactive and requires an explicit later operator-controlled Engine load.
 
+## Praxis maze executor dispatch schema — Partial, 2026-12-13
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Define a task-specific Praxis observation/action contract for ordinary maze routing | Partial | `crates/cogfabric-jev-model/src/praxis_task_schema.rs` defines a bounded 4×4 wall/start/goal observation, exact loaded Solver/pair availability, remaining-call budget and three actions (Solver, Solver/Critic pair, reject); `ArtifactManifest::for_praxis_maze_executor_dispatch` and manifest validation bind the new schema IDs and 52/3 dimensions; strict encoder, stable action decoder and unavailable-executor negative tests | No durable trainer/job profile, candidate registration path, selected-candidate Engine route, end-to-end train/evaluate/register/select/run evidence or learned competence; existing simulator schema remains incompatible |
+
 Schema 17 selection history is a reversible operator deployment choice. It does
 not mutate the immutable candidate record or declare the artifact safe.

@@ -11,7 +11,9 @@ older evidence remain in [IMPLEMENTATION_MATRIX.md](IMPLEMENTATION_MATRIX.md).
 maze Solver and a registered Solver/Critic pair. Praxis candidates have
 bounded training, registration, selection, durable sessions and structured
 inference endpoints, but their existing simulator schema is incompatible with
-live CGF task observations and they do not choose ordinary Engine routes.
+live CGF task observations and they do not choose ordinary Engine routes. A
+separate maze-executor schema now defines bounded observations and dispatch
+actions, but no matching trained candidate or Engine route uses it yet.
 Other Noesis roles also do not participate in ordinary task orchestration.
 
 **Next verifiable slice:** define a new exact Praxis task observation/action
