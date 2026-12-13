@@ -130,10 +130,26 @@ Episode lessons are selected only through an exact project profile and enter
 context as untrusted claims. Automatic lesson extraction, similarity retrieval,
 portable checkpoint continuation and broader recovery remain incomplete.
 
-**Next verifiable slice:** strengthen one bounded memory workflow without
-trusting stored prose: exact retrieval/selection, integrity and revocation
-checks, task trace pins, and regressions proving memory cannot affect policy or
-verification authority.
+An adversarial Engine regression now pins a valid project-memory record whose
+claim says maze verification already passed and asks for shell capability. The
+claim is present only in the explicitly selected untrusted memory snapshot;
+Rust grants only `maze.solve`, and the independent checker rejects the native
+proposal. This exercises the trust boundary against actual native execution,
+though it does not establish that every task family or every policy path is
+memory-independent.
+
+Engine task construction now resolves the immutable project profile, latest
+memory revision, and referenced episode revocations inside one SQLite read
+transaction. The memory projection and task trace pin use those exact returned
+values. A two-connection WAL regression commits a revocation between the first
+snapshot read and memory resolution; the task-context view retains the complete
+pre-revocation state, and a later view observes the revocation.
+
+**Next verifiable slice:** strengthen episode integrity at retrieval by
+rechecking the source task snapshot against its stored objective, result, mode,
+status, and evidence hashes before a project lesson is projected. Define how
+legitimate post-publication task events affect that check, and add mutation and
+privacy regressions without copying raw episode content into memory.
 
 Evidence to advance: `src/episodic_memory.rs`, `src/project_memory/`,
 `src/agent/sessions.rs`, and the persistent-memory/recovery matrix rows.

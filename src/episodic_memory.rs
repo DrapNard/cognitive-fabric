@@ -494,6 +494,7 @@ fn now() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn project(store: &Store, id: &str) -> crate::projects::ProjectProfile {
         store
@@ -752,6 +753,56 @@ mod tests {
         assert!(store
             .publish_project_memory(&lesson_record(project_ref, &episode))
             .is_err());
+    }
+
+    #[test]
+    fn project_task_context_keeps_one_sqlite_snapshot_across_episode_revocation() {
+        use rusqlite::TransactionBehavior;
+
+        let root = std::env::temp_dir().join(format!(
+            "cgf-project-memory-snapshot-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        let database = root.join("fabric.sqlite3");
+        let store = Store::open(&database).unwrap();
+        crate::store::bootstrap(&store).unwrap();
+        let profile = project(&store, "maze.snapshot");
+        let episode = project_episode(&store, &profile);
+        let project_ref = format!("{}@{}", profile.id, profile.version);
+        store
+            .publish_project_memory(&lesson_record(project_ref.clone(), &episode))
+            .unwrap();
+        drop(store);
+
+        let reader = Store::open(&database).unwrap();
+        let writer = Store::open(&database).unwrap();
+        let mut reader_db = reader.lock().unwrap();
+        let tx = reader_db
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .unwrap();
+        // The first read establishes the transaction's WAL snapshot before the
+        // concurrent revocation commits on its independent connection.
+        Store::project_profile_from(&tx, &project_ref).unwrap();
+        writer
+            .revoke_episodic_memory(&episode.id, "concurrent snapshot regression")
+            .unwrap();
+
+        let snapshot = Store::project_task_context_from(&tx, &project_ref).unwrap();
+        assert_eq!(snapshot.profile.checksum, profile.checksum);
+        let (_, active_episode_ids) = snapshot.memory.unwrap();
+        assert!(active_episode_ids.is_empty());
+        tx.commit().unwrap();
+        drop(reader_db);
+
+        let later_snapshot = reader.project_task_context_snapshot(&project_ref).unwrap();
+        assert_eq!(later_snapshot.profile.checksum, profile.checksum);
+        let (_, revoked_episode_ids) = later_snapshot.memory.unwrap();
+        assert_eq!(revoked_episode_ids, BTreeSet::from([episode.id]));
+
+        drop(writer);
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

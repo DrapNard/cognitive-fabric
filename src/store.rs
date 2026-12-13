@@ -1003,6 +1003,15 @@ pub struct Store {
     pub(crate) runtime_lock: Option<std::path::PathBuf>,
     db: Mutex<Connection>,
 }
+
+pub(crate) struct ProjectTaskContextSnapshot {
+    pub profile: crate::projects::ProjectProfile,
+    pub memory: Option<(
+        crate::project_memory::StoredProjectMemory,
+        std::collections::BTreeSet<String>,
+    )>,
+}
+
 impl Store {
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.db
@@ -1309,6 +1318,30 @@ impl Store {
     ) -> Result<crate::projects::ProjectProfile> {
         let db = self.lock()?;
         Self::project_profile_from(&db, reference)
+    }
+
+    /// Resolve the exact project profile and its latest memory/revocation view
+    /// from one SQLite read snapshot for a new Engine task.
+    pub(crate) fn project_task_context_snapshot(
+        &self,
+        reference: &str,
+    ) -> Result<ProjectTaskContextSnapshot> {
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let snapshot = Self::project_task_context_from(&tx, reference)?;
+        tx.commit()?;
+        Ok(snapshot)
+    }
+
+    /// Resolve project profile, latest memory revision, and episode revocations
+    /// using the caller's transaction snapshot.
+    pub(crate) fn project_task_context_from(
+        db: &Connection,
+        reference: &str,
+    ) -> Result<ProjectTaskContextSnapshot> {
+        let profile = Self::project_profile_from(db, reference)?;
+        let memory = Self::latest_project_memory_from(db, reference)?;
+        Ok(ProjectTaskContextSnapshot { profile, memory })
     }
 
     /// Resolve an immutable project version from an existing transaction so a
