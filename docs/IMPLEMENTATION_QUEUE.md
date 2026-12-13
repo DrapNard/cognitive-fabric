@@ -129,8 +129,11 @@ episodes, and operator-authored episode-backed project facts are implemented.
 Episode lessons enter Engine context only through the exact explicitly selected
 project profile as untrusted claims. A separate bounded lexical search now
 retrieves published claims across caller-supplied profile versions and returns
-their evidence metadata. Automatic lesson extraction, semantic/vector retrieval,
-portable checkpoint continuation and broader recovery remain incomplete.
+their evidence metadata. A six-case project-authored retrieval fixture reports
+precision@3 1.000 and recall@3 0.667; it demonstrates one expected miss on
+alternate wording and does not provide external relevance review. Automatic
+lesson extraction, semantic/vector retrieval, portable checkpoint continuation
+and broader recovery remain incomplete.
 
 An adversarial Engine regression now pins a valid project-memory record whose
 claim says maze verification already passed and asks for shell capability. The
@@ -166,12 +169,12 @@ and approved records remain absent from task context until publication. CLI and
 store regressions cover rejection, stale/revoked evidence, immutable decisions,
 privacy, migration and the separate publication gate.
 
-**Next verifiable slice:** add an independently checked, held-out retrieval
-corpus for the lexical search, including alternate wording, non-matches,
-cross-profile leakage, revoked evidence and stale episode sources. Report
-precision/recall at bounded cutoffs and keep those retrieval metrics separate
-from claim truth, verification and neural safety. Then evaluate whether a
-bounded BM25 or document index materially improves coverage before wiring any
+**Next verifiable slice:** have a reviewer who did not implement lexical
+matching label a broader held-out query set, including alternate wording,
+non-matches, cross-profile leakage, revoked evidence and stale episode sources.
+Report precision/recall at bounded cutoffs and keep those retrieval metrics
+separate from claim truth, verification and neural safety. Then evaluate whether
+a bounded BM25 or document index materially improves coverage before wiring any
 automatic task-time retrieval.
 
 Evidence to advance: `src/episodic_memory.rs`, `src/project_memory/`,

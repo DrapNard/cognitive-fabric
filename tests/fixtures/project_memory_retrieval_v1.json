@@ -1,0 +1,42 @@
+{
+  "format_version": 1,
+  "cases": [
+    {
+      "id": "exact_lexical_match",
+      "query": "visited cell",
+      "project_refs": ["maze.retrieval.alpha@1"],
+      "expected_claim_ids": ["maze.visited.v1"]
+    },
+    {
+      "id": "alternate_wording_miss",
+      "query": "traversed squares",
+      "project_refs": ["maze.retrieval.alpha@1"],
+      "expected_claim_ids": ["maze.visited.v1"]
+    },
+    {
+      "id": "no_match",
+      "query": "ocean acoustics",
+      "project_refs": ["maze.retrieval.alpha@1"],
+      "expected_claim_ids": []
+    },
+    {
+      "id": "unselected_profile_isolation",
+      "query": "watchtower",
+      "project_refs": ["maze.retrieval.alpha@1"],
+      "expected_claim_ids": []
+    },
+    {
+      "id": "selected_second_profile",
+      "query": "watchtower",
+      "project_refs": ["maze.retrieval.beta@1"],
+      "expected_claim_ids": ["maze.watchtower.v1"]
+    },
+    {
+      "id": "revoked_episode_excluded",
+      "query": "visited cell",
+      "project_refs": ["maze.retrieval.alpha@1"],
+      "revoke_before": "alpha_visit",
+      "expected_claim_ids": []
+    }
+  ]
+}

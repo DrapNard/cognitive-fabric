@@ -26,6 +26,10 @@ hash-only terminal episode status/mode provenance, omitting claims tied to
 revoked episodes. Results are ranked by distinct token overlap, not a confidence
 estimate, and remain marked untrusted. Search is operator-facing; it does not
 inject results into Engine tasks. No vector or semantic retrieval is claimed.
+The project-authored held-out fixture in
+`tests/fixtures/project_memory_retrieval_v1.json` contains six labeled cases;
+the measured result is precision@3 1.000 and recall@3 0.667, with one expected
+alternate-wording miss. Those labels are not external or independent review.
 
 ## Praxis dispatcher held-out evaluator and report ledger — 2026-12-13
 
