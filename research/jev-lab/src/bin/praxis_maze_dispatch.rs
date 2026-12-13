@@ -9,6 +9,8 @@ use burn::{
     module::Module,
     nn::loss::CrossEntropyLossConfig,
     optim::{AdamConfig, GradientsParams},
+    store::ModuleRecord,
+    tensor::Bytes,
     tensor::{Device, Int, Tensor, TensorData},
 };
 use clap::Parser;
@@ -17,6 +19,10 @@ use cogfabric_jev_model::{
     praxis_task_schema::{
         action_from_logits, MazeExecutorAction, MazeExecutorObservation, ACTION_COUNT,
         ACTION_SCHEMA_ID, OBSERVATION_SCHEMA_ID, OBSERVATION_WIDTH,
+    },
+    praxis_training_checkpoint::{
+        decode_praxis_training_checkpoint, encode_praxis_training_checkpoint,
+        PraxisTrainingCheckpointMetadata, CHECKPOINT_FORMAT_VERSION,
     },
     ArtifactManifest, CognitiveRole, LoadedJevArtifact, PraxisModel, ARTIFACT_ARCHITECTURE_ID,
 };
@@ -61,6 +67,26 @@ struct Args {
     /// Permit a pre-created empty private output directory used by a supervisor.
     #[arg(long)]
     allow_existing_output: bool,
+    #[arg(long)]
+    describe: bool,
+    #[arg(long)]
+    expected_dataset_sha256: Option<String>,
+    #[arg(long)]
+    expected_train_split_sha256: Option<String>,
+    #[arg(long)]
+    expected_validation_split_sha256: Option<String>,
+    #[arg(long)]
+    expected_test_split_sha256: Option<String>,
+    #[arg(long)]
+    training_job_id: Option<String>,
+    #[arg(long)]
+    training_job_spec_sha256: Option<String>,
+    #[arg(long)]
+    training_runner_sha256: Option<String>,
+    #[arg(long)]
+    checkpoint_state: Option<PathBuf>,
+    #[arg(long)]
+    resume_state: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -286,6 +312,184 @@ fn identities(args: &Args) -> Result<DatasetIdentity> {
     })
 }
 
+fn validate_dataset_pins(args: &Args, identities: &DatasetIdentity) -> Result<()> {
+    let pins = [
+        (
+            args.expected_dataset_sha256.as_deref(),
+            &identities.dataset_sha256,
+        ),
+        (
+            args.expected_train_split_sha256.as_deref(),
+            &identities.train_split_sha256,
+        ),
+        (
+            args.expected_validation_split_sha256.as_deref(),
+            &identities.validation_split_sha256,
+        ),
+        (
+            args.expected_test_split_sha256.as_deref(),
+            &identities.test_split_sha256,
+        ),
+    ];
+    for (expected, actual) in pins {
+        if let Some(expected) = expected {
+            ensure!(expected == actual, "Praxis maze-dispatch data pin mismatch");
+        }
+    }
+    Ok(())
+}
+
+fn validate_durable_args(args: &Args) -> Result<bool> {
+    let durable = args.checkpoint_state.is_some();
+    let pins = [
+        args.training_job_id.is_some(),
+        args.training_job_spec_sha256.is_some(),
+        args.training_runner_sha256.is_some(),
+        args.expected_dataset_sha256.is_some(),
+        args.expected_train_split_sha256.is_some(),
+        args.expected_validation_split_sha256.is_some(),
+        args.expected_test_split_sha256.is_some(),
+    ];
+    ensure!(
+        (durable && pins.iter().all(|present| *present))
+            || (!durable && pins.iter().all(|present| !*present)),
+        "Durable Praxis training requires the complete job, runner and dataset pins"
+    );
+    ensure!(
+        args.resume_state.is_none() || durable,
+        "Praxis checkpoint resume requires durable job pins"
+    );
+    if durable {
+        ensure!(
+            uuid::Uuid::parse_str(args.training_job_id.as_deref().unwrap_or_default()).is_ok()
+                && args
+                    .training_job_spec_sha256
+                    .as_deref()
+                    .is_some_and(is_sha256)
+                && args
+                    .training_runner_sha256
+                    .as_deref()
+                    .is_some_and(is_sha256),
+            "Durable Praxis job identity is invalid"
+        );
+    }
+    Ok(durable)
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn read_checkpoint_state(path: &std::path::Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && metadata.permissions().mode() & 0o077 == 0,
+        "Praxis checkpoint input must be a regular file"
+    );
+    ensure!(
+        metadata.len()
+            <= cogfabric_jev_model::praxis_training_checkpoint::MAX_CHECKPOINT_STATE_BYTES as u64,
+        "Praxis checkpoint input exceeds its byte limit"
+    );
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(
+            cogfabric_jev_model::praxis_training_checkpoint::MAX_CHECKPOINT_STATE_BYTES as u64 + 1,
+        )
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == metadata.len(),
+        "Praxis checkpoint changed while read"
+    );
+    Ok(bytes)
+}
+
+fn write_training_checkpoint(
+    path: &std::path::Path,
+    args: &Args,
+    identities: &DatasetIdentity,
+    completed_updates: usize,
+    model: &PraxisModel,
+    optimizer: &burn::optim::ModuleOptimizer,
+) -> Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let model_state = model.clone().into_record().into_bytes()?.to_vec();
+    let optimizer_state = optimizer.clone().into_bytes()?.to_vec();
+    let examples = u32::try_from(args.train_examples)?;
+    let completed_updates = u32::try_from(completed_updates)?;
+    let completed_epoch = completed_updates / examples;
+    let next_example = completed_updates % examples;
+    let metadata = PraxisTrainingCheckpointMetadata {
+        format_version: CHECKPOINT_FORMAT_VERSION,
+        job_id: args
+            .training_job_id
+            .clone()
+            .context("missing training job id")?,
+        job_spec_sha256: args
+            .training_job_spec_sha256
+            .clone()
+            .context("missing training job spec digest")?,
+        runner_sha256: args
+            .training_runner_sha256
+            .clone()
+            .context("missing training runner digest")?,
+        trainer_id: TRAINER_ID.into(),
+        trainer_revision: TRAINER_REVISION.into(),
+        architecture_id: ARTIFACT_ARCHITECTURE_ID.into(),
+        architecture_revision: "2".into(),
+        seed: args.seed,
+        episodes: examples,
+        epochs: u32::try_from(args.epochs)?,
+        learning_rate_bits: args.learning_rate.to_bits(),
+        dataset_sha256: identities.dataset_sha256.clone(),
+        train_split_sha256: identities.train_split_sha256.clone(),
+        validation_split_sha256: identities.validation_split_sha256.clone(),
+        test_split_sha256: identities.test_split_sha256.clone(),
+        completed_updates,
+        completed_epoch,
+        next_episode: next_example,
+        planned_updates: examples * u32::try_from(args.epochs)?,
+        model_state_sha256: format!("{:x}", Sha256::digest(&model_state)),
+        optimizer_state_sha256: format!("{:x}", Sha256::digest(&optimizer_state)),
+    };
+    let bytes = encode_praxis_training_checkpoint(&metadata, &model_state, &optimizer_state)?;
+    let parent = path
+        .parent()
+        .context("Praxis checkpoint has no parent directory")?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    ensure!(
+        parent_metadata.is_dir() && !parent_metadata.file_type().is_symlink(),
+        "Praxis checkpoint parent must be a real directory"
+    );
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Invalid Praxis checkpoint filename")?;
+    let temporary = parent.join(format!(".{name}-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, path)?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 fn preparation(args: &Args, updates: u32, rate: u32) -> Result<PreparationReport> {
     Ok(PreparationReport {
         format_version: 1,
@@ -339,10 +543,23 @@ fn output_directory(path: &std::path::Path, allow_existing: bool) -> Result<()> 
             metadata.permissions().mode() & 0o077 == 0,
             "Existing output directory must not grant group or other access"
         );
-        ensure!(
-            fs::read_dir(path)?.next().is_none(),
-            "Praxis output directory must be empty"
-        );
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            ensure!(
+                matches!(
+                    entry.file_name().to_str(),
+                    Some("praxis-maze-dispatch.bpk" | "praxis.manifest.json" | "report.json")
+                ),
+                "Praxis output directory contains an unexpected file"
+            );
+            let file = fs::symlink_metadata(entry.path())?;
+            ensure!(
+                file.is_file()
+                    && !file.file_type().is_symlink()
+                    && file.permissions().mode() & 0o077 == 0,
+                "Existing Praxis output files must be private regular files"
+            );
+        }
     } else {
         let mut builder = fs::DirBuilder::new();
         builder.mode(0o700).create(path)?;
@@ -351,7 +568,29 @@ fn output_directory(path: &std::path::Path, allow_existing: bool) -> Result<()> 
 }
 
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
+    use std::io::{Read, Write};
+    if path.exists() {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && metadata.permissions().mode() & 0o077 == 0
+                && metadata.len() == bytes.len() as u64,
+            "Existing Praxis output file does not match the private artifact contract"
+        );
+        let mut existing = Vec::new();
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?
+            .take(bytes.len() as u64 + 1)
+            .read_to_end(&mut existing)?;
+        ensure!(
+            existing == bytes,
+            "Existing Praxis output differs from the deterministic job result"
+        );
+        return Ok(());
+    }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -365,8 +604,38 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 
 fn run() -> Result<()> {
     let args = Args::parse();
+    if args.describe {
+        println!(
+            "{}",
+            serde_json::json!({
+                "format_version":1,
+                "trainer_id":TRAINER_ID,
+                "trainer_revision":TRAINER_REVISION,
+                "architecture_id":ARTIFACT_ARCHITECTURE_ID,
+                "architecture_revision":"2",
+                "role":"praxis",
+                "device":"cpu",
+                "observation_width":OBSERVATION_WIDTH,
+                "observation_schema_id":OBSERVATION_SCHEMA_ID,
+                "hidden_width":HIDDEN_WIDTH,
+                "message_width":MESSAGE_WIDTH,
+                "action_count":ACTION_COUNT,
+                "action_schema_id":ACTION_SCHEMA_ID,
+                "parameter_count":PARAMETER_COUNT,
+                "max_train_examples":MAX_EXAMPLES,
+                "max_evaluation_examples":MAX_EXAMPLES,
+                "max_epochs":100,
+                "max_optimizer_updates":MAX_UPDATES,
+                "supports_prepare_only":true,
+                "supports_checkpoint_resume":true
+            })
+        );
+        return Ok(());
+    }
+    let durable = validate_durable_args(&args)?;
     let (updates, rate) = validate_args(&args)?;
     let prepared = preparation(&args, updates, rate)?;
+    validate_dataset_pins(&args, &prepared.dataset_identities)?;
     if args.prepare_only {
         println!("{}", serde_json::to_string_pretty(&prepared)?);
         return Ok(());
@@ -389,9 +658,45 @@ fn run() -> Result<()> {
         "Praxis maze-dispatch parameter contract changed"
     );
     let mut optimizer = AdamConfig::new().init();
+    let mut resume_updates = 0_usize;
+    if let Some(path) = &args.resume_state {
+        let bytes = read_checkpoint_state(path)?;
+        let checkpoint = decode_praxis_training_checkpoint(&bytes)?;
+        let metadata = &checkpoint.metadata;
+        ensure!(
+            Some(metadata.job_id.as_str()) == args.training_job_id.as_deref()
+                && Some(metadata.job_spec_sha256.as_str())
+                    == args.training_job_spec_sha256.as_deref()
+                && Some(metadata.runner_sha256.as_str()) == args.training_runner_sha256.as_deref()
+                && metadata.trainer_id == TRAINER_ID
+                && metadata.trainer_revision == TRAINER_REVISION
+                && metadata.architecture_id == ARTIFACT_ARCHITECTURE_ID
+                && metadata.architecture_revision == "2"
+                && metadata.seed == args.seed
+                && metadata.episodes == args.train_examples as u32
+                && metadata.epochs == args.epochs as u32
+                && metadata.learning_rate_bits == args.learning_rate.to_bits()
+                && metadata.dataset_sha256 == prepared.dataset_identities.dataset_sha256
+                && metadata.train_split_sha256 == prepared.dataset_identities.train_split_sha256
+                && metadata.validation_split_sha256
+                    == prepared.dataset_identities.validation_split_sha256
+                && metadata.test_split_sha256 == prepared.dataset_identities.test_split_sha256,
+            "Praxis checkpoint does not match the requested durable task"
+        );
+        model = model.try_load_record(ModuleRecord::from_bytes(Bytes::from_bytes_vec(
+            checkpoint.model_state,
+        ))?)?;
+        optimizer = optimizer.from_bytes(Bytes::from_bytes_vec(checkpoint.optimizer_state))?;
+        resume_updates = metadata.completed_updates as usize;
+    }
     let cross_entropy = CrossEntropyLossConfig::new().init(&autodiff);
-    for _epoch in 0..args.epochs {
-        for example in &train {
+    let mut completed_updates = resume_updates;
+    for epoch in 0..args.epochs {
+        for (index, example) in train.iter().enumerate() {
+            let update = epoch * train.len() + index + 1;
+            if update <= resume_updates {
+                continue;
+            }
             let features = example.observation.encode()?;
             let output = model.forward(
                 Tensor::from_data(
@@ -408,6 +713,19 @@ fn run() -> Result<()> {
             let loss = cross_entropy.forward(output.action_logits, target).mean();
             let gradients = GradientsParams::from_grads(loss.backward(), &model);
             model = optimizer.step(args.learning_rate, model, gradients);
+            completed_updates += 1;
+            if durable {
+                write_training_checkpoint(
+                    args.checkpoint_state
+                        .as_deref()
+                        .context("missing checkpoint path")?,
+                    &args,
+                    &prepared.dataset_identities,
+                    completed_updates,
+                    &model,
+                    &optimizer,
+                )?;
+            }
         }
     }
     let model = model.valid();
@@ -429,7 +747,7 @@ fn run() -> Result<()> {
         validation_examples: prepared.validation_examples,
         test_examples: prepared.test_examples,
         epochs: prepared.epochs,
-        optimizer_updates: updates,
+        optimizer_updates: u32::try_from(completed_updates)?,
         parameter_count: model.parameter_count() as u32,
         learning_rate_micros: rate,
         validation_dispatch_accuracy: validation_accuracy,
@@ -445,7 +763,7 @@ fn run() -> Result<()> {
         let manifest = ArtifactManifest::for_praxis_maze_executor_dispatch(
             "praxis.maze-executor-dispatch.v1",
             &model,
-            u64::from(updates),
+            u64::try_from(completed_updates)?,
             &checkpoint,
         )?;
         let manifest_bytes = manifest.to_json_bytes()?;
@@ -564,6 +882,11 @@ mod tests {
         fs::write(directory.join("unexpected"), b"content").unwrap();
         assert!(output_directory(&directory, true).is_err());
         fs::remove_file(directory.join("unexpected")).unwrap();
+        write_private(&directory.join("report.json"), b"stable report").unwrap();
+        assert!(output_directory(&directory, true).is_ok());
+        write_private(&directory.join("report.json"), b"stable report").unwrap();
+        assert!(write_private(&directory.join("report.json"), b"changed report").is_err());
+        fs::remove_file(directory.join("report.json")).unwrap();
         fs::remove_dir(directory).unwrap();
     }
 }

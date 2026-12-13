@@ -65,13 +65,15 @@ impl PraxisTrainingCheckpointMetadata {
             );
         }
         ensure!(
-            self.trainer_id == "jev_lab.praxis_orchestration"
-                && self.architecture_id == "jev_shared_recurrent_graph_v2"
+            matches!(
+                self.trainer_id.as_str(),
+                "jev_lab.praxis_orchestration" | "jev_lab.praxis_maze_dispatch"
+            ) && self.architecture_id == "jev_shared_recurrent_graph_v2"
                 && self.architecture_revision == "2",
             "Unsupported Praxis training checkpoint trainer or architecture"
         );
         ensure!(
-            (16..=4096).contains(&self.episodes)
+            (8..=10_000).contains(&self.episodes)
                 && (1..=100).contains(&self.epochs)
                 && self.epochs.saturating_mul(self.episodes) <= 20_000,
             "Praxis checkpoint training budget is invalid"
@@ -333,5 +335,27 @@ mod tests {
         let mut trailing = bytes;
         trailing.push(0);
         assert!(decode_praxis_training_checkpoint(&trailing).is_err());
+    }
+
+    #[test]
+    fn praxis_checkpoint_accepts_the_task_dispatch_profile_without_weakening_pins() {
+        let model = b"dispatch-model-record";
+        let optimizer = b"dispatch-adam-record";
+        let mut metadata = metadata(model, optimizer);
+        metadata.trainer_id = "jev_lab.praxis_maze_dispatch".into();
+        metadata.trainer_revision = "0.1.0".into();
+        metadata.episodes = 8;
+        metadata.completed_updates = 9;
+        metadata.completed_epoch = 1;
+        metadata.next_episode = 1;
+        metadata.planned_updates = 16;
+        let bytes = encode_praxis_training_checkpoint(&metadata, model, optimizer).unwrap();
+        assert_eq!(
+            decode_praxis_training_checkpoint(&bytes).unwrap().metadata,
+            metadata
+        );
+
+        metadata.trainer_id = "jev_lab.unreviewed".into();
+        assert!(encode_praxis_training_checkpoint(&metadata, model, optimizer).is_err());
     }
 }

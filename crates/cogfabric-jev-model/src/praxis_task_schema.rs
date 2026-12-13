@@ -15,7 +15,8 @@ pub const ACTION_COUNT: usize = 3;
 pub const MAX_TASK_CALLS: u8 = 32;
 pub const PAIR_CALLS: u8 = 3;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(usize)]
 pub enum MazeExecutorAction {
     NativeSolver = 0,

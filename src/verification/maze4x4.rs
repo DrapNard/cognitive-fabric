@@ -46,6 +46,14 @@ impl Maze4x4 {
         Ok(Some(maze))
     }
 
+    pub(crate) fn praxis_dispatch_fields(&self) -> (u16, u8, u8) {
+        let walls = self
+            .walls
+            .iter()
+            .fold(0_u16, |mask, cell| mask | (1_u16 << cell));
+        (walls, self.start as u8, self.goal as u8)
+    }
+
     pub(crate) fn model_inputs(&self) -> (Vec<f32>, Vec<u8>) {
         let mut walls = [false; CELLS];
         for wall in &self.walls {

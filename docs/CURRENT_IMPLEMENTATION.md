@@ -1,6 +1,6 @@
 # Current Rust implementation
 
-## Praxis maze executor dispatcher training slice — 2026-12-13
+## Durable Praxis maze executor dispatcher lifecycle — 2026-12-13
 
 `crates/cogfabric-jev-model/src/praxis_task_schema.rs` defines an exact
 52-feature observation and three-action contract for choosing a bounded native
@@ -9,19 +9,30 @@ reports Rust-validated executor availability and remaining call budget; the
 model receives no authority. The artifact manifest binds this schema and its
 52/3 dimensions.
 
-`research/jev-lab/src/bin/praxis_maze_dispatch.rs` is a standalone CPU trainer
-for this contract. It generates reproducible synthetic maze-choice labels,
-hashes separate train/validation/test splits, caps data and optimizer updates,
-trains a 6,764-parameter Praxis model, and reload-validates the schema-pinned
-checkpoint/manifest before writing mode-0600 files into a private output
-directory. A 16/8/8 one-epoch smoke completed 16 updates and reported 75%
-validation and 25% test agreement with its deterministic teacher. The evaluator
-is same-runner and not independent; this synthetic task measures neither
-executor quality nor neural safety or general reasoning.
+`research/jev-lab/src/bin/praxis_maze_dispatch.rs` trains this contract on CPU.
+It generates reproducible synthetic maze-choice labels, hashes separate
+train/validation/test splits, and enforces data, update and parameter caps. The
+durable job path verifies its descriptor, pins the exact runner and dataset,
+and checks the 6,764-parameter schema-pinned artifact before completion. The
+runner writes a job/spec/runner/data-bound Burn model and Adam checkpoint after
+each update. Orphan recovery acquires the per-run OS lease, adopts only a newer
+matching checkpoint and resumes the pinned trainer. Candidate registration
+rechecks the job provenance and task schema and leaves the candidate inactive.
 
-This trainer is not connected to the durable training-job supervisor, candidate
-registry, candidate selection, or ordinary Engine task routing. It is an
-experimental training slice, not an operational Praxis executive route.
+A real 2,000-update CPU job was killed after its first checkpoint. A fresh CLI
+run adopted checkpoint step 5 and completed; its full report exactly matched an
+uninterrupted run with the same seed and dataset pins. The report showed 100%
+agreement with the deterministic teacher on four synthetic test cases. The
+evaluator is same-runner and not independent, so this does not demonstrate
+executor quality, neural safety or general reasoning.
+
+The Engine now accepts an explicitly loaded candidate with this exact schema
+for ordinary full-profile maze tasks. It exposes only validated Solver/pair
+availability and remaining budget, then maps a valid Praxis action to the
+matching loaded Noesis route or returns a rejection. The independent maze
+checker remains authoritative. The Engine regression uses CPU fixture
+artifacts, so the persistent trained-candidate-to-server path remains
+unverified.
 
 ## Episode-backed project lessons — 2026-12-12
 
@@ -6027,26 +6038,43 @@ passed; external-artifact and installed-client tests remain intentionally
 ignored), and `cargo clippy --all-targets -- -D warnings` pass. Focused pair
 selection and CLI approval-denial regressions pass as well.
 
-## Task-specific Praxis maze dispatch contract — Partial, 2026-12-13
+## Praxis maze dispatcher on ordinary Engine tasks — Experimental, 2026-12-13
 
 `crates/cogfabric-jev-model/src/praxis_task_schema.rs` defines a new
 `jev.praxis.maze_executor_dispatch/v1` observation with a 4×4 wall mask,
 start/goal positions, exact Solver/pair availability and bounded remaining-call
 budget. Its three typed actions are native Solver, Solver/Critic pair, and
-reject. The encoder validates endpoints and resource bounds; action validation
-rejects unavailable executors without fallback. This contract is deliberately
-separate from the two-task Praxis training simulator.
+reject. The artifact manifest binds the 52-observation/3-action schema. A
+separate durable CPU trainer, hash-pinned job contract, optimizer checkpoint
+recovery and inactive native candidate registration are implemented.
 
-This is schema groundwork only. The artifact manifest helper validates its
-schema IDs and dimensions, but no durable trainer/job profile, candidate
-registration path, selection-specific Engine route or trained Praxis artifact
-consumes it yet; the existing Praxis simulator candidate is not compatible.
-The model outputs remain proposals and do not grant capabilities. Focused
-schema/artifact tests cover stable encoding, invalid endpoints/budgets, action
-decoding and unavailable-candidate denials.
+When a candidate for exact capability `maze.executor.dispatch.v1` is loaded
+with explicit approval, ordinary full-profile `maze4x4:{...}` Engine tasks
+pass only the bounded maze and exact loaded route availability to Praxis. The
+Security Kernel scopes `maze.route.select`; Rust rejects unavailable choices,
+keeps call/cycle ceilings, and rechecks the selected Solver or pair candidate,
+artifact and pair contract before dispatch. The trace records the Praxis
+candidate, input hash, selected route and inference child task. Reject returns
+without running a Noesis route. Solver and Solver/Critic outcomes still require
+the independent `maze4x4/v1` checker before an answer is marked verified.
+Server startup supports loading the explicit current Praxis pin together with
+an operator-selected Noesis Solver or pair.
 
-Verification on 2026-12-13: `cargo fmt --all -- --check`,
-`cargo check --all-targets`, `cargo test --all-targets` (968 root library tests
-passed and enabled workspace targets passed; external-artifact and installed
-client tests remain ignored), and `cargo clippy --all-targets -- -D warnings`
-pass. The model crate's focused Praxis suite passes all 10 matching tests.
+The focused CPU integration test loads both route options as fixture artifacts,
+checks that the route decision is traced with the Praxis candidate pin, rejects
+a wrong-schema candidate, and verifies the independent checker when Praxis
+selects a Noesis route. The model may instead choose rejection, so this test does
+not establish that both Noesis route branches execute or that the real
+same-runner trained Praxis candidate chooses correctly. Its held-out
+teacher-agreement result does not establish useful route selection. Candidate
+records remain inactive, and loading requires operator approval. Remaining work
+is a persistent registry-to-server-startup-to-Engine test with the real trained
+artifact and an independently evaluated task utility study.
+
+Verification on 2026-12-13: root `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets` (970 library tests
+passed, 2 ignored; all enabled CLI, server and integration targets passed), and
+`cargo clippy --all-targets -- -D warnings` pass. The route and task-policy
+focused tests pass. `research/jev-lab` formatting, the four
+`praxis_maze_dispatch` trainer tests and strict trainer Clippy pass. Ignored
+artifact-dependent and installed-client tests remain unverified.

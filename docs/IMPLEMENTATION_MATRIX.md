@@ -9597,20 +9597,32 @@ Pair options remain separate from `available_now`, which is still derived from
 reviewed skill/provider registries. The selected candidate remains registered
 as inactive and requires an explicit later operator-controlled Engine load.
 
-## Praxis maze executor dispatch contract and standalone trainer — Partial, 2026-12-13
+## Praxis maze executor training, candidate lifecycle and Engine routing — Partial / Experimental, 2026-12-13
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Define a task-specific Praxis observation/action contract for ordinary maze routing | Partial | `crates/cogfabric-jev-model/src/praxis_task_schema.rs` defines a bounded 4×4 wall/start/goal observation, exact loaded Solver/pair availability, remaining-call budget and three actions (Solver, Solver/Critic pair, reject); `ArtifactManifest::for_praxis_maze_executor_dispatch` and manifest validation bind the new schema IDs and 52/3 dimensions; strict encoder, stable action decoder and unavailable-executor negative tests | No selected-candidate Engine route or validated task outcome; learned competence remains unproven |
-| Train a candidate against the task-specific Praxis schema | Experimental | `research/jev-lab/src/bin/praxis_maze_dispatch.rs` generates deterministic synthetic maze-choice examples with separate hash-pinned splits and bounded CPU Adam training, emits a 6,764-parameter artifact and task-schema manifest, and reload-validates the output through `LoadedJevArtifact`; focused tests cover deterministic split identities, teacher availability behavior and update caps; a 16/8/8 one-epoch CPU smoke completed with 16 updates | Standalone runner only: no durable job/checkpoint/recovery profile, independent evaluator, candidate registration/selection path, Engine route, or evidence of useful competence |
+| Define a task-specific Praxis observation/action contract for ordinary maze routing | Implemented experimentally | `crates/cogfabric-jev-model/src/praxis_task_schema.rs` defines a bounded 4×4 wall/start/goal observation, exact loaded Solver/pair availability, remaining-call budget and three actions (Solver, Solver/Critic pair, reject); the artifact manifest binds exact schema IDs and 52/3 dimensions; Engine accepts only the registered `maze.executor.dispatch.v1` capability, enforces route availability, pins artifacts, counts Praxis and Noesis calls/cycles, and sends the selected action to the matching route; `maze4x4/v1` remains the only verifier | Requires selected artifacts and explicit operator approval at startup; model utility and learned competence remain unproven |
+| Train a candidate through the durable task-specific Praxis profile | Experimental | `src/store/training_jobs.rs` pins trainer/schema, split, CPU, parameters and update budget; the CLI validates preparation reports, runner descriptors and artifacts; the runner persists job/runner/data-bound Burn model and Adam checkpoints after each update; the supervisor adopts an orphan checkpoint only after acquiring the job lease; registration validates completed schema and provenance | No independent evaluator or evidence of useful competence |
+| Register and execute an exact task-specific Praxis artifact | Implemented experimentally | Inactive registration/reload regressions and a CPU Engine integration test load the exact 52/3 schema candidate with Solver and Solver/Critic fixture routes available; the test checks the route trace and Praxis artifact pin, rejects wrong-schema bundles, and requires independent `maze4x4/v1` verification if a Noesis route is selected; server startup supports explicit current Praxis and Noesis/pair selection | The model may choose rejection, so the fixture test does not prove either Noesis branch executes; the persistent registry-selected trained Praxis candidate has not completed server startup and ordinary Engine execution; broader task routing and learned utility remain open |
 
-Focused trainer tests pass (4 tests); the 16/8/8 CPU smoke reported 75% held-out
-validation and 25% held-out test agreement with its deterministic teacher.
-The report explicitly marks the evaluator as same-runner and non-independent;
-these small synthetic scores do not establish routing quality, executor quality,
-neural safety, or reasoning competence. The manifest/checkpoint reload was
-validated before writing the private output files. Root workspace gates have
-not been rerun after this standalone trainer change.
+Validation evidence: a real supervised 2,000-update CPU job was killed after
+its first local checkpoint, then relaunched. The Rust supervisor acquired the
+released OS lease, adopted checkpoint step 5, resumed the pinned runner, and
+completed job revision 4. Its full held-out report was byte-for-byte JSON equal
+to an uninterrupted run with the same seed and dataset pins. The report's 100%
+score was agreement with the deterministic teacher on only four generated test
+cases; the evaluator is same-runner and not independent, and this result proves
+neither executor quality nor neural safety or reasoning competence. The
+registered artifact remains inactive.
+
+Verification on 2026-12-13: `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets` (970 root library tests
+passed, 2 ignored; all enabled CLI, server and integration targets passed), and
+`cargo clippy --all-targets -- -D warnings` pass. The focused Engine route and
+task-policy regressions pass. The isolated trainer's format, four unit tests
+and strict target Clippy pass. These use fixture artifacts and do not show that
+the trained candidate makes useful choices. Artifact-dependent and installed
+client tests remain ignored.
 
 Schema 17 selection history is a reversible operator deployment choice. It does
 not mutate the immutable candidate record or declare the artifact safe.

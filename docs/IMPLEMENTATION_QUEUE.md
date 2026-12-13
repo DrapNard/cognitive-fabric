@@ -7,26 +7,26 @@ older evidence remain in [IMPLEMENTATION_MATRIX.md](IMPLEMENTATION_MATRIX.md).
 
 ## Priority 1 — Connect Praxis executive routing to ordinary Engine tasks
 
-**Status: Partial.** Ordinary Engine routing currently supports a fixed 4×4
-maze Solver and a registered Solver/Critic pair. Praxis candidates have
-bounded training, registration, selection, durable sessions and structured
-inference endpoints, but their existing simulator schema is incompatible with
-live CGF task observations and they do not choose ordinary Engine routes. A
-separate maze-executor schema now defines bounded observations and dispatch
-actions. A standalone CPU trainer can now produce an artifact pinned to that
-schema, but it is not a durable job profile and no Engine route uses it yet.
-Other Noesis roles also do not participate in ordinary task orchestration.
+**Status: Partial / Experimental.** Ordinary full-profile Engine routing now
+accepts an explicitly loaded task-specific Praxis dispatcher candidate. Rust
+provides a bounded 4×4 observation containing exact Solver/pair availability
+and remaining calls; Praxis selects only `maze.solve`, the registered
+Solver/Critic pair, or reject. Rust enforces task/schema/artifact pins, route
+availability, capability grants, call/cycle ceilings and candidate stability.
+Only the selected Noesis route executes, and the independent maze checker
+controls verified completion. Server startup can load the exact operator-pinned
+Praxis candidate together with a selected Solver or pair. The durable CPU
+trainer, orphan checkpoint recovery and inactive registration exist. Other
+Noesis roles do not yet participate in ordinary task orchestration.
 
-**Next verifiable slice:** bring the task-specific trainer under a bounded
-durable training-job profile with pinned preparation identity, checkpoint and
-artifact validation. Then connect the resulting inactive candidate to the
-ordinary Engine route. Let Rust map only the fixed Praxis action set to an
-exact selected Noesis Solver/Critic route, and keep all permission decisions in
-the Security Kernel. Verify task/schema/artifact pins, call ceilings,
-unknown-action denial and independent maze checking. The outcome remains
-unverified unless the checker accepts it.
+**Next verifiable slice:** prove the complete persistent path with the real
+CPU-trained Praxis candidate: operator selection, server startup, exact
+selected Noesis Solver/pair loading, ordinary Engine maze request, route trace,
+resource accounting and checker result. Include the startup CLI and server API
+in the regression. Keep the candidate inactive and require explicit operator
+approval; same-runner training scores remain provenance only.
 
-Evidence to advance: `crates/cogfabric-jev-model/src/praxis_schema.rs`,
+Evidence to advance: `crates/cogfabric-jev-model/src/praxis_task_schema.rs`,
 `src/engine.rs`, `src/store/native_candidates.rs`,
 `crates/cogfabric-server/tests/registered_pair_startup.rs`, and the Praxis
 training/Engine-integration rows in the matrix.

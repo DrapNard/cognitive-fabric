@@ -18,6 +18,7 @@ struct ExperimentalJevModel {
     model: Arc<cogfabric_jev_model::LoadedJevArtifact>,
     artifact_sha256: String,
     native_candidate: Option<(String, u32)>,
+    native_capability: Option<String>,
 }
 
 #[derive(Clone)]
@@ -65,6 +66,8 @@ pub struct ExperimentalJevIdentity {
     pub model_id: String,
     pub artifact_sha256: String,
     pub native_candidate: Option<(String, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_capability: Option<String>,
     pub observation_width: usize,
     pub hidden_width: usize,
 }
@@ -345,6 +348,7 @@ impl Engine {
                         model: Arc::new(model),
                         artifact_sha256,
                         native_candidate: None,
+                        native_capability: None,
                     },
                 )
                 .is_some()
@@ -391,6 +395,18 @@ impl Engine {
         {
             bail!("Registered native Praxis candidate manifest identity changed")
         }
+        if candidate.capability == "maze.executor.dispatch.v1"
+            && (model.manifest.observation_schema_id
+                != cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID
+                || model.manifest.action_schema_id.as_deref()
+                    != Some(cogfabric_jev_model::praxis_task_schema::ACTION_SCHEMA_ID)
+                || model.manifest.observation_width
+                    != cogfabric_jev_model::praxis_task_schema::OBSERVATION_WIDTH
+                || model.manifest.action_count
+                    != cogfabric_jev_model::praxis_task_schema::ACTION_COUNT)
+        {
+            bail!("Registered Praxis maze dispatcher does not match its task schema")
+        }
         let models = self.experimental_jev_models.get_or_insert_with(|| {
             Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new()))
         });
@@ -406,6 +422,7 @@ impl Engine {
                 model: Arc::new(model),
                 artifact_sha256: candidate.artifact_sha256.clone(),
                 native_candidate: Some((candidate.id, candidate.version)),
+                native_capability: Some(candidate.capability),
             },
         );
         drop(models);
@@ -1632,6 +1649,7 @@ impl Engine {
             model_id: model.model.manifest.model_id.clone(),
             artifact_sha256: model.artifact_sha256.clone(),
             native_candidate: model.native_candidate.clone(),
+            native_capability: model.native_capability.clone(),
             observation_width: model.model.manifest.observation_width,
             hidden_width: model.model.manifest.hidden_width,
         })
@@ -1748,6 +1766,7 @@ impl Engine {
                 model: Arc::new(model),
                 artifact_sha256: artifact_sha256.clone(),
                 native_candidate: Some((candidate.id.clone(), candidate.version)),
+                native_capability: Some(capability.to_owned()),
             },
         );
         if let Err(error) = tx.commit() {
@@ -1760,6 +1779,7 @@ impl Engine {
             model_id,
             artifact_sha256,
             native_candidate: Some((candidate.id, candidate.version)),
+            native_capability: Some(capability.to_owned()),
             observation_width,
             hidden_width,
         })
@@ -1845,6 +1865,7 @@ impl Engine {
             model_id: loaded.model.manifest.model_id.clone(),
             artifact_sha256: loaded.artifact_sha256.clone(),
             native_candidate: loaded.native_candidate.clone(),
+            native_capability: loaded.native_capability.clone(),
             observation_width: loaded.model.manifest.observation_width,
             hidden_width: loaded.model.manifest.hidden_width,
         })
@@ -3410,6 +3431,9 @@ impl Engine {
         let mut language_reservation = None;
         let mut initial_interpretation = None;
         let mut translated_solver_request = None;
+        let mut praxis_pair_route_selected = None;
+        let mut praxis_solver_route_pin: Option<(String, u32, String)> = None;
+        let mut praxis_pair_route_pin: Option<(String, u32, String, String)> = None;
         let (native_cancel_tx, native_cancel_rx) = tokio::sync::watch::channel(false);
         let language_boundary =
             self.cfg.language_model().is_some() && profile != ExecutionProfile::Alone;
@@ -3424,13 +3448,243 @@ impl Engine {
                         "unsupported".into(),
                     ));
                 }
+                let praxis_dispatch_identity = if let Some(models) = &self.experimental_jev_models {
+                    let models = models
+                        .read()
+                        .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?;
+                    models
+                        .get(&crate::jev::Role::Praxis)
+                        .filter(|model| {
+                            model.native_capability.as_deref() == Some("maze.executor.dispatch.v1")
+                        })
+                        .map(|_| ())
+                } else {
+                    None
+                };
+                if praxis_dispatch_identity.is_some() {
+                    use cogfabric_jev_model::praxis_task_schema::{
+                        action_from_logits, MazeExecutorAction, MazeExecutorObservation,
+                        MAX_TASK_CALLS, PAIR_CALLS,
+                    };
+
+                    let praxis_identity =
+                        self.experimental_jev_identity(crate::jev::Role::Praxis)?;
+                    anyhow::ensure!(
+                        praxis_identity.native_candidate.is_some()
+                            && praxis_identity.native_capability.as_deref()
+                                == Some("maze.executor.dispatch.v1")
+                            && praxis_identity.observation_width
+                                == cogfabric_jev_model::praxis_task_schema::OBSERVATION_WIDTH,
+                        "Loaded Praxis route dispatcher is not pinned to its exact candidate schema"
+                    );
+                    let call_limit = self.cfg.max_calls.min(MAX_TASK_CALLS as usize) as u8;
+                    let calls_before_dispatch = session.resources.calls;
+                    anyhow::ensure!(
+                        calls_before_dispatch < call_limit as u32,
+                        "Praxis maze routing has no remaining call budget"
+                    );
+                    let remaining_after_dispatch = call_limit
+                        .saturating_sub(calls_before_dispatch.min(u8::MAX as u32) as u8)
+                        .saturating_sub(1);
+                    let cycles_after_dispatch = self
+                        .cfg
+                        .max_cycles
+                        .saturating_sub(session.resources.cycles as usize + 1);
+
+                    let solver = if let Some(models) = &self.modular_noesis_models {
+                        let models = models
+                            .read()
+                            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
+                        models
+                            .get(
+                                &cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver,
+                            )
+                            .map(|solver| {
+                                let identity = Self::identity_for_loaded_noesis(
+                                    cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver,
+                                    solver,
+                                );
+                                let schema_matches = solver.model.manifest.task_schema_id.as_deref()
+                                    == Some(cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID)
+                                    && solver.model.manifest.observation_width
+                                        == crate::verification::maze4x4::OBSERVATION_WIDTH;
+                                (identity, schema_matches)
+                            })
+                    } else {
+                        None
+                    };
+                    let solver_identity = solver.as_ref().map(|(identity, _)| identity.clone());
+                    let solver_available =
+                        solver.as_ref().is_some_and(|(identity, schema_matches)| {
+                            *schema_matches
+                                && identity.native_capability.as_deref() == Some("maze.solve")
+                                && identity.native_candidate.is_some()
+                                && remaining_after_dispatch >= 1
+                                && cycles_after_dispatch >= 1
+                        });
+                    let pair_snapshot = if self.modular_noesis_pair.is_some() {
+                        Some(self.current_modular_noesis_pair_snapshot()?)
+                    } else {
+                        None
+                    };
+                    let pair_route_calls = pair_snapshot.as_ref().map_or(0, |pair| {
+                        if pair.contract.direction
+                            == cogfabric_jev_model::modular_noesis::NoesisMessageDirection::SolverCriticBidirectional
+                        {
+                            3
+                        } else {
+                            2
+                        }
+                    });
+                    let pair_schema_matches = pair_snapshot.as_ref().is_some_and(|pair| {
+                        pair.solver.native_capability.as_deref()
+                            == Some(crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY)
+                            && pair.critic.native_capability.as_deref()
+                                == Some(crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY)
+                            && pair.solver.native_candidate == pair.critic.native_candidate
+                            && pair.solver.model.manifest.task_schema_id.as_deref()
+                                == Some(cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID)
+                            && pair.solver.model.manifest.observation_width
+                                == crate::verification::maze4x4::OBSERVATION_WIDTH
+                            && pair.critic.model.manifest.observation_width
+                                == crate::verification::maze4x4::OBSERVATION_WIDTH
+                            && pair.critic.model.manifest.candidate_width
+                                == crate::verification::maze4x4::CANDIDATE_WIDTH
+                            && pair.critic.model.manifest.output_width
+                                == crate::verification::maze4x4::OUTPUT_WIDTH
+                    });
+                    let pair_available = pair_schema_matches
+                        && remaining_after_dispatch >= pair_route_calls
+                        && cycles_after_dispatch >= pair_route_calls as usize
+                        && remaining_after_dispatch >= PAIR_CALLS;
+                    let (walls, start, goal) = maze.praxis_dispatch_fields();
+                    let observation = MazeExecutorObservation {
+                        walls,
+                        start,
+                        goal,
+                        solver_available,
+                        pair_available,
+                        remaining_calls: remaining_after_dispatch,
+                        call_limit,
+                    };
+                    let encoded = observation.encode()?;
+                    let dispatch_policy =
+                        crate::security::TaskPolicy::praxis_maze_route_selection(&id)?;
+                    dispatch_policy.authorize(&id, "praxis", "maze.route.select")?;
+                    self.store.event(
+                        &id,
+                        "native_task_capability_grant",
+                        "security-kernel",
+                        dispatch_policy.snapshot(),
+                    )?;
+                    let dispatch = self
+                        .infer_experimental_jev_vector_for_identity(
+                            crate::jev::Role::Praxis,
+                            &praxis_identity,
+                            encoded.to_vec(),
+                            Vec::new(),
+                        )
+                        .await?;
+                    session.resources.calls =
+                        session.resources.calls.saturating_add(dispatch.calls);
+                    session.resources.cycles =
+                        session.resources.cycles.saturating_add(dispatch.cycles);
+                    session.resources.inference_ms += dispatch.elapsed_ms;
+                    session.verification_attempted = true;
+                    let action = action_from_logits(&dispatch.cognition.proposal_logits)?;
+                    observation.validate_action(action)?;
+                    let route_pin = match action {
+                        MazeExecutorAction::NativeSolver => {
+                            let selected = solver_identity
+                                .as_ref()
+                                .context("Praxis selected an unavailable native Solver")?;
+                            let (candidate_id, candidate_version) = selected
+                                .native_candidate
+                                .clone()
+                                .context("Selected Solver candidate identity is missing")?;
+                            praxis_solver_route_pin = Some((
+                                candidate_id,
+                                candidate_version,
+                                selected.artifact_sha256.clone(),
+                            ));
+                            json!({
+                                "kind":"solver",
+                                "capability":"maze.solve",
+                                "candidate":selected.native_candidate,
+                                "artifact_sha256":selected.artifact_sha256
+                            })
+                        }
+                        MazeExecutorAction::SolverCriticPair => {
+                            let selected = pair_snapshot
+                                .as_ref()
+                                .context("Praxis selected an unavailable Solver/Critic pair")?;
+                            praxis_pair_route_pin = Some((
+                                selected.candidate_id.clone(),
+                                selected.candidate_version,
+                                selected.artifact_sha256.clone(),
+                                selected.contract_sha256.clone(),
+                            ));
+                            json!({
+                                "kind":"solver_critic_pair",
+                                "capability":crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY,
+                                "candidate_id":selected.candidate_id,
+                                "candidate_version":selected.candidate_version,
+                                "artifact_sha256":selected.artifact_sha256,
+                                "pair_contract_sha256":selected.contract_sha256
+                            })
+                        }
+                        MazeExecutorAction::Reject => json!({"kind":"reject"}),
+                    };
+                    self.store.event(
+                        &id,
+                        "praxis_maze_route_selected",
+                        "praxis",
+                        json!({
+                            "format_version":1,
+                            "task_schema_id":cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID,
+                            "action_schema_id":cogfabric_jev_model::praxis_task_schema::ACTION_SCHEMA_ID,
+                            "candidate_id":praxis_identity.native_candidate.as_ref().map(|candidate|&candidate.0),
+                            "candidate_version":praxis_identity.native_candidate.as_ref().map(|candidate|candidate.1),
+                            "artifact_sha256":praxis_identity.artifact_sha256,
+                            "inference_task_id":dispatch.task_id,
+                            "input_sha256":store::sha256(&serde_json::to_vec(&observation)?),
+                            "action":action,
+                            "selected_route":route_pin,
+                            "call_limit":call_limit,
+                            "calls_after_dispatch":session.resources.calls,
+                            "verified":false
+                        }),
+                    )?;
+                    if action == MazeExecutorAction::Reject {
+                        session.stop_reason = "praxis_rejected_maze_route".into();
+                        return Ok((
+                            "Praxis declined the available native maze routes.".into(),
+                            "rejected".into(),
+                        ));
+                    }
+                    praxis_pair_route_selected =
+                        Some(action == MazeExecutorAction::SolverCriticPair);
+                }
                 use cogfabric_jev_model::modular_noesis::NoesisMechanism;
                 let identity = self.modular_noesis_identity(NoesisMechanism::Solver)?;
                 let manifest = self.modular_noesis_manifest(NoesisMechanism::Solver)?;
-                if identity.native_capability.as_deref()
-                    == Some(crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY)
-                {
+                let pair_route_selected = praxis_pair_route_selected.unwrap_or_else(|| {
+                    identity.native_capability.as_deref()
+                        == Some(crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY)
+                });
+                if pair_route_selected {
                     let pair = self.current_modular_noesis_pair_snapshot()?;
+                    if let Some((candidate_id, version, artifact_sha256, contract_sha256)) =
+                        praxis_pair_route_pin.as_ref()
+                    {
+                        anyhow::ensure!(
+                            pair.candidate_id == *candidate_id
+                                && pair.candidate_version == *version
+                                && pair.artifact_sha256 == *artifact_sha256
+                                && pair.contract_sha256 == *contract_sha256,
+                            "Selected Noesis pair changed after Praxis route selection"
+                        );
+                    }
                     let identity =
                         Self::identity_for_loaded_noesis(NoesisMechanism::Solver, &pair.solver);
                     let critic_identity =
@@ -3465,9 +3719,13 @@ impl Engine {
                     let role_call_count = if bidirectional_pair { 3u32 } else { 2u32 };
                     let task_call_limit =
                         u32::try_from(self.cfg.max_calls).context("Task call limit exceeds u32")?;
+                    let remaining_cycles = self
+                        .cfg
+                        .max_cycles
+                        .saturating_sub(session.resources.cycles as usize);
                     anyhow::ensure!(
                         self.cfg.max_calls >= role_call_count as usize
-                            && self.cfg.max_cycles >= role_call_count as usize
+                            && remaining_cycles >= role_call_count as usize
                             && session.resources.calls.saturating_add(role_call_count)
                                 <= task_call_limit,
                         "Selected Noesis pair exceeds this task's call or cycle budget"
@@ -3530,7 +3788,7 @@ impl Engine {
                     )?;
                     let critic_state =
                         self.initialize_modular_noesis_state(NoesisMechanism::Critic, entity_ids)?;
-                    let max_steps = (self.cfg.max_cycles / role_call_count as usize).clamp(1, 3);
+                    let max_steps = (remaining_cycles / role_call_count as usize).clamp(1, 3);
                     let mut solver_cancel = native_cancel_rx.clone();
                     let solver_cancel_signal = async move {
                         while !*solver_cancel.borrow() {
@@ -3759,6 +4017,16 @@ impl Engine {
                     )?;
                     return Ok((answer, "completed".into()));
                 }
+                if let Some((candidate_id, version, artifact_sha256)) =
+                    praxis_solver_route_pin.as_ref()
+                {
+                    anyhow::ensure!(
+                        identity.native_candidate == Some((candidate_id.clone(), *version))
+                            && identity.artifact_sha256 == *artifact_sha256
+                            && identity.native_capability.as_deref() == Some("maze.solve"),
+                        "Selected Noesis Solver changed after Praxis route selection"
+                    );
+                }
                 anyhow::ensure!(
                     identity.native_candidate.is_some()
                         && identity.native_capability.as_deref() == Some("maze.solve")
@@ -3816,7 +4084,15 @@ impl Engine {
                         .map(|cell| format!("cell-{cell}"))
                         .collect(),
                 )?;
-                let max_steps = self.cfg.max_cycles.clamp(1, 3);
+                let remaining_cycles = self
+                    .cfg
+                    .max_cycles
+                    .saturating_sub(session.resources.cycles as usize);
+                anyhow::ensure!(
+                    remaining_cycles >= 1,
+                    "Maze Solver has no remaining cycle budget"
+                );
+                let max_steps = remaining_cycles.clamp(1, 3);
                 let mut cancellation = native_cancel_rx.clone();
                 let cancel_inference = async move {
                     while !*cancellation.borrow() {
@@ -6492,6 +6768,192 @@ mod execution_settings_tests {
                 && event["payload"]["checker"] == "maze4x4/v1"
                 && event["payload"]["candidate_task_id"].is_string()
         }));
+    }
+
+    #[tokio::test]
+    async fn praxis_dispatch_routes_only_to_loaded_solver_or_pair_and_keeps_checker_authoritative()
+    {
+        use cogfabric_jev_model::{
+            modular_noesis::{
+                encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel,
+                ModularNoesisPairContract, NoesisMechanism,
+            },
+            PraxisModel,
+        };
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        store::bootstrap(&store).unwrap();
+        let device = cogfabric_jev_model::cpu_device();
+
+        let praxis_model = PraxisModel::new(
+            cogfabric_jev_model::praxis_task_schema::OBSERVATION_WIDTH,
+            16,
+            8,
+            cogfabric_jev_model::praxis_task_schema::ACTION_COUNT,
+            &device,
+        )
+        .unwrap();
+        let praxis_checkpoint = cogfabric_jev_model::checkpoint_bytes(&praxis_model).unwrap();
+        let praxis_manifest =
+            cogfabric_jev_model::ArtifactManifest::for_praxis_maze_executor_dispatch(
+                "praxis.maze-dispatch.engine-test",
+                &praxis_model,
+                1,
+                &praxis_checkpoint,
+            )
+            .unwrap();
+        let praxis_manifest_bytes = praxis_manifest.to_json_bytes().unwrap();
+        let praxis_bundle = cogfabric_jev_model::encode_jev_artifact_bundle(
+            &praxis_manifest_bytes,
+            &praxis_checkpoint,
+        )
+        .unwrap();
+        let praxis_candidate = crate::store::native_candidates::NativeModelCandidate {
+            id: "candidate-praxis-maze-dispatch-test".into(),
+            capability: "maze.executor.dispatch.v1".into(),
+            role: "praxis".into(),
+            version: 1,
+            job_id: "job-praxis-maze-dispatch-test".into(),
+            spec_sha256: "a".repeat(64),
+            trainer_sha256: "b".repeat(64),
+            architecture_id: praxis_manifest.architecture_id.clone(),
+            architecture_revision: praxis_manifest.architecture_revision.clone(),
+            artifact_sha256: store::sha256(&praxis_bundle),
+            artifact_bytes: praxis_bundle.len() as u64,
+            evaluation_sha256: "c".repeat(64),
+            state: "inactive".into(),
+            created: 1.0,
+        };
+        let wrong_schema_model = PraxisModel::new(52, 16, 8, 3, &device).unwrap();
+        let wrong_schema_checkpoint =
+            cogfabric_jev_model::checkpoint_bytes(&wrong_schema_model).unwrap();
+        let wrong_schema_manifest = cogfabric_jev_model::ArtifactManifest::for_praxis(
+            "praxis.maze-dispatch.wrong-schema",
+            &wrong_schema_model,
+            1,
+            &wrong_schema_checkpoint,
+        );
+        let wrong_schema_bundle = cogfabric_jev_model::encode_jev_artifact_bundle(
+            &wrong_schema_manifest.to_json_bytes().unwrap(),
+            &wrong_schema_checkpoint,
+        )
+        .unwrap();
+        let mut wrong_schema_candidate = praxis_candidate.clone();
+        wrong_schema_candidate.id = "candidate-praxis-wrong-schema".into();
+        wrong_schema_candidate.artifact_sha256 = store::sha256(&wrong_schema_bundle);
+        wrong_schema_candidate.artifact_bytes = wrong_schema_bundle.len() as u64;
+        assert!(Engine::new(Config::default(), store.clone())
+            .with_registered_praxis_candidate(wrong_schema_candidate, wrong_schema_bundle, true,)
+            .is_err());
+
+        let mut noesis_artifacts = std::collections::BTreeMap::new();
+        let mut noesis_manifests = std::collections::BTreeMap::new();
+        for (mechanism, model_id) in [
+            (NoesisMechanism::Solver, "noesis.solver.praxis-route-test"),
+            (NoesisMechanism::Critic, "noesis.critic.praxis-route-test"),
+        ] {
+            let model = ModularNoesisModel::new(mechanism, 6, 2, 12, 4, 5, &device).unwrap();
+            let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+            let mut manifest =
+                ModularNoesisManifest::for_model(model_id, mechanism, &model, 1, &checkpoint);
+            if mechanism == NoesisMechanism::Solver {
+                manifest.task_schema_id = Some(
+                    cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID
+                        .into(),
+                );
+            }
+            let manifest_bytes = manifest.to_json_bytes().unwrap();
+            noesis_artifacts.insert(
+                mechanism,
+                encode_artifact_bundle(&manifest_bytes, &checkpoint).unwrap(),
+            );
+            noesis_manifests.insert(mechanism, manifest);
+        }
+        let pair_contract = ModularNoesisPairContract::solver_critic_bidirectional(
+            noesis_manifests.get(&NoesisMechanism::Solver).unwrap(),
+            noesis_manifests.get(&NoesisMechanism::Critic).unwrap(),
+            &"d".repeat(64),
+        )
+        .unwrap();
+        let pair_contract_sha256 = pair_contract.contract_sha256().unwrap();
+
+        let mut engine = Engine::new(
+            Config {
+                max_calls: 16,
+                max_cycles: 9,
+                ..Config::default()
+            },
+            store.clone(),
+        )
+        .with_registered_praxis_candidate(praxis_candidate.clone(), praxis_bundle.clone(), true)
+        .unwrap()
+        .with_modular_noesis_bundles(noesis_artifacts, true)
+        .unwrap();
+        {
+            let mut models = engine
+                .modular_noesis_models
+                .as_ref()
+                .unwrap()
+                .write()
+                .unwrap();
+            let solver = models.get_mut(&NoesisMechanism::Solver).unwrap();
+            solver.native_candidate = Some(("candidate-direct-solver".into(), 1));
+            solver.native_capability = Some("maze.solve".into());
+            let critic = models.get_mut(&NoesisMechanism::Critic).unwrap();
+            critic.native_candidate = Some(("candidate-direct-critic".into(), 1));
+            critic.native_capability = Some("maze.solve".into());
+        }
+        let pair = {
+            let models = engine
+                .modular_noesis_models
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap();
+            let mut solver = models.get(&NoesisMechanism::Solver).unwrap().clone();
+            solver.native_candidate = Some(("candidate-maze-pair".into(), 2));
+            solver.native_capability =
+                Some(crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.into());
+            let mut critic = models.get(&NoesisMechanism::Critic).unwrap().clone();
+            critic.native_candidate = Some(("candidate-maze-pair".into(), 2));
+            critic.native_capability =
+                Some(crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.into());
+            LoadedNoesisPair {
+                solver,
+                critic,
+                contract: pair_contract,
+                contract_sha256: pair_contract_sha256,
+                artifact_sha256: "e".repeat(64),
+                candidate_id: "candidate-maze-pair".into(),
+                candidate_version: 2,
+            }
+        };
+        engine.modular_noesis_pair = Some(Arc::new(std::sync::RwLock::new(pair)));
+
+        let outcome = engine
+            .run(r#"maze4x4:{"walls":[],"start":0,"goal":1}"#, "standard")
+            .await
+            .unwrap();
+        assert!(matches!(outcome.status.as_str(), "completed" | "rejected"));
+        assert!(outcome.calls <= 4);
+        assert!(outcome.cycles <= 9);
+        let trace = store.task(&outcome.task_id).unwrap();
+        let events = trace["events"].as_array().unwrap();
+        let route = events
+            .iter()
+            .find(|event| event["kind"] == "praxis_maze_route_selected")
+            .expect("Praxis route selection must be traced");
+        assert_eq!(route["payload"]["candidate_id"], praxis_candidate.id);
+        assert_eq!(
+            route["payload"]["artifact_sha256"],
+            praxis_candidate.artifact_sha256
+        );
+        assert!(route["payload"]["selected_route"]["kind"].is_string());
+        assert!(
+            events.iter().any(|event| {
+                event["kind"] == "verification" && event["payload"]["checker"] == "maze4x4/v1"
+            }) || route["payload"]["action"] == "reject"
+        );
     }
 
     #[tokio::test]

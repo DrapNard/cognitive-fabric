@@ -74,6 +74,19 @@ impl TaskPolicy {
         )
     }
 
+    /// Task-local authority for one bounded Praxis choice among already
+    /// selected native maze routes. Route selection does not authorize either
+    /// Solver, Critic, verification, or external effects.
+    pub(crate) fn praxis_maze_route_selection(task: &str) -> Result<Self> {
+        Self::scoped(
+            task,
+            &[
+                ("praxis", "cognitive.infer"),
+                ("praxis", "maze.route.select"),
+            ],
+        )
+    }
+
     fn reasoning_scoped(task: &str, finite_search: bool) -> Result<Self> {
         let mut grants = vec![
             ("interface", "llm.generate"),
@@ -178,6 +191,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "constraints.solve"
                 | "sql.query"
                 | "cognitive.infer"
+                | "maze.route.select"
         ),
         "human-cli" => matches!(
             capability,
@@ -327,6 +341,36 @@ mod tests {
         assert!(
             TaskPolicy::experimental_jev(&uuid::Uuid::new_v4().to_string(), "interface").is_err()
         );
+    }
+
+    #[test]
+    fn praxis_maze_route_selection_is_task_scoped_and_tool_free() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let policy = TaskPolicy::praxis_maze_route_selection(&task).unwrap();
+        policy
+            .authorize(&task, "praxis", "maze.route.select")
+            .unwrap();
+        policy
+            .authorize(&task, "praxis", "cognitive.infer")
+            .unwrap();
+        assert!(policy
+            .authorize(&other, "praxis", "maze.route.select")
+            .is_err());
+        for capability in [
+            "maze.solve",
+            "maze.solve.pair",
+            "path.verify",
+            "llm.generate",
+            "shell.execute",
+            "network.connect",
+            "candidate.promote",
+        ] {
+            assert!(policy.authorize(&task, "praxis", capability).is_err());
+        }
+        assert!(policy
+            .authorize(&task, "noesis", "maze.route.select")
+            .is_err());
     }
 
     #[test]
