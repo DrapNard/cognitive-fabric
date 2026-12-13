@@ -280,9 +280,10 @@ async fn main() -> Result<()> {
             &selection.artifact_sha256,
             &native_candidate_root,
         )?;
-        engine.with_registered_modular_noesis_pair_candidate(
+        engine.with_registered_modular_noesis_pair_candidate_and_selection(
             &pair_artifacts.candidate,
             pair_artifacts.artifact_bundle,
+            Some(selection),
             args.approve_native_noesis_candidates,
         )?
     } else {

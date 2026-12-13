@@ -605,6 +605,18 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
         reload_value["identity"]["candidate_id"],
         replacement_selection.candidate_id
     );
+    assert_eq!(
+        reload_value["identity"]["native_selection"]["id"],
+        replacement_selection.id
+    );
+    assert_eq!(
+        reload_value["identity"]["native_selection"]["revision"],
+        replacement_selection.revision
+    );
+    assert_eq!(
+        reload_value["identity"]["native_selection"]["action"],
+        replacement_selection.action
+    );
     let replacement_contract_sha256 = ModularNoesisPairContract::from_json_bytes(
         &serde_json::to_vec(&replacement_contract).unwrap(),
     )
@@ -652,6 +664,18 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
     assert_eq!(
         pin["payload"]["native_candidate_version"],
         replacement_selection.candidate_version
+    );
+    assert_eq!(
+        pin["payload"]["native_selection_id"],
+        replacement_selection.id
+    );
+    assert_eq!(
+        pin["payload"]["native_selection_revision"],
+        replacement_selection.revision
+    );
+    assert_eq!(
+        pin["payload"]["native_selection_action"],
+        replacement_selection.action
     );
     assert!(events.iter().any(|event| {
         event["kind"] == "native_task_capability_grant"

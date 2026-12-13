@@ -2308,12 +2308,22 @@ mod tests {
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .unwrap();
-        store
+        let stale_selection = store
             .select_noesis_pair_candidate(
                 &candidate.id,
                 candidate.version,
                 &candidate.artifact_sha256,
                 0,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        let current_selection = store
+            .select_noesis_pair_candidate(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                stale_selection.revision,
                 true,
                 &artifact_root,
             )
@@ -2331,16 +2341,32 @@ mod tests {
             validate_candidate_artifact_bundle(&candidate, &artifacts.artifact_bundle).unwrap();
         let contract =
             ModularNoesisPairContract::from_json_bytes(&pair_bundle.pair_contract_json).unwrap();
-        let engine = crate::engine::Engine::new(
-            crate::config::Config::default(),
-            std::sync::Arc::new(store),
-        )
-        .with_registered_modular_noesis_pair_candidate(
-            &candidate,
-            artifacts.artifact_bundle.clone(),
-            true,
-        )
-        .unwrap();
+        let store = std::sync::Arc::new(store);
+        assert!(
+            crate::engine::Engine::new(crate::config::Config::default(), store.clone())
+                .with_registered_modular_noesis_pair_candidate_and_selection(
+                    &candidate,
+                    artifacts.artifact_bundle.clone(),
+                    Some(stale_selection),
+                    true,
+                )
+                .is_err()
+        );
+        let engine = crate::engine::Engine::new(crate::config::Config::default(), store.clone())
+            .with_registered_modular_noesis_pair_candidate_and_selection(
+                &candidate,
+                artifacts.artifact_bundle.clone(),
+                Some(current_selection.clone()),
+                true,
+            )
+            .unwrap();
+        let identity = engine.modular_noesis_pair_identity().unwrap();
+        assert_eq!(
+            identity.native_selection,
+            Some(crate::engine::NativeSelectionIdentity::from(
+                &current_selection
+            ))
+        );
         assert_eq!(
             engine
                 .validate_modular_noesis_pair_contract(&contract)

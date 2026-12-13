@@ -23,17 +23,18 @@ The opt-in server smoke now proves current-selection startup and ordinary Engine
 dispatch with the real CPU-trained Praxis candidate. Its route trace records the
 Praxis and selected Solver selection IDs/revisions/actions. It routed to a
 selected fixture Solver, and the independent checker rejected that Solver's
-proposal. Pair-selection log provenance is not yet propagated into pair route
-traces; the pair branch and a separately trained Noesis artifact have not
-completed this persistent workflow.
+proposal. The selected pair now carries selection ID/revision/action through
+current-selection startup, reload identity, route trace and pair task pins;
+stale pair selections are rejected. The opt-in Praxis run has not yet exercised
+the pair route, and a separately trained Noesis artifact has not completed this
+persistent workflow.
 
-**Next verifiable slice:** carry exact current Solver/Critic pair selection
-IDs/revisions through startup, Engine identity and task traces, including
-stale-pin rejection. Then run the persistent path with a separately trained
-Noesis Solver and selected Solver/Critic pair. Verify that only the chosen route
-executes, call and cycle accounting remains bounded, and the checker alone
-controls verified status. Keep candidates inactive and require explicit
-operator approval; same-runner scores remain provenance only.
+**Next verifiable slice:** run the persistent path with separately trained
+Noesis Solver and Solver/Critic pair candidates. Exercise both Praxis routes
+with the real CPU-trained dispatcher, verify only the selected route executes,
+keep calls/cycles bounded, and confirm the independent checker alone controls
+verified status. Keep candidates inactive and require explicit operator
+approval; same-runner scores remain provenance only.
 
 Evidence to advance: `crates/cogfabric-jev-model/src/praxis_task_schema.rs`,
 `src/engine.rs`, `src/store/native_candidates.rs`,

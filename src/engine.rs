@@ -40,6 +40,7 @@ struct LoadedNoesisPair {
     artifact_sha256: String,
     candidate_id: String,
     candidate_version: u32,
+    native_selection: Option<NativeSelectionIdentity>,
 }
 
 /// Explicit opt-in result from the isolated structured-input Jev inference path.
@@ -98,6 +99,20 @@ impl From<&crate::store::native_candidates::NativeModelSelection> for NativeSele
     }
 }
 
+impl From<&crate::store::noesis_pair_candidates::NoesisPairCandidateSelection>
+    for NativeSelectionIdentity
+{
+    fn from(
+        selection: &crate::store::noesis_pair_candidates::NoesisPairCandidateSelection,
+    ) -> Self {
+        Self {
+            id: selection.id.clone(),
+            revision: selection.revision,
+            action: selection.action.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModularNoesisIdentity {
     pub mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
@@ -118,6 +133,8 @@ pub struct ModularNoesisPairIdentity {
     pub solver_artifact_sha256: String,
     pub critic_artifact_sha256: String,
     pub pair_contract_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_selection: Option<NativeSelectionIdentity>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -912,6 +929,7 @@ impl Engine {
             contract: contract.clone(),
             contract_sha256,
             artifact_sha256: String::new(),
+            native_selection: None,
         })
     }
 
@@ -933,6 +951,7 @@ impl Engine {
             solver_artifact_sha256: pair.solver.artifact_sha256,
             critic_artifact_sha256: pair.critic.artifact_sha256,
             pair_contract_sha256: pair.contract_sha256,
+            native_selection: pair.native_selection,
         })
     }
 
@@ -1070,6 +1089,23 @@ impl Engine {
         artifact_bundle: Vec<u8>,
         human_approve: bool,
     ) -> Result<Self> {
+        self.with_registered_modular_noesis_pair_candidate_and_selection(
+            candidate,
+            artifact_bundle,
+            None,
+            human_approve,
+        )
+    }
+
+    /// Load an exact pair candidate and, when provided, its current selection
+    /// record. The selection is audit provenance and grants no permissions.
+    pub fn with_registered_modular_noesis_pair_candidate_and_selection(
+        self,
+        candidate: &crate::store::noesis_pair_candidates::NoesisPairCandidate,
+        artifact_bundle: Vec<u8>,
+        selection: Option<crate::store::noesis_pair_candidates::NoesisPairCandidateSelection>,
+        human_approve: bool,
+    ) -> Result<Self> {
         use cogfabric_jev_model::modular_noesis::NoesisMechanism;
 
         crate::security::authorize("human-cli", "model.select")?;
@@ -1088,6 +1124,16 @@ impl Engine {
             candidate,
             &artifact_bundle,
         )?;
+        if let Some(selection) = &selection {
+            anyhow::ensure!(
+                selection.candidate_id == candidate.id
+                    && selection.candidate_version == candidate.version
+                    && selection.artifact_sha256 == candidate.artifact_sha256
+                    && selection.revision > 0
+                    && matches!(selection.action.as_str(), "select" | "rollback"),
+                "Noesis pair selection record does not match its candidate"
+            );
+        }
         let pair_contract =
             cogfabric_jev_model::modular_noesis::ModularNoesisPairContract::from_json_bytes(
                 &pair_bundle.pair_contract_json,
@@ -1098,6 +1144,16 @@ impl Engine {
             (NoesisMechanism::Critic, pair_bundle.critic_artifact_bundle),
         ]);
         let mut engine = self.with_modular_noesis_bundles(artifacts, true)?;
+        if let Some(selection) = &selection {
+            let current = engine
+                .store
+                .current_noesis_pair_candidate_selection()?
+                .context("No current Solver→Critic pair selection exists")?;
+            anyhow::ensure!(
+                current == *selection,
+                "Noesis pair selection changed before the Engine loaded its artifact"
+            );
+        }
         let mut models = engine
             .modular_noesis_models
             .as_ref()
@@ -1111,6 +1167,7 @@ impl Engine {
             loaded.native_candidate = Some((candidate.id.clone(), candidate.version));
             loaded.native_capability =
                 Some(crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.to_owned());
+            loaded.native_selection = selection.as_ref().map(NativeSelectionIdentity::from);
         }
         let solver = models[&NoesisMechanism::Solver].clone();
         let critic = models[&NoesisMechanism::Critic].clone();
@@ -1123,6 +1180,7 @@ impl Engine {
             artifact_sha256: candidate.artifact_sha256.clone(),
             candidate_id: candidate.id.clone(),
             candidate_version: candidate.version,
+            native_selection: selection.as_ref().map(NativeSelectionIdentity::from),
         })));
         Ok(engine)
     }
@@ -1548,7 +1606,7 @@ impl Engine {
                 native_capability: Some(
                     crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.to_owned(),
                 ),
-                native_selection: None,
+                native_selection: Some(NativeSelectionIdentity::from(&selection)),
             },
             critic: LoadedNoesisMechanism {
                 model: Arc::new(critic),
@@ -1557,13 +1615,14 @@ impl Engine {
                 native_capability: Some(
                     crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.to_owned(),
                 ),
-                native_selection: None,
+                native_selection: Some(NativeSelectionIdentity::from(&selection)),
             },
             contract,
             contract_sha256: contract_sha256.clone(),
             artifact_sha256: candidate.artifact_sha256.clone(),
             candidate_id: candidate.id.clone(),
             candidate_version: candidate.version,
+            native_selection: Some(NativeSelectionIdentity::from(&selection)),
         };
         let previous_solver = models.insert(NoesisMechanism::Solver, replacement.solver.clone());
         let previous_critic = models.insert(NoesisMechanism::Critic, replacement.critic.clone());
@@ -1585,6 +1644,7 @@ impl Engine {
             solver_artifact_sha256,
             critic_artifact_sha256,
             pair_contract_sha256: contract_sha256,
+            native_selection: Some(NativeSelectionIdentity::from(&selection)),
         })
     }
 
@@ -3764,7 +3824,10 @@ impl Engine {
                                 "candidate_id":selected.candidate_id,
                                 "candidate_version":selected.candidate_version,
                                 "artifact_sha256":selected.artifact_sha256,
-                                "pair_contract_sha256":selected.contract_sha256
+                                "pair_contract_sha256":selected.contract_sha256,
+                                "selection_id":selected.native_selection.as_ref().map(|selection|&selection.id),
+                                "selection_revision":selected.native_selection.as_ref().map(|selection|selection.revision),
+                                "selection_action":selected.native_selection.as_ref().map(|selection|&selection.action)
                             })
                         }
                         MazeExecutorAction::Reject => json!({"kind":"reject"}),
@@ -3903,6 +3966,9 @@ impl Engine {
                             "task_schema_id":manifest.task_schema_id,
                             "native_candidate_id":identity.native_candidate.as_ref().map(|candidate|&candidate.0),
                             "native_candidate_version":identity.native_candidate.as_ref().map(|candidate|candidate.1),
+                            "native_selection_id":pair.native_selection.as_ref().map(|selection|&selection.id),
+                            "native_selection_revision":pair.native_selection.as_ref().map(|selection|selection.revision),
+                            "native_selection_action":pair.native_selection.as_ref().map(|selection|&selection.action),
                             "solver_model_id":identity.model_id,
                             "solver_artifact_sha256":identity.artifact_sha256,
                             "critic_model_id":critic_identity.model_id,
@@ -7087,6 +7153,7 @@ mod execution_settings_tests {
                 artifact_sha256: "e".repeat(64),
                 candidate_id: "candidate-maze-pair".into(),
                 candidate_version: 2,
+                native_selection: None,
             }
         };
         engine.modular_noesis_pair = Some(Arc::new(std::sync::RwLock::new(pair)));

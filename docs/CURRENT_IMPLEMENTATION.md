@@ -36,9 +36,11 @@ fixture Solver. The route trace includes the Praxis selection ID, revision and
 action alongside its candidate and artifact pins. The task used 2 calls and 4
 cycles; the fixture Solver proposal was rejected by `maze4x4/v1`. The selected
 Noesis Solver's selection ID and revision are also recorded on the route and
-Solver task pins. The selected-pair route still records its candidate and
-contract but does not yet retain pair-selection log provenance in the task
-trace. This validates the persisted Praxis-to-server-to-Engine route, not
+Solver task pins. Current Solver/Critic pair selection ID, revision and action
+are retained by the loaded pair identity, checked against the live selection
+after artifact loading, and recorded on route, reload and pair-task pins. A
+stale pair selection is rejected. This validates the persisted
+Praxis-to-server-to-Engine route, not
 Noesis competence or a successful verified task. The model's 100% same-runner
 teacher agreement on four synthetic cases is not independent evaluation.
 
@@ -6038,7 +6040,9 @@ binding, missing-approval denial, selection and the audit event. This supports
 only the fixed Maze4x4 pair capability. The same CPU fixture then loads the
 selected pair into an Engine and routes a subsequent maze task through the
 exact candidate and contract pins. This still does not provide generic expert
-dispatch or automatic live-server activation.
+dispatch or automatic live-server activation. When the current pair is loaded,
+the Engine carries selection ID/revision/action into pair identities and task
+traces, and rejects a selection that changed while artifacts were loading.
 
 Verification on 2026-12-13: `cargo fmt --all -- --check`,
 `cargo check --all-targets`, `cargo test --all-targets` (968 library tests
