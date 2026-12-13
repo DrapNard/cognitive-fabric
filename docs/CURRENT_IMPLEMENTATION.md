@@ -30,9 +30,13 @@ The Engine now accepts an explicitly loaded candidate with this exact schema
 for ordinary full-profile maze tasks. It exposes only validated Solver/pair
 availability and remaining budget, then maps a valid Praxis action to the
 matching loaded Noesis route or returns a rejection. The independent maze
-checker remains authoritative. The Engine regression uses CPU fixture
-artifacts, so the persistent trained-candidate-to-server path remains
-unverified.
+checker remains authoritative. An opt-in server smoke loaded the real selected
+CPU-trained Praxis artifact and routed an ordinary maze API task to a selected
+fixture Solver. The task used 2 calls and 4 cycles; the fixture Solver proposal
+was rejected by `maze4x4/v1`. This validates the persisted Praxis-to-server-to-
+Engine route, not Noesis competence or a successful verified task. The model's
+100% same-runner teacher agreement on four synthetic cases is not independent
+evaluation.
 
 ## Episode-backed project lessons — 2026-12-12
 
@@ -6060,21 +6064,31 @@ the independent `maze4x4/v1` checker before an answer is marked verified.
 Server startup supports loading the explicit current Praxis pin together with
 an operator-selected Noesis Solver or pair.
 
-The focused CPU integration test loads both route options as fixture artifacts,
-checks that the route decision is traced with the Praxis candidate pin, rejects
-a wrong-schema candidate, and verifies the independent checker when Praxis
-selects a Noesis route. The model may instead choose rejection, so this test does
-not establish that both Noesis route branches execute or that the real
-same-runner trained Praxis candidate chooses correctly. Its held-out
-teacher-agreement result does not establish useful route selection. Candidate
-records remain inactive, and loading requires operator approval. Remaining work
-is a persistent registry-to-server-startup-to-Engine test with the real trained
-artifact and an independently evaluated task utility study.
+The focused CPU Engine integration test loads both route options as fixture
+artifacts, checks the route trace and Praxis candidate pin, rejects a
+wrong-schema candidate, and verifies the independent checker if Praxis selects
+a Noesis route. The model may instead choose rejection, so this test does not
+prove both Noesis branches execute.
+
+An opt-in `registered_pair_startup` integration test was run with the real
+CPU-trained Praxis candidate selected in a persistent SQLite home. The server
+loaded that exact selection plus an inactive fixture `maze.solve` candidate;
+an ordinary authenticated maze request routed through Praxis to that Solver.
+The trace retained both candidate, version and artifact pins, and the task used
+2 calls and 4 cycles. The fixture Solver produced an illegal route, which the
+independent checker rejected; the task remained unverified. This proves the
+persisted Praxis-to-server-to-Engine dispatch path, not Noesis competence or
+learned route utility. The Praxis candidate remains inactive and startup
+requires explicit operator approval. Its training report is same-runner
+agreement with a deterministic teacher on four synthetic cases, not an
+independent evaluation.
 
 Verification on 2026-12-13: root `cargo fmt --all -- --check`,
 `cargo check --all-targets`, `cargo test --all-targets` (970 library tests
 passed, 2 ignored; all enabled CLI, server and integration targets passed), and
 `cargo clippy --all-targets -- -D warnings` pass. The route and task-policy
 focused tests pass. `research/jev-lab` formatting, the four
-`praxis_maze_dispatch` trainer tests and strict trainer Clippy pass. Ignored
+`praxis_maze_dispatch` trainer tests and strict trainer Clippy pass. The opt-in
+real-Praxis server smoke passes when supplied the retained candidate home; it
+uses a fixture Solver and ends with an independent rejection. Other ignored
 artifact-dependent and installed-client tests remain unverified.

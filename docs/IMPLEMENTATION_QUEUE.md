@@ -19,12 +19,19 @@ Praxis candidate together with a selected Solver or pair. The durable CPU
 trainer, orphan checkpoint recovery and inactive registration exist. Other
 Noesis roles do not yet participate in ordinary task orchestration.
 
-**Next verifiable slice:** prove the complete persistent path with the real
-CPU-trained Praxis candidate: operator selection, server startup, exact
-selected Noesis Solver/pair loading, ordinary Engine maze request, route trace,
-resource accounting and checker result. Include the startup CLI and server API
-in the regression. Keep the candidate inactive and require explicit operator
-approval; same-runner training scores remain provenance only.
+The opt-in server smoke now proves current-selection startup and ordinary Engine
+dispatch with the real CPU-trained Praxis candidate. It routed to a selected
+fixture Solver, and the independent checker rejected that Solver's proposal.
+The pair branch and a separately trained Noesis artifact have not completed
+this persistent workflow.
+
+**Next verifiable slice:** run the same persistent server path with a
+separately trained `maze.solve` candidate and with a selected Solver/Critic
+pair. Preserve exact candidate, selection revision, artifact and contract pins
+through the Engine trace. Verify that only the chosen route executes, call and
+cycle accounting remains bounded, and the checker alone controls verified
+status. Keep candidates inactive and require explicit operator approval;
+same-runner scores remain provenance only.
 
 Evidence to advance: `crates/cogfabric-jev-model/src/praxis_task_schema.rs`,
 `src/engine.rs`, `src/store/native_candidates.rs`,
