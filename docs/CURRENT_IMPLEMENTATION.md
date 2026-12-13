@@ -265,7 +265,11 @@ the exact report bytes are retained and hash-checked on read. This ledger is
 provenance only and does not gate selection or promotion. Reports deliberately
 set `independent_evaluation=false`, do not test Critic ranking over candidate
 pools, and the supplied evaluator binary digest is not execution attestation.
-No real trained-pair evaluation was run in this slice.
+A fresh seed-991 CPU pair job trained on 8/4/4 generated mazes for one epoch
+completed 24 bounded updates and was registered, evaluated on an 8-case held-out
+input snapshot, recorded in the ledger, and exported with an exact hash match.
+Learned and zero-message verified-route rates were both 0/8; this small
+synthetic result demonstrates the workflow only, not competence.
 
 Engine now also has an experimental Solver→Critic entry point that checks a
 versioned pair contract against the loaded role manifests, rejects candidate

@@ -1698,8 +1698,7 @@ fn finish_durable_noesis_pair_job(
     report: &Value,
 ) -> Result<cogfabric::store::training_jobs::TrainingJob> {
     use cogfabric::store::training_jobs::{
-        TrainingJobConfig, TrainingResult, MAX_CHECKPOINT_BYTES, MAX_JOB_RESULT_BYTES,
-        NOESIS_ROLE_PARAMETER_COUNT,
+        TrainingJobConfig, TrainingResult, MAX_CHECKPOINT_BYTES, NOESIS_ROLE_PARAMETER_COUNT,
     };
 
     let (train_instances, test_instances, pair_run_sha256, teacher_model_sha256) =
@@ -1909,22 +1908,15 @@ fn finish_durable_noesis_pair_job(
         &contract_json,
         pair_run_sha256,
     )?;
-    let evaluation_bytes = serde_json::to_vec(&json!({
-        "evaluator_id":"noesis_roles.paired_test_ablation.v1",
-        "evaluator_independent":false,
-        "held_out_examples":test_instances,
-        "metric_name":"learned_message_selected_success_rate",
-        "metric_value":metric_value,
-        "dataset_identity":identity,
-        "pair_run_sha256":pair_run_sha256,
-        "optimizer_updates":expected_updates,
-        "trainer_sha256":runner_sha256,
-        "message_ablations":ablations,
-    }))?;
-    anyhow::ensure!(
-        evaluation_bytes.len() <= MAX_JOB_RESULT_BYTES,
-        "Pair evaluation evidence exceeds the storage limit"
-    );
+    let evaluation_bytes = noesis_pair_training_evaluation_record(
+        test_instances,
+        metric_value,
+        identity,
+        pair_run_sha256,
+        expected_updates,
+        runner_sha256,
+        &Value::Array(ablations.to_vec()),
+    )?;
     let result = TrainingResult {
         artifact_sha256: format!("{:x}", Sha256::digest(&artifact_bytes)),
         artifact_bytes: artifact_bytes.len() as u64,
@@ -2813,6 +2805,36 @@ fn noesis_training_metric_name(role: &str) -> &'static str {
         "solver_critic_pair" => "learned_message_selected_success_rate",
         _ => "test_candidate_success_rate",
     }
+}
+
+fn noesis_pair_training_evaluation_record(
+    test_instances: u32,
+    metric_value: f64,
+    identity: &Value,
+    pair_run_sha256: &str,
+    optimizer_updates: u64,
+    trainer_sha256: &str,
+    message_ablations: &Value,
+) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(&json!({
+        "experiment":"jev_modular_noesis_solver_critic_pair_v1",
+        "selected_role":"solver_critic_pair",
+        "evaluator_id":"noesis_roles.paired_test_ablation.v1",
+        "evaluator_independent":false,
+        "held_out_examples":test_instances,
+        "metric_name":"learned_message_selected_success_rate",
+        "metric_value":metric_value,
+        "dataset_identity":identity,
+        "pair_run_sha256":pair_run_sha256,
+        "optimizer_updates":optimizer_updates,
+        "trainer_sha256":trainer_sha256,
+        "message_ablations":message_ablations,
+    }))?;
+    anyhow::ensure!(
+        bytes.len() <= cogfabric::store::training_jobs::MAX_JOB_RESULT_BYTES,
+        "Pair evaluation evidence exceeds the storage limit"
+    );
+    Ok(bytes)
 }
 
 #[derive(Deserialize)]
@@ -5562,7 +5584,8 @@ mod noesis_runner_descriptor_compatibility_tests {
 
 #[cfg(test)]
 mod training_metric_tests {
-    use super::noesis_training_metric_name;
+    use super::{noesis_pair_training_evaluation_record, noesis_training_metric_name};
+    use serde_json::{json, Value};
 
     #[test]
     fn solver_uses_navigation_success_as_its_primary_metric() {
@@ -5574,6 +5597,28 @@ mod training_metric_tests {
             noesis_training_metric_name("critic"),
             "test_candidate_success_rate"
         );
+    }
+
+    #[test]
+    fn paired_training_evidence_preserves_candidate_registration_pins() {
+        let record = noesis_pair_training_evaluation_record(
+            4,
+            0.25,
+            &json!({"role":"solver_critic_pair","seed":991}),
+            &"a".repeat(64),
+            24,
+            &"b".repeat(64),
+            &Value::Array(vec![]),
+        )
+        .unwrap();
+        let record: Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(
+            record["experiment"],
+            "jev_modular_noesis_solver_critic_pair_v1"
+        );
+        assert_eq!(record["selected_role"], "solver_critic_pair");
+        assert_eq!(record["optimizer_updates"], 24);
+        assert!(!record["evaluator_independent"].as_bool().unwrap());
     }
 }
 
