@@ -19,6 +19,7 @@ struct ExperimentalJevModel {
     artifact_sha256: String,
     native_candidate: Option<(String, u32)>,
     native_capability: Option<String>,
+    native_selection: Option<NativeSelectionIdentity>,
 }
 
 #[derive(Clone)]
@@ -53,6 +54,8 @@ pub struct ExperimentalJevOutcome {
     pub model_parameters: usize,
     pub artifact_sha256: String,
     pub native_candidate: Option<(String, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_selection: Option<NativeSelectionIdentity>,
     pub cognition: cogfabric_jev_model::CognitiveOutput,
     pub status: String,
     pub verified: bool,
@@ -68,8 +71,30 @@ pub struct ExperimentalJevIdentity {
     pub native_candidate: Option<(String, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_capability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_selection: Option<NativeSelectionIdentity>,
     pub observation_width: usize,
     pub hidden_width: usize,
+}
+
+/// Selection-log provenance for a loaded native model. A selection does not
+/// certify model quality or grant permissions.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeSelectionIdentity {
+    pub id: String,
+    pub revision: u32,
+    pub action: String,
+}
+
+impl From<&crate::store::native_candidates::NativeModelSelection> for NativeSelectionIdentity {
+    fn from(selection: &crate::store::native_candidates::NativeModelSelection) -> Self {
+        Self {
+            id: selection.id.clone(),
+            revision: selection.revision,
+            action: selection.action.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -349,6 +374,7 @@ impl Engine {
                         artifact_sha256,
                         native_candidate: None,
                         native_capability: None,
+                        native_selection: None,
                     },
                 )
                 .is_some()
@@ -363,9 +389,22 @@ impl Engine {
     /// Load one operator-selected inactive Praxis candidate from the native
     /// registry. The artifact stays pinned for this Engine lifetime.
     pub fn with_registered_praxis_candidate(
+        self,
+        candidate: crate::store::native_candidates::NativeModelCandidate,
+        bundle: Vec<u8>,
+        human_approve: bool,
+    ) -> Result<Self> {
+        self.with_registered_praxis_candidate_selection(candidate, bundle, None, human_approve)
+    }
+
+    /// Load a registered Praxis candidate with the exact current-selection
+    /// record that authorized this server startup. Direct ID loading leaves the
+    /// selection provenance absent.
+    pub fn with_registered_praxis_candidate_selection(
         mut self,
         candidate: crate::store::native_candidates::NativeModelCandidate,
         bundle: Vec<u8>,
+        selection: Option<crate::store::native_candidates::NativeModelSelection>,
         human_approve: bool,
     ) -> Result<Self> {
         use cogfabric_jev_model::{CognitiveRole, LoadedJevArtifact};
@@ -381,6 +420,29 @@ impl Engine {
             || candidate.artifact_sha256 != crate::store::sha256(&bundle)
         {
             bail!("Registered native Praxis candidate identity does not match its artifact")
+        }
+        if let Some(selection) = &selection {
+            anyhow::ensure!(
+                selection.capability == candidate.capability
+                    && selection.role == candidate.role
+                    && selection.candidate_id == candidate.id
+                    && selection.candidate_version == candidate.version
+                    && selection.artifact_sha256 == candidate.artifact_sha256
+                    && selection.revision > 0,
+                "Praxis selection record does not match its candidate"
+            );
+            anyhow::ensure!(
+                matches!(selection.action.as_str(), "select" | "rollback"),
+                "Praxis selection record has an unsupported action"
+            );
+            let current = self
+                .store
+                .native_candidate_selection_current(&selection.capability, &selection.role)?
+                .context("Praxis selection is no longer current")?;
+            anyhow::ensure!(
+                current.id == selection.id && current.revision == selection.revision,
+                "Praxis selection changed before the Engine loaded its artifact"
+            );
         }
         let (manifest_bytes, checkpoint_bytes) =
             cogfabric_jev_model::decode_jev_artifact_bundle(&bundle)?;
@@ -423,6 +485,7 @@ impl Engine {
                 artifact_sha256: candidate.artifact_sha256.clone(),
                 native_candidate: Some((candidate.id, candidate.version)),
                 native_capability: Some(candidate.capability),
+                native_selection: selection.as_ref().map(NativeSelectionIdentity::from),
             },
         );
         drop(models);
@@ -1650,6 +1713,7 @@ impl Engine {
             artifact_sha256: model.artifact_sha256.clone(),
             native_candidate: model.native_candidate.clone(),
             native_capability: model.native_capability.clone(),
+            native_selection: model.native_selection.clone(),
             observation_width: model.model.manifest.observation_width,
             hidden_width: model.model.manifest.hidden_width,
         })
@@ -1767,6 +1831,7 @@ impl Engine {
                 artifact_sha256: artifact_sha256.clone(),
                 native_candidate: Some((candidate.id.clone(), candidate.version)),
                 native_capability: Some(capability.to_owned()),
+                native_selection: Some(NativeSelectionIdentity::from(&selection)),
             },
         );
         if let Err(error) = tx.commit() {
@@ -1780,6 +1845,7 @@ impl Engine {
             artifact_sha256,
             native_candidate: Some((candidate.id, candidate.version)),
             native_capability: Some(capability.to_owned()),
+            native_selection: Some(NativeSelectionIdentity::from(&selection)),
             observation_width,
             hidden_width,
         })
@@ -1866,6 +1932,7 @@ impl Engine {
             artifact_sha256: loaded.artifact_sha256.clone(),
             native_candidate: loaded.native_candidate.clone(),
             native_capability: loaded.native_capability.clone(),
+            native_selection: loaded.native_selection.clone(),
             observation_width: loaded.model.manifest.observation_width,
             hidden_width: loaded.model.manifest.hidden_width,
         })
@@ -1898,6 +1965,8 @@ impl Engine {
                 expected.model_id == pinned.model.manifest.model_id
                     && expected.artifact_sha256 == pinned.artifact_sha256
                     && expected.native_candidate == pinned.native_candidate
+                    && expected.native_capability == pinned.native_capability
+                    && expected.native_selection == pinned.native_selection
                     && expected.observation_width == pinned.model.manifest.observation_width
                     && expected.hidden_width == pinned.model.manifest.hidden_width,
                 "Jev artifact changed after the recurrent state identity was checked"
@@ -1998,6 +2067,9 @@ impl Engine {
                 "artifact_sha256":pinned.artifact_sha256,
                 "native_candidate_id":pinned.native_candidate.as_ref().map(|candidate| candidate.0.as_str()),
                 "native_candidate_version":pinned.native_candidate.as_ref().map(|candidate| candidate.1),
+                "native_selection_id":pinned.native_selection.as_ref().map(|selection| selection.id.as_str()),
+                "native_selection_revision":pinned.native_selection.as_ref().map(|selection| selection.revision),
+                "native_selection_action":pinned.native_selection.as_ref().map(|selection| selection.action.as_str()),
                 "input_sha256":input_sha256,
                 "provider_dispatch":false,
                 "external_effect":false
@@ -2055,6 +2127,7 @@ impl Engine {
             model_parameters: parameters,
             artifact_sha256: pinned.artifact_sha256,
             native_candidate: pinned.native_candidate,
+            native_selection: pinned.native_selection,
             cognition,
             status: "unverified".into(),
             verified: false,
@@ -3646,6 +3719,9 @@ impl Engine {
                             "candidate_id":praxis_identity.native_candidate.as_ref().map(|candidate|&candidate.0),
                             "candidate_version":praxis_identity.native_candidate.as_ref().map(|candidate|candidate.1),
                             "artifact_sha256":praxis_identity.artifact_sha256,
+                            "selection_id":praxis_identity.native_selection.as_ref().map(|selection|&selection.id),
+                            "selection_revision":praxis_identity.native_selection.as_ref().map(|selection|selection.revision),
+                            "selection_action":praxis_identity.native_selection.as_ref().map(|selection|&selection.action),
                             "inference_task_id":dispatch.task_id,
                             "input_sha256":store::sha256(&serde_json::to_vec(&observation)?),
                             "action":action,
@@ -6845,6 +6921,27 @@ mod execution_settings_tests {
         assert!(Engine::new(Config::default(), store.clone())
             .with_registered_praxis_candidate(wrong_schema_candidate, wrong_schema_bundle, true,)
             .is_err());
+        let mismatched_selection = crate::store::native_candidates::NativeModelSelection {
+            id: uuid::Uuid::new_v4().to_string(),
+            capability: praxis_candidate.capability.clone(),
+            role: praxis_candidate.role.clone(),
+            revision: 1,
+            action: "select".into(),
+            candidate_id: "different-praxis-candidate".into(),
+            candidate_version: praxis_candidate.version,
+            artifact_sha256: praxis_candidate.artifact_sha256.clone(),
+            previous_selection_id: None,
+            rollback_target_selection_id: None,
+            created: 1.0,
+        };
+        assert!(Engine::new(Config::default(), store.clone())
+            .with_registered_praxis_candidate_selection(
+                praxis_candidate.clone(),
+                praxis_bundle.clone(),
+                Some(mismatched_selection),
+                true,
+            )
+            .is_err());
 
         let mut noesis_artifacts = std::collections::BTreeMap::new();
         let mut noesis_manifests = std::collections::BTreeMap::new();
@@ -6944,6 +7041,7 @@ mod execution_settings_tests {
             .find(|event| event["kind"] == "praxis_maze_route_selected")
             .expect("Praxis route selection must be traced");
         assert_eq!(route["payload"]["candidate_id"], praxis_candidate.id);
+        assert!(route["payload"]["selection_id"].is_null());
         assert_eq!(
             route["payload"]["artifact_sha256"],
             praxis_candidate.artifact_sha256

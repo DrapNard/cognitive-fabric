@@ -32,11 +32,12 @@ availability and remaining budget, then maps a valid Praxis action to the
 matching loaded Noesis route or returns a rejection. The independent maze
 checker remains authoritative. An opt-in server smoke loaded the real selected
 CPU-trained Praxis artifact and routed an ordinary maze API task to a selected
-fixture Solver. The task used 2 calls and 4 cycles; the fixture Solver proposal
-was rejected by `maze4x4/v1`. This validates the persisted Praxis-to-server-to-
-Engine route, not Noesis competence or a successful verified task. The model's
-100% same-runner teacher agreement on four synthetic cases is not independent
-evaluation.
+fixture Solver. The route trace includes the Praxis selection ID, revision and
+action alongside its candidate and artifact pins. The task used 2 calls and 4
+cycles; the fixture Solver proposal was rejected by `maze4x4/v1`. This validates
+the persisted Praxis-to-server-to-Engine route, not Noesis competence or a
+successful verified task. The model's 100% same-runner teacher agreement on
+four synthetic cases is not independent evaluation.
 
 ## Episode-backed project lessons — 2026-12-12
 
@@ -6058,8 +6059,11 @@ pass only the bounded maze and exact loaded route availability to Praxis. The
 Security Kernel scopes `maze.route.select`; Rust rejects unavailable choices,
 keeps call/cycle ceilings, and rechecks the selected Solver or pair candidate,
 artifact and pair contract before dispatch. The trace records the Praxis
-candidate, input hash, selected route and inference child task. Reject returns
-without running a Noesis route. Solver and Solver/Critic outcomes still require
+candidate and selection ID/revision/action, input hash, selected route and
+inference child task. Child inference rechecks the loaded selection identity
+along with the model and artifact identity. Direct ID loading remains
+distinguishable because it has no selection record. Reject returns without
+running a Noesis route. Solver and Solver/Critic outcomes still require
 the independent `maze4x4/v1` checker before an answer is marked verified.
 Server startup supports loading the explicit current Praxis pin together with
 an operator-selected Noesis Solver or pair.
@@ -6074,8 +6078,9 @@ An opt-in `registered_pair_startup` integration test was run with the real
 CPU-trained Praxis candidate selected in a persistent SQLite home. The server
 loaded that exact selection plus an inactive fixture `maze.solve` candidate;
 an ordinary authenticated maze request routed through Praxis to that Solver.
-The trace retained both candidate, version and artifact pins, and the task used
-2 calls and 4 cycles. The fixture Solver produced an illegal route, which the
+The route trace includes the Praxis selection ID, revision and action alongside
+both candidate, version and artifact pins; the task used 2 calls and 4 cycles.
+The fixture Solver produced an illegal route, which the
 independent checker rejected; the task remained unverified. This proves the
 persisted Praxis-to-server-to-Engine dispatch path, not Noesis competence or
 learned route utility. The Praxis candidate remains inactive and startup

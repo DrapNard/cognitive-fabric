@@ -308,17 +308,21 @@ async fn main() -> Result<()> {
         engine
     } else {
         let candidate = if let Some(selection) = args.native_praxis_candidate.as_deref() {
-            load_native_praxis_candidate(&store, selection, &native_candidate_root)?
+            let (candidate, bundle) =
+                load_native_praxis_candidate(&store, selection, &native_candidate_root)?;
+            (candidate, bundle, None)
         } else {
-            load_current_native_praxis_selection(
+            let (candidate, bundle, selection) = load_current_native_praxis_selection(
                 &store,
                 args.native_praxis_current_selection.as_deref().unwrap(),
                 &native_candidate_root,
-            )?
+            )?;
+            (candidate, bundle, Some(selection))
         };
-        engine.with_registered_praxis_candidate(
+        engine.with_registered_praxis_candidate_selection(
             candidate.0,
             candidate.1,
+            candidate.2,
             args.approve_native_praxis_candidates,
         )?
     };
@@ -401,6 +405,7 @@ fn load_current_native_praxis_selection(
 ) -> Result<(
     cogfabric::store::native_candidates::NativeModelCandidate,
     Vec<u8>,
+    cogfabric::store::native_candidates::NativeModelSelection,
 )> {
     let (capability, role) = selection
         .split_once('@')
@@ -420,7 +425,7 @@ fn load_current_native_praxis_selection(
             && candidate.artifact_sha256 == pin.artifact_sha256,
         "Current native Praxis selection no longer matches its candidate"
     );
-    Ok((candidate, bundle))
+    Ok((candidate, bundle, pin))
 }
 
 fn load_native_noesis_candidates(

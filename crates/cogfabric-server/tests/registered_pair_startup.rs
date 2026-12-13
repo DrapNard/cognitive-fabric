@@ -776,6 +776,15 @@ async fn selected_trained_praxis_dispatcher_starts_server_and_routes_ordinary_ma
         route["payload"]["artifact_sha256"],
         praxis_selection.artifact_sha256
     );
+    assert_eq!(route["payload"]["selection_id"], praxis_selection.id);
+    assert_eq!(
+        route["payload"]["selection_revision"],
+        praxis_selection.revision
+    );
+    assert_eq!(
+        route["payload"]["selection_action"],
+        praxis_selection.action
+    );
     assert_eq!(route["payload"]["action"], "native_solver");
     assert_eq!(route["payload"]["selected_route"]["kind"], "solver");
 
