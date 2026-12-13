@@ -46,6 +46,45 @@ fn inactive_native_candidate_options(
         .collect()
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct InactiveNoesisPairCandidateOption {
+    pub candidate_id: String,
+    pub capability: String,
+    pub version: u32,
+    pub job_id: String,
+    pub artifact_sha256: String,
+    pub pair_run_sha256: String,
+    pub pair_contract_sha256: String,
+    pub state: &'static str,
+    pub verified: bool,
+    pub requires_operator_load: bool,
+}
+
+fn inactive_noesis_pair_candidate_options(
+    candidates: impl IntoIterator<Item = crate::store::noesis_pair_candidates::NoesisPairCandidate>,
+    capability: &str,
+) -> Vec<InactiveNoesisPairCandidateOption> {
+    if capability != crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY {
+        return Vec::new();
+    }
+    candidates
+        .into_iter()
+        .filter(|candidate| candidate.state == "inactive")
+        .map(|candidate| InactiveNoesisPairCandidateOption {
+            candidate_id: candidate.id,
+            capability: crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.into(),
+            version: candidate.version,
+            job_id: candidate.job_id,
+            artifact_sha256: candidate.artifact_sha256,
+            pair_run_sha256: candidate.pair_run_sha256,
+            pair_contract_sha256: candidate.pair_contract_sha256,
+            state: "inactive",
+            verified: false,
+            requires_operator_load: true,
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 pub struct Preparation {
     pub task_id: String,
@@ -54,6 +93,7 @@ pub struct Preparation {
     pub gap_checksum: String,
     pub available_now: bool,
     pub inactive_native_candidates: Vec<InactiveNativeCandidateOption>,
+    pub inactive_noesis_pair_candidates: Vec<InactiveNoesisPairCandidateOption>,
     pub next_steps: Vec<&'static str>,
     pub candidate_created: bool,
     pub permissions_granted: bool,
@@ -111,6 +151,8 @@ pub(crate) fn prepare_before(
     }
     let inactive_native_candidates =
         inactive_native_candidate_options(store.native_model_candidates()?, capability);
+    let inactive_noesis_pair_candidates =
+        inactive_noesis_pair_candidate_options(store.noesis_pair_candidates()?, capability);
     inspect(store, deadline, |connection| {
         let db = connection.transaction()?;
         let mut statement = db.prepare("SELECT id,substr(payload,1,16001) FROM events WHERE task_id=?1 AND EXISTS(SELECT 1 FROM tasks WHERE id=?1) AND kind='capability_gap' AND source='praxis' ORDER BY id DESC LIMIT 65")?;
@@ -157,8 +199,69 @@ pub(crate) fn prepare_before(
         )
         .is_some();
         db.commit()?;
-        Ok(Preparation {task_id:task.into(), capability:capability.into(), gap_event_id:id, gap_checksum:checksum, inactive_native_candidates,
+        Ok(Preparation {task_id:task.into(), capability:capability.into(), gap_event_id:id, gap_checksum:checksum, inactive_native_candidates, inactive_noesis_pair_candidates,
         available_now:available, next_steps:vec!["Reuse an available reviewed skill before preparing new artifacts", "Review and register reference capability metadata if absent", "Select a reviewed source catalog and approve licensed source documents before preparing a quarantined RAG candidate", "Supply independent held-out retrieval cases and evaluate integrity, quality and historical regressions", "Review results before explicit human promotion"], candidate_created:false, permissions_granted:false})
+    })
+}
+
+#[derive(Serialize)]
+pub struct NoesisPairCandidateGapSelection {
+    pub task_id: String,
+    pub capability: String,
+    pub gap_event_id: i64,
+    pub gap_checksum: String,
+    pub selection: crate::store::noesis_pair_candidates::NoesisPairCandidateSelection,
+    pub verified: bool,
+    pub permissions_granted: bool,
+    pub requires_operator_load: bool,
+}
+
+/// Select one exact inactive Solver/Critic pair offered for a recorded gap.
+/// The selection pins startup data but neither activates the pair nor grants tools.
+pub fn select_noesis_pair_candidate_from_gap(
+    store: &Store,
+    task: &str,
+    candidate_id: &str,
+    expected_current_revision: u32,
+    approve: bool,
+    artifact_root: &std::path::Path,
+) -> Result<NoesisPairCandidateGapSelection> {
+    security::authorize("human-cli", "model.select")?;
+    if !approve {
+        bail!("Selecting a Noesis pair from a capability gap requires --approve")
+    }
+    let capability = crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY;
+    let preparation = prepare(store, task, capability)?;
+    let option = preparation
+        .inactive_noesis_pair_candidates
+        .iter()
+        .find(|option| option.candidate_id == candidate_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!("Pair candidate is not an exact inactive option for this gap")
+        })?;
+    if option.capability != capability || option.verified {
+        bail!("Pair candidate does not match the supported Solver/Critic gap dispatch contract")
+    }
+    let selection = store.select_noesis_pair_candidate_from_gap(
+        &option.candidate_id,
+        option.version,
+        &option.artifact_sha256,
+        expected_current_revision,
+        approve,
+        artifact_root,
+        &preparation.task_id,
+        preparation.gap_event_id,
+        &preparation.gap_checksum,
+    )?;
+    Ok(NoesisPairCandidateGapSelection {
+        task_id: task.into(),
+        capability: capability.into(),
+        gap_event_id: preparation.gap_event_id,
+        gap_checksum: preparation.gap_checksum,
+        selection,
+        verified: false,
+        permissions_granted: false,
+        requires_operator_load: true,
     })
 }
 

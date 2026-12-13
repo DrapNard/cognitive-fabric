@@ -5980,3 +5980,22 @@ state advancement, interruption and close behavior.
 This composes only the existing Solver→Critic link. It does not provide the
 Planner/Explorer/Reflector/Verifier cycle, ordinary task routing, independent
 verification or learned competence. Both role outputs remain unverified.
+
+## Gap-linked Noesis pair selection — 2026-12-13
+
+Capability-gap preparation now lists exact inactive Solver/Critic pair bundle
+options for `noesis.solver_critic_pair.maze4x4.v1`, including artifact,
+pair-run and contract hashes. `native-candidate select-pair-from-gap TASK_ID
+CANDIDATE_ID --expected-current-revision N --approve` rechecks the recorded
+gap and candidate, then atomically appends the revision-checked pair pin and a
+task event carrying the gap checksum. The pair stays inactive, unverified and
+unloaded; tool permissions are unchanged. A fixture regression covers option
+binding, missing-approval denial, selection and the audit event. This supports
+only the fixed Maze4x4 pair capability; it does not provide generic expert
+dispatch or live Engine activation.
+
+Verification on 2026-12-13: `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets` (968 library tests
+passed; external-artifact and installed-client tests remain intentionally
+ignored), and `cargo clippy --all-targets -- -D warnings` pass. Focused pair
+selection and CLI approval-denial regressions pass as well.

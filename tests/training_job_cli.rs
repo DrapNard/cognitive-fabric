@@ -162,6 +162,54 @@ fn native_candidate_gap_selection_requires_approval_and_an_exact_gap_option() {
 }
 
 #[test]
+fn native_pair_candidate_gap_cli_requires_approval_and_an_exact_gap_option() {
+    let home = std::env::temp_dir().join(format!("cgf-pair-gap-cli-{}", Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+    let store = cogfabric::store::Store::open(&home.join("fabric.sqlite3")).unwrap();
+    let task = store
+        .create_task("Find a Solver/Critic pair for a recorded gap", "standard")
+        .unwrap();
+    store
+        .event(
+            &task,
+            "capability_gap",
+            "praxis",
+            serde_json::json!({"missing":[cogfabric::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY]}),
+        )
+        .unwrap();
+    drop(store);
+    let candidate_id = Uuid::new_v4().to_string();
+    let unapproved = run(
+        &home,
+        &[
+            "native-candidate",
+            "select-pair-from-gap",
+            &task,
+            &candidate_id,
+            "--expected-current-revision",
+            "0",
+        ],
+    );
+    assert!(!unapproved.status.success());
+    let mismatched = run(
+        &home,
+        &[
+            "native-candidate",
+            "select-pair-from-gap",
+            &task,
+            &candidate_id,
+            "--expected-current-revision",
+            "0",
+            "--approve",
+        ],
+    );
+    assert!(!mismatched.status.success());
+    assert!(String::from_utf8_lossy(&mismatched.stderr)
+        .contains("Pair candidate is not an exact inactive option for this gap"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn cli_runs_durable_training_job_checkpoint_and_artifact_handoff() {
     let home = std::env::temp_dir().join(format!("cgf-training-job-cli-{}", Uuid::new_v4()));
     fs::create_dir(&home).unwrap();

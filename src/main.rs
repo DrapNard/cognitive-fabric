@@ -880,6 +880,15 @@ enum NativeCandidateAction {
         #[arg(long, required = true)]
         approve: bool,
     },
+    /// Select the exact inactive pair offered for a recorded Solver/Critic capability gap.
+    SelectPairFromGap {
+        task_id: String,
+        candidate_id: String,
+        #[arg(long)]
+        expected_current_revision: u32,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
     /// Append a new current pin to an earlier pair selection.
     RollbackPair {
         selection_id: String,
@@ -3580,6 +3589,19 @@ async fn run_cli() -> Result<()> {
                     &cfg.home.join("training-artifacts"),
                 )?)?
             }
+            NativeCandidateAction::SelectPairFromGap {
+                task_id,
+                candidate_id,
+                expected_current_revision,
+                approve,
+            } => serde_json::to_value(cogfabric::gaps::select_noesis_pair_candidate_from_gap(
+                &store,
+                task_id,
+                candidate_id,
+                *expected_current_revision,
+                *approve,
+                &cfg.home.join("training-artifacts"),
+            )?)?,
             NativeCandidateAction::RollbackPair {
                 selection_id,
                 expected_current_revision,

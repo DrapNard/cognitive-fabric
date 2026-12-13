@@ -9584,5 +9584,15 @@ SQLite, a model report or user-supplied payload is signaled.
 | Guard selected-candidate startup loading | Implemented | Server requires explicit approval, resolves exact current Noesis and Praxis pins, rechecks candidate version/hash and full artifact bundle, and loads candidates into Engine; authenticated expected-revision routes can atomically replace or unload loaded Praxis and Noesis roles after active durable sessions close; responses remain unverified | In-flight `Arc` snapshots may finish after unload, so physical memory release is not guaranteed; aggregate residency accounting, incompatible-state migration and ordinary task-level candidate routing remain absent |
 | Execute registered Praxis candidate over HTTP | Partial | `crates/cogfabric-server/src/lib.rs` exposes authenticated bounded `/v1/jev/praxis-step`, SQLite-backed durable session create/step/close, and guarded `/v1/jev/praxis/unload`; Engine checks finite feature bounds and exact artifact observation/action schema; session state is pinned to model ID, artifact hash and candidate selection, with atomic single-writer claims and a 64-step cap; tests cover auth/schema/dimension denial, continuation, stale-pin rejection, active-session unload refusal, and inference denial after unload | No integration with broader task orchestration, tools or independent verification; the trained candidate scored 0/8 on its same-runner test split; aggregate residency limits remain absent |
 
+## Gap-linked Noesis pair options and selection — 2026-12-13
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Surface and explicitly select an exact Solver/Critic pair from a recorded gap | Partial | `src/gaps.rs` filters the registered pair catalog only for `noesis.solver_critic_pair.maze4x4.v1` and reports exact inactive artifact, run and contract pins; `native-candidate select-pair-from-gap` requires explicit approval and expected selection revision; Store revalidates gap event checksum, task, capability, inactive candidate and artifact provenance in the selection transaction, then writes the immutable pair pin and task audit event atomically; pair fixture regression covers listing, approval denial and exact selection audit | Limited to the fixed Maze4x4 pair capability; selection is not live activation, generic Praxis routing, competence verification or a permission grant |
+
+Pair options remain separate from `available_now`, which is still derived from
+reviewed skill/provider registries. The selected candidate remains registered
+as inactive and requires an explicit later operator-controlled Engine load.
+
 Schema 17 selection history is a reversible operator deployment choice. It does
 not mutate the immutable candidate record or declare the artifact safe.

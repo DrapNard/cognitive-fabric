@@ -1086,6 +1086,61 @@ impl Store {
         human_approve: bool,
         artifact_root: &Path,
     ) -> Result<NoesisPairCandidateSelection> {
+        self.select_noesis_pair_candidate_with_gap(
+            candidate_id,
+            candidate_version,
+            artifact_sha256,
+            expected_revision,
+            human_approve,
+            artifact_root,
+            None,
+        )
+    }
+
+    /// Select the exact inactive pair offered for one recorded capability gap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_noesis_pair_candidate_from_gap(
+        &self,
+        candidate_id: &str,
+        candidate_version: u32,
+        artifact_sha256: &str,
+        expected_revision: u32,
+        human_approve: bool,
+        artifact_root: &Path,
+        task_id: &str,
+        gap_event_id: i64,
+        gap_checksum: &str,
+    ) -> Result<NoesisPairCandidateSelection> {
+        crate::security::authorize("human-cli", "candidate.prepare")?;
+        Uuid::parse_str(task_id)?;
+        ensure!(
+            gap_event_id > 0
+                && gap_checksum.len() == 64
+                && gap_checksum.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Gap provenance reference is malformed"
+        );
+        self.select_noesis_pair_candidate_with_gap(
+            candidate_id,
+            candidate_version,
+            artifact_sha256,
+            expected_revision,
+            human_approve,
+            artifact_root,
+            Some((task_id, gap_event_id, gap_checksum)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_noesis_pair_candidate_with_gap(
+        &self,
+        candidate_id: &str,
+        candidate_version: u32,
+        artifact_sha256: &str,
+        expected_revision: u32,
+        human_approve: bool,
+        artifact_root: &Path,
+        gap_reference: Option<(&str, i64, &str)>,
+    ) -> Result<NoesisPairCandidateSelection> {
         crate::security::authorize("human-cli", "model.select")?;
         ensure!(human_approve, "Noesis pair selection requires --approve");
         Uuid::parse_str(candidate_id)?;
@@ -1106,6 +1161,27 @@ impl Store {
         let created = super::now();
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some((task_id, gap_event_id, gap_checksum)) = gap_reference {
+            let raw: String = tx.query_row(
+                "SELECT e.payload FROM events e JOIN tasks t ON t.id=e.task_id WHERE e.id=?1 AND e.task_id=?2 AND e.kind='capability_gap' AND e.source='praxis'",
+                params![gap_event_id, task_id],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                super::sha256(raw.as_bytes()) == gap_checksum,
+                "Recorded capability gap changed before pair selection"
+            );
+            let payload = crate::strict_json::value(raw.as_bytes(), 16_000)?;
+            let missing = payload["missing"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("Recorded capability gap is malformed"))?;
+            ensure!(
+                missing
+                    .iter()
+                    .any(|entry| { entry.as_str() == Some(NOESIS_PAIR_CAPABILITY) }),
+                "Recorded capability gap does not contain the Solver/Critic pair capability"
+            );
+        }
         let current: Option<(String, u32)> = tx
             .query_row(
                 "SELECT id,revision FROM noesis_pair_candidate_selections ORDER BY revision DESC LIMIT 1",
@@ -1145,6 +1221,31 @@ impl Store {
             created,
         };
         insert_pair_selection(&tx, &selection)?;
+        if let Some((task_id, gap_event_id, gap_checksum)) = gap_reference {
+            let payload = json!({
+                "format_version":1,
+                "capability":NOESIS_PAIR_CAPABILITY,
+                "gap_event_id":gap_event_id,
+                "gap_checksum":gap_checksum,
+                "candidate_id":selection.candidate_id,
+                "candidate_version":selection.candidate_version,
+                "artifact_sha256":selection.artifact_sha256,
+                "selection_id":selection.id,
+                "selection_revision":selection.revision,
+                "verified":false,
+                "permissions_granted":false,
+                "requires_operator_load":true
+            });
+            let raw = payload.to_string();
+            ensure!(
+                raw.len() <= 16_000,
+                "Gap selection audit exceeds its byte limit"
+            );
+            tx.execute(
+                "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'noesis_pair_candidate_selected_from_gap','human-cli',?2,?3)",
+                params![task_id, raw, created],
+            )?;
+        }
         tx.commit()?;
         drop(connection);
         self.noesis_pair_candidate_selection(&selection.id)
@@ -2086,6 +2187,77 @@ mod tests {
                 [&rollback.id],
             )
             .is_err());
+        std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pair_gap_selection_requires_exact_recorded_gap_and_operator_approval() {
+        let (store, job, artifact_root) = completed_pair_job(false, false, false);
+        let candidate = store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .unwrap();
+        let task = store
+            .create_task("Recorded Solver/Critic pair gap", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                json!({"missing":[NOESIS_PAIR_CAPABILITY]}),
+            )
+            .unwrap();
+        let prepared = crate::gaps::prepare(&store, &task, NOESIS_PAIR_CAPABILITY).unwrap();
+        assert_eq!(prepared.inactive_noesis_pair_candidates.len(), 1);
+        let option = &prepared.inactive_noesis_pair_candidates[0];
+        assert_eq!(option.candidate_id, candidate.id);
+        assert_eq!(option.artifact_sha256, candidate.artifact_sha256);
+        assert!(!option.verified);
+        assert!(option.requires_operator_load);
+        assert!(crate::gaps::select_noesis_pair_candidate_from_gap(
+            &store,
+            &task,
+            &candidate.id,
+            0,
+            false,
+            &artifact_root,
+        )
+        .is_err());
+        assert!(store
+            .current_noesis_pair_candidate_selection()
+            .unwrap()
+            .is_none());
+
+        let result = crate::gaps::select_noesis_pair_candidate_from_gap(
+            &store,
+            &task,
+            &candidate.id,
+            0,
+            true,
+            &artifact_root,
+        )
+        .unwrap();
+        assert_eq!(result.gap_event_id, prepared.gap_event_id);
+        assert_eq!(result.selection.candidate_id, candidate.id);
+        assert_eq!(result.selection.revision, 1);
+        assert!(!result.verified);
+        assert!(!result.permissions_granted);
+        assert!(result.requires_operator_load);
+        assert_eq!(
+            store.noesis_pair_candidate(&candidate.id).unwrap().state,
+            "inactive"
+        );
+        assert!(store.task(&task).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event["kind"] == "noesis_pair_candidate_selected_from_gap"
+                    && event["payload"]["gap_event_id"] == prepared.gap_event_id
+                    && event["payload"]["candidate_id"] == candidate.id
+                    && event["payload"]["verified"] == false
+                    && event["payload"]["permissions_granted"] == false
+            }));
         std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
     }
 
