@@ -5,6 +5,10 @@ and its original V0.1–V1.0 roadmap remain in [the French architecture](ARCHITE
 This document adds delivery order and explicit post-core work; it does not claim
 that planned items are implemented.
 
+For the current evidence-based priority order toward full v1.0 completion, see
+the [implementation queue](IMPLEMENTATION_QUEUE.md). Its status is subordinate
+to the canonical architecture and the [implementation matrix](IMPLEMENTATION_MATRIX.md).
+
 ## Core completion: client-driven Noesis orchestration
 
 **Status: Implemented for bounded client tool-loop orchestration; focused
