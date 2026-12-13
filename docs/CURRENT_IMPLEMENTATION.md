@@ -256,10 +256,16 @@ artifacts, pair contract and input-only held-out snapshot; runs the Solver,
 then the Critic with learned and zero peer messages; and independently checks
 the proposed route for shortest-path legality. Its write-once report binds
 pair, component, contract, snapshot and evaluator hashes. Three CPU fixture
-tests cover successful report binding and pair/snapshot pin denial. The report
-deliberately sets `independent_evaluation=false`, does not test Critic ranking
-over candidate pools, and is not connected to a pair-candidate report ledger
-or promotion gate. No real trained-pair evaluation was run in this slice.
+tests cover successful report binding and pair/snapshot pin denial. Schema 23
+adds an immutable, candidate-linked report ledger exposed by
+`native-candidate record-pair-evaluation`, `pair-evaluations`,
+`pair-evaluation`, and `pair-evaluation-report`. Recording requires explicit
+approval and revalidates the candidate, completed job, artifacts, and report;
+the exact report bytes are retained and hash-checked on read. This ledger is
+provenance only and does not gate selection or promotion. Reports deliberately
+set `independent_evaluation=false`, do not test Critic ranking over candidate
+pools, and the supplied evaluator binary digest is not execution attestation.
+No real trained-pair evaluation was run in this slice.
 
 Engine now also has an experimental Solver→Critic entry point that checks a
 versioned pair contract against the loaded role manifests, rejects candidate

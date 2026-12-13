@@ -15,7 +15,90 @@ use std::path::Path;
 use uuid::Uuid;
 
 pub const NOESIS_PAIR_CAPABILITY: &str = "noesis.solver_critic_pair.maze4x4.v1";
+pub const MAX_NOESIS_PAIR_EVALUATION_REPORT_BYTES: usize = 2_000_000;
+pub const MAX_NOESIS_PAIR_EVALUATOR_BINARY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_NOESIS_PAIR_EVALUATIONS_PER_CANDIDATE: usize = 64;
 const MAX_PAIR_CANDIDATES: usize = 256;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PairEvaluationCaseScore {
+    case_id: String,
+    candidate_sha256: String,
+    solver_reached_goal: bool,
+    learned_critic_class: usize,
+    learned_critic_accepted: bool,
+    learned_verified: bool,
+    zero_message_critic_class: usize,
+    zero_message_critic_accepted: bool,
+    zero_message_verified: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PairEvaluationReport {
+    format_version: u16,
+    evaluator_id: String,
+    evaluator_revision: String,
+    evaluator_sha256: String,
+    evaluator_execution: String,
+    pair_bundle_sha256: String,
+    pair_run_sha256: String,
+    pair_contract_sha256: String,
+    pair_contract_schema: String,
+    architecture_id: String,
+    architecture_revision: String,
+    solver_artifact_sha256: String,
+    critic_artifact_sha256: String,
+    snapshot_sha256: String,
+    snapshot_split: String,
+    snapshot_generator_id: String,
+    snapshot_generator_revision: String,
+    cases: usize,
+    learned_critic_accepts: usize,
+    learned_verified_routes: usize,
+    zero_message_critic_accepts: usize,
+    zero_message_verified_routes: usize,
+    learned_verified_route_rate: f64,
+    zero_message_verified_route_rate: f64,
+    metric_name: String,
+    independent_evaluation: bool,
+    independence_limit: String,
+    inference_steps_per_role: usize,
+    case_scores: Vec<PairEvaluationCaseScore>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NoesisPairCandidateEvaluation {
+    pub id: String,
+    pub candidate_id: String,
+    pub candidate_version: u32,
+    pub artifact_sha256: String,
+    pub pair_run_sha256: String,
+    pub pair_contract_sha256: String,
+    pub solver_artifact_sha256: String,
+    pub critic_artifact_sha256: String,
+    pub evaluator_id: String,
+    pub evaluator_revision: String,
+    pub evaluator_sha256: String,
+    pub snapshot_sha256: String,
+    pub snapshot_split: String,
+    pub snapshot_generator_id: String,
+    pub snapshot_generator_revision: String,
+    pub cases: u32,
+    pub learned_critic_accepts: u32,
+    pub learned_verified_routes: u32,
+    pub learned_verified_route_rate: f64,
+    pub zero_message_critic_accepts: u32,
+    pub zero_message_verified_routes: u32,
+    pub zero_message_verified_route_rate: f64,
+    pub metric_name: String,
+    pub independent_evaluation: bool,
+    pub report_sha256: String,
+    pub report_bytes: u64,
+    pub created: f64,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -287,7 +370,155 @@ fn selection_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoesisPairCan
     })
 }
 
+fn evaluation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoesisPairCandidateEvaluation> {
+    Ok(NoesisPairCandidateEvaluation {
+        id: row.get(0)?,
+        candidate_id: row.get(1)?,
+        candidate_version: row.get(2)?,
+        artifact_sha256: row.get(3)?,
+        pair_run_sha256: row.get(4)?,
+        pair_contract_sha256: row.get(5)?,
+        solver_artifact_sha256: row.get(6)?,
+        critic_artifact_sha256: row.get(7)?,
+        evaluator_id: row.get(8)?,
+        evaluator_revision: row.get(9)?,
+        evaluator_sha256: row.get(10)?,
+        snapshot_sha256: row.get(11)?,
+        snapshot_split: row.get(12)?,
+        snapshot_generator_id: row.get(13)?,
+        snapshot_generator_revision: row.get(14)?,
+        cases: row.get(15)?,
+        learned_critic_accepts: row.get(16)?,
+        learned_verified_routes: row.get(17)?,
+        learned_verified_route_rate: row.get(18)?,
+        zero_message_critic_accepts: row.get(19)?,
+        zero_message_verified_routes: row.get(20)?,
+        zero_message_verified_route_rate: row.get(21)?,
+        metric_name: row.get(22)?,
+        independent_evaluation: row.get::<_, i64>(23)? != 0,
+        report_sha256: row.get(24)?,
+        report_bytes: row.get(25)?,
+        created: row.get(26)?,
+    })
+}
+
 const SELECTION_COLUMNS: &str = "id,revision,action,candidate_id,candidate_version,artifact_sha256,previous_selection_id,rollback_target_selection_id,created";
+const EVALUATION_COLUMNS: &str = "id,candidate_id,candidate_version,artifact_sha256,pair_run_sha256,pair_contract_sha256,solver_artifact_sha256,critic_artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,learned_critic_accepts,learned_verified_routes,learned_verified_route_rate,zero_message_critic_accepts,zero_message_verified_routes,zero_message_verified_route_rate,metric_name,independent_evaluation,report_sha256,length(report_bytes),created";
+
+fn validate_pair_evaluation_report(
+    report: &PairEvaluationReport,
+    candidate: &NoesisPairCandidate,
+    bundle: &PairArtifactBundle,
+    evaluator_sha256: &str,
+) -> Result<()> {
+    use cogfabric_jev_model::modular_noesis::{
+        MODULAR_NOESIS_ARCHITECTURE_ID, MODULAR_NOESIS_PAIR_SCHEMA_ID,
+    };
+
+    let valid_sha = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    ensure!(
+        report.format_version == 1
+            && report.evaluator_id == "jev_lab.noesis_solver_critic_pair_evaluator"
+            && report.evaluator_revision == "0.1.5"
+            && report.evaluator_execution == "standalone Rust CLI binary"
+            && report.evaluator_sha256 == evaluator_sha256
+            && report.pair_bundle_sha256 == candidate.artifact_sha256
+            && report.pair_run_sha256 == candidate.pair_run_sha256
+            && report.pair_contract_sha256 == candidate.pair_contract_sha256
+            && report.pair_contract_sha256 == bundle.pair_contract_sha256
+            && report.pair_contract_schema == MODULAR_NOESIS_PAIR_SCHEMA_ID
+            && report.architecture_id == MODULAR_NOESIS_ARCHITECTURE_ID
+            && report.architecture_revision == "2"
+            && report.snapshot_split == "held_out_test"
+            && report.snapshot_generator_id == "jev_lab.noesis_solver_snapshot"
+            && report.snapshot_generator_revision == "1"
+            && report.metric_name == "verified_shortest_route_rate_after_critic_acceptance"
+            && !report.independent_evaluation
+            && report.inference_steps_per_role == 3
+            && (1..=1024).contains(&report.cases)
+            && report.case_scores.len() == report.cases
+            && valid_sha(&report.evaluator_sha256)
+            && valid_sha(&report.pair_bundle_sha256)
+            && valid_sha(&report.pair_run_sha256)
+            && valid_sha(&report.pair_contract_sha256)
+            && valid_sha(&report.solver_artifact_sha256)
+            && valid_sha(&report.critic_artifact_sha256)
+            && valid_sha(&report.snapshot_sha256)
+            && !report.independence_limit.is_empty()
+            && report.independence_limit.len() <= 512,
+        "Pair evaluator report does not match the fixed report contract or candidate"
+    );
+
+    let (solver_manifest_bytes, solver_checkpoint_bytes) =
+        decode_artifact_bundle(&bundle.solver_artifact_bundle)?;
+    let (critic_manifest_bytes, critic_checkpoint_bytes) =
+        decode_artifact_bundle(&bundle.critic_artifact_bundle)?;
+    let solver =
+        LoadedModularNoesis::load_bytes_flex(&solver_manifest_bytes, &solver_checkpoint_bytes)?;
+    let critic =
+        LoadedModularNoesis::load_bytes_flex(&critic_manifest_bytes, &critic_checkpoint_bytes)?;
+    ensure!(
+        report.solver_artifact_sha256 == solver.artifact_id()
+            && report.critic_artifact_sha256 == critic.artifact_id(),
+        "Pair evaluator report role checkpoint hashes do not match the candidate"
+    );
+
+    let mut case_ids = std::collections::BTreeSet::new();
+    let mut learned_accepts = 0usize;
+    let mut learned_verified = 0usize;
+    let mut zero_accepts = 0usize;
+    let mut zero_verified = 0usize;
+    for score in &report.case_scores {
+        ensure!(
+            !score.case_id.is_empty()
+                && score.case_id.len() <= 64
+                && score
+                    .case_id
+                    .bytes()
+                    .all(|byte| { byte.is_ascii_alphanumeric() || b"._-".contains(&byte) })
+                && case_ids.insert(score.case_id.as_str())
+                && valid_sha(&score.candidate_sha256)
+                && score.learned_critic_class < 5
+                && score.zero_message_critic_class < 5
+                && score.learned_critic_accepted == (score.learned_critic_class == 4)
+                && score.zero_message_critic_accepted == (score.zero_message_critic_class == 4)
+                && (!score.learned_verified
+                    || (score.learned_critic_accepted && score.solver_reached_goal))
+                && (!score.zero_message_verified
+                    || (score.zero_message_critic_accepted && score.solver_reached_goal)),
+            "Pair evaluator report has an invalid or duplicate case score"
+        );
+        learned_accepts += usize::from(score.learned_critic_accepted);
+        learned_verified += usize::from(score.learned_verified);
+        zero_accepts += usize::from(score.zero_message_critic_accepted);
+        zero_verified += usize::from(score.zero_message_verified);
+    }
+    ensure!(
+        learned_accepts == report.learned_critic_accepts
+            && learned_verified == report.learned_verified_routes
+            && zero_accepts == report.zero_message_critic_accepts
+            && zero_verified == report.zero_message_verified_routes
+            && report.learned_verified_routes <= report.learned_critic_accepts
+            && report.zero_message_verified_routes <= report.zero_message_critic_accepts
+            && report.learned_verified_route_rate.is_finite()
+            && report.zero_message_verified_route_rate.is_finite()
+            && (report.learned_verified_route_rate
+                - report.learned_verified_routes as f64 / report.cases as f64)
+                .abs()
+                < 1e-12
+            && (report.zero_message_verified_route_rate
+                - report.zero_message_verified_routes as f64 / report.cases as f64)
+                .abs()
+                < 1e-12,
+        "Pair evaluator report aggregates do not match its case scores"
+    );
+    Ok(())
+}
 
 impl Store {
     /// Validate a completed paired job and record its two roles plus contract
@@ -413,6 +644,212 @@ impl Store {
             .query_map([], candidate_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Record immutable evaluator provenance for one exact inactive pair. The
+    /// report cannot select, activate, or promote the candidate.
+    pub fn record_noesis_pair_candidate_evaluation(
+        &self,
+        candidate_id: &str,
+        report_bytes: &[u8],
+        evaluator_binary_bytes: &[u8],
+        human_approve: bool,
+        artifact_root: &Path,
+    ) -> Result<NoesisPairCandidateEvaluation> {
+        crate::security::authorize("human-cli", "model.register")?;
+        ensure!(
+            human_approve,
+            "Recording pair evaluation requires --approve"
+        );
+        ensure!(
+            !candidate_id.is_empty() && candidate_id.len() <= 64,
+            "Invalid pair candidate ID"
+        );
+        ensure!(
+            !report_bytes.is_empty()
+                && report_bytes.len() <= MAX_NOESIS_PAIR_EVALUATION_REPORT_BYTES,
+            "Pair evaluation report exceeds its byte limit"
+        );
+        ensure!(
+            !evaluator_binary_bytes.is_empty()
+                && evaluator_binary_bytes.len() <= MAX_NOESIS_PAIR_EVALUATOR_BINARY_BYTES,
+            "Pair evaluator binary exceeds its byte limit"
+        );
+        let report: PairEvaluationReport = serde_json::from_value(crate::strict_json::value(
+            report_bytes,
+            MAX_NOESIS_PAIR_EVALUATION_REPORT_BYTES,
+        )?)?;
+        let evaluator_sha256 = super::sha256(evaluator_binary_bytes);
+        ensure!(
+            report.evaluator_sha256 == evaluator_sha256,
+            "Pair evaluation report does not match the supplied evaluator binary"
+        );
+
+        let candidate = self.noesis_pair_candidate(candidate_id)?;
+        let (job, trainer_sha256, checked_artifact_sha256, checked_contract_sha256, artifact_bytes) =
+            pair_job_details(self, &candidate.job_id, artifact_root)?;
+        ensure!(
+            candidate.state == "inactive"
+                && candidate.version > 0
+                && candidate.spec_sha256 == job.spec_sha256
+                && candidate.trainer_sha256 == trainer_sha256
+                && candidate.artifact_sha256 == checked_artifact_sha256
+                && candidate.pair_contract_sha256 == checked_contract_sha256
+                && candidate.artifact_bytes == artifact_bytes,
+            "Pair candidate no longer matches its validated training artifact"
+        );
+        let artifact_bundle = self.read_training_job_blob(&job, "artifact", artifact_root)?;
+        let pair_bundle = validate_candidate_artifact_bundle(&candidate, &artifact_bundle)?;
+        validate_pair_evaluation_report(&report, &candidate, &pair_bundle, &evaluator_sha256)?;
+
+        let report_sha256 = super::sha256(report_bytes);
+        let created = super::now();
+        let cases = i64::try_from(report.cases)?;
+        let learned_accepts = i64::try_from(report.learned_critic_accepts)?;
+        let learned_verified = i64::try_from(report.learned_verified_routes)?;
+        let zero_accepts = i64::try_from(report.zero_message_critic_accepts)?;
+        let zero_verified = i64::try_from(report.zero_message_verified_routes)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exact_candidate: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM noesis_pair_candidates WHERE id=?1 AND version=?2 AND artifact_sha256=?3 AND pair_run_sha256=?4 AND pair_contract_sha256=?5 AND state='inactive')",
+            params![candidate.id,candidate.version,candidate.artifact_sha256,candidate.pair_run_sha256,candidate.pair_contract_sha256],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            exact_candidate,
+            "Pair candidate pin changed before report recording"
+        );
+        ensure!(
+            !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM noesis_pair_candidate_evaluations WHERE candidate_id=?1 AND report_sha256=?2)",
+                params![candidate.id, report_sha256],
+                |row| row.get::<_, bool>(0),
+            )?,
+            "This pair evaluation report is already recorded"
+        );
+        let id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO noesis_pair_candidate_evaluations(id,candidate_id,candidate_version,artifact_sha256,pair_run_sha256,pair_contract_sha256,solver_artifact_sha256,critic_artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,learned_critic_accepts,learned_verified_routes,learned_verified_route_rate,zero_message_critic_accepts,zero_message_verified_routes,zero_message_verified_route_rate,metric_name,independent_evaluation,report_sha256,report_bytes,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,0,?24,?25,?26)",
+            params![
+                id,
+                candidate.id,
+                candidate.version,
+                candidate.artifact_sha256,
+                candidate.pair_run_sha256,
+                candidate.pair_contract_sha256,
+                report.solver_artifact_sha256,
+                report.critic_artifact_sha256,
+                report.evaluator_id,
+                report.evaluator_revision,
+                report.evaluator_sha256,
+                report.snapshot_sha256,
+                report.snapshot_split,
+                report.snapshot_generator_id,
+                report.snapshot_generator_revision,
+                cases,
+                learned_accepts,
+                learned_verified,
+                report.learned_verified_route_rate,
+                zero_accepts,
+                zero_verified,
+                report.zero_message_verified_route_rate,
+                report.metric_name,
+                report_sha256,
+                report_bytes,
+                created,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO noesis_pair_candidate_evaluation_events(evaluation_id,kind,payload_json,created) VALUES(?1,'pair_evaluation_recorded',?2,?3)",
+            params![
+                id,
+                serde_json::to_string(&json!({
+                    "candidate_id":candidate.id,
+                    "candidate_version":candidate.version,
+                    "artifact_sha256":candidate.artifact_sha256,
+                    "report_sha256":report_sha256,
+                    "evaluator_sha256":evaluator_sha256,
+                    "independent_evaluation":false
+                }))?,
+                created,
+            ],
+        )?;
+        tx.commit()?;
+        drop(connection);
+        self.noesis_pair_candidate_evaluation(&id)
+    }
+
+    pub fn noesis_pair_candidate_evaluation(
+        &self,
+        evaluation_id: &str,
+    ) -> Result<NoesisPairCandidateEvaluation> {
+        crate::security::authorize("human-cli", "model.select")?;
+        Uuid::parse_str(evaluation_id)?;
+        let db = self.lock()?;
+        let row: NoesisPairCandidateEvaluation = db
+            .query_row(
+                &format!(
+                    "SELECT {EVALUATION_COLUMNS} FROM noesis_pair_candidate_evaluations WHERE id=?1"
+                ),
+                [evaluation_id],
+                evaluation_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Unknown Noesis pair candidate evaluation"))?;
+        let bytes: Vec<u8> = db.query_row(
+            "SELECT report_bytes FROM noesis_pair_candidate_evaluations WHERE id=?1",
+            [evaluation_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            bytes.len() as u64 == row.report_bytes && super::sha256(&bytes) == row.report_sha256,
+            "Stored Noesis pair evaluation report integrity check failed"
+        );
+        Ok(row)
+    }
+
+    pub fn noesis_pair_candidate_evaluations(
+        &self,
+        candidate_id: &str,
+    ) -> Result<Vec<NoesisPairCandidateEvaluation>> {
+        crate::security::authorize("human-cli", "model.select")?;
+        Uuid::parse_str(candidate_id)?;
+        let rows = {
+            let db = self.lock()?;
+            let mut statement = db.prepare(&format!(
+                "SELECT {EVALUATION_COLUMNS} FROM noesis_pair_candidate_evaluations WHERE candidate_id=?1 ORDER BY created DESC,id DESC LIMIT {MAX_NOESIS_PAIR_EVALUATIONS_PER_CANDIDATE}"
+            ))?;
+            let rows = statement
+                .query_map([candidate_id], evaluation_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for row in &rows {
+            self.noesis_pair_candidate_evaluation(&row.id)?;
+        }
+        Ok(rows)
+    }
+
+    pub fn noesis_pair_candidate_evaluation_report(&self, evaluation_id: &str) -> Result<Vec<u8>> {
+        crate::security::authorize("human-cli", "model.select")?;
+        Uuid::parse_str(evaluation_id)?;
+        let db = self.lock()?;
+        let row: (Vec<u8>, String) = db
+            .query_row(
+                "SELECT report_bytes,report_sha256 FROM noesis_pair_candidate_evaluations WHERE id=?1",
+                [evaluation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("Unknown Noesis pair candidate evaluation"))?;
+        ensure!(
+            !row.0.is_empty()
+                && row.0.len() <= MAX_NOESIS_PAIR_EVALUATION_REPORT_BYTES
+                && super::sha256(&row.0) == row.1,
+            "Stored Noesis pair evaluation report integrity check failed"
+        );
+        Ok(row.0)
     }
 
     /// Append an operator-approved current pair pin. Selection is a durable
@@ -812,6 +1249,91 @@ mod tests {
         (store, completed, artifact_root)
     }
 
+    fn pair_evaluation_report(
+        store: &Store,
+        candidate: &NoesisPairCandidate,
+        artifact_root: &Path,
+        evaluator_bytes: &[u8],
+    ) -> Vec<u8> {
+        let artifacts = store
+            .noesis_pair_candidate_artifacts(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                artifact_root,
+            )
+            .unwrap();
+        let bundle =
+            validate_candidate_artifact_bundle(candidate, &artifacts.artifact_bundle).unwrap();
+        let (solver_manifest_bytes, solver_checkpoint_bytes) =
+            decode_artifact_bundle(&bundle.solver_artifact_bundle).unwrap();
+        let (critic_manifest_bytes, critic_checkpoint_bytes) =
+            decode_artifact_bundle(&bundle.critic_artifact_bundle).unwrap();
+        let solver =
+            LoadedModularNoesis::load_bytes_flex(&solver_manifest_bytes, &solver_checkpoint_bytes)
+                .unwrap();
+        let critic =
+            LoadedModularNoesis::load_bytes_flex(&critic_manifest_bytes, &critic_checkpoint_bytes)
+                .unwrap();
+        let report = PairEvaluationReport {
+            format_version: 1,
+            evaluator_id: "jev_lab.noesis_solver_critic_pair_evaluator".into(),
+            evaluator_revision: "0.1.5".into(),
+            evaluator_sha256: sha256(evaluator_bytes),
+            evaluator_execution: "standalone Rust CLI binary".into(),
+            pair_bundle_sha256: candidate.artifact_sha256.clone(),
+            pair_run_sha256: candidate.pair_run_sha256.clone(),
+            pair_contract_sha256: candidate.pair_contract_sha256.clone(),
+            pair_contract_schema:
+                cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_PAIR_SCHEMA_ID.into(),
+            architecture_id: cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID
+                .into(),
+            architecture_revision: "2".into(),
+            solver_artifact_sha256: solver.artifact_id().into(),
+            critic_artifact_sha256: critic.artifact_id().into(),
+            snapshot_sha256: sha256(b"pair-eval-snapshot"),
+            snapshot_split: "held_out_test".into(),
+            snapshot_generator_id: "jev_lab.noesis_solver_snapshot".into(),
+            snapshot_generator_revision: "1".into(),
+            cases: 2,
+            learned_critic_accepts: 1,
+            learned_verified_routes: 1,
+            zero_message_critic_accepts: 2,
+            zero_message_verified_routes: 1,
+            learned_verified_route_rate: 0.5,
+            zero_message_verified_route_rate: 0.5,
+            metric_name: "verified_shortest_route_rate_after_critic_acceptance".into(),
+            independent_evaluation: false,
+            independence_limit: "Separate process; semantic independence is unproven.".into(),
+            inference_steps_per_role: 3,
+            case_scores: vec![
+                PairEvaluationCaseScore {
+                    case_id: "heldout-1".into(),
+                    candidate_sha256: sha256(b"route-1"),
+                    solver_reached_goal: true,
+                    learned_critic_class: 4,
+                    learned_critic_accepted: true,
+                    learned_verified: true,
+                    zero_message_critic_class: 4,
+                    zero_message_critic_accepted: true,
+                    zero_message_verified: true,
+                },
+                PairEvaluationCaseScore {
+                    case_id: "heldout-2".into(),
+                    candidate_sha256: sha256(b"route-2"),
+                    solver_reached_goal: false,
+                    learned_critic_class: 2,
+                    learned_critic_accepted: false,
+                    learned_verified: false,
+                    zero_message_critic_class: 4,
+                    zero_message_critic_accepted: true,
+                    zero_message_verified: false,
+                },
+            ],
+        };
+        serde_json::to_vec(&report).unwrap()
+    }
+
     #[test]
     fn pair_candidate_registration_is_atomic_inactive_and_pinned_to_one_completed_job() {
         let (store, job, artifact_root) = completed_pair_job(false, false);
@@ -861,6 +1383,194 @@ mod tests {
         assert!(store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .is_err());
+        std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pair_evaluation_ledger_binds_report_and_is_provenance_only() {
+        let (store, job, artifact_root) = completed_pair_job(false, false);
+        let candidate = store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .unwrap();
+        let evaluator_bytes = b"reviewed-pair-evaluator-executable";
+        let report_bytes =
+            pair_evaluation_report(&store, &candidate, &artifact_root, evaluator_bytes);
+        let evaluation = store
+            .record_noesis_pair_candidate_evaluation(
+                &candidate.id,
+                &report_bytes,
+                evaluator_bytes,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(evaluation.candidate_id, candidate.id);
+        assert_eq!(evaluation.candidate_version, candidate.version);
+        assert_eq!(evaluation.artifact_sha256, candidate.artifact_sha256);
+        assert_eq!(
+            evaluation.pair_contract_sha256,
+            candidate.pair_contract_sha256
+        );
+        assert_eq!(evaluation.learned_verified_routes, 1);
+        assert_eq!(evaluation.zero_message_critic_accepts, 2);
+        assert!(!evaluation.independent_evaluation);
+        assert_eq!(evaluation.report_sha256, sha256(&report_bytes));
+        assert_eq!(
+            store
+                .noesis_pair_candidate_evaluation_report(&evaluation.id)
+                .unwrap(),
+            report_bytes
+        );
+        assert_eq!(
+            store
+                .noesis_pair_candidate_evaluations(&candidate.id)
+                .unwrap(),
+            vec![evaluation.clone()]
+        );
+        assert!(store
+            .record_noesis_pair_candidate_evaluation(
+                &candidate.id,
+                &report_bytes,
+                evaluator_bytes,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE noesis_pair_candidate_evaluations SET independent_evaluation=1 WHERE id=?1",
+                [&evaluation.id],
+            )
+            .is_err());
+        assert!(store
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM noesis_pair_candidate_evaluations WHERE id=?1",
+                [&evaluation.id],
+            )
+            .is_err());
+        assert!(store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE noesis_pair_candidate_evaluation_events SET kind='other' WHERE evaluation_id=?1",
+                [&evaluation.id],
+            )
+            .is_err());
+        assert!(store
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM noesis_pair_candidate_evaluation_events WHERE evaluation_id=?1",
+                [&evaluation.id],
+            )
+            .is_err());
+        let selected = store
+            .select_noesis_pair_candidate(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(selected.candidate_id, candidate.id);
+        store
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER noesis_pair_candidate_evaluations_no_update")
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE noesis_pair_candidate_evaluations SET report_bytes=x'7b7d' WHERE id=?1",
+                [&evaluation.id],
+            )
+            .unwrap();
+        assert!(store
+            .noesis_pair_candidate_evaluation(&evaluation.id)
+            .is_err());
+        assert!(store
+            .noesis_pair_candidate_evaluation_report(&evaluation.id)
+            .is_err());
+        std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pair_evaluation_ledger_rejects_unapproved_mismatched_and_malformed_reports() {
+        let (store, job, artifact_root) = completed_pair_job(false, false);
+        let candidate = store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .unwrap();
+        let evaluator_bytes = b"reviewed-pair-evaluator-executable";
+        let valid_report =
+            pair_evaluation_report(&store, &candidate, &artifact_root, evaluator_bytes);
+        assert!(store
+            .record_noesis_pair_candidate_evaluation(
+                &candidate.id,
+                &valid_report,
+                b"different-evaluator",
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .record_noesis_pair_candidate_evaluation(
+                &candidate.id,
+                &valid_report,
+                evaluator_bytes,
+                false,
+                &artifact_root,
+            )
+            .is_err());
+
+        let mut wrong_candidate = serde_json::from_slice::<Value>(&valid_report).unwrap();
+        wrong_candidate["pair_contract_sha256"] = json!(sha256(b"wrong-contract"));
+        let wrong_candidate = serde_json::to_vec(&wrong_candidate).unwrap();
+        assert!(store
+            .record_noesis_pair_candidate_evaluation(
+                &candidate.id,
+                &wrong_candidate,
+                evaluator_bytes,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+
+        let mut inconsistent = serde_json::from_slice::<Value>(&valid_report).unwrap();
+        inconsistent["learned_verified_route_rate"] = json!(1.0);
+        let inconsistent = serde_json::to_vec(&inconsistent).unwrap();
+        assert!(store
+            .record_noesis_pair_candidate_evaluation(
+                &candidate.id,
+                &inconsistent,
+                evaluator_bytes,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+
+        let mut unknown = serde_json::from_slice::<Value>(&valid_report).unwrap();
+        unknown["approved"] = json!(true);
+        let unknown = serde_json::to_vec(&unknown).unwrap();
+        assert!(store
+            .record_noesis_pair_candidate_evaluation(
+                &candidate.id,
+                &unknown,
+                evaluator_bytes,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .noesis_pair_candidate_evaluations(&candidate.id)
+            .unwrap()
+            .is_empty());
         std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
     }
 
@@ -1041,7 +1751,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            22
+            23
         );
         let table_exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='noesis_pair_candidates')",
@@ -1055,6 +1765,12 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert!(selection_table_exists);
+        let evaluation_table_exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='noesis_pair_candidate_evaluations')",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(evaluation_table_exists);
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

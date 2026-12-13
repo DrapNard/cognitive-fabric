@@ -918,6 +918,28 @@ enum NativeCandidateAction {
     EvaluationReport {
         evaluation_id: String,
     },
+    /// Record a bounded separate Solver→Critic pair report; this never activates the candidate.
+    RecordPairEvaluation {
+        candidate_id: String,
+        report: PathBuf,
+        /// Evaluator executable whose digest is recorded by the report.
+        #[arg(long, required = true)]
+        evaluator_binary: PathBuf,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// List immutable evaluation reports recorded for one Noesis pair candidate.
+    PairEvaluations {
+        candidate_id: String,
+    },
+    /// Inspect one recorded Noesis pair evaluation report.
+    PairEvaluation {
+        evaluation_id: String,
+    },
+    /// Write exact hash-verified pair evaluation report bytes to stdout.
+    PairEvaluationReport {
+        evaluation_id: String,
+    },
     /// Append an operator-approved exact native candidate pin.
     Select {
         candidate_id: String,
@@ -3538,6 +3560,45 @@ async fn run_cli() -> Result<()> {
             }
             NativeCandidateAction::EvaluationReport { evaluation_id } => {
                 let bytes = store.native_candidate_evaluation_report(evaluation_id)?;
+                use std::io::Write;
+                std::io::stdout().write_all(&bytes)?;
+                return Ok(());
+            }
+            NativeCandidateAction::RecordPairEvaluation {
+                candidate_id,
+                report,
+                evaluator_binary,
+                approve,
+            } => {
+                if !approve {
+                    anyhow::bail!("Recording a pair candidate evaluation requires --approve");
+                }
+                let report_bytes = security::read_regular_bytes(
+                    report,
+                    cogfabric::store::noesis_pair_candidates::
+                        MAX_NOESIS_PAIR_EVALUATION_REPORT_BYTES,
+                )?;
+                let evaluator_binary_bytes = security::read_regular_bytes(
+                    evaluator_binary,
+                    cogfabric::store::noesis_pair_candidates::
+                        MAX_NOESIS_PAIR_EVALUATOR_BINARY_BYTES,
+                )?;
+                serde_json::to_value(store.record_noesis_pair_candidate_evaluation(
+                    candidate_id,
+                    &report_bytes,
+                    &evaluator_binary_bytes,
+                    *approve,
+                    &cfg.home.join("training-artifacts"),
+                )?)?
+            }
+            NativeCandidateAction::PairEvaluations { candidate_id } => {
+                serde_json::to_value(store.noesis_pair_candidate_evaluations(candidate_id)?)?
+            }
+            NativeCandidateAction::PairEvaluation { evaluation_id } => {
+                serde_json::to_value(store.noesis_pair_candidate_evaluation(evaluation_id)?)?
+            }
+            NativeCandidateAction::PairEvaluationReport { evaluation_id } => {
+                let bytes = store.noesis_pair_candidate_evaluation_report(evaluation_id)?;
                 use std::io::Write;
                 std::io::stdout().write_all(&bytes)?;
                 return Ok(());

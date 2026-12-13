@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 22;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 23;
 
 const PRAXIS_SESSIONS_SCHEMA_V18: &str = r#"
 CREATE TABLE praxis_sessions (
@@ -197,6 +197,72 @@ CREATE TRIGGER noesis_pair_candidate_selections_no_delete BEFORE DELETE ON noesi
  SELECT RAISE(ABORT,'Noesis pair selection history is retained');
 END;
 PRAGMA user_version=22;
+"#;
+
+const NOESIS_PAIR_EVALUATIONS_SCHEMA_V23: &str = r#"
+CREATE UNIQUE INDEX noesis_pair_candidates_exact_binding
+ ON noesis_pair_candidates(id,version,artifact_sha256,pair_run_sha256,pair_contract_sha256);
+CREATE TABLE noesis_pair_candidate_evaluations (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ candidate_id TEXT NOT NULL REFERENCES noesis_pair_candidates(id) ON DELETE RESTRICT,
+ candidate_version INTEGER NOT NULL CHECK(candidate_version BETWEEN 1 AND 1000000),
+ artifact_sha256 TEXT NOT NULL CHECK(length(artifact_sha256)=64 AND artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ pair_run_sha256 TEXT NOT NULL CHECK(length(pair_run_sha256)=64 AND pair_run_sha256 NOT GLOB '*[^0-9a-f]*'),
+ pair_contract_sha256 TEXT NOT NULL CHECK(length(pair_contract_sha256)=64 AND pair_contract_sha256 NOT GLOB '*[^0-9a-f]*'),
+ solver_artifact_sha256 TEXT NOT NULL CHECK(length(solver_artifact_sha256)=64 AND solver_artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ critic_artifact_sha256 TEXT NOT NULL CHECK(length(critic_artifact_sha256)=64 AND critic_artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ evaluator_id TEXT NOT NULL CHECK(evaluator_id='jev_lab.noesis_solver_critic_pair_evaluator'),
+ evaluator_revision TEXT NOT NULL CHECK(length(CAST(evaluator_revision AS BLOB)) BETWEEN 1 AND 64),
+ evaluator_sha256 TEXT NOT NULL CHECK(length(evaluator_sha256)=64 AND evaluator_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_sha256 TEXT NOT NULL CHECK(length(snapshot_sha256)=64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_split TEXT NOT NULL CHECK(snapshot_split='held_out_test'),
+ snapshot_generator_id TEXT NOT NULL CHECK(snapshot_generator_id='jev_lab.noesis_solver_snapshot'),
+ snapshot_generator_revision TEXT NOT NULL CHECK(length(CAST(snapshot_generator_revision AS BLOB)) BETWEEN 1 AND 32),
+ cases INTEGER NOT NULL CHECK(cases BETWEEN 1 AND 1024),
+ learned_critic_accepts INTEGER NOT NULL CHECK(learned_critic_accepts BETWEEN 0 AND cases),
+ learned_verified_routes INTEGER NOT NULL CHECK(learned_verified_routes BETWEEN 0 AND learned_critic_accepts),
+ learned_verified_route_rate REAL NOT NULL CHECK(learned_verified_route_rate BETWEEN 0 AND 1),
+ zero_message_critic_accepts INTEGER NOT NULL CHECK(zero_message_critic_accepts BETWEEN 0 AND cases),
+ zero_message_verified_routes INTEGER NOT NULL CHECK(zero_message_verified_routes BETWEEN 0 AND zero_message_critic_accepts),
+ zero_message_verified_route_rate REAL NOT NULL CHECK(zero_message_verified_route_rate BETWEEN 0 AND 1),
+ metric_name TEXT NOT NULL CHECK(metric_name='verified_shortest_route_rate_after_critic_acceptance'),
+ independent_evaluation INTEGER NOT NULL CHECK(independent_evaluation=0),
+ report_sha256 TEXT NOT NULL CHECK(length(report_sha256)=64 AND report_sha256 NOT GLOB '*[^0-9a-f]*'),
+ report_bytes BLOB NOT NULL CHECK(length(report_bytes) BETWEEN 2 AND 2000000),
+ created REAL NOT NULL,
+ UNIQUE(candidate_id,report_sha256),
+ FOREIGN KEY(candidate_id,candidate_version,artifact_sha256,pair_run_sha256,pair_contract_sha256)
+   REFERENCES noesis_pair_candidates(id,version,artifact_sha256,pair_run_sha256,pair_contract_sha256)
+   ON DELETE RESTRICT
+);
+CREATE INDEX noesis_pair_candidate_evaluations_candidate
+ ON noesis_pair_candidate_evaluations(candidate_id,created DESC,id);
+CREATE TRIGGER noesis_pair_candidate_evaluations_quota BEFORE INSERT ON noesis_pair_candidate_evaluations
+WHEN (SELECT count(*) FROM noesis_pair_candidate_evaluations)>=1024
+  OR (SELECT count(*) FROM noesis_pair_candidate_evaluations WHERE candidate_id=NEW.candidate_id)>=64
+BEGIN SELECT RAISE(ABORT,'Noesis pair candidate evaluation capacity exhausted'); END;
+CREATE TRIGGER noesis_pair_candidate_evaluations_no_update BEFORE UPDATE ON noesis_pair_candidate_evaluations BEGIN
+ SELECT RAISE(ABORT,'Noesis pair candidate evaluations are immutable');
+END;
+CREATE TRIGGER noesis_pair_candidate_evaluations_no_delete BEFORE DELETE ON noesis_pair_candidate_evaluations BEGIN
+ SELECT RAISE(ABORT,'Noesis pair candidate evaluations are retained');
+END;
+CREATE TABLE noesis_pair_candidate_evaluation_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ evaluation_id TEXT NOT NULL REFERENCES noesis_pair_candidate_evaluations(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind='pair_evaluation_recorded'),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE INDEX noesis_pair_candidate_evaluation_events_record
+ ON noesis_pair_candidate_evaluation_events(evaluation_id,id);
+CREATE TRIGGER noesis_pair_candidate_evaluation_events_no_update BEFORE UPDATE ON noesis_pair_candidate_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'Noesis pair candidate evaluation events are append-only');
+END;
+CREATE TRIGGER noesis_pair_candidate_evaluation_events_no_delete BEFORE DELETE ON noesis_pair_candidate_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'Noesis pair candidate evaluation events are append-only');
+END;
+PRAGMA user_version=23;
 "#;
 
 const NATIVE_CANDIDATES_SCHEMA_V14: &str = r#"
@@ -736,7 +802,17 @@ pub fn sha256(bytes: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) fn drop_pair_candidate_schema_for_migration_fixture(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "DROP TRIGGER IF EXISTS noesis_pair_candidate_selections_no_delete;
+        "DROP TRIGGER IF EXISTS noesis_pair_candidate_evaluation_events_no_delete;
+         DROP TRIGGER IF EXISTS noesis_pair_candidate_evaluation_events_no_update;
+         DROP TRIGGER IF EXISTS noesis_pair_candidate_evaluations_no_delete;
+         DROP TRIGGER IF EXISTS noesis_pair_candidate_evaluations_no_update;
+         DROP TRIGGER IF EXISTS noesis_pair_candidate_evaluations_quota;
+         DROP INDEX IF EXISTS noesis_pair_candidate_evaluation_events_record;
+         DROP INDEX IF EXISTS noesis_pair_candidate_evaluations_candidate;
+         DROP TABLE IF EXISTS noesis_pair_candidate_evaluation_events;
+         DROP TABLE IF EXISTS noesis_pair_candidate_evaluations;
+         DROP INDEX IF EXISTS noesis_pair_candidates_exact_binding;
+         DROP TRIGGER IF EXISTS noesis_pair_candidate_selections_no_delete;
          DROP TRIGGER IF EXISTS noesis_pair_candidate_selections_no_update;
          DROP TRIGGER IF EXISTS noesis_pair_candidate_selections_quota;
          DROP INDEX IF EXISTS noesis_pair_candidate_selections_current;
@@ -1076,6 +1152,9 @@ impl Store {
         }
         if version < 22 {
             tx.execute_batch(NOESIS_PAIR_SELECTIONS_SCHEMA_V22)?;
+        }
+        if version < 23 {
+            tx.execute_batch(NOESIS_PAIR_EVALUATIONS_SCHEMA_V23)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -2453,6 +2532,98 @@ mod tests {
             .unwrap();
         drop(store);
         assert!(Store::open(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_twenty_two_migrates_pair_evaluation_ledger_atomically() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER noesis_pair_candidate_evaluation_events_no_delete;
+                 DROP TRIGGER noesis_pair_candidate_evaluation_events_no_update;
+                 DROP TRIGGER noesis_pair_candidate_evaluations_no_delete;
+                 DROP TRIGGER noesis_pair_candidate_evaluations_no_update;
+                 DROP TRIGGER noesis_pair_candidate_evaluations_quota;
+                 DROP INDEX noesis_pair_candidate_evaluation_events_record;
+                 DROP INDEX noesis_pair_candidate_evaluations_candidate;
+                 DROP TABLE noesis_pair_candidate_evaluation_events;
+                 DROP TABLE noesis_pair_candidate_evaluations;
+                 DROP INDEX noesis_pair_candidates_exact_binding;
+                 PRAGMA user_version=22;",
+            )
+            .unwrap();
+        drop(store);
+
+        let migrated = Store::open(&path).unwrap();
+        let (version, table_exists): (i64, bool) = {
+            let db = migrated.lock().unwrap();
+            (
+                db.pragma_query_value(None, "user_version", |row| row.get(0))
+                    .unwrap(),
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='noesis_pair_candidate_evaluations')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(version, 23);
+        assert!(table_exists);
+        drop(migrated);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_schema_twenty_three_migration_rolls_back_partial_pair_ledger() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER noesis_pair_candidate_evaluation_events_no_delete;
+                 DROP TRIGGER noesis_pair_candidate_evaluation_events_no_update;
+                 DROP TRIGGER noesis_pair_candidate_evaluations_no_delete;
+                 DROP TRIGGER noesis_pair_candidate_evaluations_no_update;
+                 DROP TRIGGER noesis_pair_candidate_evaluations_quota;
+                 DROP INDEX noesis_pair_candidate_evaluation_events_record;
+                 DROP INDEX noesis_pair_candidate_evaluations_candidate;
+                 DROP TABLE noesis_pair_candidate_evaluation_events;
+                 DROP TABLE noesis_pair_candidate_evaluations;
+                 DROP INDEX noesis_pair_candidates_exact_binding;
+                 CREATE TABLE noesis_pair_candidate_evaluation_events(injected INTEGER);
+                 PRAGMA user_version=22;",
+            )
+            .unwrap();
+        drop(store);
+
+        assert!(Store::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        let (version, table_exists, index_exists): (i64, bool, bool) = (
+            db.pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap(),
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='noesis_pair_candidate_evaluations')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap(),
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='noesis_pair_candidates_exact_binding')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap(),
+        );
+        assert_eq!(version, 22);
+        assert!(!table_exists);
+        assert!(!index_exists);
+        drop(db);
         std::fs::remove_file(path).unwrap();
     }
 
