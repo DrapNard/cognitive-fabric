@@ -915,6 +915,28 @@ enum NativeCandidateAction {
         #[arg(long, required = true)]
         approve: bool,
     },
+    /// Record a bounded separate Praxis dispatcher report; this never activates a candidate.
+    RecordPraxisEvaluation {
+        candidate_id: String,
+        report: PathBuf,
+        /// Evaluator executable whose digest is recorded by the report.
+        #[arg(long, required = true)]
+        evaluator_binary: PathBuf,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// List immutable evaluation reports recorded for one Praxis candidate.
+    PraxisEvaluations {
+        candidate_id: String,
+    },
+    /// Inspect one recorded Praxis evaluation report.
+    PraxisEvaluation {
+        evaluation_id: String,
+    },
+    /// Write exact hash-verified Praxis report bytes to stdout.
+    PraxisEvaluationReport {
+        evaluation_id: String,
+    },
     /// List hash-verified evaluation reports recorded for one candidate.
     Evaluations {
         candidate_id: String,
@@ -4269,6 +4291,43 @@ async fn run_cli() -> Result<()> {
                 serde_json::to_value(
                     store.record_native_candidate_evaluation(candidate_id, &bytes)?,
                 )?
+            }
+            NativeCandidateAction::RecordPraxisEvaluation {
+                candidate_id,
+                report,
+                evaluator_binary,
+                approve,
+            } => {
+                if !approve {
+                    anyhow::bail!("Recording a Praxis evaluation requires --approve");
+                }
+                let bytes = security::read_regular_bytes(
+                    report,
+                    cogfabric::store::praxis_candidate_evaluations::MAX_REPORT_BYTES,
+                )?;
+                let evaluator_bytes = security::read_regular_bytes(
+                    evaluator_binary,
+                    cogfabric::store::praxis_candidate_evaluations::MAX_EVALUATOR_BYTES,
+                )?;
+                serde_json::to_value(store.record_praxis_candidate_evaluation(
+                    candidate_id,
+                    &bytes,
+                    &evaluator_bytes,
+                    *approve,
+                    &cfg.home.join("training-artifacts"),
+                )?)?
+            }
+            NativeCandidateAction::PraxisEvaluation { evaluation_id } => {
+                serde_json::to_value(store.praxis_candidate_evaluation(evaluation_id)?)?
+            }
+            NativeCandidateAction::PraxisEvaluations { candidate_id } => {
+                serde_json::to_value(store.praxis_candidate_evaluations(candidate_id)?)?
+            }
+            NativeCandidateAction::PraxisEvaluationReport { evaluation_id } => {
+                let bytes = store.praxis_candidate_evaluation_report(evaluation_id)?;
+                use std::io::Write;
+                std::io::stdout().write_all(&bytes)?;
+                return Ok(());
             }
             NativeCandidateAction::Evaluation { evaluation_id } => {
                 serde_json::to_value(store.native_candidate_evaluation(evaluation_id)?)?

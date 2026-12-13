@@ -102,15 +102,21 @@ Evidence to advance: `src/registry.rs`, `src/gaps.rs`,
 ## Priority 4 — Independent native-model evaluation and promotion controls
 
 **Status: Partial.** Separate evaluator programs and immutable report ledgers
-exist for bounded Noesis paths. Reports still include same-runner or
-operator-supplied provenance, do not provide trusted execution attestation,
-and do not establish neural safety or general competence. Sensitive neural
-promotion remains gated.
+exist for bounded Noesis paths; a fixed 18-case Praxis dispatcher evaluator and
+schema-24 immutable report ledger now cover the task-specific Praxis artifact.
+Praxis reports separate route-teacher agreement from feasibility and keep
+`independent_evaluation=false`. Evaluator binaries and reports remain
+operator-supplied without trusted execution attestation; the cases and teacher
+are project-authored synthetic fixtures and do not establish neural safety or
+general competence. Sensitive neural promotion remains gated.
 
-**Next verifiable slice:** establish an independently built/owned evaluator
-artifact and an execution record that binds the evaluator to the exact candidate,
-held-out split and resource budget; then test that malformed, mismatched,
-unapproved and inadequate evidence cannot change activation state.
+**Next verifiable slice:** bind an evaluator execution receipt to the exact
+binary, candidate, snapshot and resource budget without relying solely on a
+caller-supplied report, then introduce an externally reviewed snapshot source.
+The recorded 15/18 result on one 18-case synthetic snapshot validates the
+evaluator path only. Independent authorship, trusted execution, safety and
+general competence remain open; a separate executable alone does not solve
+them.
 
 Evidence to advance: `research/jev-lab/src/bin/noesis_pair_evaluator.rs`,
 `src/store/noesis_pair_candidates.rs`, `src/evaluation.rs`, and the security and

@@ -2413,7 +2413,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            23
+            crate::store::CURRENT_SCHEMA_VERSION
         );
         let table_exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='noesis_pair_candidates')",

@@ -9664,3 +9664,16 @@ client tests remain ignored.
 
 Schema 17 selection history is a reversible operator deployment choice. It does
 not mutate the immutable candidate record or declare the artifact safe.
+
+## Praxis dispatcher snapshot evaluator and immutable report ledger — 2026-12-13
+
+| Requirement | Status | Evidence | Remaining work |
+|---|---|---|---|
+| Fixed input-only Praxis held-out snapshot and standalone evaluator | Partial / Experimental | `research/jev-lab/src/praxis_maze_evaluation.rs` and `src/bin/praxis_maze_evaluator.rs`: 18 fixed cases cover Solver/pair availability and the three-call pair threshold; no labels are stored in the snapshot; strict size/hash/schema pins; CPU artifact inference; report binds evaluator executable, candidate artifact, snapshot and resource budget (18 calls, 30-second wall cap); route-teacher agreement is separate from feasibility; real trained Praxis v2 artifact yielded 15/18 teacher matches and 18/18 feasible selections in 4 ms | Project-authored synthetic cases and teacher; no external provenance, independent authorship, trusted execution, semantic independence, neural safety or general competence; same-runner/operator provenance only |
+| Persist exact Praxis evaluator reports for inactive candidates | Implemented experimentally | Schema 24 `praxis_model_candidate_evaluations` and append-only event table; `native-candidate record-praxis-evaluation`, `praxis-evaluations`, `praxis-evaluation`, and `praxis-evaluation-report`; exact candidate artifact/schema and evaluator digest binding; bounded report bytes/quotas; report hash integrity; unapproved, duplicate, malformed and evaluator-mismatched reports rejected; candidate remains inactive; migration from schema 23 covered; real report recorded/read in a copy of the isolated smoke registry | Provenance only; evaluator bytes are operator-supplied without signature/attestation; report contents are supplied by the caller and cannot prove that the provided binary generated them; no selection/promotion gate or minimum-quality policy |
+
+Focused validation: Praxis evaluator unit tests pass; the root Store report
+contract test, exact inactive-candidate record/read/duplicate/approval test and
+schema-23 migration test pass. Full release gates remain tracked in the queue.
+Teacher agreement is a small synthetic task metric and must not be presented as
+independent evaluation or model competence.

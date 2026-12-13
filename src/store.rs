@@ -17,6 +17,7 @@ pub mod native_candidates;
 pub mod noesis_pair_candidates;
 pub mod noesis_pair_sessions;
 pub mod noesis_sessions;
+pub mod praxis_candidate_evaluations;
 pub mod praxis_sessions;
 #[cfg(test)]
 mod skill_inventory_tests;
@@ -60,7 +61,68 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 23;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 24;
+
+const PRAXIS_CANDIDATE_EVALUATIONS_SCHEMA_V24: &str = r#"
+CREATE TABLE praxis_model_candidate_evaluations (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ candidate_id TEXT NOT NULL,
+ candidate_version INTEGER NOT NULL CHECK(candidate_version BETWEEN 1 AND 1000000),
+ artifact_sha256 TEXT NOT NULL CHECK(length(artifact_sha256)=64 AND artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ evaluator_id TEXT NOT NULL CHECK(evaluator_id='jev_lab.praxis_maze_dispatch_evaluator'),
+ evaluator_revision TEXT NOT NULL CHECK(evaluator_revision='0.1.0'),
+ evaluator_sha256 TEXT NOT NULL CHECK(length(evaluator_sha256)=64 AND evaluator_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_sha256 TEXT NOT NULL CHECK(length(snapshot_sha256)=64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_split TEXT NOT NULL CHECK(snapshot_split='held_out_test'),
+ snapshot_generator_id TEXT NOT NULL CHECK(snapshot_generator_id='jev_lab.praxis_maze_dispatch_snapshot'),
+ snapshot_generator_revision TEXT NOT NULL CHECK(snapshot_generator_revision='1'),
+ cases INTEGER NOT NULL CHECK(cases=18),
+ teacher_matches INTEGER NOT NULL CHECK(teacher_matches BETWEEN 0 AND cases),
+ feasible_dispatches INTEGER NOT NULL CHECK(feasible_dispatches=cases),
+ resource_device TEXT NOT NULL CHECK(resource_device='cpu'),
+ max_inference_calls INTEGER NOT NULL CHECK(max_inference_calls=18),
+ inference_calls INTEGER NOT NULL CHECK(inference_calls=cases),
+ max_wall_millis INTEGER NOT NULL CHECK(max_wall_millis=30000),
+ elapsed_millis INTEGER NOT NULL CHECK(elapsed_millis BETWEEN 0 AND max_wall_millis),
+ metric_name TEXT NOT NULL CHECK(metric_name='held_out_teacher_agreement'),
+ metric_value REAL NOT NULL CHECK(metric_value BETWEEN 0.0 AND 1.0),
+ feasibility_rate REAL NOT NULL CHECK(feasibility_rate=1.0),
+ independent_evaluation INTEGER NOT NULL CHECK(independent_evaluation=0),
+ report_sha256 TEXT NOT NULL CHECK(length(report_sha256)=64 AND report_sha256 NOT GLOB '*[^0-9a-f]*'),
+ report_bytes BLOB NOT NULL CHECK(length(report_bytes) BETWEEN 2 AND 2000000),
+ created REAL NOT NULL,
+ UNIQUE(candidate_id,report_sha256),
+ FOREIGN KEY(candidate_id) REFERENCES native_model_candidates(id) ON DELETE RESTRICT,
+ CHECK(abs(metric_value - (1.0 * teacher_matches / cases)) < 0.000000000001)
+);
+CREATE INDEX praxis_model_candidate_evaluations_candidate
+ ON praxis_model_candidate_evaluations(candidate_id,created DESC,id);
+CREATE TRIGGER praxis_model_candidate_evaluations_quota BEFORE INSERT ON praxis_model_candidate_evaluations
+WHEN (SELECT count(*) FROM praxis_model_candidate_evaluations)>=1024
+ OR (SELECT count(*) FROM praxis_model_candidate_evaluations WHERE candidate_id=NEW.candidate_id)>=64
+ OR (SELECT coalesce(sum(length(report_bytes)),0) FROM praxis_model_candidate_evaluations)+length(NEW.report_bytes)>64000000
+BEGIN SELECT RAISE(ABORT,'Praxis candidate evaluation capacity exhausted'); END;
+CREATE TRIGGER praxis_model_candidate_evaluations_no_update BEFORE UPDATE ON praxis_model_candidate_evaluations BEGIN
+ SELECT RAISE(ABORT,'Praxis candidate evaluations are immutable');
+END;
+CREATE TRIGGER praxis_model_candidate_evaluations_no_delete BEFORE DELETE ON praxis_model_candidate_evaluations BEGIN
+ SELECT RAISE(ABORT,'Praxis candidate evaluations are retained');
+END;
+CREATE TABLE praxis_model_candidate_evaluation_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ evaluation_id TEXT NOT NULL REFERENCES praxis_model_candidate_evaluations(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind='praxis_evaluation_recorded'),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE TRIGGER praxis_model_candidate_evaluation_events_no_update BEFORE UPDATE ON praxis_model_candidate_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'Praxis candidate evaluation events are append-only');
+END;
+CREATE TRIGGER praxis_model_candidate_evaluation_events_no_delete BEFORE DELETE ON praxis_model_candidate_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'Praxis candidate evaluation events are retained');
+END;
+PRAGMA user_version=24;
+"#;
 
 const PRAXIS_SESSIONS_SCHEMA_V18: &str = r#"
 CREATE TABLE praxis_sessions (
@@ -802,7 +864,15 @@ pub fn sha256(bytes: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) fn drop_pair_candidate_schema_for_migration_fixture(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "DROP TRIGGER IF EXISTS noesis_pair_candidate_evaluation_events_no_delete;
+        "DROP TRIGGER IF EXISTS praxis_model_candidate_evaluation_events_no_delete;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_evaluation_events_no_update;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_evaluations_no_delete;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_evaluations_no_update;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_evaluations_quota;
+         DROP INDEX IF EXISTS praxis_model_candidate_evaluations_candidate;
+         DROP TABLE IF EXISTS praxis_model_candidate_evaluation_events;
+         DROP TABLE IF EXISTS praxis_model_candidate_evaluations;
+         DROP TRIGGER IF EXISTS noesis_pair_candidate_evaluation_events_no_delete;
          DROP TRIGGER IF EXISTS noesis_pair_candidate_evaluation_events_no_update;
          DROP TRIGGER IF EXISTS noesis_pair_candidate_evaluations_no_delete;
          DROP TRIGGER IF EXISTS noesis_pair_candidate_evaluations_no_update;
@@ -1155,6 +1225,9 @@ impl Store {
         }
         if version < 23 {
             tx.execute_batch(NOESIS_PAIR_EVALUATIONS_SCHEMA_V23)?;
+        }
+        if version < 24 {
+            tx.execute_batch(PRAXIS_CANDIDATE_EVALUATIONS_SCHEMA_V24)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -2553,6 +2626,14 @@ mod tests {
                  DROP TABLE noesis_pair_candidate_evaluation_events;
                  DROP TABLE noesis_pair_candidate_evaluations;
                  DROP INDEX noesis_pair_candidates_exact_binding;
+                 DROP TRIGGER praxis_model_candidate_evaluation_events_no_delete;
+                 DROP TRIGGER praxis_model_candidate_evaluation_events_no_update;
+                 DROP TRIGGER praxis_model_candidate_evaluations_no_delete;
+                 DROP TRIGGER praxis_model_candidate_evaluations_no_update;
+                 DROP TRIGGER praxis_model_candidate_evaluations_quota;
+                 DROP INDEX praxis_model_candidate_evaluations_candidate;
+                 DROP TABLE praxis_model_candidate_evaluation_events;
+                 DROP TABLE praxis_model_candidate_evaluations;
                  PRAGMA user_version=22;",
             )
             .unwrap();
@@ -2572,7 +2653,7 @@ mod tests {
                 .unwrap(),
             )
         };
-        assert_eq!(version, 23);
+        assert_eq!(version, 24);
         assert!(table_exists);
         drop(migrated);
         std::fs::remove_file(path).unwrap();
@@ -2596,6 +2677,14 @@ mod tests {
                  DROP TABLE noesis_pair_candidate_evaluation_events;
                  DROP TABLE noesis_pair_candidate_evaluations;
                  DROP INDEX noesis_pair_candidates_exact_binding;
+                 DROP TRIGGER praxis_model_candidate_evaluation_events_no_delete;
+                 DROP TRIGGER praxis_model_candidate_evaluation_events_no_update;
+                 DROP TRIGGER praxis_model_candidate_evaluations_no_delete;
+                 DROP TRIGGER praxis_model_candidate_evaluations_no_update;
+                 DROP TRIGGER praxis_model_candidate_evaluations_quota;
+                 DROP INDEX praxis_model_candidate_evaluations_candidate;
+                 DROP TABLE praxis_model_candidate_evaluation_events;
+                 DROP TABLE praxis_model_candidate_evaluations;
                  CREATE TABLE noesis_pair_candidate_evaluation_events(injected INTEGER);
                  PRAGMA user_version=22;",
             )
@@ -2624,6 +2713,46 @@ mod tests {
         assert!(!table_exists);
         assert!(!index_exists);
         drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_twenty_three_migrates_to_immutable_praxis_evaluation_ledger() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER praxis_model_candidate_evaluation_events_no_delete;
+                 DROP TRIGGER praxis_model_candidate_evaluation_events_no_update;
+                 DROP TRIGGER praxis_model_candidate_evaluations_no_delete;
+                 DROP TRIGGER praxis_model_candidate_evaluations_no_update;
+                 DROP TRIGGER praxis_model_candidate_evaluations_quota;
+                 DROP INDEX praxis_model_candidate_evaluations_candidate;
+                 DROP TABLE praxis_model_candidate_evaluation_events;
+                 DROP TABLE praxis_model_candidate_evaluations;
+                 PRAGMA user_version=23;",
+            )
+            .unwrap();
+        drop(store);
+
+        let migrated = Store::open(&path).unwrap();
+        let db = migrated.lock().unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let (table_exists, no_update_trigger): (bool, bool) = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='praxis_model_candidate_evaluations'), EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='praxis_model_candidate_evaluations_no_update')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(version, 24);
+        assert!(table_exists && no_update_trigger);
+        drop(db);
+        drop(migrated);
         std::fs::remove_file(path).unwrap();
     }
 

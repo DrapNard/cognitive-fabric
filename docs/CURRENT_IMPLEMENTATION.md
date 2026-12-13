@@ -1,5 +1,29 @@
 # Current Rust implementation
 
+## Praxis dispatcher held-out evaluator and report ledger — 2026-12-13
+
+`research/jev-lab/src/praxis_maze_evaluation.rs` defines a fixed 18-case,
+input-only Maze4x4 snapshot covering route availability and call-budget edges.
+The standalone `praxis_maze_evaluator` reads bounded no-follow regular files,
+checks the exact artifact and snapshot hashes, loads the fixed Praxis schema on
+CPU, and writes a new read-only report. It reports learned-policy agreement
+with the project-authored route teacher separately from route-feasibility.
+`src/store/praxis_candidate_evaluations.rs` validates the report against the
+exact inactive Praxis artifact and evaluator digest, then appends the exact
+report bytes/hash and metadata to schema 24. Recording requires explicit
+operator approval; inspection and export verify report integrity.
+
+The standalone evaluator was run on the retained trained Praxis v2 artifact
+(SHA-256 `1b37eb4b…e76f318e`) and fixed snapshot SHA-256
+`28f2640c…abf263e`: 15/18 teacher matches and 18/18 feasible selected routes.
+The report binds 18 CPU inference calls and a 30-second wall cap; this run took
+4 ms. It was recorded and integrity-read in a copy of the isolated smoke
+registry; candidate `4732360f-…-46e3f50e6360` remained inactive. The synthetic
+snapshot and teacher are project-authored. A separate binary and caller-supplied
+hash do not establish independent authorship, external provenance, trusted
+execution, useful learned competence, neural safety, or general reasoning. The
+ledger does not gate candidate selection or activation.
+
 ## Native candidate options in capability lookup — 2026-12-13
 
 `skill-lookup` now includes a separate bounded option list for registered
