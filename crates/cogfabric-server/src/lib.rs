@@ -213,6 +213,10 @@ impl Server {
                 post(close_noesis_session),
             )
             .route("/v1/jev/noesis/reload", post(reload_noesis_candidate))
+            .route(
+                "/v1/jev/noesis-pair/reload",
+                post(reload_noesis_pair_candidate),
+            )
             .route("/v1/jev/noesis/unload", post(unload_noesis_candidate))
             .route("/v1/jev/praxis-step", post(jev_praxis_step))
             .route("/v1/jev/praxis/reload", post(reload_praxis_candidate))
@@ -349,6 +353,13 @@ struct NoesisReloadRequest {
     schema_version: u16,
     capability: String,
     mechanism: cogfabric::jev_model::modular_noesis::NoesisMechanism,
+    expected_selection_revision: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoesisPairReloadRequest {
+    schema_version: u16,
     expected_selection_revision: u32,
 }
 
@@ -1705,6 +1716,61 @@ async fn reload_noesis_candidate(
         _ => error(
             StatusCode::CONFLICT,
             "Noesis candidate could not be reloaded for the requested selection",
+        ),
+    }
+}
+
+async fn reload_noesis_pair_candidate(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !server.allow_native_noesis_reload {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Native Noesis reload is disabled for this server process",
+        );
+    }
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 16 * 1024)
+        .and_then(|value| Ok(serde_json::from_value::<NoesisPairReloadRequest>(value)?))
+    {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid Noesis pair reload request",
+            )
+        }
+    };
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    let engine = server.engine.clone();
+    let artifact_root = engine.cfg.home.join("training-artifacts");
+    let revision = request.expected_selection_revision;
+    match tokio::task::spawn_blocking(move || {
+        engine.reload_current_native_noesis_pair_candidate(revision, &artifact_root, true)
+    })
+    .await
+    {
+        Ok(Ok(identity)) => Json(json!({
+            "schema_version": 1,
+            "selection_revision": revision,
+            "identity": identity,
+            "status": "loaded"
+        }))
+        .into_response(),
+        _ => error(
+            StatusCode::CONFLICT,
+            "Noesis pair could not be reloaded for the requested selection",
         ),
     }
 }

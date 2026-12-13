@@ -80,6 +80,18 @@ and verification plumbing only; learned pair quality is not established.
 Routing remains limited to this fixed maze contract and one Solver→Critic
 invocation.
 
+With `--allow-native-noesis-reload`, authenticated
+`POST /v1/jev/noesis-pair/reload` atomically replaces the selected pair at an
+expected selection revision. The Engine keeps both model Arcs and their
+contract in one pair snapshot; one-shot pair inference and the maze route retain
+that snapshot for both role calls, so in-flight work finishes on the old pair.
+Reload refuses stale selections and active pair or Solver/Critic sessions.
+Individual Solver/Critic reload and unload routes refuse while a registered
+pair is loaded. Integration coverage verifies active-session and stale-revision
+denials, replacement, and subsequent maze-task candidate and contract pins.
+This lifecycle check uses fixture artifacts and does not establish learned
+quality.
+
 ## Server-owned Noesis sessions — 2026-12-12
 
 SQLite schema 19 adds bounded, durable sessions for the separately loaded

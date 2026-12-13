@@ -69,8 +69,13 @@ and failed proposals are rejected without fallback. This path is experimental
 and does not establish pair quality.
 `crates/cogfabric-server/tests/registered_pair_startup.rs` covers the registry
 selection through authenticated durable-session step and the bounded maze task
-route with compact fixture artifacts; it does not measure learned quality.
-Live pair replacement, general task routing through all Noesis roles,
+route with compact fixture artifacts. Live pair replacement is implemented
+experimentally through authenticated `/v1/jev/noesis-pair/reload`, guarded by
+an expected selection revision and active pair/role session checks. The Engine
+swaps both model Arcs and the contract as one pair snapshot; single-role reload
+and unload cannot split a loaded registered pair. Integration coverage verifies
+active-session and stale-revision denials and subsequent task pins. These tests
+do not measure learned quality. General task routing through all Noesis roles,
 independent pair quality evidence, and useful cognitive competence remain
 unimplemented.
 

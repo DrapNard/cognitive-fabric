@@ -47,7 +47,11 @@ fn unique_home() -> PathBuf {
     ))
 }
 
-fn prepare_selected_pair(home: &Path) -> (String, Value) {
+fn prepare_selected_pair(
+    home: &Path,
+    run_tag: &str,
+    expected_selection_revision: u32,
+) -> (String, Value) {
     std::fs::create_dir_all(home).unwrap();
     let store = Store::open(&home.join("fabric.sqlite3")).unwrap();
     let artifact_root = home.join("training-artifacts");
@@ -60,8 +64,10 @@ fn prepare_selected_pair(home: &Path) -> (String, Value) {
             &runner_root,
         )
         .unwrap();
-    let pair_run_sha256 = cogfabric::store::sha256(b"registered-pair-startup-run");
-    let teacher_model_sha256 = cogfabric::store::sha256(b"registered-pair-startup-teacher");
+    let pair_run_sha256 =
+        cogfabric::store::sha256(format!("registered-pair-startup-run-{run_tag}").as_bytes());
+    let teacher_model_sha256 =
+        cogfabric::store::sha256(format!("registered-pair-startup-teacher-{run_tag}").as_bytes());
     let spec = TrainingJobSpec {
         format_version: 2,
         capability: "noesis.solver_critic_pair.maze4x4.v1".into(),
@@ -78,11 +84,19 @@ fn prepare_selected_pair(home: &Path) -> (String, Value) {
             pair_run_sha256: pair_run_sha256.clone(),
             teacher_model_sha256: teacher_model_sha256.clone(),
         }),
-        dataset_sha256: cogfabric::store::sha256(b"registered-pair-dataset"),
-        train_split_sha256: cogfabric::store::sha256(b"registered-pair-train"),
-        validation_split_sha256: cogfabric::store::sha256(b"registered-pair-validation"),
-        test_split_sha256: cogfabric::store::sha256(b"registered-pair-test"),
-        source: "integration fixture".into(),
+        dataset_sha256: cogfabric::store::sha256(
+            format!("registered-pair-dataset-{run_tag}").as_bytes(),
+        ),
+        train_split_sha256: cogfabric::store::sha256(
+            format!("registered-pair-train-{run_tag}").as_bytes(),
+        ),
+        validation_split_sha256: cogfabric::store::sha256(
+            format!("registered-pair-validation-{run_tag}").as_bytes(),
+        ),
+        test_split_sha256: cogfabric::store::sha256(
+            format!("registered-pair-test-{run_tag}").as_bytes(),
+        ),
+        source: format!("integration fixture {run_tag}"),
         license: "CC0-1.0".into(),
         seed: 7,
         max_epochs: 1,
@@ -191,7 +205,7 @@ fn prepare_selected_pair(home: &Path) -> (String, Value) {
             &candidate.id,
             candidate.version,
             &candidate.artifact_sha256,
-            0,
+            expected_selection_revision,
             true,
             &artifact_root,
         )
@@ -225,7 +239,7 @@ async fn wait_until_ready(child: &mut ChildGuard, base: &str) -> bool {
 #[tokio::test]
 async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
     let home = unique_home();
-    let (home_string, contract) = prepare_selected_pair(&home);
+    let (home_string, contract) = prepare_selected_pair(&home, "initial", 0);
     let store = Store::open(&home.join("fabric.sqlite3")).unwrap();
     let selection = store
         .current_noesis_pair_candidate_selection()
@@ -305,6 +319,7 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
             .arg("--bind")
             .arg(address.to_string())
             .arg("--native-noesis-pair-current-selection")
+            .arg("--allow-native-noesis-reload")
             .arg("--approve-native-noesis-candidates")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -314,6 +329,29 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
     let base = format!("http://{address}");
     assert!(wait_until_ready(&mut child, &base).await);
     let client = reqwest::Client::new();
+    let unauthenticated_reload = client
+        .post(format!("{base}/v1/jev/noesis-pair/reload"))
+        .json(&json!({"schema_version":1,"expected_selection_revision":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unauthenticated_reload.status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    let split_role_reload = client
+        .post(format!("{base}/v1/jev/noesis/reload"))
+        .bearer_auth(API_KEY)
+        .json(&json!({
+            "schema_version":1,
+            "capability":"noesis.solver_critic_pair.maze4x4.v1",
+            "mechanism":"solver",
+            "expected_selection_revision":1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(split_role_reload.status(), reqwest::StatusCode::CONFLICT);
     let created = client
         .post(format!("{base}/v1/jev/noesis-pair-sessions"))
         .bearer_auth(API_KEY)
@@ -371,6 +409,21 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
         step["session"]["solver_state"]["cycle"],
         step["session"]["critic_state"]["cycle"]
     );
+    let (_, replacement_contract) = prepare_selected_pair(&home, "replacement", 1);
+    let replacement_selection = Store::open(&home.join("fabric.sqlite3"))
+        .unwrap()
+        .current_noesis_pair_candidate_selection()
+        .unwrap()
+        .unwrap();
+    assert_eq!(replacement_selection.revision, 2);
+    let reload = client
+        .post(format!("{base}/v1/jev/noesis-pair/reload"))
+        .bearer_auth(API_KEY)
+        .json(&json!({"schema_version":1,"expected_selection_revision":2}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload.status(), reqwest::StatusCode::CONFLICT);
     let closed = client
         .post(format!(
             "{base}/v1/jev/noesis-pair-sessions/{session_id}/close"
@@ -380,6 +433,41 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
         .await
         .unwrap();
     assert_eq!(closed.status(), reqwest::StatusCode::OK);
+
+    let stale_reload = client
+        .post(format!("{base}/v1/jev/noesis-pair/reload"))
+        .bearer_auth(API_KEY)
+        .json(&json!({"schema_version":1,"expected_selection_revision":1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_reload.status(), reqwest::StatusCode::CONFLICT);
+    let reloaded = client
+        .post(format!("{base}/v1/jev/noesis-pair/reload"))
+        .bearer_auth(API_KEY)
+        .json(&json!({"schema_version":1,"expected_selection_revision":2}))
+        .send()
+        .await
+        .unwrap();
+    let reload_status = reloaded.status();
+    let reload_body = reloaded.text().await.unwrap();
+    assert_eq!(reload_status, reqwest::StatusCode::OK, "{reload_body}");
+    let reload_value: Value = serde_json::from_str(&reload_body).unwrap();
+    assert_eq!(reload_value["status"], "loaded");
+    assert_eq!(
+        reload_value["identity"]["candidate_id"],
+        replacement_selection.candidate_id
+    );
+    let replacement_contract_sha256 = ModularNoesisPairContract::from_json_bytes(
+        &serde_json::to_vec(&replacement_contract).unwrap(),
+    )
+    .unwrap()
+    .contract_sha256()
+    .unwrap();
+    assert_eq!(
+        reload_value["identity"]["pair_contract_sha256"],
+        replacement_contract_sha256
+    );
 
     let task = client
         .post(format!("{base}/v1/tasks/maze4x4/solve"))
@@ -408,15 +496,15 @@ async fn selected_pair_starts_server_and_executes_a_contract_bound_session() {
     assert_eq!(pin["payload"]["capability"], "maze.solve.pair");
     assert_eq!(
         pin["payload"]["pair_contract_sha256"],
-        pair_contract.contract_sha256().unwrap()
+        replacement_contract_sha256
     );
     assert_eq!(
         pin["payload"]["native_candidate_id"],
-        selection.candidate_id
+        replacement_selection.candidate_id
     );
     assert_eq!(
         pin["payload"]["native_candidate_version"],
-        selection.candidate_version
+        replacement_selection.candidate_version
     );
     assert!(events.iter().any(|event| {
         event["kind"] == "native_task_capability_grant"

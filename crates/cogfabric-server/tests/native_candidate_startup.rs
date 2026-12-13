@@ -89,7 +89,7 @@ fn native_candidate_startup_requires_pinned_selection_and_explicit_approval() {
     ]);
     assert!(!reload_without_selection.status.success());
     assert!(String::from_utf8_lossy(&reload_without_selection.stderr)
-        .contains("native-noesis-current-selection"));
+        .contains("Native Noesis reload requires a current single-role or pair selection"));
 
     let reload_without_approval = run(&[
         "--native-noesis-current-selection",

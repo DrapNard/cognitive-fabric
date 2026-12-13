@@ -28,6 +28,17 @@ struct LoadedNoesisMechanism {
     native_capability: Option<String>,
 }
 
+#[derive(Clone)]
+struct LoadedNoesisPair {
+    solver: LoadedNoesisMechanism,
+    critic: LoadedNoesisMechanism,
+    contract: cogfabric_jev_model::modular_noesis::ModularNoesisPairContract,
+    contract_sha256: String,
+    artifact_sha256: String,
+    candidate_id: String,
+    candidate_version: u32,
+}
+
 /// Explicit opt-in result from the isolated structured-input Jev inference path.
 /// It is an unverified cognitive proposal and carries no tool permissions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -66,6 +77,16 @@ pub struct ModularNoesisIdentity {
     pub native_candidate: Option<(String, u32)>,
     pub native_capability: Option<String>,
     pub hidden_width: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModularNoesisPairIdentity {
+    pub candidate_id: String,
+    pub candidate_version: u32,
+    pub artifact_sha256: String,
+    pub solver_artifact_sha256: String,
+    pub critic_artifact_sha256: String,
+    pub pair_contract_sha256: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -249,9 +270,7 @@ pub struct Engine {
             >,
         >,
     >,
-    modular_noesis_pair_contract_sha256: Option<String>,
-    modular_noesis_pair_contract:
-        Option<cogfabric_jev_model::modular_noesis::ModularNoesisPairContract>,
+    modular_noesis_pair: Option<Arc<std::sync::RwLock<LoadedNoesisPair>>>,
     experimental_jev_slots: Arc<tokio::sync::Semaphore>,
 }
 impl Engine {
@@ -409,10 +428,6 @@ impl Engine {
     where
         F: std::future::Future<Output = ()> + Send,
     {
-        use cogfabric_jev_model::modular_noesis::{MAX_REASONING_ENTITIES, MAX_REASONING_STEPS};
-
-        self.cfg.validate()?;
-        input.validate(mechanism)?;
         let models = self
             .modular_noesis_models
             .as_ref()
@@ -423,6 +438,40 @@ impl Engine {
             .get(&mechanism)
             .with_context(|| format!("No approved {:?} artifact is loaded", mechanism))?
             .clone();
+        self.infer_modular_noesis_pinned(
+            mechanism,
+            pinned,
+            input,
+            attention_mask,
+            peer_message,
+            state,
+            max_steps,
+            halt_threshold,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn infer_modular_noesis_pinned<F>(
+        &self,
+        mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+        pinned: LoadedNoesisMechanism,
+        input: cogfabric_jev_model::modular_noesis::ModularNoesisInput,
+        attention_mask: Vec<u8>,
+        peer_message: Vec<f32>,
+        state: cogfabric_jev_model::modular_noesis::ModularNoesisState,
+        max_steps: usize,
+        halt_threshold: f32,
+        cancel: F,
+    ) -> Result<ModularNoesisOutcome>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        use cogfabric_jev_model::modular_noesis::{MAX_REASONING_ENTITIES, MAX_REASONING_STEPS};
+
+        self.cfg.validate()?;
+        input.validate(mechanism)?;
         let dimensions = pinned.model.dimensions();
         let entities = state.entity_ids.len();
         anyhow::ensure!(
@@ -656,12 +705,13 @@ impl Engine {
                     .all(|value| *value == 0.0),
             "Solver pair input cannot contain candidate-conditioned labels"
         );
-        self.validate_modular_noesis_pair_contract(contract)?;
+        let pair = self.snapshot_modular_noesis_pair(contract)?;
 
         tokio::pin!(cancel);
         let solver = self
-            .infer_modular_noesis(
+            .infer_modular_noesis_pinned(
                 NoesisMechanism::Solver,
+                pair.solver.clone(),
                 solver_input,
                 attention_mask.clone(),
                 vec![0.0; contract.message_width],
@@ -672,8 +722,9 @@ impl Engine {
             )
             .await?;
         let critic = self
-            .infer_modular_noesis(
+            .infer_modular_noesis_pinned(
                 NoesisMechanism::Critic,
+                pair.critic,
                 critic_input,
                 attention_mask,
                 solver.next_peer_message.clone(),
@@ -697,7 +748,28 @@ impl Engine {
         &self,
         contract: &cogfabric_jev_model::modular_noesis::ModularNoesisPairContract,
     ) -> Result<String> {
+        Ok(self.snapshot_modular_noesis_pair(contract)?.contract_sha256)
+    }
+
+    fn snapshot_modular_noesis_pair(
+        &self,
+        contract: &cogfabric_jev_model::modular_noesis::ModularNoesisPairContract,
+    ) -> Result<LoadedNoesisPair> {
         use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        if let Some(pair) = &self.modular_noesis_pair {
+            let pair = pair
+                .read()
+                .map_err(|_| anyhow::anyhow!("Noesis pair registry lock poisoned"))?
+                .clone();
+            anyhow::ensure!(
+                pair.contract_sha256 == contract.contract_sha256()? && pair.contract == *contract,
+                "Noesis pair contract does not match the operator-selected candidate"
+            );
+            contract.validate(&pair.solver.model.manifest, &pair.critic.model.manifest)?;
+            return Ok(pair);
+        }
+
         let models = self
             .modular_noesis_models
             .as_ref()
@@ -705,21 +777,68 @@ impl Engine {
         let models = models
             .read()
             .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
-        let sender = models
+        let solver = models
             .get(&NoesisMechanism::Solver)
-            .context("No approved Solver artifact is loaded")?;
-        let receiver = models
+            .context("No approved Solver artifact is loaded")?
+            .clone();
+        let critic = models
             .get(&NoesisMechanism::Critic)
-            .context("No approved Critic artifact is loaded")?;
-        contract.validate(&sender.model.manifest, &receiver.model.manifest)?;
+            .context("No approved Critic artifact is loaded")?
+            .clone();
+        contract.validate(&solver.model.manifest, &critic.model.manifest)?;
         let contract_sha256 = contract.contract_sha256()?;
-        if let Some(expected) = &self.modular_noesis_pair_contract_sha256 {
-            anyhow::ensure!(
-                &contract_sha256 == expected,
-                "Noesis pair contract does not match the operator-selected candidate"
-            );
+        Ok(LoadedNoesisPair {
+            candidate_id: solver
+                .native_candidate
+                .as_ref()
+                .map(|candidate| candidate.0.clone())
+                .unwrap_or_default(),
+            candidate_version: solver
+                .native_candidate
+                .as_ref()
+                .map(|candidate| candidate.1)
+                .unwrap_or_default(),
+            solver,
+            critic,
+            contract: contract.clone(),
+            contract_sha256,
+            artifact_sha256: String::new(),
+        })
+    }
+
+    fn current_modular_noesis_pair_snapshot(&self) -> Result<LoadedNoesisPair> {
+        self.modular_noesis_pair
+            .as_ref()
+            .context("No registered Solver→Critic pair is loaded on this Engine")?
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis pair registry lock poisoned"))
+            .map(|pair| pair.clone())
+    }
+
+    pub fn modular_noesis_pair_identity(&self) -> Result<ModularNoesisPairIdentity> {
+        let pair = self.current_modular_noesis_pair_snapshot()?;
+        Ok(ModularNoesisPairIdentity {
+            candidate_id: pair.candidate_id,
+            candidate_version: pair.candidate_version,
+            artifact_sha256: pair.artifact_sha256,
+            solver_artifact_sha256: pair.solver.artifact_sha256,
+            critic_artifact_sha256: pair.critic.artifact_sha256,
+            pair_contract_sha256: pair.contract_sha256,
+        })
+    }
+
+    fn identity_for_loaded_noesis(
+        mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+        pinned: &LoadedNoesisMechanism,
+    ) -> ModularNoesisIdentity {
+        ModularNoesisIdentity {
+            mechanism,
+            model_id: pinned.model.manifest.model_id.clone(),
+            artifact_sha256: pinned.artifact_sha256.clone(),
+            native_candidate: pinned.native_candidate.clone(),
+            native_capability: pinned.native_capability.clone(),
+            hidden_width: pinned.model.dimensions().hidden_width,
         }
-        Ok(contract_sha256)
     }
 
     /// Compatibility wrapper for callers using the earlier research API.
@@ -827,8 +946,7 @@ impl Engine {
             );
         }
         self.modular_noesis_models = Some(Arc::new(std::sync::RwLock::new(models)));
-        self.modular_noesis_pair_contract_sha256 = None;
-        self.modular_noesis_pair_contract = None;
+        self.modular_noesis_pair = None;
         Ok(self)
     }
 
@@ -867,7 +985,7 @@ impl Engine {
             (NoesisMechanism::Solver, pair_bundle.solver_artifact_bundle),
             (NoesisMechanism::Critic, pair_bundle.critic_artifact_bundle),
         ]);
-        let engine = self.with_modular_noesis_bundles(artifacts, true)?;
+        let mut engine = self.with_modular_noesis_bundles(artifacts, true)?;
         let mut models = engine
             .modular_noesis_models
             .as_ref()
@@ -882,10 +1000,18 @@ impl Engine {
             loaded.native_capability =
                 Some(crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.to_owned());
         }
+        let solver = models[&NoesisMechanism::Solver].clone();
+        let critic = models[&NoesisMechanism::Critic].clone();
         drop(models);
-        let mut engine = engine;
-        engine.modular_noesis_pair_contract_sha256 = Some(pair_contract_sha256);
-        engine.modular_noesis_pair_contract = Some(pair_contract);
+        engine.modular_noesis_pair = Some(Arc::new(std::sync::RwLock::new(LoadedNoesisPair {
+            solver,
+            critic,
+            contract: pair_contract,
+            contract_sha256: pair_contract_sha256,
+            artifact_sha256: candidate.artifact_sha256.clone(),
+            candidate_id: candidate.id.clone(),
+            candidate_version: candidate.version,
+        })));
         Ok(engine)
     }
 
@@ -1015,6 +1141,15 @@ impl Engine {
 
         crate::security::authorize("human-cli", "model.select")?;
         anyhow::ensure!(
+            self.modular_noesis_pair.is_none()
+                || !matches!(
+                    mechanism,
+                    cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver
+                        | cogfabric_jev_model::modular_noesis::NoesisMechanism::Critic
+                ),
+            "Reload the selected Solver→Critic pair as one unit"
+        );
+        anyhow::ensure!(
             human_approve,
             "Native Noesis replacement requires explicit approval"
         );
@@ -1120,6 +1255,179 @@ impl Engine {
         })
     }
 
+    /// Atomically replace the selected Solver→Critic pair. Pair inference
+    /// snapshots both role Arcs and the contract together; active durable pair
+    /// sessions block replacement until explicitly closed.
+    pub fn reload_current_native_noesis_pair_candidate(
+        &self,
+        expected_revision: u32,
+        artifact_root: &Path,
+        human_approve: bool,
+    ) -> Result<ModularNoesisPairIdentity> {
+        use cogfabric_jev_model::modular_noesis::{
+            decode_artifact_bundle, LoadedModularNoesis, NoesisMechanism,
+        };
+
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Native Noesis pair replacement requires explicit approval"
+        );
+        let selection = self
+            .store
+            .current_noesis_pair_candidate_selection()?
+            .context("No current Solver→Critic pair selection exists")?;
+        anyhow::ensure!(
+            selection.revision == expected_revision,
+            "Noesis pair selection revision changed"
+        );
+        let artifacts = self.store.noesis_pair_candidate_artifacts(
+            &selection.candidate_id,
+            selection.candidate_version,
+            &selection.artifact_sha256,
+            artifact_root,
+        )?;
+        let candidate = artifacts.candidate;
+        let pair_bundle = crate::store::noesis_pair_candidates::validate_candidate_artifact_bundle(
+            &candidate,
+            &artifacts.artifact_bundle,
+        )?;
+        let (solver_manifest, solver_checkpoint) =
+            decode_artifact_bundle(&pair_bundle.solver_artifact_bundle)?;
+        let (critic_manifest, critic_checkpoint) =
+            decode_artifact_bundle(&pair_bundle.critic_artifact_bundle)?;
+        let solver = LoadedModularNoesis::load_bytes_flex(&solver_manifest, &solver_checkpoint)?;
+        let critic = LoadedModularNoesis::load_bytes_flex(&critic_manifest, &critic_checkpoint)?;
+        anyhow::ensure!(
+            solver.manifest.mechanism == NoesisMechanism::Solver
+                && critic.manifest.mechanism == NoesisMechanism::Critic
+                && solver.manifest.training_steps > 0
+                && critic.manifest.training_steps > 0,
+            "Selected pair role artifacts are invalid"
+        );
+        let contract =
+            cogfabric_jev_model::modular_noesis::ModularNoesisPairContract::from_json_bytes(
+                &pair_bundle.pair_contract_json,
+            )?;
+        contract.validate(&solver.manifest, &critic.manifest)?;
+        let contract_sha256 = contract.contract_sha256()?;
+        anyhow::ensure!(
+            contract_sha256 == candidate.pair_contract_sha256,
+            "Selected pair contract differs from its immutable candidate"
+        );
+
+        let model_registry = self
+            .modular_noesis_models
+            .as_ref()
+            .context("Modular Noesis artifacts are not enabled on this Engine")?;
+        let pair_registry = self
+            .modular_noesis_pair
+            .as_ref()
+            .context("No registered Solver→Critic pair is loaded on this Engine")?;
+        let mut current_pair = pair_registry
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis pair registry lock poisoned"))?;
+        let mut models = model_registry
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
+        for (mechanism, model) in [
+            (NoesisMechanism::Solver, &solver),
+            (NoesisMechanism::Critic, &critic),
+        ] {
+            let current = models
+                .get(&mechanism)
+                .context("Loaded pair is missing one of its native roles")?;
+            anyhow::ensure!(
+                current.model.manifest.architecture_id == model.manifest.architecture_id
+                    && current.model.dimensions() == model.dimensions(),
+                "Selected pair dimensions are incompatible with this running process"
+            );
+        }
+
+        let mut db = self.store.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_selection: (String, u32, String, u32) = tx.query_row(
+            "SELECT candidate_id,candidate_version,artifact_sha256,revision FROM noesis_pair_candidate_selections ORDER BY revision DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        anyhow::ensure!(
+            current_selection
+                == (
+                    selection.candidate_id.clone(),
+                    selection.candidate_version,
+                    selection.artifact_sha256.clone(),
+                    expected_revision,
+                ),
+            "Noesis pair selection changed while the candidate was loading"
+        );
+        let active_sessions: u32 = tx.query_row(
+            "SELECT count(*) FROM noesis_pair_sessions WHERE status IN ('active','running')",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            active_sessions == 0,
+            "Close active Solver→Critic sessions before replacing the pair"
+        );
+        let active_role_sessions: u32 = tx.query_row(
+            "SELECT count(*) FROM noesis_sessions WHERE mechanism IN ('solver','critic') AND status IN ('active','running')",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            active_role_sessions == 0,
+            "Close active Solver and Critic role sessions before replacing the pair"
+        );
+
+        let solver_artifact_sha256 = crate::store::sha256(&pair_bundle.solver_artifact_bundle);
+        let critic_artifact_sha256 = crate::store::sha256(&pair_bundle.critic_artifact_bundle);
+        let replacement = LoadedNoesisPair {
+            solver: LoadedNoesisMechanism {
+                model: Arc::new(solver),
+                artifact_sha256: solver_artifact_sha256.clone(),
+                native_candidate: Some((candidate.id.clone(), candidate.version)),
+                native_capability: Some(
+                    crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.to_owned(),
+                ),
+            },
+            critic: LoadedNoesisMechanism {
+                model: Arc::new(critic),
+                artifact_sha256: critic_artifact_sha256.clone(),
+                native_candidate: Some((candidate.id.clone(), candidate.version)),
+                native_capability: Some(
+                    crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.to_owned(),
+                ),
+            },
+            contract,
+            contract_sha256: contract_sha256.clone(),
+            artifact_sha256: candidate.artifact_sha256.clone(),
+            candidate_id: candidate.id.clone(),
+            candidate_version: candidate.version,
+        };
+        let previous_solver = models.insert(NoesisMechanism::Solver, replacement.solver.clone());
+        let previous_critic = models.insert(NoesisMechanism::Critic, replacement.critic.clone());
+        let previous_pair = std::mem::replace(&mut *current_pair, replacement);
+        if let Err(error) = tx.commit() {
+            *current_pair = previous_pair;
+            if let Some(previous) = previous_solver {
+                models.insert(NoesisMechanism::Solver, previous);
+            }
+            if let Some(previous) = previous_critic {
+                models.insert(NoesisMechanism::Critic, previous);
+            }
+            return Err(error.into());
+        }
+        Ok(ModularNoesisPairIdentity {
+            candidate_id: candidate.id,
+            candidate_version: candidate.version,
+            artifact_sha256: candidate.artifact_sha256,
+            solver_artifact_sha256,
+            critic_artifact_sha256,
+            pair_contract_sha256: contract_sha256,
+        })
+    }
+
     /// Remove one operator-selected native Noesis role from the Engine map.
     /// New inference fails until the role is explicitly loaded again. In-flight
     /// calls retain their own `Arc` snapshot and may finish after this returns.
@@ -1131,6 +1439,15 @@ impl Engine {
         human_approve: bool,
     ) -> Result<ModularNoesisIdentity> {
         crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            self.modular_noesis_pair.is_none()
+                || !matches!(
+                    mechanism,
+                    cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver
+                        | cogfabric_jev_model::modular_noesis::NoesisMechanism::Critic
+                ),
+            "Unload the selected Solver→Critic pair as one unit"
+        );
         anyhow::ensure!(
             human_approve,
             "Native Noesis unload requires explicit approval"
@@ -2353,8 +2670,7 @@ impl Engine {
             native_lifecycle_config_digest: None,
             experimental_jev_models: None,
             modular_noesis_models: None,
-            modular_noesis_pair_contract_sha256: None,
-            modular_noesis_pair_contract: None,
+            modular_noesis_pair: None,
             experimental_jev_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
@@ -3091,12 +3407,13 @@ impl Engine {
                 if identity.native_capability.as_deref()
                     == Some(crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY)
                 {
-                    let critic_identity = self.modular_noesis_identity(NoesisMechanism::Critic)?;
-                    let critic_manifest = self.modular_noesis_manifest(NoesisMechanism::Critic)?;
-                    let pair_contract = self
-                        .modular_noesis_pair_contract
-                        .as_ref()
-                        .context("Selected Solver→Critic pair contract is unavailable")?;
+                    let pair = self.current_modular_noesis_pair_snapshot()?;
+                    let identity =
+                        Self::identity_for_loaded_noesis(NoesisMechanism::Solver, &pair.solver);
+                    let critic_identity =
+                        Self::identity_for_loaded_noesis(NoesisMechanism::Critic, &pair.critic);
+                    let manifest = pair.solver.model.manifest.clone();
+                    let critic_manifest = pair.critic.model.manifest.clone();
                     anyhow::ensure!(
                         identity.native_candidate.is_some()
                             && identity.native_candidate == critic_identity.native_candidate
@@ -3119,8 +3436,7 @@ impl Engine {
                                 == crate::verification::maze4x4::OUTPUT_WIDTH,
                         "Loaded Noesis roles are not the exact registered maze4x4 Solver→Critic pair"
                     );
-                    let pair_contract_sha256 =
-                        self.validate_modular_noesis_pair_contract(pair_contract)?;
+                    let pair_contract_sha256 = pair.contract_sha256.clone();
                     let task_call_limit =
                         u32::try_from(self.cfg.max_calls).context("Task call limit exceeds u32")?;
                     anyhow::ensure!(
@@ -3195,8 +3511,9 @@ impl Engine {
                         }
                     };
                     let solver = self
-                        .infer_modular_noesis(
+                        .infer_modular_noesis_pinned(
                             NoesisMechanism::Solver,
+                            pair.solver.clone(),
                             solver_input,
                             attention_mask.clone(),
                             vec![0.0; manifest.message_width],
@@ -3241,8 +3558,9 @@ impl Engine {
                         }
                     };
                     let critic = self
-                        .infer_modular_noesis(
+                        .infer_modular_noesis_pinned(
                             NoesisMechanism::Critic,
+                            pair.critic,
                             critic_input,
                             attention_mask,
                             solver.next_peer_message.clone(),

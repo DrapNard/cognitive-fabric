@@ -38,13 +38,13 @@ struct Args {
     #[arg(long = "native-noesis-current-selection", action = clap::ArgAction::Append, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_candidate", "native_noesis_pair_current_selection"])]
     native_noesis_current_selection: Vec<String>,
     /// Load the persisted exact Solver→Critic pair selection for this process.
-    #[arg(long, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_candidate", "native_noesis_current_selection", "allow_native_noesis_reload"])]
+    #[arg(long, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_candidate", "native_noesis_current_selection"])]
     native_noesis_pair_current_selection: bool,
     /// Explicitly approve loading pinned native Noesis candidates into this process.
     #[arg(long)]
     approve_native_noesis_candidates: bool,
     /// Permit authenticated live replacement from a newer current Noesis pin.
-    #[arg(long, requires_all = ["approve_native_noesis_candidates", "native_noesis_current_selection"])]
+    #[arg(long, requires = "approve_native_noesis_candidates")]
     allow_native_noesis_reload: bool,
     /// Pin one immutable native Praxis candidate by ID@VERSION for this server process.
     #[arg(long, requires = "approve_native_praxis_candidates", conflicts_with_all = ["native_praxis_current_selection", "experimental_jev_artifact"])]
@@ -180,6 +180,12 @@ async fn main() -> Result<()> {
     let has_native_noesis_selection = !args.native_noesis_candidate.is_empty()
         || !args.native_noesis_current_selection.is_empty()
         || args.native_noesis_pair_current_selection;
+    if args.allow_native_noesis_reload
+        && !args.native_noesis_pair_current_selection
+        && args.native_noesis_current_selection.is_empty()
+    {
+        anyhow::bail!("Native Noesis reload requires a current single-role or pair selection")
+    }
     if has_native_noesis_selection != args.approve_native_noesis_candidates {
         anyhow::bail!("Native Noesis loading requires a pinned candidate set and explicit approval")
     }
