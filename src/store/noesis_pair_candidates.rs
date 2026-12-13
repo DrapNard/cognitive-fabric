@@ -2190,8 +2190,8 @@ mod tests {
         std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
     }
 
-    #[test]
-    fn pair_gap_selection_requires_exact_recorded_gap_and_operator_approval() {
+    #[tokio::test]
+    async fn pair_gap_selection_requires_exact_recorded_gap_and_operator_approval() {
         let (store, job, artifact_root) = completed_pair_job(false, false, false);
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
@@ -2247,7 +2247,48 @@ mod tests {
             store.noesis_pair_candidate(&candidate.id).unwrap().state,
             "inactive"
         );
-        assert!(store.task(&task).unwrap()["events"]
+        let artifacts = store
+            .noesis_pair_candidate_artifacts(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                &artifact_root,
+            )
+            .unwrap();
+        let engine = crate::engine::Engine::new(
+            crate::config::Config::default(),
+            std::sync::Arc::new(store),
+        )
+        .with_registered_modular_noesis_pair_candidate(
+            &artifacts.candidate,
+            artifacts.artifact_bundle,
+            true,
+        )
+        .unwrap();
+        let outcome = engine
+            .run(r#"maze4x4:{"walls":[],"start":0,"goal":1}"#, "fast")
+            .await
+            .unwrap();
+        assert!(matches!(outcome.status.as_str(), "completed" | "rejected"));
+        let execution_trace = engine.store.task(&outcome.task_id).unwrap();
+        let execution_events = execution_trace["events"].as_array().unwrap();
+        let task_pin = execution_events
+            .iter()
+            .find(|event| event["kind"] == "native_pair_task_pin")
+            .expect("subsequent maze task uses the gap-selected pair");
+        assert_eq!(task_pin["payload"]["native_candidate_id"], candidate.id);
+        assert_eq!(
+            task_pin["payload"]["native_candidate_version"],
+            candidate.version
+        );
+        assert_eq!(
+            task_pin["payload"]["pair_contract_sha256"],
+            candidate.pair_contract_sha256
+        );
+        assert!(execution_events.iter().any(|event| {
+            event["kind"] == "verification" && event["payload"]["checker"] == "maze4x4/v1"
+        }));
+        assert!(engine.store.task(&task).unwrap()["events"]
             .as_array()
             .unwrap()
             .iter()
