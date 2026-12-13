@@ -471,14 +471,16 @@ legacy resume is denied without a new provider call.
 
 2026-12-10 checks: workspace format and all-target check passed; the lab passed
 all target tests (69 tests, including the 10 Noesis reflection
-regressions). The full workspace test run remains red: 895 passed, 8 failed,
-and 1 was ignored in the library test target. One stale advice-snapshot test
-was corrected by restoring the captured workflow text and keeping client
-execution permission false. Remaining failures cover legacy Engine
-convergence/reflection expectations, project/reference reasoning context,
-registered checker identity, and zero-tool-budget routing. Integration targets
-were not run because the library test target failed. No model is promoted and
-no full release-readiness claim is made.
+regressions). At that point the full workspace test run had 895 passed, 8
+failed, and 1 ignored in the library test target; integration targets had not
+run. One stale advice-snapshot test was corrected by restoring the captured
+workflow text and keeping client execution permission false. The historical
+failures covered legacy Engine convergence/reflection expectations,
+project/reference reasoning context, registered checker identity, and
+zero-tool-budget routing. This result is superseded by the 2026-12-13
+`cargo test --all-targets` run recorded below, which passed 968 library tests
+and the enabled integration targets. No model is promoted and no full
+release-readiness claim is made.
 
 ## First separately trained Jev research alternatives — 2026-12-09
 

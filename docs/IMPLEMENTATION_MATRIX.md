@@ -5762,10 +5762,13 @@ Verification for the current focused slice: `cargo fmt --manifest-path
 research/jev-lab/Cargo.toml --all`, `cargo check --manifest-path
 research/jev-lab/Cargo.toml --all-targets`, and `cargo test --manifest-path
 research/jev-lab/Cargo.toml --all-targets` pass (3 tests); Python exporter tests
-pass (3 tests). The full root workspace check and strict Clippy pass. The full
-root test run remains failing and stalled on existing agent/session/provider,
-resource-scheduler, live-worker-lease, and ordering cases; it was interrupted
-without an aggregate summary. No Engine integration or model promotion occurred.
+pass (3 tests). The full root workspace check and strict Clippy pass. At the
+2026-12-09 point-in-time, the full root test run was failing and stalled on
+existing agent/session/provider, resource-scheduler, live-worker-lease, and
+ordering cases; it was interrupted without an aggregate summary. The later
+2026-12-13 `cargo test --all-targets` run passed 968 library tests and the
+enabled integration targets. No Engine integration or model promotion occurred
+for this CLRS research slice.
 
 | Architecture sections | Requirement | Status | Current implementation and tests | Remaining release work |
 |---|---|---|---|---|
