@@ -61,7 +61,58 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 24;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 25;
+
+const PROJECT_MEMORY_PROPOSALS_SCHEMA_V25: &str = r#"
+CREATE TABLE project_memory_proposals (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ project_id TEXT NOT NULL,
+ profile_version INTEGER NOT NULL CHECK(profile_version BETWEEN 1 AND 1000000),
+ profile_sha256 TEXT NOT NULL CHECK(length(profile_sha256)=64 AND profile_sha256 NOT GLOB '*[^0-9a-f]*'),
+ record_json TEXT NOT NULL CHECK(length(CAST(record_json AS BLOB)) BETWEEN 2 AND 16384),
+ record_sha256 TEXT NOT NULL CHECK(length(record_sha256)=64 AND record_sha256 NOT GLOB '*[^0-9a-f]*'),
+ episode_sources_json TEXT NOT NULL CHECK(length(CAST(episode_sources_json AS BLOB)) BETWEEN 2 AND 12000),
+ episode_sources_sha256 TEXT NOT NULL CHECK(length(episode_sources_sha256)=64 AND episode_sources_sha256 NOT GLOB '*[^0-9a-f]*'),
+ created REAL NOT NULL
+);
+CREATE INDEX project_memory_proposals_profile ON project_memory_proposals(project_id,profile_version,created DESC,id);
+CREATE TRIGGER project_memory_proposals_quota BEFORE INSERT ON project_memory_proposals
+WHEN (SELECT count(*) FROM project_memory_proposals)>=1024
+ OR (SELECT count(*) FROM project_memory_proposals WHERE project_id=NEW.project_id AND profile_version=NEW.profile_version)>=64
+ OR (SELECT coalesce(sum(length(record_json)+length(episode_sources_json)),0) FROM project_memory_proposals)+length(NEW.record_json)+length(NEW.episode_sources_json)>64000000
+BEGIN SELECT RAISE(ABORT,'Project memory proposal capacity exhausted'); END;
+CREATE TRIGGER project_memory_proposals_no_update BEFORE UPDATE ON project_memory_proposals BEGIN
+ SELECT RAISE(ABORT,'Project memory proposals are immutable'); END;
+CREATE TRIGGER project_memory_proposals_no_delete BEFORE DELETE ON project_memory_proposals BEGIN
+ SELECT RAISE(ABORT,'Project memory proposals are retained'); END;
+CREATE TABLE project_memory_proposal_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ proposal_id TEXT NOT NULL REFERENCES project_memory_proposals(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind IN ('proposed','approved','rejected','published')),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE UNIQUE INDEX project_memory_proposal_one_proposal ON project_memory_proposal_events(proposal_id) WHERE kind='proposed';
+CREATE UNIQUE INDEX project_memory_proposal_one_review ON project_memory_proposal_events(proposal_id) WHERE kind IN ('approved','rejected');
+CREATE UNIQUE INDEX project_memory_proposal_one_publish ON project_memory_proposal_events(proposal_id) WHERE kind='published';
+CREATE INDEX project_memory_proposal_events_record ON project_memory_proposal_events(proposal_id,id);
+CREATE TRIGGER project_memory_proposal_events_quota BEFORE INSERT ON project_memory_proposal_events
+WHEN (SELECT count(*) FROM project_memory_proposal_events)>=3072
+ OR (SELECT count(*) FROM project_memory_proposal_events WHERE proposal_id=NEW.proposal_id)>=3
+BEGIN SELECT RAISE(ABORT,'Project memory proposal event capacity exhausted'); END;
+CREATE TRIGGER project_memory_proposal_events_review_gate BEFORE INSERT ON project_memory_proposal_events
+WHEN (NEW.kind='proposed' AND EXISTS(SELECT 1 FROM project_memory_proposal_events WHERE proposal_id=NEW.proposal_id))
+ OR (NEW.kind IN ('approved','rejected') AND (NOT EXISTS(SELECT 1 FROM project_memory_proposal_events WHERE proposal_id=NEW.proposal_id AND kind='proposed')
+   OR EXISTS(SELECT 1 FROM project_memory_proposal_events WHERE proposal_id=NEW.proposal_id AND kind IN ('approved','rejected','published'))))
+ OR (NEW.kind='published' AND (NOT EXISTS(SELECT 1 FROM project_memory_proposal_events WHERE proposal_id=NEW.proposal_id AND kind='approved')
+   OR NOT EXISTS(SELECT 1 FROM project_memory_records WHERE id=NEW.proposal_id)))
+BEGIN SELECT RAISE(ABORT,'Project memory proposal review or publication gate failed'); END;
+CREATE TRIGGER project_memory_proposal_events_no_update BEFORE UPDATE ON project_memory_proposal_events BEGIN
+ SELECT RAISE(ABORT,'Project memory proposal events are append-only'); END;
+CREATE TRIGGER project_memory_proposal_events_no_delete BEFORE DELETE ON project_memory_proposal_events BEGIN
+ SELECT RAISE(ABORT,'Project memory proposal events are append-only'); END;
+PRAGMA user_version=25;
+"#;
 
 const PRAXIS_CANDIDATE_EVALUATIONS_SCHEMA_V24: &str = r#"
 CREATE TABLE praxis_model_candidate_evaluations (
@@ -862,7 +913,31 @@ pub fn sha256(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
+pub(crate) fn drop_project_memory_proposal_schema_for_migration_fixture(
+    db: &Connection,
+) -> Result<()> {
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS project_memory_proposal_events_no_delete;
+         DROP TRIGGER IF EXISTS project_memory_proposal_events_no_update;
+         DROP TRIGGER IF EXISTS project_memory_proposal_events_review_gate;
+         DROP TRIGGER IF EXISTS project_memory_proposal_events_quota;
+         DROP TRIGGER IF EXISTS project_memory_proposals_no_delete;
+         DROP TRIGGER IF EXISTS project_memory_proposals_no_update;
+         DROP TRIGGER IF EXISTS project_memory_proposals_quota;
+         DROP INDEX IF EXISTS project_memory_proposal_events_record;
+         DROP INDEX IF EXISTS project_memory_proposal_one_publish;
+         DROP INDEX IF EXISTS project_memory_proposal_one_review;
+         DROP INDEX IF EXISTS project_memory_proposal_one_proposal;
+         DROP TABLE IF EXISTS project_memory_proposal_events;
+         DROP INDEX IF EXISTS project_memory_proposals_profile;
+         DROP TABLE IF EXISTS project_memory_proposals;",
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn drop_pair_candidate_schema_for_migration_fixture(db: &Connection) -> Result<()> {
+    drop_project_memory_proposal_schema_for_migration_fixture(db)?;
     db.execute_batch(
         "DROP TRIGGER IF EXISTS praxis_model_candidate_evaluation_events_no_delete;
          DROP TRIGGER IF EXISTS praxis_model_candidate_evaluation_events_no_update;
@@ -1238,6 +1313,9 @@ impl Store {
         if version < 24 {
             tx.execute_batch(PRAXIS_CANDIDATE_EVALUATIONS_SCHEMA_V24)?;
         }
+        if version < 25 {
+            tx.execute_batch(PROJECT_MEMORY_PROPOSALS_SCHEMA_V25)?;
+        }
         tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
@@ -1398,17 +1476,36 @@ impl Store {
     ) -> Result<crate::project_memory::StoredProjectMemory> {
         crate::security::authorize("human-cli", "project.publish")?;
         record.validate()?;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let proposal_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_memory_proposals WHERE id=?1)",
+            [&record.id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !proposal_exists,
+            "A proposed project memory revision must pass review and proposal publication"
+        );
+        let stored = Self::insert_project_memory_in(&tx, record)?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    fn insert_project_memory_in(
+        tx: &rusqlite::Connection,
+        record: &crate::project_memory::ProjectMemoryRecord,
+    ) -> Result<crate::project_memory::StoredProjectMemory> {
+        record.validate()?;
         record.require_consistent_claims()?;
         if record.revision > crate::project_memory::MAX_REVISIONS_PER_PROJECT {
             bail!("Project memory revision history is full")
         }
-        let mut db = self.lock()?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let profile = Self::project_profile_from(&tx, &record.project_ref)?;
+        let profile = Self::project_profile_from(tx, &record.project_ref)?;
         let selection = crate::projects::Selection::parse(&record.project_ref)?;
         anyhow::ensure!(
             crate::episodic_memory::project_memory_episode_evidence_active(
-                &tx,
+                tx,
                 record,
                 &profile.checksum,
             )?,
@@ -1478,8 +1575,299 @@ impl Store {
                 now(),
             ],
         )?;
+        Ok(stored)
+    }
+
+    /// Record a bounded lesson proposal from explicitly cited terminal episodes.
+    /// The proposal is review-only and does not enter task context.
+    pub fn propose_project_memory(
+        &self,
+        record: &crate::project_memory::ProjectMemoryRecord,
+    ) -> Result<crate::project_memory::ProjectMemoryProposal> {
+        crate::security::authorize("human-cli", "project.propose")?;
+        record.validate()?;
+        record.require_consistent_claims()?;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let profile = Self::project_profile_from(&tx, &record.project_ref)?;
+        let selection = crate::projects::Selection::parse(&record.project_ref)?;
+        let sources =
+            crate::episodic_memory::project_memory_episode_sources(&tx, record, &profile.checksum)?;
+        let already_published: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_memory_records WHERE id=?1)",
+            [&record.id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            !already_published,
+            "Project memory proposal identity is already published"
+        );
+        let count: u64 = tx.query_row(
+            "SELECT count(*) FROM project_memory_records WHERE project_id=?1 AND profile_version=?2",
+            rusqlite::params![selection.id(), selection.version()],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            record.revision == count as u32 + 1
+                && record.revision <= crate::project_memory::MAX_REVISIONS_PER_PROJECT,
+            "Project memory proposal must target the next bounded revision"
+        );
+        let payload = record.encode()?;
+        let sources_json = serde_json::to_string(&sources)?;
+        anyhow::ensure!(
+            sources_json.len() <= 12_000,
+            "Episode provenance exceeds proposal bounds"
+        );
+        let record_sha256 = sha256(payload.as_bytes());
+        let sources_sha256 = sha256(sources_json.as_bytes());
+        let created = now();
+        tx.execute(
+            "INSERT INTO project_memory_proposals(id,project_id,profile_version,profile_sha256,record_json,record_sha256,episode_sources_json,episode_sources_sha256,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            rusqlite::params![
+                record.id,
+                selection.id(),
+                selection.version(),
+                profile.checksum,
+                payload,
+                record_sha256,
+                sources_json,
+                sources_sha256,
+                created,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO project_memory_proposal_events(proposal_id,kind,payload_json,created) VALUES(?1,'proposed',?2,?3)",
+            rusqlite::params![record.id, serde_json::json!({"record_sha256":record_sha256,"episode_sources_sha256":sources_sha256}).to_string(), created],
+        )?;
+        let proposal = Self::project_memory_proposal_from(&tx, &record.id)?;
+        tx.commit()?;
+        Ok(proposal)
+    }
+
+    /// Review a proposal once. Approval is an immutable decision; a separate
+    /// publication operation rechecks profile and episode snapshots.
+    pub fn review_project_memory_proposal(
+        &self,
+        id: &str,
+        approve: bool,
+    ) -> Result<crate::project_memory::ProjectMemoryProposal> {
+        crate::security::authorize("human-cli", "project.review")?;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let proposal = Self::project_memory_proposal_from(&tx, id)?;
+        anyhow::ensure!(
+            proposal.status == crate::project_memory::ProjectMemoryProposalStatus::PendingReview,
+            "Project memory proposal already has a terminal review decision"
+        );
+        if approve {
+            let profile = Self::project_profile_from(&tx, &proposal.record.project_ref)?;
+            anyhow::ensure!(
+                profile.checksum == proposal.project_profile_sha256,
+                "Project profile changed since proposal"
+            );
+            let sources = crate::episodic_memory::project_memory_episode_sources(
+                &tx,
+                &proposal.record,
+                &proposal.project_profile_sha256,
+            )?;
+            anyhow::ensure!(
+                sources == proposal.episode_sources,
+                "Episode source snapshot changed since proposal"
+            );
+        }
+        let kind = if approve { "approved" } else { "rejected" };
+        tx.execute(
+            "INSERT INTO project_memory_proposal_events(proposal_id,kind,payload_json,created) VALUES(?1,?2,'{}',?3)",
+            rusqlite::params![id, kind, now()],
+        )?;
+        let reviewed = Self::project_memory_proposal_from(&tx, id)?;
+        tx.commit()?;
+        Ok(reviewed)
+    }
+
+    /// Publish an approved proposal after rechecking its exact evidence snapshot.
+    pub fn publish_project_memory_proposal(
+        &self,
+        id: &str,
+    ) -> Result<crate::project_memory::StoredProjectMemory> {
+        crate::security::authorize("human-cli", "project.publish")?;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let proposal = Self::project_memory_proposal_from(&tx, id)?;
+        anyhow::ensure!(
+            proposal.status == crate::project_memory::ProjectMemoryProposalStatus::Approved,
+            "Only an explicitly approved project memory proposal can be published"
+        );
+        let profile = Self::project_profile_from(&tx, &proposal.record.project_ref)?;
+        anyhow::ensure!(
+            profile.checksum == proposal.project_profile_sha256,
+            "Project profile changed since proposal"
+        );
+        let sources = crate::episodic_memory::project_memory_episode_sources(
+            &tx,
+            &proposal.record,
+            &proposal.project_profile_sha256,
+        )?;
+        anyhow::ensure!(
+            sources == proposal.episode_sources,
+            "Episode source snapshot changed since proposal"
+        );
+        let stored = Self::insert_project_memory_in(&tx, &proposal.record)?;
+        tx.execute(
+            "INSERT INTO project_memory_proposal_events(proposal_id,kind,payload_json,created) VALUES(?1,'published','{}',?2)",
+            rusqlite::params![id, now()],
+        )?;
         tx.commit()?;
         Ok(stored)
+    }
+
+    /// List bounded proposal metadata. Proposed claims remain untrusted and do
+    /// not appear in task context until publication.
+    pub fn project_memory_proposals(
+        &self,
+    ) -> Result<Vec<crate::project_memory::ProjectMemoryProposal>> {
+        crate::security::authorize("human-cli", "project.read")?;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let ids = {
+            let mut statement = tx.prepare(
+                "SELECT id FROM project_memory_proposals ORDER BY created DESC,id LIMIT 1025",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        anyhow::ensure!(
+            ids.len() <= 1024,
+            "Project memory proposal inventory exceeds its bound"
+        );
+        let proposals = ids
+            .iter()
+            .map(|id| Self::project_memory_proposal_from(&tx, id))
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(proposals)
+    }
+
+    /// Read one proposal with its hash-only source provenance.
+    pub fn project_memory_proposal(
+        &self,
+        id: &str,
+    ) -> Result<crate::project_memory::ProjectMemoryProposal> {
+        crate::security::authorize("human-cli", "project.read")?;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let proposal = Self::project_memory_proposal_from(&tx, id)?;
+        tx.commit()?;
+        Ok(proposal)
+    }
+
+    fn project_memory_proposal_from(
+        db: &rusqlite::Connection,
+        id: &str,
+    ) -> Result<crate::project_memory::ProjectMemoryProposal> {
+        let (project_id, profile_version, profile_sha256, payload, record_sha256, sources_json, sources_sha256, created): (String,u64,String,String,String,String,String,f64) = db.query_row(
+            "SELECT project_id,profile_version,profile_sha256,record_json,record_sha256,episode_sources_json,episode_sources_sha256,created FROM project_memory_proposals WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?)),
+        )?;
+        anyhow::ensure!(
+            sha256(payload.as_bytes()) == record_sha256
+                && sha256(sources_json.as_bytes()) == sources_sha256,
+            "Stored project memory proposal checksum is inconsistent"
+        );
+        let record = crate::project_memory::ProjectMemoryRecord::decode(&payload)?;
+        let selection = crate::projects::Selection::parse(&record.project_ref)?;
+        anyhow::ensure!(
+            record.id == id
+                && selection.id() == project_id
+                && selection.version() == profile_version,
+            "Stored project memory proposal identity does not match its key"
+        );
+        let sources_value = crate::strict_json::value(sources_json.as_bytes(), 12_000)?;
+        let episode_sources: Vec<crate::project_memory::EpisodeSourceSnapshot> =
+            serde_json::from_value(sources_value)?;
+        anyhow::ensure!(
+            !episode_sources.is_empty(),
+            "Stored proposal has no selected episode provenance"
+        );
+        let episode_evidence = record
+            .evidence
+            .iter()
+            .filter(|evidence| evidence.kind == crate::project_memory::EvidenceKind::EpisodicMemory)
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            episode_sources.len() == episode_evidence.len()
+                && profile_sha256.len() == 64
+                && profile_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "Stored proposal episode or profile provenance is inconsistent"
+        );
+        for (source, evidence) in episode_sources.iter().zip(episode_evidence) {
+            anyhow::ensure!(
+                source.id == evidence.id
+                    && source.record_sha256 == evidence.sha256
+                    && uuid::Uuid::parse_str(&source.id).is_ok()
+                    && uuid::Uuid::parse_str(&source.task_id).is_ok()
+                    && matches!(
+                        source.task_status.as_str(),
+                        "completed"
+                            | "unverified"
+                            | "demo"
+                            | "failed"
+                            | "rejected"
+                            | "exhausted"
+                            | "cancelled"
+                            | "needs_clarification"
+                            | "interrupted"
+                    )
+                    && !source.task_mode.is_empty()
+                    && source.task_mode.len() <= 32
+                    && [
+                        &source.objective_sha256,
+                        &source.result_sha256,
+                        &source.evidence_sha256,
+                        &source.record_sha256,
+                    ]
+                    .iter()
+                    .all(|hash| {
+                        hash.len() == 64
+                            && hash
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    }),
+                "Stored proposal source snapshot does not match its cited episode"
+            );
+        }
+        let (status, event_count): (String,u64) = db.query_row(
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM project_memory_proposal_events WHERE proposal_id=?1 AND kind='published') THEN 'published' WHEN EXISTS(SELECT 1 FROM project_memory_proposal_events WHERE proposal_id=?1 AND kind='approved') THEN 'approved' WHEN EXISTS(SELECT 1 FROM project_memory_proposal_events WHERE proposal_id=?1 AND kind='rejected') THEN 'rejected' WHEN EXISTS(SELECT 1 FROM project_memory_proposal_events WHERE proposal_id=?1 AND kind='proposed') THEN 'pending_review' ELSE 'invalid' END,(SELECT count(*) FROM project_memory_proposal_events WHERE proposal_id=?1)",
+            [id],
+            |row| Ok((row.get(0)?,row.get(1)?)),
+        )?;
+        anyhow::ensure!(
+            event_count
+                == match status.as_str() {
+                    "pending_review" => 1,
+                    "published" => 3,
+                    "approved" | "rejected" => 2,
+                    _ => 0,
+                },
+            "Stored project memory proposal event history is inconsistent"
+        );
+        let status = match status.as_str() {
+            "pending_review" => crate::project_memory::ProjectMemoryProposalStatus::PendingReview,
+            "approved" => crate::project_memory::ProjectMemoryProposalStatus::Approved,
+            "rejected" => crate::project_memory::ProjectMemoryProposalStatus::Rejected,
+            "published" => crate::project_memory::ProjectMemoryProposalStatus::Published,
+            _ => bail!("Stored project memory proposal has no proposal event"),
+        };
+        Ok(crate::project_memory::ProjectMemoryProposal {
+            record,
+            project_profile_sha256: profile_sha256,
+            episode_sources,
+            status,
+            created,
+        })
     }
 
     /// Read bounded, canonical memory revisions for one exact project profile.
@@ -2645,6 +3033,7 @@ mod tests {
     fn schema_twenty_two_migrates_pair_evaluation_ledger_atomically() {
         let path = database_path();
         let store = Store::open(&path).unwrap();
+        drop_project_memory_proposal_schema_for_migration_fixture(&store.lock().unwrap()).unwrap();
         store
             .lock()
             .unwrap()
@@ -2686,7 +3075,7 @@ mod tests {
                 .unwrap(),
             )
         };
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
         assert!(table_exists);
         drop(migrated);
         std::fs::remove_file(path).unwrap();
@@ -2696,6 +3085,7 @@ mod tests {
     fn failed_schema_twenty_three_migration_rolls_back_partial_pair_ledger() {
         let path = database_path();
         let store = Store::open(&path).unwrap();
+        drop_project_memory_proposal_schema_for_migration_fixture(&store.lock().unwrap()).unwrap();
         store
             .lock()
             .unwrap()
@@ -2753,6 +3143,7 @@ mod tests {
     fn schema_twenty_three_migrates_to_immutable_praxis_evaluation_ledger() {
         let path = database_path();
         let store = Store::open(&path).unwrap();
+        drop_project_memory_proposal_schema_for_migration_fixture(&store.lock().unwrap()).unwrap();
         store
             .lock()
             .unwrap()
@@ -2782,10 +3173,72 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(version, 24);
+        assert_eq!(version, 25);
         assert!(table_exists && no_update_trigger);
         drop(db);
         drop(migrated);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_twenty_four_migrates_to_immutable_project_memory_proposals() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        {
+            let db = store.lock().unwrap();
+            drop_project_memory_proposal_schema_for_migration_fixture(&db).unwrap();
+            db.pragma_update(None, "user_version", 24).unwrap();
+        }
+        drop(store);
+
+        let migrated = Store::open(&path).unwrap();
+        let db = migrated.lock().unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let (table_exists, event_guard_exists): (bool, bool) = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_memory_proposals'), EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='project_memory_proposal_events_review_gate')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(version, 25);
+        assert!(table_exists && event_guard_exists);
+        drop(db);
+        drop(migrated);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_schema_twenty_four_proposal_migration_rolls_back() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        {
+            let db = store.lock().unwrap();
+            drop_project_memory_proposal_schema_for_migration_fixture(&db).unwrap();
+            db.execute_batch(
+                "CREATE TABLE project_memory_proposals(injected INTEGER); PRAGMA user_version=24;",
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        assert!(Store::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let event_table_exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_memory_proposal_events')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 24);
+        assert!(!event_table_exists);
+        drop(db);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2846,6 +3299,7 @@ mod tests {
         store.finish_task(&task, "completed", "preserved").unwrap();
         {
             let db = store.lock().unwrap();
+            drop_project_memory_proposal_schema_for_migration_fixture(&db).unwrap();
             db.execute_batch(
                 "DROP TRIGGER episodic_memory_audit_no_delete; DROP TRIGGER episodic_memory_audit_no_update; DROP INDEX episodic_memory_audit_record; DROP TABLE episodic_memory_audit; DROP TRIGGER episodic_memory_revocations_no_delete; DROP TRIGGER episodic_memory_revocations_no_update; DROP TABLE episodic_memory_revocations; DROP INDEX episodic_memory_tags_lookup; DROP TRIGGER episodic_memory_tags_no_delete; DROP TRIGGER episodic_memory_tags_no_update; DROP TRIGGER episodic_memory_tags_quota; DROP TABLE episodic_memory_tags; DROP TRIGGER episodic_memory_records_no_delete; DROP TRIGGER episodic_memory_records_no_update; DROP TRIGGER episodic_memory_records_quota; DROP TABLE episodic_memory_records; DROP TABLE native_model_candidate_events; DROP TABLE native_model_candidates; DROP TABLE training_runners; DROP TABLE training_job_events; DROP TABLE training_job_blobs; DROP TABLE training_jobs;
                  DROP TABLE agent_session_calls; DROP TABLE agent_sessions;

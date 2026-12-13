@@ -141,6 +141,42 @@ pub struct StoredProjectMemory {
     pub provenance: ProjectMemoryProvenance,
 }
 
+/// Hash-only provenance captured when an episode-backed lesson is proposed.
+/// It deliberately excludes the source objective, answer, and event payloads.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpisodeSourceSnapshot {
+    pub id: String,
+    pub task_id: String,
+    pub task_status: String,
+    pub task_mode: String,
+    pub objective_sha256: String,
+    pub result_sha256: String,
+    pub evidence_sha256: String,
+    pub record_sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectMemoryProposalStatus {
+    PendingReview,
+    Approved,
+    Rejected,
+    Published,
+}
+
+/// A pending or reviewed lesson proposal; it is not active task context until
+/// a separate publication command succeeds.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectMemoryProposal {
+    pub record: ProjectMemoryRecord,
+    pub project_profile_sha256: String,
+    pub episode_sources: Vec<EpisodeSourceSnapshot>,
+    pub status: ProjectMemoryProposalStatus,
+    pub created: f64,
+}
+
 impl StoredProjectMemory {
     pub(crate) fn new(record: ProjectMemoryRecord, profile_sha256: String) -> Result<Self> {
         let stored = Self {

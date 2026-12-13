@@ -1,5 +1,23 @@
 # Current Rust implementation
 
+## Episode-backed project-memory proposal review — 2026-12-14
+
+Schema 25 stores bounded, immutable project-memory proposals separately from
+published task memory. `project-memory-propose` accepts a typed lesson only when
+it cites at least one explicitly selected active terminal episode from the
+exact project profile. The proposal records source status/mode and hashes, not
+raw task text, answers, or event payloads. `project-memory-review` allows one
+human approve/reject decision; `project-memory-publish-proposal` is a distinct
+operation that rechecks the exact profile and all episode snapshots before
+adding the revision to active project memory. Pending and approved proposals
+remain outside Engine task context. Proposal rows and decision events are
+immutable and bounded; schema 24→25 migration and rollback are tested.
+
+Review records an operator decision, not proof that the lesson is true. Claims
+remain untrusted context after publication, and no proposal can change a task's
+capabilities or verification state. The workflow does not automatically
+extract lessons or discover similar episodes.
+
 ## Praxis dispatcher held-out evaluator and report ledger — 2026-12-13
 
 `research/jev-lab/src/praxis_maze_evaluation.rs` defines a fixed 18-case,

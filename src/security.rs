@@ -220,6 +220,8 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "task.observe"
                 | "skill.inspect"
                 | "project.publish"
+                | "project.propose"
+                | "project.review"
                 | "project.read"
                 | "task.recover"
                 | "task.resume"
@@ -476,9 +478,13 @@ mod tests {
     #[test]
     fn project_profiles_are_human_managed_only() {
         assert!(authorize("human-cli", "project.publish").is_ok());
+        assert!(authorize("human-cli", "project.propose").is_ok());
+        assert!(authorize("human-cli", "project.review").is_ok());
         assert!(authorize("human-cli", "project.read").is_ok());
         for actor in ["noesis", "praxis", "interface", "rust.s1"] {
             assert!(authorize(actor, "project.publish").is_err());
+            assert!(authorize(actor, "project.propose").is_err());
+            assert!(authorize(actor, "project.review").is_err());
             assert!(authorize(actor, "project.read").is_err());
         }
     }

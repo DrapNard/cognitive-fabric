@@ -1,6 +1,6 @@
 # Cognitive Fabric v1.0 implementation queue
 
-Last reviewed against `develop/v1.0` on 2026-12-13. This queue
+Last reviewed against `develop/v1.0` on 2026-12-14. This queue
 prioritizes verifiable work toward the complete architecture; it does not narrow
 the canonical scope in [ARCHITECTURE.md](ARCHITECTURE.md). Status details and
 older evidence remain in [IMPLEMENTATION_MATRIX.md](IMPLEMENTATION_MATRIX.md).
@@ -154,11 +154,21 @@ Revoked records remain inspectable and are excluded from lesson context without
 requiring their source tasks to remain unchanged. Mutation and privacy
 regressions cover changed event evidence and result text.
 
-**Next verifiable slice:** build a bounded operator-review proposal workflow
-for reusable lessons from explicitly selected terminal episodes. It should
-preserve source status and provenance, leave proposed claims untrusted, require
-separate publication approval, and refuse automatic promotion or capability
-changes.
+Schema 25 adds an append-only lesson proposal ledger. An operator can propose a
+typed revision that cites at least one explicitly selected active terminal
+episode; the proposal retains only episode IDs, status/mode and hashes, not raw
+task content. A separate human review records one approve/reject decision, and
+publication is a further explicit command that rechecks the exact project
+profile and every source episode in one immediate SQLite transaction. Proposed
+and approved records remain absent from task context until publication. CLI and
+store regressions cover rejection, stale/revoked evidence, immutable decisions,
+privacy, migration and the separate publication gate.
+
+**Next verifiable slice:** add bounded, evidence-aware retrieval for published
+lessons across explicitly selected project profiles, with relevance and
+provenance visible to review. Preserve the current explicit project selection
+and untrusted-claim boundary; do not infer permissions or task verification
+from retrieved content.
 
 Evidence to advance: `src/episodic_memory.rs`, `src/project_memory/`,
 `src/agent/sessions.rs`, and the persistent-memory/recovery matrix rows.

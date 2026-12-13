@@ -370,6 +370,50 @@ pub(crate) fn project_memory_episode_evidence_active(
     Ok(project_memory_episode_revocations(db, record, profile_sha256)?.is_empty())
 }
 
+/// Capture the minimum hash-only episode provenance needed for a proposal
+/// review. Every selected episode must still be active and tied to the exact
+/// project profile; raw task content is never copied into proposal storage.
+pub(crate) fn project_memory_episode_sources(
+    db: &Connection,
+    record: &crate::project_memory::ProjectMemoryRecord,
+    profile_sha256: &str,
+) -> Result<Vec<crate::project_memory::EpisodeSourceSnapshot>> {
+    use crate::project_memory::EvidenceKind;
+
+    let selected = record
+        .evidence
+        .iter()
+        .filter(|evidence| evidence.kind == EvidenceKind::EpisodicMemory)
+        .collect::<Vec<_>>();
+    ensure!(
+        !selected.is_empty(),
+        "A project memory proposal must cite at least one explicitly selected terminal episode"
+    );
+    ensure!(
+        project_memory_episode_evidence_active(db, record, profile_sha256)?,
+        "Project memory proposal references a revoked episodic record"
+    );
+    let mut sources = Vec::with_capacity(selected.len());
+    for evidence in selected {
+        let episode = db.query_row(
+            "SELECT id,task_id,task_status,task_mode,objective_sha256,result_sha256,evidence_sha256,record_sha256,created FROM episodic_memory_records WHERE id=?1",
+            [&evidence.id],
+            record_from_row,
+        )?;
+        sources.push(crate::project_memory::EpisodeSourceSnapshot {
+            id: episode.id,
+            task_id: episode.task_id,
+            task_status: episode.task_status,
+            task_mode: episode.task_mode,
+            objective_sha256: episode.objective_sha256,
+            result_sha256: episode.result_sha256,
+            evidence_sha256: episode.evidence_sha256,
+            record_sha256: episode.record_sha256,
+        });
+    }
+    Ok(sources)
+}
+
 /// Validate every episodic evidence reference and return the revoked episode
 /// IDs so project-memory projection can exclude only claims that cite them.
 pub(crate) fn project_memory_episode_revocations(
@@ -911,6 +955,111 @@ mod tests {
         assert!(store
             .project_task_context_snapshot(&memory.project_ref)
             .is_err());
+    }
+
+    #[test]
+    fn episode_lesson_proposal_requires_review_then_separate_publication() {
+        let store = Store::in_memory().unwrap();
+        let profile = project(&store, "maze.proposal-lifecycle");
+        let project_ref = format!("{}@{}", profile.id, profile.version);
+        let episode = project_episode(&store, &profile);
+        let record = lesson_record(project_ref.clone(), &episode);
+
+        let proposal = store.propose_project_memory(&record).unwrap();
+        assert_eq!(
+            proposal.status,
+            crate::project_memory::ProjectMemoryProposalStatus::PendingReview
+        );
+        assert_eq!(proposal.record, record);
+        assert_eq!(proposal.episode_sources.len(), 1);
+        assert_eq!(proposal.episode_sources[0].task_status, "completed");
+        assert_eq!(proposal.episode_sources[0].task_mode, "fast");
+        let proposal_json = serde_json::to_string(&proposal).unwrap();
+        assert!(!proposal_json.contains("private objective text"));
+        assert!(!proposal_json.contains("private result text"));
+        assert!(store.project_memories(&project_ref).unwrap().is_empty());
+        assert!(store.publish_project_memory(&record).is_err());
+
+        let approved = store
+            .review_project_memory_proposal(&record.id, true)
+            .unwrap();
+        assert_eq!(
+            approved.status,
+            crate::project_memory::ProjectMemoryProposalStatus::Approved
+        );
+        assert!(store.project_memories(&project_ref).unwrap().is_empty());
+        let published = store.publish_project_memory_proposal(&record.id).unwrap();
+        assert_eq!(published.record, record);
+        assert_eq!(store.project_memories(&project_ref).unwrap().len(), 1);
+        assert_eq!(
+            store.project_memory_proposal(&record.id).unwrap().status,
+            crate::project_memory::ProjectMemoryProposalStatus::Published
+        );
+        assert!(store
+            .review_project_memory_proposal(&record.id, false)
+            .is_err());
+        assert!(store.publish_project_memory_proposal(&record.id).is_err());
+
+        let db = store.lock().unwrap();
+        assert!(db
+            .execute(
+                "UPDATE project_memory_proposals SET record_json='{}' WHERE id=?1",
+                [&record.id],
+            )
+            .is_err());
+        assert!(db
+            .execute(
+                "DELETE FROM project_memory_proposal_events WHERE proposal_id=?1",
+                [&record.id],
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn proposal_rejects_missing_episode_and_revocation_blocks_approval() {
+        let store = Store::in_memory().unwrap();
+        let profile = project(&store, "maze.proposal-source-gate");
+        let project_ref = format!("{}@{}", profile.id, profile.version);
+        let episode = project_episode(&store, &profile);
+        let without_episode = crate::project_memory::ProjectMemoryRecord::new(
+            project_ref.clone(),
+            1,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![crate::project_memory::EvidenceRef {
+                id: "external.reference".into(),
+                kind: crate::project_memory::EvidenceKind::ExternalReference,
+                sha256: "a".repeat(64),
+            }],
+        )
+        .unwrap();
+        assert!(store.propose_project_memory(&without_episode).is_err());
+
+        let record = lesson_record(project_ref, &episode);
+        store.propose_project_memory(&record).unwrap();
+        store
+            .revoke_episodic_memory(&episode.id, "operator found stale source")
+            .unwrap();
+        assert!(store
+            .review_project_memory_proposal(&record.id, true)
+            .is_err());
+        assert_eq!(
+            store.project_memory_proposal(&record.id).unwrap().status,
+            crate::project_memory::ProjectMemoryProposalStatus::PendingReview
+        );
+        assert!(store.publish_project_memory_proposal(&record.id).is_err());
+        assert!(store
+            .project_memories(&record.project_ref)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .review_project_memory_proposal(&record.id, false)
+                .unwrap()
+                .status,
+            crate::project_memory::ProjectMemoryProposalStatus::Rejected
+        );
     }
 
     #[test]

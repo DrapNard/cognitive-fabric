@@ -139,6 +139,26 @@ enum Command {
     ProjectMemoryPublish {
         manifest: PathBuf,
     },
+    /// Propose an episode-backed project-memory lesson for operator review.
+    ProjectMemoryPropose {
+        manifest: PathBuf,
+    },
+    /// List bounded lesson proposals and their review state.
+    ProjectMemoryProposals,
+    /// Inspect one proposal and its hash-only episode provenance.
+    ProjectMemoryProposalShow {
+        id: String,
+    },
+    /// Record one terminal operator review decision for a proposal.
+    ProjectMemoryReview {
+        id: String,
+        #[arg(value_parser = ["approve", "reject"])]
+        decision: String,
+    },
+    /// Publish an approved proposal after revalidating all source snapshots.
+    ProjectMemoryPublishProposal {
+        id: String,
+    },
     /// Read schema-based memory revisions for an exact project profile.
     ProjectMemoryShow {
         reference: String,
@@ -4778,6 +4798,42 @@ async fn run_cli() -> Result<()> {
             let store = Store::open_existing_with_limit(&cfg.db(), cfg.max_database_bytes)?;
             return output(store.publish_project_memory(&record)?, cli.json);
         }
+        Command::ProjectMemoryPropose { manifest } => {
+            security::authorize("human-cli", "project.propose")?;
+            let bytes = security::read_regular_bytes(
+                manifest,
+                cogfabric::project_memory::MAX_RECORD_BYTES,
+            )?;
+            let draft: cogfabric::project_memory::ProjectMemoryDraft = serde_json::from_value(
+                cogfabric::strict_json::value(&bytes, cogfabric::project_memory::MAX_RECORD_BYTES)?,
+            )?;
+            let record = draft.into_record()?;
+            let store = Store::open_existing_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+            return output(store.propose_project_memory(&record)?, cli.json);
+        }
+        Command::ProjectMemoryProposals => {
+            security::authorize("human-cli", "project.read")?;
+            let store = Store::open_existing_read_only(&cfg.db())?;
+            return output(store.project_memory_proposals()?, cli.json);
+        }
+        Command::ProjectMemoryProposalShow { id } => {
+            security::authorize("human-cli", "project.read")?;
+            let store = Store::open_existing_read_only(&cfg.db())?;
+            return output(store.project_memory_proposal(id)?, cli.json);
+        }
+        Command::ProjectMemoryReview { id, decision } => {
+            security::authorize("human-cli", "project.review")?;
+            let store = Store::open_existing_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+            return output(
+                store.review_project_memory_proposal(id, decision == "approve")?,
+                cli.json,
+            );
+        }
+        Command::ProjectMemoryPublishProposal { id } => {
+            security::authorize("human-cli", "project.publish")?;
+            let store = Store::open_existing_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+            return output(store.publish_project_memory_proposal(id)?, cli.json);
+        }
         Command::EpisodicMemoryPublish { task, tags } => {
             let store = Store::open_existing_with_limit(&cfg.db(), cfg.max_database_bytes)?;
             return output(store.publish_episodic_memory(task, tags)?, cli.json);
@@ -5789,6 +5845,11 @@ async fn run_cli() -> Result<()> {
         | Command::ProjectShow { .. }
         | Command::ProjectList
         | Command::ProjectMemoryPublish { .. }
+        | Command::ProjectMemoryPropose { .. }
+        | Command::ProjectMemoryProposals
+        | Command::ProjectMemoryProposalShow { .. }
+        | Command::ProjectMemoryReview { .. }
+        | Command::ProjectMemoryPublishProposal { .. }
         | Command::ProjectMemoryShow { .. }
         | Command::ProjectMemoryConflicts { .. } => {
             bail!("Project commands must run before engine initialization")
