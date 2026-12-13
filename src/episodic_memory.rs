@@ -414,6 +414,41 @@ pub(crate) fn project_memory_episode_sources(
     Ok(sources)
 }
 
+/// Return hash-only source metadata after the caller has verified the cited
+/// episode set against the selected project profile in this transaction.
+pub(crate) fn project_memory_episode_source(
+    db: &Connection,
+    id: &str,
+) -> Result<crate::project_memory::EpisodeSourceSnapshot> {
+    let mut episode = db.query_row(
+        "SELECT id,task_id,task_status,task_mode,objective_sha256,result_sha256,evidence_sha256,record_sha256,created FROM episodic_memory_records WHERE id=?1",
+        [id],
+        record_from_row,
+    )?;
+    episode.tags = tags_for(db, id)?;
+    episode.revoked = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM episodic_memory_revocations WHERE record_id=?1)",
+        [id],
+        |row| row.get(0),
+    )?;
+    episode.validate()?;
+    ensure!(
+        !episode.revoked,
+        "Project memory search evidence is revoked"
+    );
+    validate_source_snapshot(db, &episode)?;
+    Ok(crate::project_memory::EpisodeSourceSnapshot {
+        id: episode.id,
+        task_id: episode.task_id,
+        task_status: episode.task_status,
+        task_mode: episode.task_mode,
+        objective_sha256: episode.objective_sha256,
+        result_sha256: episode.result_sha256,
+        evidence_sha256: episode.evidence_sha256,
+        record_sha256: episode.record_sha256,
+    })
+}
+
 /// Validate every episodic evidence reference and return the revoked episode
 /// IDs so project-memory projection can exclude only claims that cite them.
 pub(crate) fn project_memory_episode_revocations(
@@ -955,6 +990,9 @@ mod tests {
         assert!(store
             .project_task_context_snapshot(&memory.project_ref)
             .is_err());
+        assert!(store
+            .search_project_memories("visited", std::slice::from_ref(&memory.project_ref), 10)
+            .is_err());
     }
 
     #[test]
@@ -1060,6 +1098,110 @@ mod tests {
                 .status,
             crate::project_memory::ProjectMemoryProposalStatus::Rejected
         );
+    }
+
+    #[test]
+    fn project_memory_search_is_explicit_ranked_bounded_and_evidence_aware() {
+        use crate::project_memory::{EvidenceKind, EvidenceRef, Fact, ProjectMemoryRecord};
+
+        let store = Store::in_memory().unwrap();
+        let first_profile = project(&store, "maze.search-first");
+        let first_ref = format!("{}@{}", first_profile.id, first_profile.version);
+        let revoked_episode = project_episode(&store, &first_profile);
+        let active_episode = project_episode(&store, &first_profile);
+        let historical_record = ProjectMemoryRecord::new(
+            first_ref.clone(),
+            1,
+            vec![Fact {
+                id: "search.legacy.v1".into(),
+                subject: "maze.route".into(),
+                predicate: "lesson".into(),
+                value: serde_json::json!("Keep the legacy checkpoint."),
+                evidence: vec![active_episode.id.clone()],
+            }],
+            Vec::new(),
+            Vec::new(),
+            vec![EvidenceRef {
+                id: active_episode.id.clone(),
+                kind: EvidenceKind::EpisodicMemory,
+                sha256: active_episode.record_sha256.clone(),
+            }],
+        )
+        .unwrap();
+        store.publish_project_memory(&historical_record).unwrap();
+        let first_record = ProjectMemoryRecord::new(
+            first_ref.clone(),
+            2,
+            vec![
+                Fact {
+                    id: "search.visited.v1".into(),
+                    subject: "maze.navigation".into(),
+                    predicate: "lesson".into(),
+                    value: serde_json::json!("Mark each visited cell before moving."),
+                    evidence: vec![revoked_episode.id.clone()],
+                },
+                Fact {
+                    id: "search.carry.v1".into(),
+                    subject: "maze.route".into(),
+                    predicate: "lesson".into(),
+                    value: serde_json::json!("Carry the route map through each step."),
+                    evidence: vec![active_episode.id.clone()],
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+            vec![
+                EvidenceRef {
+                    id: revoked_episode.id.clone(),
+                    kind: EvidenceKind::EpisodicMemory,
+                    sha256: revoked_episode.record_sha256.clone(),
+                },
+                EvidenceRef {
+                    id: active_episode.id.clone(),
+                    kind: EvidenceKind::EpisodicMemory,
+                    sha256: active_episode.record_sha256.clone(),
+                },
+            ],
+        )
+        .unwrap();
+        store.publish_project_memory(&first_record).unwrap();
+        store
+            .revoke_episodic_memory(&revoked_episode.id, "source no longer reusable")
+            .unwrap();
+
+        let second_profile = project(&store, "maze.search-second");
+        let second_ref = format!("{}@{}", second_profile.id, second_profile.version);
+        let second_episode = project_episode(&store, &second_profile);
+        let second_record = lesson_record(second_ref.clone(), &second_episode);
+        store.publish_project_memory(&second_record).unwrap();
+
+        let selected = vec![first_ref.clone(), second_ref.clone()];
+        let hits = store
+            .search_project_memories("visited carry", &selected, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        let first_hit = hits
+            .iter()
+            .find(|hit| hit.project_ref == first_ref)
+            .unwrap();
+        assert_eq!(first_hit.matched_terms, vec!["carry"]);
+        assert_eq!(first_hit.claims.len(), 1);
+        assert_eq!(first_hit.evidence.len(), 1);
+        assert_eq!(first_hit.evidence[0].id, active_episode.id);
+        assert_eq!(first_hit.episode_sources.len(), 1);
+        assert!(first_hit.claims_untrusted);
+        let only_explicit_profile = store
+            .search_project_memories("visited carry", &[second_ref], 10)
+            .unwrap();
+        assert_eq!(only_explicit_profile.len(), 1);
+        assert!(store
+            .search_project_memories("checkpoint", std::slice::from_ref(&first_ref), 10)
+            .unwrap()
+            .is_empty());
+        assert!(store.search_project_memories("visited", &[], 10).is_err());
+        assert!(store
+            .search_project_memories("visited", &[first_ref.clone(), first_ref], 10)
+            .is_err());
     }
 
     #[test]

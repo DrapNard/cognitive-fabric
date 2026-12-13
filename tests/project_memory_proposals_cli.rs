@@ -23,7 +23,7 @@ fn success(output: std::process::Output) -> Value {
 }
 
 #[test]
-fn cli_requires_review_and_a_separate_publish_for_episode_lessons() {
+fn cli_proposes_reviews_publishes_and_searches_episode_lessons() {
     let home = std::env::temp_dir().join(format!("cgf-project-proposal-{}", Uuid::new_v4()));
     fs::create_dir(&home).unwrap();
     let cfg = Config {
@@ -131,6 +131,26 @@ fn cli_requires_review_and_a_separate_publish_for_episode_lessons() {
             .len(),
         1
     );
+    let searched = success(run(
+        &home,
+        &[
+            "project-memory-search",
+            "visited-cell",
+            "--project",
+            &reference,
+        ],
+    ));
+    assert_eq!(searched.as_array().unwrap().len(), 1);
+    assert_eq!(searched[0]["claims_untrusted"], true);
+    assert_eq!(
+        searched[0]["episode_sources"][0]["task_status"],
+        "unverified"
+    );
+    assert_eq!(searched[0]["query_term_count"], 2);
+    let search_output = searched.to_string();
+    assert!(!search_output.contains("private objective text"));
+    assert!(!search_output.contains("private result text"));
+    assert!(!search_output.contains("event payload"));
     assert_eq!(
         success(run(&home, &["project-memory-proposals"]))
             .as_array()

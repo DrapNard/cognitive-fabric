@@ -1,6 +1,6 @@
 # Current Rust implementation
 
-## Episode-backed project-memory proposal review — 2026-12-14
+## Episode-backed lesson review and retrieval — 2026-12-14
 
 Schema 25 stores bounded, immutable project-memory proposals separately from
 published task memory. `project-memory-propose` accepts a typed lesson only when
@@ -17,6 +17,15 @@ Review records an operator decision, not proof that the lesson is true. Claims
 remain untrusted context after publication, and no proposal can change a task's
 capabilities or verification state. The workflow does not automatically
 extract lessons or discover similar episodes.
+
+`project-memory-search <query> --project <id@version>` performs bounded lexical
+retrieval over only the explicitly supplied immutable profile versions. It
+searches only each profile's latest published memory revision and returns
+matching typed claims with the selected evidence IDs/checksums and
+hash-only terminal episode status/mode provenance, omitting claims tied to
+revoked episodes. Results are ranked by distinct token overlap, not a confidence
+estimate, and remain marked untrusted. Search is operator-facing; it does not
+inject results into Engine tasks. No vector or semantic retrieval is claimed.
 
 ## Praxis dispatcher held-out evaluator and report ledger — 2026-12-13
 

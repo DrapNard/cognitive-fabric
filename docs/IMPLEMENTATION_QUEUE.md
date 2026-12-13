@@ -126,8 +126,10 @@ candidate-evaluation rows in the matrix.
 
 **Status: Partial.** Durable task/event state, bounded checkpoints, hash-only
 episodes, and operator-authored episode-backed project facts are implemented.
-Episode lessons are selected only through an exact project profile and enter
-context as untrusted claims. Automatic lesson extraction, similarity retrieval,
+Episode lessons enter Engine context only through the exact explicitly selected
+project profile as untrusted claims. A separate bounded lexical search now
+retrieves published claims across caller-supplied profile versions and returns
+their evidence metadata. Automatic lesson extraction, semantic/vector retrieval,
 portable checkpoint continuation and broader recovery remain incomplete.
 
 An adversarial Engine regression now pins a valid project-memory record whose
@@ -164,11 +166,13 @@ and approved records remain absent from task context until publication. CLI and
 store regressions cover rejection, stale/revoked evidence, immutable decisions,
 privacy, migration and the separate publication gate.
 
-**Next verifiable slice:** add bounded, evidence-aware retrieval for published
-lessons across explicitly selected project profiles, with relevance and
-provenance visible to review. Preserve the current explicit project selection
-and untrusted-claim boundary; do not infer permissions or task verification
-from retrieved content.
+**Next verifiable slice:** add an independently checked, held-out retrieval
+corpus for the lexical search, including alternate wording, non-matches,
+cross-profile leakage, revoked evidence and stale episode sources. Report
+precision/recall at bounded cutoffs and keep those retrieval metrics separate
+from claim truth, verification and neural safety. Then evaluate whether a
+bounded BM25 or document index materially improves coverage before wiring any
+automatic task-time retrieval.
 
 Evidence to advance: `src/episodic_memory.rs`, `src/project_memory/`,
 `src/agent/sessions.rs`, and the persistent-memory/recovery matrix rows.

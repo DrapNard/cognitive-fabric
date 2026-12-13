@@ -163,6 +163,14 @@ enum Command {
     ProjectMemoryShow {
         reference: String,
     },
+    /// Search published lessons only within explicitly supplied profiles.
+    ProjectMemorySearch {
+        query: String,
+        #[arg(long = "project", required = true)]
+        project_refs: Vec<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
     /// Inspect explicit pairwise contradictions in a memory draft without publishing it.
     ProjectMemoryConflicts {
         manifest: PathBuf,
@@ -4868,6 +4876,18 @@ async fn run_cli() -> Result<()> {
             let store = Store::open_existing_read_only(&cfg.db())?;
             return output(store.project_memories(reference)?, cli.json);
         }
+        Command::ProjectMemorySearch {
+            query,
+            project_refs,
+            limit,
+        } => {
+            security::authorize("human-cli", "project.read")?;
+            let store = Store::open_existing_read_only(&cfg.db())?;
+            return output(
+                store.search_project_memories(query, project_refs, *limit)?,
+                cli.json,
+            );
+        }
         Command::ProjectShow { reference } => {
             cogfabric::projects::Selection::parse(reference)?;
             let store = Store::open_existing_read_only(&cfg.db())?;
@@ -5851,6 +5871,7 @@ async fn run_cli() -> Result<()> {
         | Command::ProjectMemoryReview { .. }
         | Command::ProjectMemoryPublishProposal { .. }
         | Command::ProjectMemoryShow { .. }
+        | Command::ProjectMemorySearch { .. }
         | Command::ProjectMemoryConflicts { .. } => {
             bail!("Project commands must run before engine initialization")
         }

@@ -1870,6 +1870,22 @@ impl Store {
         })
     }
 
+    /// Search only the exact published profile versions supplied by the caller.
+    /// Ranking is bounded lexical overlap and all returned claims stay untrusted.
+    pub fn search_project_memories(
+        &self,
+        query: &str,
+        project_refs: &[String],
+        limit: u32,
+    ) -> Result<Vec<crate::project_memory::ProjectMemorySearchHit>> {
+        crate::security::authorize("human-cli", "project.read")?;
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let hits = crate::project_memory::search::search(&tx, query, project_refs, limit)?;
+        tx.commit()?;
+        Ok(hits)
+    }
+
     /// Read bounded, canonical memory revisions for one exact project profile.
     pub fn project_memories(
         &self,

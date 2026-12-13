@@ -5,7 +5,9 @@
 
 mod conflicts;
 pub(crate) mod context;
+pub(crate) mod search;
 pub use conflicts::MemoryConflict;
+pub use search::ProjectMemorySearchHit;
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
