@@ -948,6 +948,16 @@ enum NativeCandidateAction {
         #[arg(long, required = true)]
         approve: bool,
     },
+    /// Select one exact maze Solver candidate surfaced by a recorded gap.
+    SelectFromGap {
+        task_id: String,
+        capability: String,
+        candidate_id: String,
+        #[arg(long)]
+        expected_current_revision: u32,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
     /// Roll the current pin back to an earlier immutable selection.
     Rollback {
         selection_id: String,
@@ -3690,6 +3700,21 @@ async fn run_cli() -> Result<()> {
                     &cfg.home.join("training-artifacts"),
                 )?)?
             }
+            NativeCandidateAction::SelectFromGap {
+                task_id,
+                capability,
+                candidate_id,
+                expected_current_revision,
+                approve,
+            } => serde_json::to_value(cogfabric::gaps::select_native_candidate_from_gap(
+                &store,
+                task_id,
+                capability,
+                candidate_id,
+                *expected_current_revision,
+                *approve,
+                &cfg.home.join("training-artifacts"),
+            )?)?,
             NativeCandidateAction::Rollback {
                 selection_id,
                 expected_current_revision,

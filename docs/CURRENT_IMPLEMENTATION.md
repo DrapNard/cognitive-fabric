@@ -5933,10 +5933,16 @@ job ID, architecture and artifact hash, and is explicitly marked
 These records remain distinct from `available_now`, which is computed only from
 reviewed skill/provider registries. Listing a native candidate neither loads it,
 registers it as a provider, changes task or candidate state, grants permissions,
-nor verifies capability. The operator must review and explicitly load an exact
-candidate through the existing guarded native Noesis startup path, which now
-supports all five Noesis roles. Capability labels do not drive general expert
-routing.
+nor verifies capability. For the currently routed `maze.solve` capability,
+`native-candidate select-from-gap TASK CAPABILITY CANDIDATE --expected-current-revision N --approve`
+revalidates the recorded gap and exact inactive Solver option, atomically
+appends the revision-checked candidate pin and traces the gap checksum and
+candidate identity on the original task. A CPU fixture test then starts a
+subsequent maze task through the selected exact artifact and verifies its pin.
+This selection still does not load the model into a running server; the existing
+guarded native Noesis startup/reload path remains a separate operator action.
+The command is limited to `maze.solve`; capability labels do not drive general
+expert routing.
 
 ## Native selection and rollback history — 2026-12-12
 

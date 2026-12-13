@@ -107,6 +107,61 @@ fn native_candidate_evaluation_cli_requires_the_evaluator_binary() {
 }
 
 #[test]
+fn native_candidate_gap_selection_requires_approval_and_an_exact_gap_option() {
+    let home = std::env::temp_dir().join(format!("cgf-gap-dispatch-cli-{}", Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+    let store = cogfabric::store::Store::open(&home.join("fabric.sqlite3")).unwrap();
+    let task = store
+        .create_task("Find a maze Solver for a recorded gap", "standard")
+        .unwrap();
+    store
+        .event(
+            &task,
+            "capability_gap",
+            "praxis",
+            serde_json::json!({"missing":["maze.solve"]}),
+        )
+        .unwrap();
+    drop(store);
+    let candidate_id = Uuid::new_v4().to_string();
+    let unapproved = run(
+        &home,
+        &[
+            "native-candidate",
+            "select-from-gap",
+            &task,
+            "maze.solve",
+            &candidate_id,
+            "--expected-current-revision",
+            "0",
+        ],
+    );
+    assert!(!unapproved.status.success());
+    let mismatched = run(
+        &home,
+        &[
+            "native-candidate",
+            "select-from-gap",
+            &task,
+            "maze.solve",
+            &candidate_id,
+            "--expected-current-revision",
+            "0",
+            "--approve",
+        ],
+    );
+    assert!(!mismatched.status.success());
+    assert!(String::from_utf8_lossy(&mismatched.stderr)
+        .contains("Candidate is not an exact inactive option for this gap"));
+    let store = cogfabric::store::Store::open(&home.join("fabric.sqlite3")).unwrap();
+    assert!(store
+        .native_candidate_selection_current("maze.solve", "solver")
+        .unwrap()
+        .is_none());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn cli_runs_durable_training_job_checkpoint_and_artifact_handoff() {
     let home = std::env::temp_dir().join(format!("cgf-training-job-cli-{}", Uuid::new_v4()));
     fs::create_dir(&home).unwrap();

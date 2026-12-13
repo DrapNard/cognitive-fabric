@@ -23,6 +23,13 @@ fn noesis_training_metric_name(role: &str) -> Option<&'static str> {
     }
 }
 
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeModelCandidate {
@@ -368,6 +375,66 @@ impl Store {
         human_approve: bool,
         artifact_root: &Path,
     ) -> Result<NativeModelSelection> {
+        self.select_native_candidate_with_gap(
+            candidate_id,
+            capability,
+            role,
+            candidate_version,
+            artifact_sha256,
+            expected_revision,
+            human_approve,
+            artifact_root,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_native_candidate_from_gap(
+        &self,
+        candidate_id: &str,
+        capability: &str,
+        role: &str,
+        candidate_version: u32,
+        artifact_sha256: &str,
+        expected_revision: u32,
+        human_approve: bool,
+        artifact_root: &Path,
+        task_id: &str,
+        gap_event_id: i64,
+        gap_checksum: &str,
+    ) -> Result<NativeModelSelection> {
+        crate::security::authorize("human-cli", "candidate.prepare")?;
+        Uuid::parse_str(task_id)?;
+        ensure!(
+            gap_event_id > 0 && valid_sha256(gap_checksum),
+            "Gap provenance reference is malformed"
+        );
+        self.select_native_candidate_with_gap(
+            candidate_id,
+            capability,
+            role,
+            candidate_version,
+            artifact_sha256,
+            expected_revision,
+            human_approve,
+            artifact_root,
+            Some((task_id, gap_event_id, gap_checksum)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_native_candidate_with_gap(
+        &self,
+        candidate_id: &str,
+        capability: &str,
+        role: &str,
+        candidate_version: u32,
+        artifact_sha256: &str,
+        expected_revision: u32,
+        human_approve: bool,
+        artifact_root: &Path,
+        gap_reference: Option<(&str, i64, &str)>,
+    ) -> Result<NativeModelSelection> {
         crate::security::authorize("human-cli", "model.select")?;
         ensure!(human_approve, "Native model selection requires --approve");
         validate_selection_key(capability, role)?;
@@ -385,6 +452,27 @@ impl Store {
         let created = now();
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((task_id, gap_event_id, gap_checksum)) = gap_reference {
+            let raw: String = tx.query_row(
+                "SELECT e.payload FROM events e JOIN tasks t ON t.id=e.task_id WHERE e.id=?1 AND e.task_id=?2 AND e.kind='capability_gap' AND e.source='praxis'",
+                params![gap_event_id, task_id],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                super::sha256(raw.as_bytes()) == gap_checksum,
+                "Recorded capability gap changed before candidate selection"
+            );
+            let payload = crate::strict_json::value(raw.as_bytes(), 16_000)?;
+            let missing = payload["missing"]
+                .as_array()
+                .ok_or_else(|| anyhow!("Recorded capability gap is malformed"))?;
+            ensure!(
+                missing
+                    .iter()
+                    .any(|entry| entry.as_str() == Some(capability)),
+                "Recorded capability gap does not contain the selected capability"
+            );
+        }
         let current: Option<(String, u32)> = tx
             .query_row(
                 "SELECT id,revision FROM native_model_selections WHERE capability=?1 AND role=?2 ORDER BY revision DESC LIMIT 1",
@@ -427,6 +515,31 @@ impl Store {
             created,
         };
         insert_native_model_selection(&tx, &selection)?;
+        if let Some((task_id, gap_event_id, gap_checksum)) = gap_reference {
+            let payload = json!({
+                "format_version":1,
+                "capability":capability,
+                "gap_event_id":gap_event_id,
+                "gap_checksum":gap_checksum,
+                "candidate_id":selection.candidate_id,
+                "candidate_version":selection.candidate_version,
+                "artifact_sha256":selection.artifact_sha256,
+                "selection_id":selection.id,
+                "selection_revision":selection.revision,
+                "verified":false,
+                "permissions_granted":false,
+                "requires_operator_load":true
+            });
+            let raw = payload.to_string();
+            ensure!(
+                raw.len() <= 16_000,
+                "Gap selection audit exceeds its byte limit"
+            );
+            tx.execute(
+                "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'native_candidate_selected_from_gap','human-cli',?2,?3)",
+                params![task_id, raw, created],
+            )?;
+        }
         tx.commit()?;
         drop(connection);
         self.native_candidate_selection(&selection.id)
@@ -935,6 +1048,214 @@ mod tests {
 
     fn hash(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[tokio::test]
+    async fn maze_candidate_selected_from_recorded_gap_routes_a_later_task() {
+        let store = std::sync::Arc::new(Store::in_memory().unwrap());
+        let root = std::env::temp_dir().join(format!("gap-maze-candidate-{}", Uuid::new_v4()));
+        let runner_root = root.join("runners");
+        let artifact_root = root.join("artifacts");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&runner_root)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&artifact_root)
+            .unwrap();
+        let runner = store
+            .register_training_runner(
+                NOESIS_ROLE_TRAINER_ID,
+                NOESIS_ROLE_TRAINER_REVISION,
+                b"\x7fELF-reviewed-maze-gap-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let job_spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "maze.solve".into(),
+            role: "solver".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+            trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisRoles {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+            }),
+            dataset_sha256: hash(b"maze gap dataset"),
+            train_split_sha256: hash(b"maze gap train"),
+            validation_split_sha256: hash(b"maze gap validation"),
+            test_split_sha256: hash(b"maze gap test"),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            seed: 881,
+            max_epochs: 1,
+            max_updates: 8,
+            max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let job = store.create_training_job(job_spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+            .unwrap();
+
+        let device = cogfabric_jev_model::cpu_device();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Solver,
+            crate::verification::maze4x4::OBSERVATION_WIDTH,
+            crate::verification::maze4x4::CANDIDATE_WIDTH,
+            24,
+            12,
+            crate::verification::maze4x4::OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "gap-maze-solver",
+            NoesisMechanism::Solver,
+            &model,
+            8,
+            &checkpoint,
+        );
+        manifest.task_schema_id = Some(
+            cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID.into(),
+        );
+        let bundle =
+            encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"noesis_roles.same_runner_test_split.v1",
+            "evaluator_independent":false,
+            "held_out_examples":4,
+            "metric_name":"solver_trajectory_success_rate",
+            "metric_value":0.25,
+            "trainer_sha256":runner.sha256,
+            "optimizer_updates":8,
+            "dataset_identity":{
+                "role":"solver","seed":881,"dataset_sha256":job.spec.dataset_sha256,
+                "train_split_sha256":job.spec.train_split_sha256,
+                "validation_split_sha256":job.spec.validation_split_sha256,
+                "test_split_sha256":job.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                TrainingResult {
+                    artifact_sha256: hash(&bundle),
+                    artifact_bytes: bundle.len() as u64,
+                    evaluation_sha256: hash(&evaluation),
+                    evaluation_bytes: evaluation.len() as u64,
+                    evaluator_id: "noesis_roles.same_runner_test_split.v1".into(),
+                    held_out_examples: 4,
+                    metric_name: "solver_trajectory_success_rate".into(),
+                    metric_value: 0.25,
+                },
+                &bundle,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+        let candidate = store
+            .register_native_candidate(&job.id, &artifact_root)
+            .unwrap();
+        let gap_task = store
+            .create_task("Find a maze Solver for a recorded gap", "standard")
+            .unwrap();
+        store
+            .event(
+                &gap_task,
+                "capability_gap",
+                "praxis",
+                json!({"missing":["maze.solve"]}),
+            )
+            .unwrap();
+        let selected = crate::gaps::select_native_candidate_from_gap(
+            &store,
+            &gap_task,
+            "maze.solve",
+            &candidate.id,
+            0,
+            true,
+            &artifact_root,
+        )
+        .unwrap();
+        assert_eq!(selected.selection.candidate_id, candidate.id);
+        assert_eq!(
+            selected.selection.artifact_sha256,
+            candidate.artifact_sha256
+        );
+        assert!(!selected.verified);
+        assert!(!selected.permissions_granted);
+        assert!(selected.requires_operator_load);
+        let gap_trace = store.task(&gap_task).unwrap();
+        let selection_event = gap_trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["kind"] == "native_candidate_selected_from_gap")
+            .unwrap();
+        assert_eq!(
+            selection_event["payload"]["gap_event_id"],
+            selected.gap_event_id
+        );
+        assert_eq!(
+            selection_event["payload"]["gap_checksum"],
+            selected.gap_checksum
+        );
+        assert_eq!(selection_event["payload"]["candidate_id"], candidate.id);
+        assert_eq!(selection_event["payload"]["permissions_granted"], false);
+        assert_eq!(selection_event["payload"]["verified"], false);
+
+        let (candidate, registered_bundle) = store
+            .native_candidate_bundle(&candidate.id, &artifact_root)
+            .unwrap();
+        let engine = crate::engine::Engine::new(
+            crate::config::Config {
+                max_cycles: 3,
+                ..crate::config::Config::default()
+            },
+            store.clone(),
+        )
+        .with_registered_modular_noesis_candidates(
+            [(
+                NoesisMechanism::Solver,
+                (candidate.clone(), registered_bundle),
+            )]
+            .into(),
+            true,
+        )
+        .unwrap();
+        let outcome = engine
+            .run(r#"maze4x4:{"walls":[],"start":0,"goal":1}"#, "standard")
+            .await
+            .unwrap();
+        assert!(matches!(outcome.status.as_str(), "completed" | "rejected"));
+        assert_eq!(outcome.calls, 1);
+        let run_trace = store.task(&outcome.task_id).unwrap();
+        let pin = run_trace["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["kind"] == "native_solver_task_pin")
+            .unwrap();
+        assert_eq!(pin["payload"]["native_candidate_id"], candidate.id);
+        assert_eq!(pin["payload"]["artifact_sha256"], candidate.artifact_sha256);
+        assert!(run_trace["events"].as_array().unwrap().iter().any(|event| {
+            event["kind"] == "verification"
+                && event["payload"]["checker"] == "maze4x4/v1"
+                && event["payload"]["verified"].is_boolean()
+        }));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

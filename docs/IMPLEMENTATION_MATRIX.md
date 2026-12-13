@@ -9558,11 +9558,13 @@ simulating schema 5; the fixture now drops those additions and asserts schema
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Surface exact-capability inactive native candidates during gap preparation | Partial | `src/gaps.rs` filters the bounded candidate registry by exact capability and `inactive` state; options expose role/version/job/artifact hash and explicitly require operator loading while remaining unverified; the guarded startup and replacement paths support all five Noesis roles | Candidate labels do not route work or register a provider; no dynamic expert activation or general Praxis integration |
-| Keep native options separate from available capabilities and permissions | Implemented | `available_now` still derives solely from reviewed skill/provider registries; candidate preparation remains human-cli-only and creates no candidate or permission; exact-match/state regression test | Tests exercise filtering plus existing unavailable case separately; no full native-capability-to-expert execution path |
+| Surface and explicitly select an exact native Solver from a recorded gap | Partial | `src/gaps.rs` filters the bounded candidate registry by exact capability and `inactive` state; `native-candidate select-from-gap` requires explicit approval/current revision, revalidates the recorded gap plus exact `maze.solve` Solver identity and artifact, atomically appends the selection pin and task trace with gap checksum, and leaves permissions unchanged; `src/store/native_candidates.rs` trains/registers a CPU fixture, selects it from the gap, then routes a subsequent Engine maze task through the pinned artifact; CLI negative regression rejects missing approval and non-option IDs | Supported only for `maze.solve` Solver; durable selection does not load a live server; no pair-candidate gap options, generic Praxis expert dispatch, or dynamic expert/provider activation |
+| Keep native options separate from available capabilities and permissions | Implemented | `available_now` still derives solely from reviewed skill/provider registries; preparation creates no candidate or permission; selection requires separate explicit operator approval and grants no task permissions; regression verifies exact identity and current-selection revision | Broader capability-to-expert routing remains incomplete |
 
-Native candidates shown in the gap response are advisory operator-load options,
-not evidence that an expert is active, usable or verified.
+Native candidates shown in the gap response remain unverified options. The
+specific `maze.solve` path can now pin an exact option for later startup and
+execution; the selection does not prove competence, load a live process, or
+grant capabilities.
 
 ## Live native trainer cancellation — 2026-12-12
 

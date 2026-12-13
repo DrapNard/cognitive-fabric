@@ -59,6 +59,18 @@ pub struct Preparation {
     pub permissions_granted: bool,
 }
 
+#[derive(Serialize)]
+pub struct NativeCandidateGapSelection {
+    pub task_id: String,
+    pub capability: String,
+    pub gap_event_id: i64,
+    pub gap_checksum: String,
+    pub selection: crate::store::native_candidates::NativeModelSelection,
+    pub verified: bool,
+    pub permissions_granted: bool,
+    pub requires_operator_load: bool,
+}
+
 fn inspect<T>(
     store: &Store,
     deadline: std::time::Instant,
@@ -150,6 +162,58 @@ pub(crate) fn prepare_before(
     })
 }
 
+/// Select one exact native Solver candidate offered for a recorded maze gap.
+/// Selection remains an operator pin; this does not load a model or grant tools.
+pub fn select_native_candidate_from_gap(
+    store: &Store,
+    task: &str,
+    capability: &str,
+    candidate_id: &str,
+    expected_current_revision: u32,
+    approve: bool,
+    artifact_root: &std::path::Path,
+) -> Result<NativeCandidateGapSelection> {
+    security::authorize("human-cli", "model.select")?;
+    if !approve {
+        bail!("Selecting a native candidate from a capability gap requires --approve")
+    }
+    if capability != "maze.solve" {
+        bail!("Gap-based native dispatch is currently supported only for maze.solve")
+    }
+    let preparation = prepare(store, task, capability)?;
+    let option = preparation
+        .inactive_native_candidates
+        .iter()
+        .find(|option| option.candidate_id == candidate_id)
+        .ok_or_else(|| anyhow::anyhow!("Candidate is not an exact inactive option for this gap"))?;
+    if option.role != "solver" || option.capability != capability || option.verified {
+        bail!("Gap candidate does not match the supported maze Solver dispatch contract")
+    }
+    let selection = store.select_native_candidate_from_gap(
+        &option.candidate_id,
+        &option.capability,
+        &option.role,
+        option.version,
+        &option.artifact_sha256,
+        expected_current_revision,
+        approve,
+        artifact_root,
+        &preparation.task_id,
+        preparation.gap_event_id,
+        &preparation.gap_checksum,
+    )?;
+    Ok(NativeCandidateGapSelection {
+        task_id: task.into(),
+        capability: capability.into(),
+        gap_event_id: preparation.gap_event_id,
+        gap_checksum: preparation.gap_checksum,
+        selection,
+        verified: false,
+        permissions_granted: false,
+        requires_operator_load: true,
+    })
+}
+
 pub fn recorded(store: &Store, task: &str) -> Result<Value> {
     security::authorize("human-cli", "candidate.prepare")?;
     uuid::Uuid::parse_str(task)?;
@@ -226,6 +290,62 @@ mod tests {
         assert_eq!(options[0].state, "inactive");
         assert!(!options[0].verified);
         assert!(options[0].requires_operator_load);
+    }
+
+    #[test]
+    fn gap_dispatch_requires_explicit_approval_and_exact_candidate_option() {
+        let store = Store::in_memory().unwrap();
+        let task = store
+            .create_task("Recorded maze Solver gap", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                json!({"missing":["maze.solve"]}),
+            )
+            .unwrap();
+        let candidate_id = uuid::Uuid::new_v4().to_string();
+        assert!(select_native_candidate_from_gap(
+            &store,
+            &task,
+            "maze.solve",
+            &candidate_id,
+            0,
+            false,
+            std::path::Path::new("/unused")
+        )
+        .is_err());
+        assert!(select_native_candidate_from_gap(
+            &store,
+            &task,
+            "noesis.solver.navigation",
+            &candidate_id,
+            0,
+            true,
+            std::path::Path::new("/unused")
+        )
+        .is_err());
+        assert!(select_native_candidate_from_gap(
+            &store,
+            &task,
+            "maze.solve",
+            "00000000-0000-4000-8000-000000000000",
+            0,
+            true,
+            std::path::Path::new("/unused")
+        )
+        .is_err());
+        assert!(store
+            .native_candidate_selection_current("maze.solve", "solver")
+            .unwrap()
+            .is_none());
+        assert!(!store.task(&task).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "native_candidate_selected_from_gap"));
     }
 
     #[test]
