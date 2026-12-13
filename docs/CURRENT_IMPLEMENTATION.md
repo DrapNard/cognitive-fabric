@@ -1,5 +1,28 @@
 # Current Rust implementation
 
+## Praxis maze executor dispatcher training slice — 2026-12-13
+
+`crates/cogfabric-jev-model/src/praxis_task_schema.rs` defines an exact
+52-feature observation and three-action contract for choosing a bounded native
+maze Solver, a selected Solver/Critic pair, or rejection. The observation only
+reports Rust-validated executor availability and remaining call budget; the
+model receives no authority. The artifact manifest binds this schema and its
+52/3 dimensions.
+
+`research/jev-lab/src/bin/praxis_maze_dispatch.rs` is a standalone CPU trainer
+for this contract. It generates reproducible synthetic maze-choice labels,
+hashes separate train/validation/test splits, caps data and optimizer updates,
+trains a 6,764-parameter Praxis model, and reload-validates the schema-pinned
+checkpoint/manifest before writing mode-0600 files into a private output
+directory. A 16/8/8 one-epoch smoke completed 16 updates and reported 75%
+validation and 25% test agreement with its deterministic teacher. The evaluator
+is same-runner and not independent; this synthetic task measures neither
+executor quality nor neural safety or general reasoning.
+
+This trainer is not connected to the durable training-job supervisor, candidate
+registry, candidate selection, or ordinary Engine task routing. It is an
+experimental training slice, not an operational Praxis executive route.
+
 ## Episode-backed project lessons — 2026-12-12
 
 Episodic records remain hash-only. An operator can author a typed project-memory

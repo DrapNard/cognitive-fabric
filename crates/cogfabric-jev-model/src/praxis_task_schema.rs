@@ -5,6 +5,7 @@
 //! still checks candidate identity, remaining call budget and task policy.
 
 use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
 
 pub const OBSERVATION_SCHEMA_ID: &str = "jev.praxis.maze_executor_dispatch/v1";
 pub const ACTION_SCHEMA_ID: &str = "jev.praxis.maze_executor_dispatch.action/v1";
@@ -35,7 +36,8 @@ impl TryFrom<usize> for MazeExecutorAction {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MazeExecutorObservation {
     /// Bit `i` is one when maze cell `i` is blocked.
     pub walls: u16,

@@ -1,6 +1,6 @@
 # Cognitive Fabric v1.0 implementation queue
 
-Last reviewed against `develop/v1.0` at `b7ff609` (2026-12-13). This queue
+Last reviewed against `develop/v1.0` on 2026-12-13. This queue
 prioritizes verifiable work toward the complete architecture; it does not narrow
 the canonical scope in [ARCHITECTURE.md](ARCHITECTURE.md). Status details and
 older evidence remain in [IMPLEMENTATION_MATRIX.md](IMPLEMENTATION_MATRIX.md).
@@ -13,16 +13,18 @@ bounded training, registration, selection, durable sessions and structured
 inference endpoints, but their existing simulator schema is incompatible with
 live CGF task observations and they do not choose ordinary Engine routes. A
 separate maze-executor schema now defines bounded observations and dispatch
-actions, but no matching trained candidate or Engine route uses it yet.
+actions. A standalone CPU trainer can now produce an artifact pinned to that
+schema, but it is not a durable job profile and no Engine route uses it yet.
 Other Noesis roles also do not participate in ordinary task orchestration.
 
-**Next verifiable slice:** define a new exact Praxis task observation/action
-schema for one bounded ordinary task. Train or validate a candidate against that
-schema; do not reuse the two-task simulator contract. Let Rust map only a
-small fixed Praxis action set to an exact selected Noesis Solver/Critic route,
-and keep all permission decisions in the Security Kernel. Verify task/schema/
-artifact pins, call ceilings, unknown-action denial and independent maze checking.
-The outcome remains unverified unless the checker accepts it.
+**Next verifiable slice:** bring the task-specific trainer under a bounded
+durable training-job profile with pinned preparation identity, checkpoint and
+artifact validation. Then connect the resulting inactive candidate to the
+ordinary Engine route. Let Rust map only the fixed Praxis action set to an
+exact selected Noesis Solver/Critic route, and keep all permission decisions in
+the Security Kernel. Verify task/schema/artifact pins, call ceilings,
+unknown-action denial and independent maze checking. The outcome remains
+unverified unless the checker accepts it.
 
 Evidence to advance: `crates/cogfabric-jev-model/src/praxis_schema.rs`,
 `src/engine.rs`, `src/store/native_candidates.rs`,

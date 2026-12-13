@@ -9597,17 +9597,20 @@ Pair options remain separate from `available_now`, which is still derived from
 reviewed skill/provider registries. The selected candidate remains registered
 as inactive and requires an explicit later operator-controlled Engine load.
 
-## Praxis maze executor dispatch schema — Partial, 2026-12-13
+## Praxis maze executor dispatch contract and standalone trainer — Partial, 2026-12-13
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Define a task-specific Praxis observation/action contract for ordinary maze routing | Partial | `crates/cogfabric-jev-model/src/praxis_task_schema.rs` defines a bounded 4×4 wall/start/goal observation, exact loaded Solver/pair availability, remaining-call budget and three actions (Solver, Solver/Critic pair, reject); `ArtifactManifest::for_praxis_maze_executor_dispatch` and manifest validation bind the new schema IDs and 52/3 dimensions; strict encoder, stable action decoder and unavailable-executor negative tests | No durable trainer/job profile, candidate registration path, selected-candidate Engine route, end-to-end train/evaluate/register/select/run evidence or learned competence; existing simulator schema remains incompatible |
+| Define a task-specific Praxis observation/action contract for ordinary maze routing | Partial | `crates/cogfabric-jev-model/src/praxis_task_schema.rs` defines a bounded 4×4 wall/start/goal observation, exact loaded Solver/pair availability, remaining-call budget and three actions (Solver, Solver/Critic pair, reject); `ArtifactManifest::for_praxis_maze_executor_dispatch` and manifest validation bind the new schema IDs and 52/3 dimensions; strict encoder, stable action decoder and unavailable-executor negative tests | No selected-candidate Engine route or validated task outcome; learned competence remains unproven |
+| Train a candidate against the task-specific Praxis schema | Experimental | `research/jev-lab/src/bin/praxis_maze_dispatch.rs` generates deterministic synthetic maze-choice examples with separate hash-pinned splits and bounded CPU Adam training, emits a 6,764-parameter artifact and task-schema manifest, and reload-validates the output through `LoadedJevArtifact`; focused tests cover deterministic split identities, teacher availability behavior and update caps; a 16/8/8 one-epoch CPU smoke completed with 16 updates | Standalone runner only: no durable job/checkpoint/recovery profile, independent evaluator, candidate registration/selection path, Engine route, or evidence of useful competence |
 
-Focused Praxis schema/artifact tests pass (10 matching model-crate tests).
-Workspace `cargo fmt --all -- --check`, `cargo check --all-targets`,
-`cargo test --all-targets` (968 root library tests plus enabled workspace
-targets), and strict all-target Clippy pass on 2026-12-13. Ignored artifact and
-installed-client tests were not run.
+Focused trainer tests pass (4 tests); the 16/8/8 CPU smoke reported 75% held-out
+validation and 25% held-out test agreement with its deterministic teacher.
+The report explicitly marks the evaluator as same-runner and non-independent;
+these small synthetic scores do not establish routing quality, executor quality,
+neural safety, or reasoning competence. The manifest/checkpoint reload was
+validated before writing the private output files. Root workspace gates have
+not been rerun after this standalone trainer change.
 
 Schema 17 selection history is a reversible operator deployment choice. It does
 not mutate the immutable candidate record or declare the artifact safe.
