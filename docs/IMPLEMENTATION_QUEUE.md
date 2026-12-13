@@ -70,11 +70,16 @@ training/evolution sections in the matrix.
 dependency-aware lifecycle. Native model candidates, skills, providers, tools
 and MCP/client-owned capabilities still have distinct execution and discovery
 paths; arbitrary executable experts are not generally loaded or dispatched.
+`skill-lookup` now exposes a read-only, bounded list for the exact `maze.solve`
+Solver capability with version, architecture, artifact and required schema
+pins. The catalog marks them non-executable; it does not infer process load
+state, and selection, operator load and task authorization remain separate.
 
-**Next verifiable slice:** add one explicit, versioned bridge from an approved
-native candidate into the expert capability catalog, with exact artifact and
-schema binding, capability-scoped policy, in-flight version pinning, rollback,
-and negative tests proving catalog presence alone grants no permission.
+**Next verifiable slice:** define a versioned native expert binding that joins
+catalog metadata to an exact candidate artifact and task schema while keeping
+task-local permissions independent. Then route one approved expert through an
+in-flight version pin and rollback test; catalog presence alone must never
+authorize execution.
 
 Evidence to advance: `src/registry.rs`, `src/gaps.rs`,
 `src/store/native_candidates.rs`, `src/store/noesis_pair_candidates.rs`, and

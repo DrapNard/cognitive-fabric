@@ -1,5 +1,15 @@
 # Current Rust implementation
 
+## Native candidate options in capability lookup — 2026-12-13
+
+`skill-lookup` now includes a separate bounded option list for registered
+`maze.solve` native Solver candidates. Each entry carries the candidate
+sequence version, architecture, artifact digest and required Maze4x4 task
+schema. The lookup filters those options by the requested semver range. This
+projection is catalog metadata only: it does not create a skill, mark a
+candidate available, prove its quality, load a model or grant permissions.
+Artifact and schema validation still runs again at Engine load.
+
 ## Durable Praxis maze executor dispatcher lifecycle — 2026-12-13
 
 `crates/cogfabric-jev-model/src/praxis_task_schema.rs` defines an exact

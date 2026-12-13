@@ -310,6 +310,88 @@ pub(crate) fn provider(
         .or_else(|| enabled.contains(capability).then(|| capability.into()))
 }
 
+fn native_candidate_options(
+    db: &Connection,
+    capability: &str,
+    requested: &VersionReq,
+) -> Result<Vec<Value>> {
+    use cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID;
+
+    // The catalog bridge is intentionally limited to the exact native
+    // Maze4x4 Solver contract. It describes inactive candidates only; runtime
+    // loading and task permissions remain separate decisions.
+    if capability != "maze.solve" {
+        return Ok(Vec::new());
+    }
+    let mut statement = db.prepare(
+        "SELECT id,version,architecture_id,architecture_revision,artifact_sha256,artifact_bytes,state FROM native_model_candidates WHERE capability=?1 AND role='solver' ORDER BY version DESC LIMIT 33",
+    )?;
+    let rows = statement
+        .query_map([capability], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, u64>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    anyhow::ensure!(rows.len() <= 32, "Native expert catalog exceeds capacity");
+
+    let mut options = Vec::new();
+    for (
+        id,
+        version,
+        architecture_id,
+        architecture_revision,
+        artifact_sha256,
+        artifact_bytes,
+        state,
+    ) in rows
+    {
+        anyhow::ensure!(
+            uuid::Uuid::parse_str(&id).is_ok()
+                && version > 0
+                && architecture_id == "jev.arche.modular_noesis/v2"
+                && !architecture_revision.is_empty()
+                && architecture_revision.len() <= 64
+                && artifact_sha256.len() == 64
+                && artifact_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && artifact_bytes > 0
+                && state == "inactive",
+            "Native expert catalog contains an invalid candidate record"
+        );
+        let candidate_version = Version::new(u64::from(version), 0, 0);
+        if !requested.matches(&candidate_version) {
+            continue;
+        }
+        options.push(json!({
+            "candidate_id":id,
+            "candidate_version":version,
+            "candidate_semver_version":candidate_version.to_string(),
+            "capability":capability,
+            "role":"solver",
+            "architecture_id":architecture_id,
+            "architecture_revision":architecture_revision,
+            "artifact_sha256":artifact_sha256,
+            "artifact_bytes":artifact_bytes,
+            "task_schema_id":MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+            "catalog_state":"registered_inactive",
+            "catalog_executable":false,
+            "engine_load_requires_current_selection":true,
+            "engine_load_requires_operator_approval":true,
+            "runtime_loaded":null,
+            "artifact_schema_rechecked_at_load":true,
+            "permissions_granted":false,
+            "quality_proven":false
+        }));
+    }
+    Ok(options)
+}
+
 pub fn lookup(store: &Store, capability: &str, requirement: &str) -> Result<Value> {
     security::authorize("human-cli", "skill.inspect")?;
     if !identifier(capability) || requirement.is_empty() || requirement.len() > 64 {
@@ -318,6 +400,7 @@ pub fn lookup(store: &Store, capability: &str, requirement: &str) -> Result<Valu
     let requested = VersionReq::parse(requirement)?;
     let mut db = store.lock()?;
     let tx = db.transaction()?;
+    let native_candidate_options = native_candidate_options(&tx, capability, &requested)?;
     let manifests = snapshot_from(&tx)?;
     let mut matches = Vec::new();
     for manifest in manifests {
@@ -338,7 +421,7 @@ pub fn lookup(store: &Store, capability: &str, requirement: &str) -> Result<Valu
     }
     tx.commit()?;
     Ok(
-        json!({"capability":capability,"requirement":requirement,"matches":matches,"declaration_only":true,"permissions_granted":false,"provider_health_proven":false}),
+        json!({"capability":capability,"requirement":requirement,"matches":matches,"native_candidate_options":native_candidate_options,"declaration_only":true,"permissions_granted":false,"provider_health_proven":false}),
     )
 }
 
@@ -785,6 +868,69 @@ pub(crate) fn snapshot_from(db: &Connection) -> Result<Vec<Manifest>> {
 mod tests {
     use super::*;
     use crate::store::{self, Document};
+
+    #[test]
+    fn skill_lookup_exposes_native_solver_candidates_as_unavailable_options() {
+        let store = Store::in_memory().unwrap();
+        store::bootstrap(&store).unwrap();
+        let candidate_id = uuid::Uuid::new_v4().to_string();
+        let artifact_sha256 = "a".repeat(64);
+        {
+            let db = store.lock().unwrap();
+            db.pragma_update(None, "foreign_keys", "OFF").unwrap();
+            db.execute(
+                "INSERT INTO native_model_candidates(id,capability,role,version,job_id,spec_sha256,trainer_sha256,architecture_id,architecture_revision,artifact_sha256,artifact_bytes,evaluation_sha256,state,created) VALUES(?1,'maze.solve','solver',1,'missing-job',?2,?3,'jev.arche.modular_noesis/v2','2',?4,1024,?5,'inactive',1.0)",
+                rusqlite::params![candidate_id, "b".repeat(64), "c".repeat(64), artifact_sha256, "d".repeat(64)],
+            )
+            .unwrap();
+            db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        }
+
+        let report = lookup(&store, "maze.solve", "^1").unwrap();
+        let options = report["native_candidate_options"].as_array().unwrap();
+        assert_eq!(options.len(), 1);
+        let option = &options[0];
+        assert_eq!(option["candidate_id"], candidate_id);
+        assert_eq!(option["candidate_version"], 1);
+        assert_eq!(option["candidate_semver_version"], "1.0.0");
+        assert_eq!(option["artifact_sha256"], artifact_sha256);
+        assert_eq!(
+            option["task_schema_id"],
+            cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID
+        );
+        assert_eq!(option["catalog_executable"], false);
+        assert_eq!(option["engine_load_requires_current_selection"], true);
+        assert_eq!(option["engine_load_requires_operator_approval"], true);
+        assert!(option["runtime_loaded"].is_null());
+        assert_eq!(option["permissions_granted"], false);
+        assert_eq!(option["quality_proven"], false);
+        assert!(
+            lookup(&store, "maze.solve", "^2").unwrap()["native_candidate_options"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            lookup(&store, "rust.async.s1", "*").unwrap()["native_candidate_options"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        let db = store.lock().unwrap();
+        let skill_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM skills WHERE id='maze.solve'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let audit_count: i64 = db
+            .query_row("SELECT count(*) FROM expert_audit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(skill_count, 0);
+        assert_eq!(audit_count, 0);
+    }
 
     fn manifest(id: &str, version: &str) -> Manifest {
         Manifest {
