@@ -1377,6 +1377,116 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Atomically load the current graph-path Solver/Critic binding into a
+    /// running Engine. Tasks that already copied the pair registry retain
+    /// their original role and contract Arcs; new tasks observe the selection
+    /// after this method returns.
+    pub fn reload_current_graph_noesis_pair_binding(
+        &self,
+        expected_revision: u32,
+        artifact_root: &Path,
+        human_approve: bool,
+    ) -> Result<ModularNoesisPairIdentity> {
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Graph Noesis pair replacement requires explicit approval"
+        );
+        let selection = self
+            .store
+            .current_graph_noesis_pair_binding_selection()?
+            .context("No current graph Noesis pair selection exists")?;
+        anyhow::ensure!(
+            selection.revision == expected_revision,
+            "Graph Noesis pair selection revision changed"
+        );
+        let artifacts = self
+            .store
+            .graph_noesis_pair_binding_artifacts(&selection.binding_id, artifact_root)?;
+        anyhow::ensure!(
+            artifacts.binding.version == selection.binding_version
+                && artifacts.binding.pair_run_sha256 == selection.pair_run_sha256
+                && artifacts.binding.pair_contract_sha256 == selection.pair_contract_sha256,
+            "Selected graph Noesis binding changed while its artifacts were loaded"
+        );
+
+        // Reuse the complete startup validator to stage both role models and
+        // their shared contract before changing any live Engine state.
+        let staged = self
+            .clone()
+            .with_registered_graph_noesis_pair_binding_and_selection(
+                artifacts,
+                selection.clone(),
+                true,
+            )?;
+        let staged_pair = staged
+            .modular_noesis_pair
+            .as_ref()
+            .context("Staged graph Noesis pair was not loaded")?
+            .read()
+            .map_err(|_| anyhow::anyhow!("Staged graph pair registry lock poisoned"))?
+            .clone();
+        let staged_models = staged
+            .modular_noesis_models
+            .as_ref()
+            .context("Staged graph Noesis models were not loaded")?
+            .read()
+            .map_err(|_| anyhow::anyhow!("Staged graph model registry lock poisoned"))?
+            .clone();
+        let pair_registry = self
+            .modular_noesis_pair
+            .as_ref()
+            .context("No graph Noesis pair is loaded on this Engine")?;
+        let model_registry = self
+            .modular_noesis_models
+            .as_ref()
+            .context("No modular Noesis models are loaded on this Engine")?;
+
+        // Keep selection changes serialized with the live registry swap. If
+        // the transaction cannot commit, restore both maps before returning.
+        let mut connection = self.store.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: (String, u32, String, String, u32) = tx.query_row(
+            "SELECT id,binding_version,pair_run_sha256,pair_contract_sha256,revision FROM graph_noesis_pair_binding_selections ORDER BY revision DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )?;
+        anyhow::ensure!(
+            current
+                == (
+                    selection.id.clone(),
+                    selection.binding_version,
+                    selection.pair_run_sha256.clone(),
+                    selection.pair_contract_sha256.clone(),
+                    expected_revision,
+                ),
+            "Graph Noesis pair selection changed while the pair was loading"
+        );
+        let mut live_pair = pair_registry
+            .write()
+            .map_err(|_| anyhow::anyhow!("Graph pair registry lock poisoned"))?;
+        let mut live_models = model_registry
+            .write()
+            .map_err(|_| anyhow::anyhow!("Graph model registry lock poisoned"))?;
+        let previous_pair = std::mem::replace(&mut *live_pair, staged_pair.clone());
+        let previous_models = std::mem::replace(&mut *live_models, staged_models);
+        if let Err(error) = tx.commit() {
+            *live_pair = previous_pair;
+            *live_models = previous_models;
+            return Err(error.into());
+        }
+
+        Ok(ModularNoesisPairIdentity {
+            candidate_id: staged_pair.candidate_id,
+            candidate_version: staged_pair.candidate_version,
+            artifact_sha256: staged_pair.artifact_sha256,
+            solver_artifact_sha256: staged_pair.solver.artifact_sha256,
+            critic_artifact_sha256: staged_pair.critic.artifact_sha256,
+            pair_contract_sha256: staged_pair.contract_sha256,
+            native_selection: Some(NativeSelectionIdentity::from(&selection)),
+        })
+    }
+
     /// Load candidates resolved from the immutable native registry. Candidate
     /// identity is retained in dispatch audit events; the rows remain inactive.
     pub fn with_registered_modular_noesis_candidates(

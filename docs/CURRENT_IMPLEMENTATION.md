@@ -79,8 +79,11 @@ two-node graph task through Solver→Critic (and optional feedback), then starts
 the server with the exact rollback-selected trained pair and completes an
 authenticated `/v1/tasks` request. The HTTP trace is checked against the exact
 trained role candidates and pair hashes and includes Critic execution plus
-compiled verification. These trivial graph runs establish integration only,
-not learned reasoning quality.
+compiled verification. The lifecycle regression also reloads the replacement
+selection into an already-running Engine, executes a task against it, rolls
+back to the earlier exact selection, and reloads that binding. The swaps run
+between tasks; concurrent in-flight replacement remains to be verified. These
+trivial graph runs establish integration only, not learned reasoning quality.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 

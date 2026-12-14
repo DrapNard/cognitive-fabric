@@ -463,6 +463,70 @@ async fn graph_pair_binding_selects_rolls_back_and_executes_exact_trained_artifa
         );
     }
 
+    let replacement_selection = store
+        .select_graph_noesis_pair_binding(
+            replacement_binding["id"].as_str().unwrap(),
+            3,
+            true,
+            &home.path().join("training-artifacts"),
+        )
+        .unwrap();
+    assert_eq!(replacement_selection.revision, 4);
+    let replacement_identity = engine
+        .reload_current_graph_noesis_pair_binding(
+            replacement_selection.revision,
+            &home.path().join("training-artifacts"),
+            true,
+        )
+        .unwrap();
+    assert_eq!(replacement_identity.candidate_id, replacement_binding["id"]);
+    assert_eq!(
+        replacement_identity.pair_contract_sha256,
+        replacement_binding["pair_contract_sha256"]
+    );
+    let replacement_outcome = engine
+        .run(
+            r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+            "research",
+        )
+        .await
+        .unwrap();
+    assert_eq!(replacement_outcome.status, "completed");
+    let replacement_trace = store.task(&replacement_outcome.task_id).unwrap();
+    let replacement_pin = replacement_trace["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "native_graph_path_task_pin")
+        .unwrap();
+    assert_eq!(
+        replacement_pin["payload"]["candidate_id"],
+        replacement_binding["solver_candidate_id"]
+    );
+    assert_eq!(replacement_pin["payload"]["critic_candidate_id"], critic);
+    assert_eq!(
+        replacement_pin["payload"]["selection_id"],
+        replacement_selection.id
+    );
+
+    let pair_rollback = store
+        .rollback_graph_noesis_pair_binding_selection(
+            first_selection["id"].as_str().unwrap(),
+            4,
+            true,
+            &home.path().join("training-artifacts"),
+        )
+        .unwrap();
+    assert_eq!(pair_rollback.revision, 5);
+    let rollback_identity = engine
+        .reload_current_graph_noesis_pair_binding(
+            pair_rollback.revision,
+            &home.path().join("training-artifacts"),
+            true,
+        )
+        .unwrap();
+    assert_eq!(rollback_identity.candidate_id, first_binding["id"]);
+
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);

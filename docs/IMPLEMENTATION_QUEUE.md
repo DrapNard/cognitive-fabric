@@ -57,8 +57,11 @@ the server with that exact trained selection and completes an authenticated
 HTTP task. The trace confirms exact Solver/Critic and pair pins, Critic
 execution, and compiled verification. This is integration evidence, not
 learned route quality. Critic cancellation has a resource-release regression.
-Next, cover revision exhaustion and replacement/rollback while pair inference
-is in flight. Ordinary unpaired graph tasks continue to use the selected
+The Engine can now reload the current exact pair under operator approval and a
+revision-checked SQLite transaction; the trained lifecycle test exercises
+replacement and rollback reloads between tasks. Next, cover revision
+exhaustion and prove an in-flight task keeps its original pair while live
+selection changes. Ordinary unpaired graph tasks continue to use the selected
 Solver and compiled verifier.
 
 A durable CPU job trained Praxis v2 from 512/128/128 generated
@@ -88,7 +91,9 @@ receipt after reopen while the candidate remained inactive. The cases and
 teacher remain project-authored.
 
 **Next verifiable slice:** cover revision exhaustion and in-flight replacement
-and rollback pinning for the graph Solver/Critic route. Both calls already
+and rollback pinning for the graph Solver/Critic route. Between-task reload is
+now implemented and tested; active tasks still need a held-worker regression
+showing they retain their original role and contract pins. Both calls already
 share the original task's budgets and the compiled checker remains
 authoritative. In parallel, obtain an externally reviewed route snapshot. The
 [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)

@@ -63,6 +63,17 @@ and pair hashes, Critic execution and compiled verification. These trivial
 graph tasks test integration only, not learned reasoning quality. Same-runner
 Critic quality remains poor and is not an approval signal.
 
+`Engine::reload_current_graph_noesis_pair_binding` stages and revalidates the
+current exact Solver/Critic artifacts, then swaps the live pair and role map
+under a revision-checked SQLite transaction and explicit operator approval.
+The trained CLI lifecycle integration selects the replacement binding,
+reloads it into an already-running Engine, executes a task against the new
+pair, rolls back to the exact earlier selection, and reloads that binding.
+Those swaps occur between tasks; concurrent in-flight replacement remains
+untested. The loader's staged validation and task-local pair snapshot preserve
+the intended pinning boundary, but that concurrency property still needs a
+direct regression. This is runtime lifecycle evidence, not learned quality.
+
 The model library defines a versioned graph Solver/Critic message contract
 pinning both role artifact hashes, role-specific graph task schemas, and the
 shared message width. Existing Maze pair serialization preserves its digest.
