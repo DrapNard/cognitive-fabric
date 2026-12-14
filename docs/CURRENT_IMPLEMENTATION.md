@@ -1,5 +1,39 @@
 # Current Rust implementation
 
+## Separate graph Explorer evaluation — 2026-12-14
+
+The research workspace now prepares immutable, input-only held-out graph
+snapshots for the candidate-conditioned Explorer. The generator varies layer
+depth and width and is separate from the trainer's fixed diamond-chain graph
+generator. Each case includes only the graph and an untrusted shortest Solver
+proposal; it includes no alternate-route target or success label. A separate
+CPU evaluator validates the exact Explorer artifact schema, runs bounded
+inference, and checks that any returned path is legal, simple, shortest and
+distinct from the proposal using a separate BFS implementation. Snapshot and
+artifact hashes are checked at the evaluator API and CLI boundaries, and the
+CLI writes reports as new read-only files.
+
+Schema 30 stores these reports in an append-only, quota bounded Explorer
+evaluation ledger. Recording pins the inactive `path.explore` candidate
+version, artifact, evaluator contract, snapshot and metric; exact byte retries
+return the original row. This is separate held-out task evidence, not proof of
+external dataset independence, useful learned competence, evaluator
+attestation, or neural safety. Reports retain `independent_evaluation=false`.
+Store and evaluator smoke tests cover malformed snapshots, exact schema,
+bounded inference, mismatched hashes, role and artifact binding, idempotent
+recording, report integrity and append-only rows. The separate CLI has now
+evaluated the prior durable 12,755-parameter artifact on 16 frozen layered
+graphs from a generator different from the trainer's fixed diamond-chain
+generator. It returned 15 distinct shortest routes (0.9375); the report was
+recorded for the exact inactive candidate in its disposable Store as evaluation
+`f618cab7-5817-4a0d-9247-bf26231df416`. This small, project-authored test
+remains limited functional evidence, not an independence or competence claim.
+Root `cargo fmt --all -- --check`, `cargo check --all-targets`,
+`cargo test --all-targets` and `cargo clippy --all-targets -- -D warnings` pass.
+The research workspace format, all-target check and Clippy checks pass, as do
+the focused Explorer snapshot/evaluator unit tests. Three environment-dependent
+artifact tests remain ignored by the default root suite.
+
 ## Graph-path Explorer lifecycle — 2026-12-14
 
 The graph-path Explorer is now candidate-conditioned on the Solver's bounded

@@ -127,6 +127,40 @@ struct SolverCaseScore {
     reached_goal_with_legal_simple_route: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphExplorerEvaluationReport {
+    format_version: u16,
+    evaluator_id: String,
+    evaluator_revision: String,
+    evaluator_sha256: String,
+    evaluator_execution: String,
+    artifact_sha256: String,
+    architecture_id: String,
+    architecture_revision: String,
+    artifact_format_version: u16,
+    role: String,
+    snapshot_sha256: String,
+    snapshot_split: String,
+    snapshot_generator_id: String,
+    snapshot_generator_revision: String,
+    cases: u32,
+    successes: u32,
+    metric_name: String,
+    metric_value: f64,
+    inference_steps: u8,
+    independent_evaluation: bool,
+    independence_limit: String,
+    case_scores: Vec<GraphExplorerCaseScore>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphExplorerCaseScore {
+    case_id: String,
+    found_distinct_shortest_route: bool,
+}
+
 pub const MAX_NATIVE_EVALUATION_REPORT_BYTES: usize = 2_000_000;
 
 fn validate_solver_evaluation_report(report: &SolverEvaluationReport) -> Result<()> {
@@ -181,6 +215,54 @@ fn validate_solver_evaluation_report(report: &SolverEvaluationReport) -> Result<
                 && ids.insert(score.case_id.as_str())
         }) && score_count == report.successes as usize,
         "Report case scores are inconsistent or contain duplicate IDs"
+    );
+    Ok(())
+}
+
+fn validate_graph_explorer_evaluation_report(report: &GraphExplorerEvaluationReport) -> Result<()> {
+    ensure!(
+        report.format_version == 1
+            && report.evaluator_id == "jev_lab.noesis_graph_explorer_evaluator"
+            && report.evaluator_revision == "0.1.6"
+            && report.evaluator_execution == "standalone Rust CLI binary"
+            && valid_sha256(&report.evaluator_sha256)
+            && report.architecture_id == "jev.arche.modular_noesis/v2"
+            && report.architecture_revision == "2"
+            && report.artifact_format_version == 2
+            && report.role == "explorer"
+            && valid_sha256(&report.artifact_sha256)
+            && valid_sha256(&report.snapshot_sha256)
+            && report.snapshot_split == "held_out_test"
+            && report.snapshot_generator_id == "jev_lab.noesis_graph_explorer_snapshot"
+            && report.snapshot_generator_revision == "1"
+            && (1..=2_000).contains(&report.cases)
+            && report.successes <= report.cases
+            && report.metric_name == "explorer_distinct_shortest_route_rate"
+            && report.metric_value.is_finite()
+            && (report.metric_value - report.successes as f64 / report.cases as f64).abs() < 1e-12
+            && report.inference_steps == 3
+            && !report.independent_evaluation
+            && report.independence_limit.len() <= 1024
+            && report
+                .independence_limit
+                .to_ascii_lowercase()
+                .contains("not a neural safety evaluation")
+            && report.case_scores.len() == report.cases as usize,
+        "Report does not match the fixed graph Explorer evaluator contract"
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    let score_count = report
+        .case_scores
+        .iter()
+        .filter(|score| score.found_distinct_shortest_route)
+        .count();
+    ensure!(
+        report.case_scores.iter().all(|score| {
+            !score.case_id.is_empty()
+                && score.case_id.len() <= 96
+                && ids.insert(score.case_id.as_str())
+        }) && score_count == report.successes as usize,
+        "Explorer report case scores are inconsistent or contain duplicate IDs"
     );
     Ok(())
 }
@@ -263,6 +345,15 @@ impl Store {
             "Evaluation report exceeds its byte limit"
         );
         let value = crate::strict_json::value(report_bytes, MAX_NATIVE_EVALUATION_REPORT_BYTES)?;
+        if value.get("role").and_then(serde_json::Value::as_str) == Some("explorer") {
+            let report: GraphExplorerEvaluationReport = serde_json::from_value(value)?;
+            validate_graph_explorer_evaluation_report(&report)?;
+            return self.record_graph_explorer_candidate_evaluation(
+                candidate_id,
+                report_bytes,
+                report,
+            );
+        }
         let report: SolverEvaluationReport = serde_json::from_value(value)?;
         validate_solver_evaluation_report(&report)?;
         let report_sha256 = super::sha256(report_bytes);
@@ -318,6 +409,69 @@ impl Store {
         self.native_candidate_evaluation(&id)
     }
 
+    fn record_graph_explorer_candidate_evaluation(
+        &self,
+        candidate_id: &str,
+        report_bytes: &[u8],
+        report: GraphExplorerEvaluationReport,
+    ) -> Result<NativeCandidateEvaluation> {
+        let report_sha256 = super::sha256(report_bytes);
+        let created = now();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let candidate: (u32, String, String, String, String) = tx
+            .query_row(
+                "SELECT version,artifact_sha256,architecture_id,architecture_revision,capability FROM native_model_candidates WHERE id=?1 AND state='inactive' AND role='explorer'",
+                [candidate_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("Unknown or non-inactive Explorer candidate"))?;
+        ensure!(
+            report.artifact_sha256 == candidate.1
+                && report.architecture_id == candidate.2
+                && report.architecture_revision == candidate.3
+                && candidate.4 == "path.explore",
+            "Evaluation report does not match the candidate artifact"
+        );
+        let existing: Option<(String, Vec<u8>)> = tx
+            .query_row(
+                "SELECT id,report_bytes FROM native_graph_explorer_candidate_evaluations WHERE candidate_id=?1 AND report_sha256=?2",
+                params![candidate_id, report_sha256],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, existing_bytes)) = existing {
+            ensure!(
+                existing_bytes.as_slice() == report_bytes,
+                "Stored report bytes do not match the retry"
+            );
+            tx.commit()?;
+            drop(connection);
+            return self.native_candidate_evaluation(&id);
+        }
+        let id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO native_graph_explorer_candidate_evaluations(id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,report_bytes,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16,?17,?18)",
+            params![id,candidate_id,candidate.0,candidate.1,report.evaluator_id,report.evaluator_revision,report.evaluator_sha256,report.snapshot_sha256,report.snapshot_split,report.snapshot_generator_id,report.snapshot_generator_revision,report.cases,report.successes,report.metric_name,report.metric_value,report_sha256,report_bytes,created],
+        )?;
+        tx.execute(
+            "INSERT INTO native_graph_explorer_candidate_evaluation_events(evaluation_id,kind,payload_json,created) VALUES(?1,'evaluation_recorded',?2,?3)",
+            params![id,serde_json::to_string(&json!({"candidate_id":candidate_id,"candidate_version":candidate.0,"report_sha256":report_sha256,"independent_evaluation":false}))?,created],
+        )?;
+        tx.commit()?;
+        drop(connection);
+        self.native_candidate_evaluation(&id)
+    }
+
     pub fn native_candidate_evaluation(
         &self,
         evaluation_id: &str,
@@ -325,12 +479,12 @@ impl Store {
         crate::security::authorize("human-cli", "model.select")?;
         let db = self.lock()?;
         let row: NativeCandidateEvaluation = db.query_row(
-            "SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),created FROM native_model_candidate_evaluations WHERE id=?1",
+            "SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),created FROM native_model_candidate_evaluations WHERE id=?1 UNION ALL SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),created FROM native_graph_explorer_candidate_evaluations WHERE id=?1 LIMIT 1",
             [evaluation_id],
             |row| Ok(NativeCandidateEvaluation { id:row.get(0)?,candidate_id:row.get(1)?,candidate_version:row.get(2)?,artifact_sha256:row.get(3)?,evaluator_id:row.get(4)?,evaluator_revision:row.get(5)?,evaluator_sha256:row.get(6)?,snapshot_sha256:row.get(7)?,snapshot_split:row.get(8)?,snapshot_generator_id:row.get(9)?,snapshot_generator_revision:row.get(10)?,cases:row.get(11)?,successes:row.get(12)?,metric_name:row.get(13)?,metric_value:row.get(14)?,independent_evaluation:row.get(15)?,report_sha256:row.get(16)?,report_bytes:row.get::<_,i64>(17)? as u64,created:row.get(18)?}),
         ).optional()?.ok_or_else(|| anyhow!("Unknown candidate evaluation"))?;
         let bytes: Vec<u8> = db.query_row(
-            "SELECT report_bytes FROM native_model_candidate_evaluations WHERE id=?1",
+            "SELECT report_bytes FROM (SELECT id,report_bytes FROM native_model_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_graph_explorer_candidate_evaluations) WHERE id=?1",
             [evaluation_id],
             |row| row.get(0),
         )?;
@@ -349,7 +503,7 @@ impl Store {
         let ids = {
             let db = self.lock()?;
             let mut statement = db.prepare(
-                "SELECT id FROM native_model_candidate_evaluations WHERE candidate_id=?1 ORDER BY created,id LIMIT 4096",
+                "SELECT id FROM (SELECT id,candidate_id,created FROM native_model_candidate_evaluations UNION ALL SELECT id,candidate_id,created FROM native_graph_explorer_candidate_evaluations) WHERE candidate_id=?1 ORDER BY created,id LIMIT 4096",
             )?;
             let rows = statement
                 .query_map([candidate_id], |row| row.get::<_, String>(0))?
@@ -365,7 +519,7 @@ impl Store {
         let metadata = self.native_candidate_evaluation(evaluation_id)?;
         let db = self.lock()?;
         let bytes: Vec<u8> = db.query_row(
-            "SELECT report_bytes FROM native_model_candidate_evaluations WHERE id=?1",
+            "SELECT report_bytes FROM (SELECT id,report_bytes FROM native_model_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_graph_explorer_candidate_evaluations) WHERE id=?1",
             [evaluation_id],
             |row| row.get(0),
         )?;
@@ -1374,7 +1528,9 @@ mod tests {
     use crate::store::training_jobs::{
         TrainingJobConfig, TrainingJobSpec, TrainingResult, NOESIS_GRAPH_CRITIC_PARAMETER_COUNT,
         NOESIS_GRAPH_CRITIC_SCHEMA_ID, NOESIS_GRAPH_CRITIC_TRAINER_ID,
-        NOESIS_GRAPH_CRITIC_TRAINER_REVISION, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+        NOESIS_GRAPH_CRITIC_TRAINER_REVISION, NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT,
+        NOESIS_GRAPH_EXPLORER_SCHEMA_ID, NOESIS_GRAPH_EXPLORER_TRAINER_ID,
+        NOESIS_GRAPH_EXPLORER_TRAINER_REVISION, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
         NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID,
         NOESIS_GRAPH_PATH_TRAINER_REVISION, NOESIS_LEGACY_TRAINER_REVISION,
         NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID,
@@ -1570,6 +1726,206 @@ mod tests {
         store
             .register_native_candidate(&job.id, artifact_root)
             .unwrap()
+    }
+
+    fn completed_graph_explorer_candidate(
+        store: &Store,
+        runner_sha256: &str,
+        artifact_root: &std::path::Path,
+    ) -> NativeModelCandidate {
+        let spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "path.explore".into(),
+            role: "explorer".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_GRAPH_EXPLORER_TRAINER_ID.into(),
+            trainer_revision: NOESIS_GRAPH_EXPLORER_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisGraphPath {
+                train_graphs: 8,
+                validation_graphs: 4,
+                test_graphs: 4,
+                learning_rate_micros: 1_000,
+                task_schema_id: NOESIS_GRAPH_EXPLORER_SCHEMA_ID.into(),
+            }),
+            dataset_sha256: hash(b"graph Explorer dataset"),
+            train_split_sha256: hash(b"graph Explorer train"),
+            validation_split_sha256: hash(b"graph Explorer validation"),
+            test_split_sha256: hash(b"graph Explorer test"),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            seed: 8721,
+            max_epochs: 1,
+            max_updates: 8,
+            max_trainable_parameters: NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let job = store.create_training_job(spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, runner_sha256)
+            .unwrap();
+        let device = cogfabric_jev_model::cpu_device();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Explorer,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "native-graph-explorer-evaluation-test",
+            NoesisMechanism::Explorer,
+            &model,
+            8,
+            &checkpoint,
+        );
+        manifest.task_schema_id = Some(NOESIS_GRAPH_EXPLORER_SCHEMA_ID.into());
+        let bundle =
+            encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"noesis_graph_explorer.same_runner_alternative_path.v1",
+            "evaluator_independent":false,
+            "held_out_examples":8,
+            "metric_name":"same_runner_test_success_rate",
+            "metric_value":0.0,
+            "trainer_sha256":runner_sha256,
+            "optimizer_updates":8,
+            "dataset_identity":{
+                "role":"explorer","seed":8721,
+                "dataset_sha256":job.spec.dataset_sha256,
+                "train_split_sha256":job.spec.train_split_sha256,
+                "validation_split_sha256":job.spec.validation_split_sha256,
+                "test_split_sha256":job.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                TrainingResult {
+                    artifact_sha256: hash(&bundle),
+                    artifact_bytes: bundle.len() as u64,
+                    evaluation_sha256: hash(&evaluation),
+                    evaluation_bytes: evaluation.len() as u64,
+                    evaluator_id: "noesis_graph_explorer.same_runner_alternative_path.v1".into(),
+                    held_out_examples: 8,
+                    metric_name: "same_runner_test_success_rate".into(),
+                    metric_value: 0.0,
+                },
+                &bundle,
+                &evaluation,
+                artifact_root,
+            )
+            .unwrap();
+        store
+            .register_native_candidate(&job.id, artifact_root)
+            .unwrap()
+    }
+
+    #[test]
+    fn graph_explorer_evaluation_is_role_bound_immutable_and_retryable() {
+        let store = Store::in_memory().unwrap();
+        let root = std::env::temp_dir().join(format!("graph-explorer-eval-{}", Uuid::new_v4()));
+        let runner_root = root.join("runners");
+        let artifact_root = root.join("artifacts");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&runner_root)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&artifact_root)
+            .unwrap();
+        let runner = store
+            .register_training_runner(
+                NOESIS_GRAPH_EXPLORER_TRAINER_ID,
+                NOESIS_GRAPH_EXPLORER_TRAINER_REVISION,
+                b"\x7fELF-reviewed-graph-explorer-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let candidate = completed_graph_explorer_candidate(&store, &runner.sha256, &artifact_root);
+        let report_bytes = serde_json::to_vec(&json!({
+            "format_version":1,
+            "evaluator_id":"jev_lab.noesis_graph_explorer_evaluator",
+            "evaluator_revision":"0.1.6",
+            "evaluator_sha256":hash(b"explorer evaluator"),
+            "evaluator_execution":"standalone Rust CLI binary",
+            "artifact_sha256":candidate.artifact_sha256,
+            "architecture_id":"jev.arche.modular_noesis/v2",
+            "architecture_revision":"2",
+            "artifact_format_version":2,
+            "role":"explorer",
+            "snapshot_sha256":hash(b"explorer snapshot"),
+            "snapshot_split":"held_out_test",
+            "snapshot_generator_id":"jev_lab.noesis_graph_explorer_snapshot",
+            "snapshot_generator_revision":"1",
+            "cases":2,
+            "successes":1,
+            "metric_name":"explorer_distinct_shortest_route_rate",
+            "metric_value":0.5,
+            "inference_steps":3,
+            "independent_evaluation":false,
+            "independence_limit":"This is not a neural safety evaluation.",
+            "case_scores":[
+                {"case_id":"case-1","found_distinct_shortest_route":true},
+                {"case_id":"case-2","found_distinct_shortest_route":false}
+            ]
+        }))
+        .unwrap();
+        let recorded = store
+            .record_native_candidate_evaluation(&candidate.id, &report_bytes)
+            .unwrap();
+        assert_eq!(
+            recorded.evaluator_id,
+            "jev_lab.noesis_graph_explorer_evaluator"
+        );
+        assert_eq!(
+            recorded.metric_name,
+            "explorer_distinct_shortest_route_rate"
+        );
+        assert_eq!(recorded.metric_value, 0.5);
+        assert_eq!(
+            store
+                .native_candidate_evaluation_report(&recorded.id)
+                .unwrap(),
+            report_bytes
+        );
+        assert_eq!(
+            store
+                .record_native_candidate_evaluation(&candidate.id, &report_bytes)
+                .unwrap(),
+            recorded
+        );
+        assert_eq!(
+            store.native_candidate_evaluations(&candidate.id).unwrap(),
+            vec![recorded.clone()]
+        );
+        let mut mismatched = serde_json::from_slice::<serde_json::Value>(&report_bytes).unwrap();
+        mismatched["artifact_sha256"] = json!(hash(b"different artifact"));
+        assert!(store
+            .record_native_candidate_evaluation(
+                &candidate.id,
+                &serde_json::to_vec(&mismatched).unwrap()
+            )
+            .is_err());
+        let db = store.lock().unwrap();
+        assert!(db
+            .execute(
+                "UPDATE native_graph_explorer_candidate_evaluations SET successes=2 WHERE id=?1",
+                [&recorded.id]
+            )
+            .is_err());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

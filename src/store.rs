@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 29;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 30;
 
 const PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29: &str = r#"
 CREATE TABLE praxis_model_candidate_external_evaluations (
@@ -130,6 +130,60 @@ CREATE TRIGGER praxis_model_candidate_external_evaluation_events_no_update BEFOR
 CREATE TRIGGER praxis_model_candidate_external_evaluation_events_no_delete BEFORE DELETE ON praxis_model_candidate_external_evaluation_events BEGIN
  SELECT RAISE(ABORT,'Praxis external evaluation events are retained'); END;
 PRAGMA user_version=29;
+"#;
+
+const GRAPH_EXPLORER_EVALUATIONS_SCHEMA_V30: &str = r#"
+CREATE TABLE native_graph_explorer_candidate_evaluations (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ candidate_id TEXT NOT NULL REFERENCES native_model_candidates(id) ON DELETE RESTRICT,
+ candidate_version INTEGER NOT NULL CHECK(candidate_version BETWEEN 1 AND 1000000),
+ artifact_sha256 TEXT NOT NULL CHECK(length(artifact_sha256)=64 AND artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ evaluator_id TEXT NOT NULL CHECK(evaluator_id='jev_lab.noesis_graph_explorer_evaluator'),
+ evaluator_revision TEXT NOT NULL CHECK(evaluator_revision='0.1.6'),
+ evaluator_sha256 TEXT NOT NULL CHECK(length(evaluator_sha256)=64 AND evaluator_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_sha256 TEXT NOT NULL CHECK(length(snapshot_sha256)=64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_split TEXT NOT NULL CHECK(snapshot_split='held_out_test'),
+ snapshot_generator_id TEXT NOT NULL CHECK(snapshot_generator_id='jev_lab.noesis_graph_explorer_snapshot'),
+ snapshot_generator_revision TEXT NOT NULL CHECK(snapshot_generator_revision='1'),
+ cases INTEGER NOT NULL CHECK(cases BETWEEN 1 AND 2000),
+ successes INTEGER NOT NULL CHECK(successes BETWEEN 0 AND cases),
+ metric_name TEXT NOT NULL CHECK(metric_name='explorer_distinct_shortest_route_rate'),
+ metric_value REAL NOT NULL CHECK(metric_value BETWEEN 0.0 AND 1.0),
+ independent_evaluation INTEGER NOT NULL CHECK(independent_evaluation=0),
+ report_sha256 TEXT NOT NULL CHECK(length(report_sha256)=64 AND report_sha256 NOT GLOB '*[^0-9a-f]*'),
+ report_bytes BLOB NOT NULL CHECK(length(report_bytes) BETWEEN 1 AND 2000000),
+ created REAL NOT NULL,
+ UNIQUE(candidate_id,report_sha256),
+ CHECK(abs(metric_value - (1.0 * successes / cases)) < 0.000000000001)
+);
+CREATE INDEX native_graph_explorer_candidate_evaluations_candidate
+ ON native_graph_explorer_candidate_evaluations(candidate_id,id);
+CREATE TRIGGER native_graph_explorer_candidate_evaluations_quota BEFORE INSERT ON native_graph_explorer_candidate_evaluations
+WHEN (SELECT count(*) FROM native_graph_explorer_candidate_evaluations)>=4096
+ OR (SELECT coalesce(sum(length(report_bytes)),0) FROM native_graph_explorer_candidate_evaluations)+length(NEW.report_bytes)>64000000
+BEGIN SELECT RAISE(ABORT,'graph Explorer evaluation ledger capacity exhausted'); END;
+CREATE TRIGGER native_graph_explorer_candidate_evaluations_no_update BEFORE UPDATE ON native_graph_explorer_candidate_evaluations BEGIN
+ SELECT RAISE(ABORT,'graph Explorer candidate evaluations are append-only');
+END;
+CREATE TRIGGER native_graph_explorer_candidate_evaluations_no_delete BEFORE DELETE ON native_graph_explorer_candidate_evaluations BEGIN
+ SELECT RAISE(ABORT,'graph Explorer candidate evaluations are append-only');
+END;
+CREATE TABLE native_graph_explorer_candidate_evaluation_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ evaluation_id TEXT NOT NULL REFERENCES native_graph_explorer_candidate_evaluations(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind='evaluation_recorded'),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE INDEX native_graph_explorer_candidate_evaluation_events_record
+ ON native_graph_explorer_candidate_evaluation_events(evaluation_id,id);
+CREATE TRIGGER native_graph_explorer_candidate_evaluation_events_no_update BEFORE UPDATE ON native_graph_explorer_candidate_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'graph Explorer evaluation events are append-only');
+END;
+CREATE TRIGGER native_graph_explorer_candidate_evaluation_events_no_delete BEFORE DELETE ON native_graph_explorer_candidate_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'graph Explorer evaluation events are append-only');
+END;
+PRAGMA user_version=30;
 "#;
 
 const EXPERT_REQUIREMENTS_SCHEMA_V28: &str = r#"
@@ -1110,6 +1164,7 @@ pub fn sha256(bytes: &[u8]) -> String {
 pub(crate) fn drop_project_memory_proposal_schema_for_migration_fixture(
     db: &Connection,
 ) -> Result<()> {
+    drop_graph_explorer_evaluation_schema_for_migration_fixture(db)?;
     db.execute_batch(
         "DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluation_events_no_delete;
          DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluation_events_no_update;
@@ -1152,7 +1207,26 @@ pub(crate) fn drop_project_memory_proposal_schema_for_migration_fixture(
 }
 
 #[cfg(test)]
+pub(crate) fn drop_graph_explorer_evaluation_schema_for_migration_fixture(
+    db: &Connection,
+) -> Result<()> {
+    db.execute_batch(
+        "DROP TRIGGER IF EXISTS native_graph_explorer_candidate_evaluation_events_no_delete;
+         DROP TRIGGER IF EXISTS native_graph_explorer_candidate_evaluation_events_no_update;
+         DROP INDEX IF EXISTS native_graph_explorer_candidate_evaluation_events_record;
+         DROP TABLE IF EXISTS native_graph_explorer_candidate_evaluation_events;
+         DROP TRIGGER IF EXISTS native_graph_explorer_candidate_evaluations_no_delete;
+         DROP TRIGGER IF EXISTS native_graph_explorer_candidate_evaluations_no_update;
+         DROP TRIGGER IF EXISTS native_graph_explorer_candidate_evaluations_quota;
+         DROP INDEX IF EXISTS native_graph_explorer_candidate_evaluations_candidate;
+         DROP TABLE IF EXISTS native_graph_explorer_candidate_evaluations;",
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn drop_pair_candidate_schema_for_migration_fixture(db: &Connection) -> Result<()> {
+    drop_graph_explorer_evaluation_schema_for_migration_fixture(db)?;
     drop_project_memory_proposal_schema_for_migration_fixture(db)?;
     db.execute_batch(
         "DROP TRIGGER IF EXISTS graph_noesis_pair_binding_selections_no_delete;
@@ -1569,6 +1643,9 @@ impl Store {
         }
         if version < 29 {
             tx.execute_batch(PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29)?;
+        }
+        if version < 30 {
+            tx.execute_batch(GRAPH_EXPLORER_EVALUATIONS_SCHEMA_V30)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -3317,7 +3394,9 @@ mod tests {
             drop(db);
             let db = store.lock().unwrap();
             db.execute_batch(
-                "DROP TABLE training_job_expert_requirements;
+                "DROP TABLE native_graph_explorer_candidate_evaluation_events;
+                 DROP TABLE native_graph_explorer_candidate_evaluations;
+                 DROP TABLE training_job_expert_requirements;
                  DROP TABLE expert_requirement_events;
                  DROP TABLE expert_requirements;
                  DROP TABLE graph_noesis_pair_binding_selections;
@@ -3374,7 +3453,9 @@ mod tests {
         {
             let db = store.lock().unwrap();
             db.execute_batch(
-                "DROP TABLE training_job_expert_requirements;
+                "DROP TABLE native_graph_explorer_candidate_evaluation_events;
+                 DROP TABLE native_graph_explorer_candidate_evaluations;
+                 DROP TABLE training_job_expert_requirements;
                  DROP TABLE expert_requirement_events;
                  DROP TABLE expert_requirements;
                  DROP TABLE praxis_model_candidate_external_evaluation_events;
@@ -3417,7 +3498,9 @@ mod tests {
         {
             let db = store.lock().unwrap();
             db.execute_batch(
-                "DROP TABLE praxis_model_candidate_external_evaluation_events;
+                "DROP TABLE native_graph_explorer_candidate_evaluation_events;
+                 DROP TABLE native_graph_explorer_candidate_evaluations;
+                 DROP TABLE praxis_model_candidate_external_evaluation_events;
                  DROP TABLE praxis_model_candidate_external_evaluations;
                  PRAGMA user_version=28;",
             )
@@ -3439,6 +3522,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!((table_count, trigger_count), (2, 2));
+        drop(db);
+        drop(migrated);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_twenty_nine_migrates_graph_explorer_evaluation_ledger() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        let task = store
+            .create_task("preserve schema 29 state", "standard")
+            .unwrap();
+        {
+            let db = store.lock().unwrap();
+            drop_graph_explorer_evaluation_schema_for_migration_fixture(&db).unwrap();
+            db.pragma_update(None, "user_version", 29).unwrap();
+        }
+        drop(store);
+
+        let migrated = Store::open(&path).unwrap();
+        let db = migrated.lock().unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let (table_count, trigger_count): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('native_graph_explorer_candidate_evaluations','native_graph_explorer_candidate_evaluation_events')), (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('native_graph_explorer_candidate_evaluations_no_update','native_graph_explorer_candidate_evaluation_events_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert_eq!((table_count, trigger_count), (2, 2));
+        assert!(db
+            .query_row("SELECT 1 FROM tasks WHERE id=?1", [&task], |_| Ok(()))
+            .is_ok());
         drop(db);
         drop(migrated);
         std::fs::remove_file(path).unwrap();
