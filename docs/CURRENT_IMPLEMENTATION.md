@@ -67,15 +67,15 @@ the empty-registry CLI smoke passes. An end-to-end CLI regression now trains
 and registers two graph Solver candidates and one graph Critic candidate,
 binds both exact pairs, selects a replacement, and rolls back to the original
 selection with exact run/contract digests preserved. A server integration test
-starts with the current exact graph pair binding and requires operator
-approval; it does not execute a graph task. The graph Engine route is covered
-by a unit integration path using fixture Solver/Critic weights; it verifies
-message handoff, at most one revision and compiled checker authority. The
-trained-artifact CLI lifecycle regression now loads its selected trained pair
-into the Engine and completes a two-node graph task through Solver→Critic (and
-optional feedback); the trace pins both roles and the contract. This trivial
-graph establishes integration only, not learned reasoning quality. A full HTTP
-task using trained candidates remains outstanding.
+starts with the current exact graph pair binding under operator approval, then
+executes a two-node graph task through `/v1/tasks` using fixture Solver/Critic
+weights and checks the pair pins in the resulting trace. The Engine unit test
+also verifies message handoff, at most one revision and compiled checker
+authority. The trained-artifact CLI lifecycle regression separately loads its
+selected trained pair into Engine and completes a two-node graph task through
+Solver→Critic (and optional feedback). These trivial graph runs establish
+integration only, not learned reasoning quality. A full HTTP task using trained
+candidates remains outstanding.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 

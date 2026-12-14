@@ -274,8 +274,55 @@ async fn server_startup_loads_the_exact_current_graph_pair_selection() {
             .spawn()
             .unwrap(),
     );
-    assert!(server_ready(&mut child, &format!("http://{address}")).await);
+    let base = format!("http://{address}");
+    assert!(server_ready(&mut child, &base).await);
     assert!(child.0.try_wait().unwrap().is_none());
+
+    let task = reqwest::Client::new()
+        .post(format!("{base}/v1/tasks"))
+        .bearer_auth(API_KEY)
+        .json(&json!({
+            "schema_version":1,
+            "goal":"path:{\"nodes\":[\"a\",\"b\"],\"edges\":[[\"a\",\"b\"]],\"start\":\"a\",\"goal\":\"b\"}",
+            "mode":"research"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let task_status = task.status();
+    let task_body = task.text().await.unwrap();
+    assert_eq!(task_status, reqwest::StatusCode::OK, "{task_body}");
+    let outcome: serde_json::Value = serde_json::from_str(&task_body).unwrap();
+    assert_eq!(outcome["status"], "completed");
+    assert!((2..=3).contains(&outcome["calls"].as_u64().unwrap()));
+    let task_id = outcome["task_id"].as_str().unwrap();
+    let trace = Store::open(&home.join("fabric.sqlite3"))
+        .unwrap()
+        .task(task_id)
+        .unwrap();
+    let events = trace["events"].as_array().unwrap();
+    let pair_pin = events
+        .iter()
+        .find(|event| event["kind"] == "native_graph_path_task_pin")
+        .unwrap();
+    assert_eq!(pair_pin["payload"]["candidate_id"], solver_id);
+    assert_eq!(pair_pin["payload"]["critic_candidate_id"], critic_id);
+    assert_eq!(
+        pair_pin["payload"]["pair_run_sha256"],
+        binding.pair_run_sha256
+    );
+    assert_eq!(
+        pair_pin["payload"]["pair_contract_sha256"],
+        binding.pair_contract_sha256
+    );
+    assert!(events
+        .iter()
+        .any(|event| event["kind"] == "native_graph_path_critic"));
+    assert!(events.iter().any(|event| {
+        event["kind"] == "verification"
+            && event["payload"]["criterion"] == "shortest_path/v1"
+            && event["payload"]["verified"] == true
+    }));
 
     drop(child);
     drop(store);

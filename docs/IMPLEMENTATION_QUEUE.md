@@ -46,8 +46,9 @@ now trains and registers two Solver artifacts
 and one Critic artifact, binds both pairs, selects the replacement and rolls
 back to the exact prior selection. The server can load the current exact graph
 pair binding at startup with explicit approval; a server integration test
-starts this configuration without running a graph task. The Engine now runs a
-selected graph pair through Solver→Critic and permits one feedback Solver retry
+starts this configuration and executes a trivial two-node graph task over HTTP
+with fixture weights. The Engine now runs a selected graph pair through
+Solver→Critic and permits one feedback Solver retry
 under the original task's budgets, cancellation and resource admission. Its
 unit integration test uses fixture weights and confirms message handoff and
 compiled verification. The trained-artifact CLI lifecycle test now executes

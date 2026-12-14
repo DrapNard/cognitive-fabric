@@ -45,8 +45,9 @@ operator loading, with no execution or permissions granted. Schema 27 and CLI
 commands now provide an immutable graph Solver/Critic pair registry with exact
 role-artifact and contract pins plus selection/rollback history. The server
 loads the current graph pair binding with explicit approval; an integration
-test verifies server startup with the exact selected binding, but does not
-execute a graph task. The Engine consumes a selected graph pair through Solver,
+test starts the server with the exact selected binding and executes a
+two-node graph task over HTTP using fixture weights. The Engine consumes a
+selected graph pair through Solver,
 Critic and at most one feedback Solver retry. Calls, cycles, cancellation and
 resource admission share the original task limits. A unit integration test
 verifies message handoff and that the compiled shortest-path checker remains
@@ -54,9 +55,9 @@ the only acceptance authority using fixture weights. The trained-artifact CLI
 lifecycle integration separately trains and registers both roles, exercises
 pair replacement/rollback, then loads the selected pair in Engine and completes
 a two-node graph task. This checks integration on a trivial graph, not learned
-reasoning quality. A server task run with trained pair candidates is still
-unverified. Same-runner Critic quality remains poor and is not an approval
-signal.
+reasoning quality. A separate server task run with trained pair candidates is
+still unverified. Same-runner Critic quality remains poor and is not an
+approval signal.
 
 The model library defines a versioned graph Solver/Critic message contract
 pinning both role artifact hashes, role-specific graph task schemas, and the
