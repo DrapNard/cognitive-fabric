@@ -104,10 +104,11 @@ registration event. Both registries reject retries if any pinned job or
 artifact identity differs.
 
 **Next verifiable slice:** extend process-death checks to evaluation recording,
-selection and rollback transitions, with idempotent audit-event assertions.
-Add automatic bounded supervisor restart only if it can preserve lease
-ownership, operator approval, and retry limits. Keep candidates inactive until a
-separate reviewed selection. Other Praxis trainer profiles remain unsupported.
+selection and rollback transitions outside the pair evaluation path, with
+idempotent audit-event assertions. Add automatic bounded supervisor restart
+only if it can preserve lease ownership, operator approval, and retry limits.
+Keep candidates inactive until a separate reviewed selection. Other Praxis
+trainer profiles remain unsupported.
 
 Evidence to advance: `src/training_supervisor.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/`, and the

@@ -9799,10 +9799,17 @@ uses a file-backed job, kills its child after the transaction commits, and
 verifies reopening and retry return the same inactive pair with one registration
 event. A mismatch in the pair-run or contract digest fails closed.
 
+Pair evaluation recording is also retryable by the exact candidate and report
+hash. `record_noesis_pair_candidate_evaluation` returns the previously
+validated evaluation instead of appending a duplicate event. Its file-backed
+subprocess regression kills the child immediately after report/event commit,
+then verifies the report and single event survive and replay returns the same
+evaluation ID. The test-only commit barrier is not included in production.
+
 Validation: the focused process-death test passes, along with
 `cargo fmt --all -- --check`, `cargo check --all-targets`,
 `cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, and
 `git diff --check`. The library suite reports 987 passed and 2 ignored. These
-tests cover the Praxis maze-dispatch and Solver/Critic pair registration paths;
-evaluation-record persistence and activation/rollback crash boundaries remain
-untested.
+tests cover the Praxis maze-dispatch and Solver/Critic pair registration paths
+and pair evaluation persistence. Selection and rollback crash boundaries
+remain untested.

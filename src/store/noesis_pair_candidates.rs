@@ -962,14 +962,18 @@ impl Store {
             exact_candidate,
             "Pair candidate pin changed before report recording"
         );
-        ensure!(
-            !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM noesis_pair_candidate_evaluations WHERE candidate_id=?1 AND report_sha256=?2)",
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM noesis_pair_candidate_evaluations WHERE candidate_id=?1 AND report_sha256=?2",
                 params![candidate.id, report_sha256],
-                |row| row.get::<_, bool>(0),
-            )?,
-            "This pair evaluation report is already recorded"
-        );
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(existing_id) = existing_id {
+            tx.commit()?;
+            drop(connection);
+            return self.noesis_pair_candidate_evaluation(&existing_id);
+        }
         let id = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO noesis_pair_candidate_evaluations(id,candidate_id,candidate_version,artifact_sha256,pair_run_sha256,pair_contract_sha256,solver_artifact_sha256,critic_artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,learned_critic_accepts,learned_verified_routes,learned_verified_route_rate,zero_message_critic_accepts,zero_message_verified_routes,zero_message_verified_route_rate,metric_name,independent_evaluation,report_sha256,report_bytes,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,0,?24,?25,?26)",
@@ -1018,6 +1022,8 @@ impl Store {
             ],
         )?;
         tx.commit()?;
+        #[cfg(test)]
+        noesis_pair_evaluation_commit_test_barrier()?;
         drop(connection);
         self.noesis_pair_candidate_evaluation(&id)
     }
@@ -1407,6 +1413,26 @@ fn noesis_pair_registration_commit_test_barrier() -> Result<()> {
         .open(marker)?;
     use std::io::Write;
     file.write_all(b"Noesis pair registration committed")?;
+    file.sync_all()?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+fn noesis_pair_evaluation_commit_test_barrier() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(marker) = std::env::var_os("CGF_TEST_NOESIS_PAIR_EVALUATION_COMMIT_BARRIER") else {
+        return Ok(());
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)?;
+    use std::io::Write;
+    file.write_all(b"Noesis pair evaluation committed")?;
     file.sync_all()?;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -2013,13 +2039,101 @@ mod tests {
 
     #[test]
     fn pair_evaluation_ledger_binds_report_and_is_provenance_only() {
-        let (store, job, artifact_root) = completed_pair_job(false, false, false);
+        const CHILD_DB: &str = "CGF_TEST_NOESIS_PAIR_EVAL_CHILD_DB";
+        const CHILD_ID: &str = "CGF_TEST_NOESIS_PAIR_EVAL_CHILD_ID";
+        const CHILD_ROOT: &str = "CGF_TEST_NOESIS_PAIR_EVAL_CHILD_ROOT";
+        const CHILD_REPORT: &str = "CGF_TEST_NOESIS_PAIR_EVAL_CHILD_REPORT";
+        const BARRIER: &str = "CGF_TEST_NOESIS_PAIR_EVALUATION_COMMIT_BARRIER";
+        let evaluator_bytes = b"reviewed-pair-evaluator-executable";
+
+        if let Some(database) = std::env::var_os(CHILD_DB) {
+            let candidate_id = std::env::var(CHILD_ID).unwrap();
+            let artifact_root = std::path::PathBuf::from(std::env::var_os(CHILD_ROOT).unwrap());
+            let report_bytes = std::fs::read(std::env::var_os(CHILD_REPORT).unwrap()).unwrap();
+            let store = Store::open(&std::path::PathBuf::from(database)).unwrap();
+            store
+                .record_noesis_pair_candidate_evaluation(
+                    &candidate_id,
+                    &report_bytes,
+                    evaluator_bytes,
+                    true,
+                    &artifact_root,
+                )
+                .unwrap();
+            panic!("Noesis pair evaluation commit barrier did not stop the child");
+        }
+
+        let (store, job, artifact_root) = completed_pair_job_on_disk(false, false, false);
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .unwrap();
-        let evaluator_bytes = b"reviewed-pair-evaluator-executable";
         let report_bytes =
             pair_evaluation_report(&store, &candidate, &artifact_root, evaluator_bytes);
+        let report_path = artifact_root
+            .parent()
+            .unwrap()
+            .join("pair-evaluation-report.json");
+        std::fs::write(&report_path, &report_bytes).unwrap();
+        let database = artifact_root.parent().unwrap().join("fabric.sqlite3");
+        drop(store);
+        let marker = artifact_root
+            .parent()
+            .unwrap()
+            .join("pair-evaluation-committed");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "pair_evaluation_ledger_binds_report_and_is_provenance_only",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, &database)
+            .env(CHILD_ID, &candidate.id)
+            .env(CHILD_ROOT, &artifact_root)
+            .env(CHILD_REPORT, &report_path)
+            .env(BARRIER, &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(None) if marker.exists() => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out waiting for committed pair evaluation");
+                }
+                Ok(Some(status)) => {
+                    panic!("pair evaluation child exited before commit barrier: {status}")
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("failed to inspect pair evaluation child: {error}");
+                }
+            }
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+
+        let store = Store::open(&database).unwrap();
+        let committed = store
+            .noesis_pair_candidate_evaluations(&candidate.id)
+            .unwrap();
+        assert_eq!(committed.len(), 1);
+        let event_count: u64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM noesis_pair_candidate_evaluation_events WHERE evaluation_id=?1 AND kind='pair_evaluation_recorded'",
+                [&committed[0].id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_count, 1);
         let evaluation = store
             .record_noesis_pair_candidate_evaluation(
                 &candidate.id,
@@ -2029,6 +2143,14 @@ mod tests {
                 &artifact_root,
             )
             .unwrap();
+        assert_eq!(evaluation.id, committed[0].id);
+        assert_eq!(
+            store
+                .noesis_pair_candidate_evaluations(&candidate.id)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(evaluation.candidate_id, candidate.id);
         assert_eq!(evaluation.candidate_version, candidate.version);
         assert_eq!(evaluation.artifact_sha256, candidate.artifact_sha256);
@@ -2052,7 +2174,7 @@ mod tests {
                 .unwrap(),
             vec![evaluation.clone()]
         );
-        assert!(store
+        let replayed = store
             .record_noesis_pair_candidate_evaluation(
                 &candidate.id,
                 &report_bytes,
@@ -2060,7 +2182,8 @@ mod tests {
                 true,
                 &artifact_root,
             )
-            .is_err());
+            .unwrap();
+        assert_eq!(replayed, evaluation);
         assert!(store
             .lock()
             .unwrap()
