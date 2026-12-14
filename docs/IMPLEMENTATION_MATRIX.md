@@ -9710,3 +9710,16 @@ schema-23 migration test, and candidate-output replay/tampering test pass. Full
 release gates remain tracked in the queue.
 Teacher agreement is a small synthetic task metric and must not be presented as
 independent evaluation or model competence.
+
+## Release audit verification — 2026-12-14
+
+The standalone `research/jev-lab` workspace passed `cargo fmt --manifest-path
+research/jev-lab/Cargo.toml -- --check`, all-target `cargo check`, strict
+all-target Clippy and all-target tests. The pinned FlatBuffers compiler was
+built using `scripts/build-flatc.sh` at the pinned upstream revision
+`7e163021e59cca4f8e1e35a7c828b5c6b7915953` (version 25.12.19). With that
+compiler, root `cargo check --all-targets` confirmed generated bindings match
+the reviewed bundle, and `cargo test --test protocol_bundle` passed both tests.
+This verifies the research workspace and bundled compiler/runtime pairing only;
+it does not close the end-to-end, live backend, hardware, migration or broader
+security release gates listed in `docs/IMPLEMENTATION_QUEUE.md`.

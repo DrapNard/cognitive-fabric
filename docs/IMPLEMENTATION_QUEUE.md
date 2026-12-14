@@ -221,10 +221,15 @@ Evidence to advance: `src/resource_scheduler/`, `src/managed_residency/`,
 ## Priority 7 — Full release audit
 
 **Status: Open.** The current root workspace all-target checks pass on the latest
-recorded run, but this is not the complete release gate. Research workspaces,
-exact FlatBuffers generator pairing, CLI/service end-to-end workflows, migration
-compatibility, live backend behavior, security negatives, hardware limits and
-reproducible comparative evaluation must be verified against the architecture.
+recorded run. On 2026-12-14, the isolated `research/jev-lab` workspace passed
+format, all-target check, strict all-target Clippy and all-target tests. The
+pinned FlatBuffers compiler was built from the exact source revision in
+`scripts/build-flatc.sh`; `FLATC=... cargo check --all-targets` confirmed the
+generated bindings match the reviewed bundle, and both `protocol_bundle` tests
+passed. This is not the complete release gate: CLI/service end-to-end workflows,
+migration compatibility beyond existing fixtures, live backend behavior,
+security negatives, hardware limits and reproducible comparative evaluation
+still need final-source verification.
 
 **Completion evidence:** run every mandatory command and architecture-specific
 verification on the final source; inspect actual workflows and migration
