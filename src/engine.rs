@@ -1501,6 +1501,212 @@ impl Engine {
         Ok(loaded)
     }
 
+    fn loaded_native_graph_path_pair(&self) -> Result<Option<LoadedNoesisPair>> {
+        let Some(pair_registry) = &self.modular_noesis_pair else {
+            return Ok(None);
+        };
+        let pair = pair_registry
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis pair registry lock poisoned"))?
+            .clone();
+        if pair.contract.task_schema_id.as_deref()
+            != Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID)
+        {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            pair.solver.native_capability.as_deref() == Some("path.solve")
+                && pair.critic.native_capability.as_deref() == Some("path.critic")
+                && pair.solver.native_candidate.is_some()
+                && pair.critic.native_candidate.is_some()
+                && pair.contract_sha256 == pair.contract.contract_sha256()?,
+            "Loaded graph-path pair does not match its exact role and contract pins"
+        );
+        pair.contract
+            .validate(&pair.solver.model.manifest, &pair.critic.model.manifest)?;
+        Ok(Some(pair))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn infer_native_graph_path_critic(
+        &self,
+        task_id: &str,
+        graph: &cogfabric_jev_model::graph_path_schema::GraphPathTask,
+        proposed_path: &[usize],
+        solver_message: &[f32],
+        pair: &LoadedNoesisPair,
+        session: &mut Session,
+        deadline: Instant,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        revision: usize,
+    ) -> Result<Option<cogfabric_jev_model::modular_noesis::ModularNoesisOutput>> {
+        use cogfabric_jev_model::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH;
+        use cogfabric_jev_model::modular_noesis::MAX_REASONING_STEPS;
+
+        if session.remaining_calls() == 0 || session.remaining_cycles() == 0 {
+            self.store.event(
+                task_id,
+                "native_graph_path_critic_skipped",
+                "noesis",
+                json!({
+                    "reason":"task_budget_exhausted",
+                    "candidate_id":pair.critic.native_candidate.as_ref().map(|candidate|&candidate.0),
+                    "candidate_version":pair.critic.native_candidate.as_ref().map(|candidate|candidate.1),
+                    "pair_contract_sha256":pair.contract_sha256,
+                    "revision":revision,
+                    "verified":false
+                }),
+            )?;
+            return Ok(None);
+        }
+        let max_steps = session.remaining_cycles().min(MAX_REASONING_STEPS);
+        let (input, attention_mask) = graph.critic_input(proposed_path)?;
+        let state = pair.critic.model.initialize_state(graph.node_ids.clone())?;
+        anyhow::ensure!(
+            solver_message.len() == GRAPH_PATH_MESSAGE_WIDTH
+                && solver_message.iter().all(|value| value.is_finite())
+                && pair.critic.model.dimensions().message_width == GRAPH_PATH_MESSAGE_WIDTH,
+            "Graph-path Solver/Critic message does not match the pair contract"
+        );
+        let dimensions = pair.critic.model.dimensions();
+        let estimated_bytes = pair
+            .critic
+            .model
+            .manifest
+            .parameter_count
+            .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_add(
+                graph
+                    .node_ids
+                    .len()
+                    .saturating_mul(
+                        dimensions.observation_width
+                            + dimensions.candidate_width
+                            + dimensions.hidden_width.saturating_mul(4)
+                            + dimensions.message_width,
+                    )
+                    .saturating_mul(std::mem::size_of::<f32>())
+                    .saturating_mul(max_steps),
+            );
+        let admission_timeout =
+            std::time::Duration::from_secs(self.cfg.timeout_seconds.min(self.cfg.max_wall_seconds));
+        let mut slot_wait_cancel = cancel.clone();
+        let slot = tokio::select! {
+            biased;
+            _ = wait_for_native_cancel(&mut slot_wait_cancel) => {
+                session.stop_reason = "cancelled".into();
+                return Ok(None);
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                session.stop_reason = "budget_exhausted".into();
+                return Ok(None);
+            }
+            result = tokio::time::timeout(admission_timeout, self.experimental_jev_slots.clone().acquire_owned()) => {
+                match result {
+                    Ok(Ok(slot)) => slot,
+                    Ok(Err(_)) => bail!("Noesis local compute admission is closed"),
+                    Err(_) => {
+                        session.stop_reason = "budget_exhausted".into();
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+        let allocation = crate::resource_scheduler::Allocation {
+            compute_slots: 1,
+            host_memory_bytes: estimated_bytes as u64,
+            device_memory_bytes: 0,
+        };
+        let resource = if let Some(pool) = session.resource_pool.as_ref() {
+            let mut resource_wait_cancel = cancel.clone();
+            tokio::select! {
+                biased;
+                _ = wait_for_native_cancel(&mut resource_wait_cancel) => {
+                    drop(slot);
+                    session.stop_reason = "cancelled".into();
+                    return Ok(None);
+                }
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    drop(slot);
+                    session.stop_reason = "budget_exhausted".into();
+                    return Ok(None);
+                }
+                result = pool.acquire_native_jev(task_id, allocation) => Some(result?)
+            }
+        } else {
+            None
+        };
+        if let Some(resource) = &resource {
+            resource.dispatch()?;
+        }
+        session.resources.calls = session.resources.calls.saturating_add(1);
+        session.resources.cycles = session.resources.cycles.saturating_add(max_steps as u32);
+        let model = pair.critic.model.clone();
+        let message = solver_message.to_vec();
+        let worker = tokio::task::spawn_blocking(move || {
+            model.infer_bounded(&attention_mask, &message, &input, state, max_steps, 0.0)
+        });
+        let mut worker_owner = own_native_graph_inference(worker, slot, resource);
+        let started = Instant::now();
+        let inference = tokio::select! {
+            biased;
+            _ = wait_for_native_cancel(&mut cancel) => {
+                let _ = (&mut worker_owner).await;
+                session.stop_reason = "cancelled".into();
+                return Ok(None);
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                let _ = (&mut worker_owner).await;
+                session.stop_reason = "budget_exhausted".into();
+                return Ok(None);
+            }
+            result = &mut worker_owner => result??
+        };
+        session.resources.inference_ms += started.elapsed().as_secs_f64() * 1000.0;
+        session.resources.cycles = session
+            .resources
+            .cycles
+            .saturating_sub(max_steps.saturating_sub(inference.steps) as u32);
+        anyhow::ensure!(
+            inference.steps > 0
+                && inference.control_logits.len()
+                    == cogfabric_jev_model::modular_noesis::ModularNoesisModel::CONTROL_ACTIONS
+                && inference
+                    .control_logits
+                    .iter()
+                    .all(|value| value.is_finite())
+                && inference.next_peer_message.len() == GRAPH_PATH_MESSAGE_WIDTH
+                && inference
+                    .next_peer_message
+                    .iter()
+                    .all(|value| value.is_finite()),
+            "Graph-path Critic returned malformed control or message outputs"
+        );
+        self.store.event(
+            task_id,
+            "native_graph_path_critic",
+            "noesis",
+            json!({
+                "format_version":1,
+                "revision":revision,
+                "candidate_id":pair.critic.native_candidate.as_ref().map(|candidate|&candidate.0),
+                "candidate_version":pair.critic.native_candidate.as_ref().map(|candidate|candidate.1),
+                "artifact_sha256":pair.critic.artifact_sha256,
+                "pair_binding_id":pair.candidate_id,
+                "pair_binding_version":pair.candidate_version,
+                "pair_run_sha256":pair.artifact_sha256,
+                "pair_contract_sha256":pair.contract_sha256,
+                "input_sha256":crate::store::sha256(&serde_json::to_vec(&(graph, proposed_path, solver_message))?),
+                "solver_message_sha256":crate::store::sha256(&serde_json::to_vec(solver_message)?),
+                "control_logits_sha256":crate::store::sha256(&serde_json::to_vec(&inference.control_logits)?),
+                "next_peer_message_sha256":crate::store::sha256(&serde_json::to_vec(&inference.next_peer_message)?),
+                "inference_steps":inference.steps,
+                "verified":false
+            }),
+        )?;
+        Ok(Some(inference))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_native_graph_path(
         &self,
@@ -1509,6 +1715,7 @@ impl Engine {
         criterion: &crate::verification::Criterion,
         graph: cogfabric_jev_model::graph_path_schema::GraphPathTask,
         loaded: LoadedNoesisMechanism,
+        pair: Option<LoadedNoesisPair>,
         session: &mut Session,
         deadline: Instant,
         mut cancel: tokio::sync::watch::Receiver<bool>,
@@ -1530,6 +1737,15 @@ impl Engine {
                 && loaded.model.manifest.task_schema_id.as_deref() == Some(GRAPH_PATH_SCHEMA_ID),
             "Native graph-path Solver is not pinned to the exact task schema"
         );
+        if let Some(pair) = &pair {
+            anyhow::ensure!(
+                pair.solver.native_candidate == loaded.native_candidate
+                    && pair.solver.artifact_sha256 == loaded.artifact_sha256
+                    && pair.contract.task_schema_id.as_deref() == Some(GRAPH_PATH_SCHEMA_ID)
+                    && pair.critic.native_capability.as_deref() == Some("path.critic"),
+                "Native graph-path pair roles do not match the selected Solver"
+            );
+        }
         let candidate = loaded
             .native_candidate
             .as_ref()
@@ -1548,8 +1764,15 @@ impl Engine {
                     == cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
             "Native graph-path Solver dimensions do not match the task schema"
         );
-        let task_policy = crate::security::TaskPolicy::native_graph_path_solver(task_id)?;
+        let task_policy = if pair.is_some() {
+            crate::security::TaskPolicy::native_graph_path_pair(task_id)?
+        } else {
+            crate::security::TaskPolicy::native_graph_path_solver(task_id)?
+        };
         task_policy.authorize(task_id, "noesis", "path.solve")?;
+        if pair.is_some() {
+            task_policy.authorize(task_id, "noesis", "path.critic")?;
+        }
         session.authorize_tool("path.verify")?;
         self.store.event(
             task_id,
@@ -1563,6 +1786,20 @@ impl Engine {
                 "task_schema_id":GRAPH_PATH_SCHEMA_ID
             }),
         )?;
+        if pair.is_some() {
+            self.store.event(
+                task_id,
+                "policy",
+                "security-kernel",
+                json!({
+                    "task_id":task_id,
+                    "actor":"noesis",
+                    "capability":"path.critic",
+                    "allowed":true,
+                    "task_schema_id":cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID
+                }),
+            )?;
+        }
         let graph_sha256 = crate::store::sha256(&serde_json::to_vec(&graph)?);
         self.store.event(
             task_id,
@@ -1575,6 +1812,13 @@ impl Engine {
                 "candidate_id":candidate.0,
                 "candidate_version":candidate.1,
                 "artifact_sha256":loaded.artifact_sha256,
+                "pair_binding_id":pair.as_ref().map(|pair|pair.candidate_id.as_str()),
+                "pair_binding_version":pair.as_ref().map(|pair|pair.candidate_version),
+                "pair_run_sha256":pair.as_ref().map(|pair|pair.artifact_sha256.as_str()),
+                "pair_contract_sha256":pair.as_ref().map(|pair|pair.contract_sha256.as_str()),
+                "critic_candidate_id":pair.as_ref().and_then(|pair|pair.critic.native_candidate.as_ref().map(|candidate|candidate.0.as_str())),
+                "critic_candidate_version":pair.as_ref().and_then(|pair|pair.critic.native_candidate.as_ref().map(|candidate|candidate.1)),
+                "critic_artifact_sha256":pair.as_ref().map(|pair|pair.critic.artifact_sha256.as_str()),
                 "selection_id":selection.map(|pin|pin.id.as_str()),
                 "selection_revision":selection.map(|pin|pin.revision),
                 "selection_action":selection.map(|pin|pin.action.as_str()),
@@ -1588,188 +1832,298 @@ impl Engine {
         let mut current = graph.start;
         let mut path = vec![current];
         let mut answer = None;
-        for route_step in 0..graph.node_ids.len() {
-            if current == graph.goal {
-                answer = Some(serde_json::to_string(
-                    &path
-                        .iter()
-                        .map(|index| graph.node_ids[*index].as_str())
-                        .collect::<Vec<_>>(),
-                )?);
-                break;
-            }
-            if session.remaining_calls() == 0 || session.remaining_cycles() == 0 {
-                session.stop_reason = "budget_exhausted".into();
-                return Ok((
+        let max_solver_revisions = usize::from(pair.is_some());
+        let mut solver_peer_message = vec![0.0_f32; GRAPH_PATH_MESSAGE_WIDTH];
+        let mut last_candidate_answer = None;
+        for revision in 0..=max_solver_revisions {
+            current = graph.start;
+            path = vec![current];
+            answer = None;
+            let mut solver_to_critic_message = vec![0.0_f32; GRAPH_PATH_MESSAGE_WIDTH];
+            for route_step in 0..graph.node_ids.len() {
+                if current == graph.goal {
+                    answer = Some(serde_json::to_string(
+                        &path
+                            .iter()
+                            .map(|index| graph.node_ids[*index].as_str())
+                            .collect::<Vec<_>>(),
+                    )?);
+                    break;
+                }
+                if session.remaining_calls() == 0 || session.remaining_cycles() == 0 {
+                    session.stop_reason = "budget_exhausted".into();
+                    if revision > 0 {
+                        break;
+                    }
+                    return Ok((
                     "The native graph Solver exhausted its task budget before completing a route."
                         .into(),
                     "exhausted".into(),
                 ));
-            }
-            if Instant::now() >= deadline || *cancel.borrow() {
-                session.stop_reason = if *cancel.borrow() {
-                    "cancelled".into()
-                } else {
-                    "budget_exhausted".into()
-                };
-                return Ok((
-                    "The native graph Solver stopped before another inference step.".into(),
-                    if *cancel.borrow() {
+                }
+                if Instant::now() >= deadline || *cancel.borrow() {
+                    session.stop_reason = if *cancel.borrow() {
                         "cancelled".into()
                     } else {
-                        "exhausted".into()
-                    },
-                ));
-            }
-
-            let max_steps = session.remaining_cycles().min(MAX_REASONING_STEPS);
-            let (input, attention_mask) = graph.model_input(current)?;
-            let state = loaded.model.initialize_state(graph.node_ids.clone())?;
-            let estimated_bytes = loaded
-                .model
-                .manifest
-                .parameter_count
-                .saturating_mul(std::mem::size_of::<f32>())
-                .saturating_add(
-                    graph
-                        .node_ids
-                        .len()
-                        .saturating_mul(
-                            dimensions.observation_width
-                                + dimensions.candidate_width
-                                + dimensions.hidden_width.saturating_mul(4)
-                                + dimensions.message_width,
-                        )
-                        .saturating_mul(std::mem::size_of::<f32>())
-                        .saturating_mul(max_steps),
-                );
-            let admission_timeout = std::time::Duration::from_secs(
-                self.cfg.timeout_seconds.min(self.cfg.max_wall_seconds),
-            );
-            let mut slot_wait_cancel = cancel.clone();
-            let slot = tokio::select! {
-                biased;
-                _ = wait_for_native_cancel(&mut slot_wait_cancel) => {
-                    session.stop_reason = "cancelled".into();
-                    return Ok(("The native graph Solver was cancelled before admission.".into(), "cancelled".into()));
-                }
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                    session.stop_reason = "budget_exhausted".into();
-                    return Ok(("The native graph Solver reached its wall-clock budget before admission.".into(), "exhausted".into()));
-                }
-                result = tokio::time::timeout(admission_timeout, self.experimental_jev_slots.clone().acquire_owned()) => {
-                    match result {
-                        Ok(Ok(slot)) => slot,
-                        Ok(Err(_)) => bail!("Noesis local compute admission is closed"),
-                        Err(_) => {
-                            session.stop_reason = "budget_exhausted".into();
-                            return Ok(("The native graph Solver could not enter local compute within its admission budget.".into(), "exhausted".into()));
-                        }
+                        "budget_exhausted".into()
+                    };
+                    if revision > 0 && !*cancel.borrow() {
+                        break;
                     }
+                    return Ok((
+                        "The native graph Solver stopped before another inference step.".into(),
+                        if *cancel.borrow() {
+                            "cancelled".into()
+                        } else {
+                            "exhausted".into()
+                        },
+                    ));
                 }
-            };
-            let allocation = crate::resource_scheduler::Allocation {
-                compute_slots: 1,
-                host_memory_bytes: estimated_bytes as u64,
-                device_memory_bytes: 0,
-            };
-            let resource = if let Some(pool) = session.resource_pool.as_ref() {
-                let mut resource_wait_cancel = cancel.clone();
-                tokio::select! {
+
+                let max_steps = session.remaining_cycles().min(MAX_REASONING_STEPS);
+                let (input, attention_mask) = graph.model_input(current)?;
+                let state = loaded.model.initialize_state(graph.node_ids.clone())?;
+                let estimated_bytes = loaded
+                    .model
+                    .manifest
+                    .parameter_count
+                    .saturating_mul(std::mem::size_of::<f32>())
+                    .saturating_add(
+                        graph
+                            .node_ids
+                            .len()
+                            .saturating_mul(
+                                dimensions.observation_width
+                                    + dimensions.candidate_width
+                                    + dimensions.hidden_width.saturating_mul(4)
+                                    + dimensions.message_width,
+                            )
+                            .saturating_mul(std::mem::size_of::<f32>())
+                            .saturating_mul(max_steps),
+                    );
+                let admission_timeout = std::time::Duration::from_secs(
+                    self.cfg.timeout_seconds.min(self.cfg.max_wall_seconds),
+                );
+                let mut slot_wait_cancel = cancel.clone();
+                let slot = tokio::select! {
                     biased;
-                    _ = wait_for_native_cancel(&mut resource_wait_cancel) => {
-                        drop(slot);
+                    _ = wait_for_native_cancel(&mut slot_wait_cancel) => {
                         session.stop_reason = "cancelled".into();
-                        return Ok(("The native graph Solver was cancelled during resource admission.".into(), "cancelled".into()));
+                        return Ok(("The native graph Solver was cancelled before admission.".into(), "cancelled".into()));
                     }
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                        drop(slot);
                         session.stop_reason = "budget_exhausted".into();
-                        return Ok(("The native graph Solver reached its wall-clock budget during resource admission.".into(), "exhausted".into()));
+                        return Ok(("The native graph Solver reached its wall-clock budget before admission.".into(), "exhausted".into()));
                     }
-                    result = pool.acquire_native_jev(task_id, allocation) => Some(result?)
+                    result = tokio::time::timeout(admission_timeout, self.experimental_jev_slots.clone().acquire_owned()) => {
+                        match result {
+                            Ok(Ok(slot)) => slot,
+                            Ok(Err(_)) => bail!("Noesis local compute admission is closed"),
+                            Err(_) => {
+                                session.stop_reason = "budget_exhausted".into();
+                                return Ok(("The native graph Solver could not enter local compute within its admission budget.".into(), "exhausted".into()));
+                            }
+                        }
+                    }
+                };
+                let allocation = crate::resource_scheduler::Allocation {
+                    compute_slots: 1,
+                    host_memory_bytes: estimated_bytes as u64,
+                    device_memory_bytes: 0,
+                };
+                let resource = if let Some(pool) = session.resource_pool.as_ref() {
+                    let mut resource_wait_cancel = cancel.clone();
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_native_cancel(&mut resource_wait_cancel) => {
+                            drop(slot);
+                            session.stop_reason = "cancelled".into();
+                            return Ok(("The native graph Solver was cancelled during resource admission.".into(), "cancelled".into()));
+                        }
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                            drop(slot);
+                            session.stop_reason = "budget_exhausted".into();
+                            return Ok(("The native graph Solver reached its wall-clock budget during resource admission.".into(), "exhausted".into()));
+                        }
+                        result = pool.acquire_native_jev(task_id, allocation) => Some(result?)
+                    }
+                } else {
+                    None
+                };
+                if let Some(resource) = &resource {
+                    resource.dispatch()?;
                 }
-            } else {
-                None
-            };
-            if let Some(resource) = &resource {
-                resource.dispatch()?;
-            }
-            session.resources.calls = session.resources.calls.saturating_add(1);
-            session.resources.cycles = session.resources.cycles.saturating_add(max_steps as u32);
-            let row_offset = current
-                .checked_mul(dimensions.output_width)
-                .ok_or_else(|| anyhow::anyhow!("Graph Solver output row offset overflow"))?;
-            let model = loaded.model.clone();
-            #[cfg(test)]
-            let inference_test_gate = self.graph_inference_test_gate.clone();
-            let worker = tokio::task::spawn_blocking(move || {
+                session.resources.calls = session.resources.calls.saturating_add(1);
+                session.resources.cycles =
+                    session.resources.cycles.saturating_add(max_steps as u32);
+                let row_offset = current
+                    .checked_mul(dimensions.output_width)
+                    .ok_or_else(|| anyhow::anyhow!("Graph Solver output row offset overflow"))?;
+                let model = loaded.model.clone();
+                let peer_message = solver_peer_message.clone();
                 #[cfg(test)]
-                if let Some(gate) = inference_test_gate {
-                    if !gate.used.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                        gate.started.notify_one();
-                        let _ = gate.release.lock().expect("test gate lock").recv();
+                let inference_test_gate = self.graph_inference_test_gate.clone();
+                let worker = tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    if let Some(gate) = inference_test_gate {
+                        if !gate.used.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            gate.started.notify_one();
+                            let _ = gate.release.lock().expect("test gate lock").recv();
+                        }
                     }
-                }
-                model.infer_bounded(
-                    &attention_mask,
-                    &[0.0; GRAPH_PATH_MESSAGE_WIDTH],
-                    &input,
-                    state,
-                    max_steps,
-                    0.0,
-                )
-            });
-            let mut worker_owner = own_native_graph_inference(worker, slot, resource);
-            let started = Instant::now();
-            let inference = tokio::select! {
-                biased;
-                _ = wait_for_native_cancel(&mut cancel) => {
-                    let _ = (&mut worker_owner).await;
-                    session.stop_reason = "cancelled".into();
-                    return Ok(("The native graph Solver was cancelled during inference.".into(), "cancelled".into()));
-                }
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                    let _ = (&mut worker_owner).await;
-                    session.stop_reason = "budget_exhausted".into();
-                    return Ok(("The native graph Solver reached its wall-clock budget during inference.".into(), "exhausted".into()));
-                }
-                result = &mut worker_owner => result??
-            };
-            session.resources.inference_ms += started.elapsed().as_secs_f64() * 1000.0;
-            session.resources.cycles = session
-                .resources
-                .cycles
-                .saturating_sub(max_steps.saturating_sub(inference.steps) as u32);
-            anyhow::ensure!(
-                inference.steps > 0
-                    && inference.candidate_logits.len()
-                        == graph.node_ids.len() * dimensions.output_width,
-                "Native graph Solver returned malformed output"
-            );
-            let row = &inference.candidate_logits[row_offset..row_offset + dimensions.output_width];
-            self.store.event(
+                    model.infer_bounded(
+                        &attention_mask,
+                        &peer_message,
+                        &input,
+                        state,
+                        max_steps,
+                        0.0,
+                    )
+                });
+                let mut worker_owner = own_native_graph_inference(worker, slot, resource);
+                let started = Instant::now();
+                let inference = tokio::select! {
+                    biased;
+                    _ = wait_for_native_cancel(&mut cancel) => {
+                        let _ = (&mut worker_owner).await;
+                        session.stop_reason = "cancelled".into();
+                        return Ok(("The native graph Solver was cancelled during inference.".into(), "cancelled".into()));
+                    }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                        let _ = (&mut worker_owner).await;
+                        session.stop_reason = "budget_exhausted".into();
+                        return Ok(("The native graph Solver reached its wall-clock budget during inference.".into(), "exhausted".into()));
+                    }
+                    result = &mut worker_owner => result??
+                };
+                session.resources.inference_ms += started.elapsed().as_secs_f64() * 1000.0;
+                session.resources.cycles = session
+                    .resources
+                    .cycles
+                    .saturating_sub(max_steps.saturating_sub(inference.steps) as u32);
+                anyhow::ensure!(
+                    inference.steps > 0
+                        && inference.candidate_logits.len()
+                            == graph.node_ids.len() * dimensions.output_width,
+                    "Native graph Solver returned malformed output"
+                );
+                solver_to_critic_message = inference.next_peer_message.clone();
+                let row =
+                    &inference.candidate_logits[row_offset..row_offset + dimensions.output_width];
+                self.store.event(
                 task_id,
                 "native_graph_path_step",
                 "noesis",
                 json!({
                     "format_version":1,
+                    "revision":revision,
                     "route_step":route_step,
                     "source_node":graph.node_ids[current],
                     "candidate_id":candidate.0,
                     "candidate_version":candidate.1,
                     "artifact_sha256":loaded.artifact_sha256,
+                    "solver_peer_message_sha256":crate::store::sha256(&serde_json::to_vec(&solver_peer_message)?),
                     "inference_steps":inference.steps,
                     "row_logits_sha256":crate::store::sha256(&serde_json::to_vec(row)?),
+                    "next_peer_message_sha256":crate::store::sha256(&serde_json::to_vec(&inference.next_peer_message)?),
                     "verified":false
                 }),
             )?;
-            let Some(next) = graph.decode_route_step(current, &path, row)? else {
-                answer = Some("[]".to_owned());
+                let Some(next) = graph.decode_route_step(current, &path, row)? else {
+                    answer = Some("[]".to_owned());
+                    break;
+                };
+                path.push(next);
+                current = next;
+            }
+            if let Some(candidate_answer) = &answer {
+                last_candidate_answer = Some(candidate_answer.clone());
+            } else if revision > 0 {
+                answer = last_candidate_answer.clone();
+                break;
+            }
+            let Some(pair) = pair.as_ref() else {
                 break;
             };
-            path.push(next);
-            current = next;
+            if revision >= max_solver_revisions {
+                break;
+            }
+            let Some(critic) = self
+                .infer_native_graph_path_critic(
+                    task_id,
+                    &graph,
+                    &path,
+                    &solver_to_critic_message,
+                    pair,
+                    session,
+                    deadline,
+                    cancel.clone(),
+                    revision,
+                )
+                .await?
+            else {
+                if session.stop_reason == "cancelled" {
+                    return Ok((
+                        "The native graph Noesis pair was cancelled during Critic inference."
+                            .into(),
+                        "cancelled".into(),
+                    ));
+                }
+                break;
+            };
+            let control = critic
+                .control_logits
+                .iter()
+                .enumerate()
+                .max_by(|left, right| left.1.total_cmp(right.1))
+                .map(|(index, _)| index)
+                .context("Graph-path Critic returned no control action")?;
+            let revise = control != 0;
+            self.store.event(
+                task_id,
+                "native_graph_path_critic_decision",
+                "noesis",
+                json!({
+                    "format_version":1,
+                    "revision":revision,
+                    "control_action":control,
+                    "action":"continue_or_revise",
+                    "revise":revise,
+                    "candidate_id":pair.critic.native_candidate.as_ref().map(|candidate|&candidate.0),
+                    "candidate_version":pair.critic.native_candidate.as_ref().map(|candidate|candidate.1),
+                    "pair_binding_id":pair.candidate_id,
+                    "pair_contract_sha256":pair.contract_sha256,
+                    "verified":false
+                }),
+            )?;
+            if !revise {
+                break;
+            }
+            solver_peer_message = critic.next_peer_message;
+            self.store.event(
+                task_id,
+                "native_graph_path_revision_requested",
+                "noesis",
+                json!({
+                    "format_version":1,
+                    "revision":revision + 1,
+                    "solver_candidate_id":candidate.0,
+                    "solver_candidate_version":candidate.1,
+                    "critic_candidate_id":pair.critic.native_candidate.as_ref().map(|candidate|&candidate.0),
+                    "critic_candidate_version":pair.critic.native_candidate.as_ref().map(|candidate|candidate.1),
+                    "pair_binding_id":pair.candidate_id,
+                    "pair_contract_sha256":pair.contract_sha256,
+                    "peer_message_sha256":crate::store::sha256(&serde_json::to_vec(&solver_peer_message)?),
+                    "verified":false
+                }),
+            )?;
+            if session.remaining_calls() == 0
+                || session.remaining_cycles() == 0
+                || Instant::now() >= deadline
+            {
+                session.stop_reason = "budget_exhausted".into();
+                break;
+            }
         }
         let answer = answer.unwrap_or_else(|| "[]".to_owned());
         session.verification_attempted = true;
@@ -4161,6 +4515,7 @@ impl Engine {
             if let Some(criterion) = crate::verification::Criterion::from_query(query)? {
                 if let Some(graph) = criterion.graph_path_task()? {
                     if let Some(loaded) = self.loaded_native_graph_path_solver()? {
+                        let pair = self.loaded_native_graph_path_pair()?;
                         if profile != ExecutionProfile::Full {
                             session.stop_reason = "graph_solver_requires_full_profile".into();
                             return Ok((
@@ -4176,6 +4531,7 @@ impl Engine {
                                 &criterion,
                                 graph,
                                 loaded,
+                                pair,
                                 &mut session,
                                 deadline,
                                 native_cancel_rx.clone(),
@@ -5954,6 +6310,57 @@ mod tests {
         (candidate, bundle)
     }
 
+    fn graph_critic_candidate_fixture() -> (
+        crate::store::native_candidates::NativeModelCandidate,
+        Vec<u8>,
+    ) {
+        use cogfabric_jev_model::modular_noesis::{
+            encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
+        };
+
+        let device = cogfabric_jev_model::cpu_device();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Critic,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_CANDIDATE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "graph-critic-engine-fixture",
+            NoesisMechanism::Critic,
+            &model,
+            1,
+            &checkpoint,
+        );
+        manifest.task_schema_id =
+            Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID.into());
+        let bundle =
+            encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+        let candidate = crate::store::native_candidates::NativeModelCandidate {
+            id: uuid::Uuid::new_v4().to_string(),
+            capability: "path.critic".into(),
+            role: "critic".into(),
+            version: 1,
+            job_id: uuid::Uuid::new_v4().to_string(),
+            spec_sha256: "d".repeat(64),
+            trainer_sha256: "e".repeat(64),
+            architecture_id: cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID
+                .into(),
+            architecture_revision: "2".into(),
+            artifact_sha256: crate::store::sha256(&bundle),
+            artifact_bytes: bundle.len() as u64,
+            evaluation_sha256: "f".repeat(64),
+            state: "inactive".into(),
+            created: 1.0,
+        };
+        (candidate, bundle)
+    }
+
     fn graph_resource_configuration(max_wait_ms: u64) -> crate::resource_scheduler::Configuration {
         use crate::resource_scheduler::{Allocation, Configuration, Settings};
 
@@ -6152,6 +6559,174 @@ mod tests {
             .unwrap()
             .iter()
             .any(|event| event["kind"] == "verification"));
+    }
+
+    #[tokio::test]
+    async fn selected_graph_pair_runs_critic_and_only_uses_its_message_for_bounded_revision() {
+        use cogfabric_jev_model::modular_noesis::{
+            decode_artifact_bundle, LoadedModularNoesis, ModularNoesisPairContract, NoesisMechanism,
+        };
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (solver_candidate, solver_bundle) = graph_solver_candidate_fixture();
+        let (critic_candidate, critic_bundle) = graph_critic_candidate_fixture();
+        let (solver_manifest_bytes, solver_checkpoint) =
+            decode_artifact_bundle(&solver_bundle).unwrap();
+        let solver =
+            LoadedModularNoesis::load_bytes_flex(&solver_manifest_bytes, &solver_checkpoint)
+                .unwrap();
+        let (critic_manifest_bytes, critic_checkpoint) =
+            decode_artifact_bundle(&critic_bundle).unwrap();
+        let critic =
+            LoadedModularNoesis::load_bytes_flex(&critic_manifest_bytes, &critic_checkpoint)
+                .unwrap();
+        let pair_run_sha256 = crate::store::sha256(
+            format!(
+                "cgf.graph-noesis-pair/v1\n{}\n{}\n{}\n{}\n{}\n{}",
+                solver_candidate.id,
+                solver_candidate.version,
+                solver_candidate.artifact_sha256,
+                critic_candidate.id,
+                critic_candidate.version,
+                critic_candidate.artifact_sha256,
+            )
+            .as_bytes(),
+        );
+        let contract = ModularNoesisPairContract::graph_path_solver_critic(
+            &solver.manifest,
+            &critic.manifest,
+            &pair_run_sha256,
+        )
+        .unwrap();
+        let contract_sha256 = contract.contract_sha256().unwrap();
+        let mut engine = Engine::new(
+            Config {
+                resource_admission: Some(graph_resource_configuration(1_000)),
+                ..Config::default()
+            },
+            store.clone(),
+        )
+        .with_modular_noesis_bundles(
+            [
+                (NoesisMechanism::Solver, solver_bundle),
+                (NoesisMechanism::Critic, critic_bundle),
+            ]
+            .into(),
+            true,
+        )
+        .unwrap();
+        let pool = engine.configured_resource_pool().unwrap().unwrap();
+        {
+            let mut models = engine
+                .modular_noesis_models
+                .as_ref()
+                .unwrap()
+                .write()
+                .unwrap();
+            let solver = models.get_mut(&NoesisMechanism::Solver).unwrap();
+            solver.native_candidate = Some((solver_candidate.id.clone(), 1));
+            solver.native_capability = Some("path.solve".into());
+            let critic = models.get_mut(&NoesisMechanism::Critic).unwrap();
+            critic.native_candidate = Some((critic_candidate.id.clone(), 1));
+            critic.native_capability = Some("path.critic".into());
+        }
+        engine.modular_noesis_pair = Some(Arc::new(std::sync::RwLock::new(LoadedNoesisPair {
+            solver: engine
+                .modular_noesis_models
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()[&NoesisMechanism::Solver]
+                .clone(),
+            critic: engine
+                .modular_noesis_models
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()[&NoesisMechanism::Critic]
+                .clone(),
+            contract,
+            contract_sha256: contract_sha256.clone(),
+            artifact_sha256: pair_run_sha256,
+            candidate_id: "graph-pair-binding-test".into(),
+            candidate_version: 1,
+            native_selection: None,
+        })));
+
+        let outcome = engine
+            .run(
+                r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome.status,
+            "completed",
+            "graph pair task trace: {}",
+            store.task(&outcome.task_id).unwrap()
+        );
+        assert!((2..=3).contains(&outcome.calls));
+        assert!(pool.snapshot().unwrap().reservations.is_empty());
+        let events = store.task(&outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let pin = events
+            .iter()
+            .find(|event| event["kind"] == "native_graph_path_task_pin")
+            .unwrap();
+        assert_eq!(pin["payload"]["pair_binding_id"], "graph-pair-binding-test");
+        assert_eq!(pin["payload"]["critic_candidate_id"], critic_candidate.id);
+        let solver_step = events
+            .iter()
+            .find(|event| {
+                event["kind"] == "native_graph_path_step" && event["payload"]["revision"] == 0
+            })
+            .unwrap();
+        let critic_step = events
+            .iter()
+            .find(|event| event["kind"] == "native_graph_path_critic")
+            .unwrap();
+        assert_eq!(
+            solver_step["payload"]["next_peer_message_sha256"],
+            critic_step["payload"]["solver_message_sha256"]
+        );
+        assert_eq!(critic_step["payload"]["candidate_id"], critic_candidate.id);
+        assert_eq!(
+            critic_step["payload"]["pair_contract_sha256"],
+            contract_sha256
+        );
+        assert!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "native_graph_path_revision_requested")
+                .count()
+                <= 1
+        );
+        assert!(events.iter().any(|event| {
+            event["kind"] == "policy" && event["payload"]["capability"] == "path.critic"
+        }));
+        assert!(events.iter().any(|event| {
+            event["kind"] == "verification"
+                && event["payload"]["criterion"] == "shortest_path/v1"
+                && event["payload"]["verified"] == true
+        }));
+        if let Some(revision) = events
+            .iter()
+            .find(|event| event["kind"] == "native_graph_path_revision_requested")
+        {
+            let feedback_step = events
+                .iter()
+                .find(|event| {
+                    event["kind"] == "native_graph_path_step" && event["payload"]["revision"] == 1
+                })
+                .unwrap();
+            assert_eq!(
+                feedback_step["payload"]["solver_peer_message_sha256"],
+                revision["payload"]["peer_message_sha256"]
+            );
+        }
     }
 
     #[tokio::test]

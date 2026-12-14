@@ -71,6 +71,10 @@ impl TaskPolicy {
         Self::scoped(task, &[("noesis", "path.solve")])
     }
 
+    pub(crate) fn native_graph_path_pair(task: &str) -> Result<Self> {
+        Self::scoped(task, &[("noesis", "path.solve"), ("noesis", "path.critic")])
+    }
+
     /// Task-local authority for one registered Solver→Critic pair inference on
     /// the fixed 4x4 maze schema. It does not grant tools or external effects.
     pub(crate) fn native_maze_pair_solver(task: &str) -> Result<Self> {
@@ -186,6 +190,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "maze.solve"
                 | "maze.solve.pair"
                 | "path.solve"
+                | "path.critic"
         ),
         "praxis" => matches!(
             capability,
@@ -401,6 +406,18 @@ mod tests {
         ] {
             assert!(policy.authorize(&task, "noesis", capability).is_err());
         }
+    }
+
+    #[test]
+    fn native_graph_path_pair_grants_only_its_two_noesis_roles() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let policy = TaskPolicy::native_graph_path_pair(&task).unwrap();
+        policy.authorize(&task, "noesis", "path.solve").unwrap();
+        policy.authorize(&task, "noesis", "path.critic").unwrap();
+        assert!(policy.authorize(&other, "noesis", "path.critic").is_err());
+        assert!(policy.authorize(&task, "praxis", "path.critic").is_err());
+        assert!(policy.authorize(&task, "noesis", "path.explore").is_err());
     }
 
     #[test]

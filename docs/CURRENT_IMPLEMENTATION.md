@@ -41,17 +41,21 @@ registration, listing, selection, rollback and inspection commands are
 available. The server now has an explicitly approved
 `--native-graph-noesis-pair-current-selection` startup option that reloads the
 current binding's exact artifacts and validates the selection pin. End-to-end
-startup validation and graph Engine pair execution remain unverified or
-unimplemented. The
-original graph Solver and Maze4x4 schemas are unchanged; the compiled
-shortest-path checker remains the only acceptance authority.
+startup validation passes. The Engine now runs the selected graph Solver, then
+the bound graph Critic on its proposal and Solver message. A Critic revision
+request can trigger at most one Solver retry using the Critic's peer message.
+Both roles share task call/cycle/wall limits, cancellation and resource
+admission; the compiled shortest-path checker remains the only acceptance
+authority. The Engine unit test uses fixture model artifacts, not trained
+candidate weights. A combined server run using trained graph pair artifacts is
+not yet verified. The original graph Solver and Maze4x4 schemas are unchanged.
 
 The model library now defines a versioned graph Solver/Critic message contract
 that pins both role artifact hashes, role-specific graph task schemas, and the
 shared message width. Legacy Maze pair contract serialization omits the new
 optional task-schema field, preserving its existing contract digest. The graph
-pair contract now has a durable Store registry, described below, but no Engine
-consumer.
+pair contract now has a durable Store registry and a bounded Engine consumer,
+described below.
 
 Schema 27 adds immutable graph pair bindings over the exact inactive `path.solve`
 and `path.critic` candidate versions, persisted contract bytes, registration
@@ -64,7 +68,10 @@ and registers two graph Solver candidates and one graph Critic candidate,
 binds both exact pairs, selects a replacement, and rolls back to the original
 selection with exact run/contract digests preserved. A server integration test
 starts with the current exact graph pair binding and requires operator
-approval; it does not execute a graph task. Graph Engine pair execution remains
+approval; it does not execute a graph task. The graph Engine route is covered
+by a unit integration path using fixture Solver/Critic weights; it verifies
+message handoff, at most one revision and compiled checker authority, not
+learned task quality. A full HTTP task using trained candidates is still
 outstanding.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14

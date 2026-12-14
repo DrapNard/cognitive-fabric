@@ -46,10 +46,14 @@ commands now provide an immutable graph Solver/Critic pair registry with exact
 role-artifact and contract pins plus selection/rollback history. The server
 loads the current graph pair binding with explicit approval; an integration
 test verifies server startup with the exact selected binding, but does not
-execute a graph task. End-to-end CLI registration from trained
-candidates, Engine routing and learned Solver↔Critic communication remain
-unimplemented. The compiled
-shortest-path checker remains the only acceptance authority.
+execute a graph task. The Engine consumes a selected graph pair through Solver,
+Critic and at most one feedback Solver retry. Calls, cycles, cancellation and
+resource admission share the original task limits. A unit integration test
+verifies message handoff and that the compiled shortest-path checker remains
+the only acceptance authority; it uses fixture weights rather than trained
+candidate artifacts. A server task run with trained pair candidates is still
+unverified. Same-runner Critic quality remains poor and is not an approval
+signal.
 
 The model library defines a versioned graph Solver/Critic message contract
 pinning both role artifact hashes, role-specific graph task schemas, and the
@@ -59,12 +63,15 @@ and `path.critic` candidates, persisted contract bytes, registration events,
 and append-only selection/rollback history. Store methods revalidate the two
 candidate artifacts before binding, selection or rollback. Migration, artifact
 pair validation and empty-registry CLI smoke tests pass. CLI commands expose
-registration, listing, selection, rollback and inspection. Full registration
-from trained candidates and graph Engine execution remain unimplemented. A
-Linux server integration test exercises startup loading, and a Linux CLI
-integration test exercises genuine small CPU training, registration
+registration, listing, selection, rollback and inspection. A Linux server
+integration test exercises startup loading, and a Linux CLI integration test
+exercises genuine small CPU training, registration
 of two pair bindings, selection, replacement and rollback to the exact earlier
-pin.
+pin. An Engine unit integration test executes Solver→Critic→Solver against
+fixture model artifacts, checks message digests, bounds revision to one retry,
+and confirms the independent compiled verifier decides completion. This does
+not demonstrate useful learned graph reasoning or the trained-artifact-to-HTTP
+path.
 
 ## Praxis evaluator execution receipt — 2026-12-14
 
