@@ -18,10 +18,27 @@ acceptance authority. All 40 `cogfabric-jev-model` tests and all 6
 bridge regressions. `cargo fmt --all -- --check`, `cargo check --all-targets`,
 and `cargo clippy --all-targets -- -D warnings` also pass.
 
-The graph trainer, durable graph job/checkpoint contract, candidate registry
-binding, capability-gap selection and native Engine route are not implemented.
-This contract does not make the existing Maze4x4-trained candidate valid for
-graph tasks, nor does it demonstrate learned graph-path competence.
+`research/jev-lab/src/bin/noesis_graph_path.rs` now provides a dedicated
+bounded CPU training/evaluation runner. It generates reproducible, exactly
+disjoint train/validation/test graph splits; trains the native Noesis Solver
+with shortest-successor multi-label loss; exports the schema-pinned manifest
+and checkpoint; reloads the artifact through `LoadedModularNoesis`; and routes
+held-out tasks with the graph decoder. The report hashes all split identities,
+labels evaluation as same-runner, and records the independent-in-process BFS
+path check. Its descriptor identifies `path.solve`, limits graphs, parameters
+and updates, and states that resume is unsupported. Two runner tests verify
+deterministic split generation and legal shortest-path checking.
+
+A CPU smoke with seed 77124, 8/4/4 graphs and 32 optimizer updates produced a
+12,731-parameter artifact and executed its reloaded model on four held-out
+graphs; one route was shortest (1/4). Training loss changed from 0.55965 to
+0.54997 and validation loss was 0.42286. This is a pipeline smoke only: the
+sample is tiny and project-generated, and evaluation is not independent.
+
+Durable graph job/checkpoint recovery, candidate registry binding, capability-
+gap selection and native Engine execution remain unimplemented. This runner
+does not make the existing Maze4x4-trained candidate valid for graph tasks,
+and the smoke does not demonstrate useful graph-path competence.
 
 ## Shared CLI orphan training recovery path — 2026-12-14
 

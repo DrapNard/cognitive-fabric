@@ -112,18 +112,20 @@ the root-symlink denial leaves state and audit events unchanged.
 A distinct directed graph-path Solver contract now shares the existing `path:`
 criterion language and independent shortest-path verifier. It pins a 64-node
 action vocabulary, directed adjacency features, masked legal route decoding,
-and multi-label shortest-successor targets. The Maze4x4 schema remains
-unchanged. This is only task-schema groundwork: no graph-specific training
-runner, durable job contract, candidate registration/selection, or Engine route
-exists yet.
+fixed recurrent dimensions and multi-label shortest-successor targets. The
+Maze4x4 schema remains unchanged. A dedicated deterministic CPU runner now
+prepares exactly disjoint splits, trains the native Solver, exports and reloads
+the task-schema artifact, and runs its graph decoder on held-out graphs. Its
+8/4/4, 32-update smoke reached a shortest route on 1/4 test graphs; this is
+same-runner evidence from a tiny procedural sample.
 
-**Next verifiable slice:** add a graph-path dataset preparation and CPU trainer
-that emits this exact task-schema manifest, checkpoint and held-out report;
-then bind it to a durable, resumable job contract before adding candidate
-registration, gap selection and bounded Engine execution. Do not relabel
-Maze4x4 artifacts or let registration imply activation. Do not add automatic
-restart unless its ownership and operator gates are enforceable. Other Praxis
-trainer profiles remain unsupported.
+**Next verifiable slice:** bind this trainer to a durable, resumable graph job
+contract with strict preparation pins, resource limits and a graph-specific
+checkpoint validator. Then add graph-aware candidate registration, explicit
+selection, capability-gap discovery and bounded Engine execution. Do not
+relabel Maze4x4 artifacts or let registration imply activation. Do not add
+automatic restart unless its ownership and operator gates are enforceable.
+Other Praxis trainer profiles remain unsupported.
 
 Evidence to advance: `src/training_supervisor.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/`, and the
