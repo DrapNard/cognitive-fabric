@@ -70,9 +70,12 @@ selection with exact run/contract digests preserved. A server integration test
 starts with the current exact graph pair binding and requires operator
 approval; it does not execute a graph task. The graph Engine route is covered
 by a unit integration path using fixture Solver/Critic weights; it verifies
-message handoff, at most one revision and compiled checker authority, not
-learned task quality. A full HTTP task using trained candidates is still
-outstanding.
+message handoff, at most one revision and compiled checker authority. The
+trained-artifact CLI lifecycle regression now loads its selected trained pair
+into the Engine and completes a two-node graph task through Solver→Critic (and
+optional feedback); the trace pins both roles and the contract. This trivial
+graph establishes integration only, not learned reasoning quality. A full HTTP
+task using trained candidates remains outstanding.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 

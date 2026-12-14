@@ -50,11 +50,12 @@ starts this configuration without running a graph task. The Engine now runs a
 selected graph pair through Solver→Critic and permits one feedback Solver retry
 under the original task's budgets, cancellation and resource admission. Its
 unit integration test uses fixture weights and confirms message handoff and
-compiled verification, not learned quality or full server task execution using
-trained pair artifacts. Next, exercise trained pair artifacts over the HTTP
-task path, and cover revision exhaustion, Critic cancellation, replacement and
-rollback pinning during in-flight work. Ordinary unpaired graph tasks continue
-to use the selected Solver and compiled verifier.
+compiled verification. The trained-artifact CLI lifecycle test now executes
+the selected pair on a trivial two-node Engine task after rollback, but does
+not exercise the HTTP server path or learned route quality. Next, run trained
+pair artifacts over the HTTP task path, and cover revision exhaustion, Critic
+cancellation, replacement and rollback pinning during in-flight work. Ordinary
+unpaired graph tasks continue to use the selected Solver and compiled verifier.
 
 A durable CPU job trained Praxis v2 from 512/128/128 generated
 train/validation/test examples (5,120 updates); the same-runner held-out

@@ -50,8 +50,11 @@ execute a graph task. The Engine consumes a selected graph pair through Solver,
 Critic and at most one feedback Solver retry. Calls, cycles, cancellation and
 resource admission share the original task limits. A unit integration test
 verifies message handoff and that the compiled shortest-path checker remains
-the only acceptance authority; it uses fixture weights rather than trained
-candidate artifacts. A server task run with trained pair candidates is still
+the only acceptance authority using fixture weights. The trained-artifact CLI
+lifecycle integration separately trains and registers both roles, exercises
+pair replacement/rollback, then loads the selected pair in Engine and completes
+a two-node graph task. This checks integration on a trivial graph, not learned
+reasoning quality. A server task run with trained pair candidates is still
 unverified. Same-runner Critic quality remains poor and is not an approval
 signal.
 

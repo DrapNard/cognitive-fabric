@@ -1,11 +1,13 @@
 #![cfg(target_os = "linux")]
 
+use cogfabric::{config::Config, engine::Engine, store::Store};
 use serde_json::Value;
 use std::{
     fs,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -201,8 +203,8 @@ fn train_and_register_candidate(home: &Path, preparation: &Path, capability: &st
     candidate["id"].as_str().unwrap().to_owned()
 }
 
-#[test]
-fn graph_pair_binding_selects_replacement_and_rolls_back_to_exact_previous_pin() {
+#[tokio::test]
+async fn graph_pair_binding_selects_rolls_back_and_executes_exact_trained_artifacts() {
     let home = TemporaryHome::new();
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let solver_runner = build_runner(&repository, "noesis_graph_path");
@@ -342,4 +344,83 @@ fn graph_pair_binding_selects_replacement_and_rolls_back_to_exact_previous_pin()
     assert_eq!(history[0], first_selection);
     assert_eq!(history[1], replacement_selection);
     assert_eq!(history[2], rollback);
+
+    let store = Arc::new(Store::open(&home.path().join("fabric.sqlite3")).unwrap());
+    let selection = store
+        .current_graph_noesis_pair_binding_selection()
+        .unwrap()
+        .unwrap();
+    assert_eq!(selection.binding_id, first_binding["id"]);
+    let pair_artifacts = store
+        .graph_noesis_pair_binding_artifacts(
+            &selection.binding_id,
+            &home.path().join("training-artifacts"),
+        )
+        .unwrap();
+    let engine = Engine::new(Config::default(), store.clone())
+        .with_registered_graph_noesis_pair_binding_and_selection(
+            pair_artifacts.clone(),
+            selection,
+            true,
+        )
+        .unwrap();
+    let outcome = engine
+        .run(
+            r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+            "research",
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, "completed");
+    assert!((2..=3).contains(&outcome.calls));
+    let trace = store.task(&outcome.task_id).unwrap();
+    let events = trace["events"].as_array().unwrap();
+    let pair_pin = events
+        .iter()
+        .find(|event| event["kind"] == "native_graph_path_task_pin")
+        .unwrap();
+    assert_eq!(pair_pin["payload"]["candidate_id"], solver_one);
+    assert_eq!(pair_pin["payload"]["critic_candidate_id"], critic);
+    assert_eq!(
+        pair_pin["payload"]["pair_run_sha256"],
+        first_binding["pair_run_sha256"]
+    );
+    assert_eq!(
+        pair_pin["payload"]["pair_contract_sha256"],
+        first_binding["pair_contract_sha256"]
+    );
+    let solver_step = events
+        .iter()
+        .find(|event| {
+            event["kind"] == "native_graph_path_step" && event["payload"]["revision"] == 0
+        })
+        .unwrap();
+    let critic_step = events
+        .iter()
+        .find(|event| event["kind"] == "native_graph_path_critic")
+        .unwrap();
+    assert_eq!(
+        solver_step["payload"]["next_peer_message_sha256"],
+        critic_step["payload"]["solver_message_sha256"]
+    );
+    assert!(events.iter().any(|event| {
+        event["kind"] == "verification"
+            && event["payload"]["criterion"] == "shortest_path/v1"
+            && event["payload"]["verified"] == true
+    }));
+    if let Some(revision) = events
+        .iter()
+        .find(|event| event["kind"] == "native_graph_path_revision_requested")
+    {
+        let feedback_step = events
+            .iter()
+            .find(|event| {
+                event["kind"] == "native_graph_path_step" && event["payload"]["revision"] == 1
+            })
+            .unwrap();
+        assert_eq!(
+            feedback_step["payload"]["solver_peer_message_sha256"],
+            revision["payload"]["peer_message_sha256"]
+        );
+    }
 }
