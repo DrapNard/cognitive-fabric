@@ -88,11 +88,14 @@ equivalence, or neural quality.
 
 The regressions also assert exactly one durable checkpoint event for each
 adopted orphan checkpoint step and the final checkpoint persisted on
-interruption.
+interruption. The Noesis recovery CLI additionally injects an audit failure
+during adoption: the job remains running with no checkpoint reference/event,
+the exact immutable blob is retained, and a subsequent retry adopts that same
+blob before training resumes.
 
-**Next verifiable slice:** exercise recovery around every durable transition,
-including process death during checkpoint adoption and idempotent audit events.
-Then add automatic bounded
+**Next verifiable slice:** exercise actual process death in the blob-published,
+database-uncommitted adoption window, then continue crash-boundary coverage
+around each durable transition. Add automatic bounded
 supervisor restart only if it can preserve lease ownership, operator approval,
 and retry limits. Keep candidates inactive until a separate reviewed
 selection. Other Praxis trainer profiles remain unsupported.

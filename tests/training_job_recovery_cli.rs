@@ -382,6 +382,46 @@ fn cli_refuses_live_orphan_then_adopts_and_resumes_its_exact_checkpoint() {
     assert!(orphan_step >= first_step);
 
     let recoverable = require_success(run(&home, &["training-job", "show", &id]));
+    let database = home.join("fabric.sqlite3");
+    let db = rusqlite::Connection::open(&database).unwrap();
+    db.execute_batch("CREATE TRIGGER deny_checkpoint_adoption BEFORE INSERT ON training_job_events WHEN NEW.kind='checkpointed' BEGIN SELECT RAISE(ABORT,'injected adoption audit failure'); END;")
+        .unwrap();
+    drop(db);
+    let failed_adoption = run(
+        &home,
+        &[
+            "training-job",
+            "execute",
+            &id,
+            &recoverable["revision"].as_u64().unwrap().to_string(),
+            "--approve",
+        ],
+    );
+    assert!(!failed_adoption.status.success());
+    let after_failed_adoption = require_success(run(&home, &["training-job", "show", &id]));
+    assert_eq!(after_failed_adoption["state"], "running");
+    assert!(after_failed_adoption["checkpoint_step"].is_null());
+    let checkpoint_root = home.join("training-checkpoints").join(&id);
+    let digest = cogfabric::store::sha256(&orphan_checkpoint);
+    assert_eq!(
+        fs::read(checkpoint_root.join(format!("{digest}.ckpt").as_str())).unwrap(),
+        orphan_checkpoint,
+        "failed adoption may leave only the exact immutable checkpoint blob"
+    );
+    let db = rusqlite::Connection::open(&database).unwrap();
+    let checkpoint_events: i64 = db
+        .query_row(
+            "SELECT count(*) FROM training_job_events WHERE job_id=?1 AND kind='checkpointed'",
+            [&id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(checkpoint_events, 0);
+    db.execute_batch("DROP TRIGGER deny_checkpoint_adoption")
+        .unwrap();
+    drop(db);
+
+    let recoverable = require_success(run(&home, &["training-job", "show", &id]));
     let mut resumed =
         SupervisedCli::spawn(&home, &id, recoverable["revision"].as_u64().unwrap() as u32);
     let resumed_pid = resumed.runner_pid();

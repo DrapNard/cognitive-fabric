@@ -9747,3 +9747,21 @@ Validation on this revision: `cargo fmt --all -- --check`,
 `cargo clippy --all-targets -- -D warnings`, and `git diff --check` pass. The
 all-target run retains its existing ignored artifact-dependent and installed
 client tests; no live provider or physical memory behavior was tested.
+
+## Orphan checkpoint adoption audit failure — 2026-12-14
+
+`tests/training_job_recovery_cli.rs` now injects a SQLite trigger failure during
+orphan checkpoint adoption, after the run lease is released. It verifies the
+failed command leaves the durable job in `running` with no checkpoint reference
+or `checkpointed` event, while the content-addressed checkpoint blob remains
+byte-identical. After removing the trigger, a second CLI execution adopts that
+same blob and resumes the pinned Noesis runner; the existing checks validate
+the exact resume bytes and one event for the adopted checkpoint. This exercises
+transaction failure/retry behavior, not an actual process kill between file
+publication and SQLite commit; that crash window remains open in the queue.
+
+Validation: `cargo test --test training_job_recovery_cli` passed, followed by
+`cargo fmt --all -- --check`, `cargo check --all-targets`,
+`cargo clippy --all-targets -- -D warnings`, and `cargo test --all-targets`;
+all commands passed. The root suite retains its existing ignored
+artifact-dependent and installed-client tests.
