@@ -14,13 +14,19 @@ use clap::Parser;
 use cogfabric_jev_model::{
     checkpoint_bytes,
     modular_noesis::{
-        ModularNoesisManifest, ModularNoesisModel, ModularNoesisTrainInput, NoesisMechanism,
+        encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel, ModularNoesisTrainInput,
+        NoesisMechanism,
     },
 };
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 use serde::Serialize;
-use std::{collections::HashSet, fs, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::PathBuf,
+};
 
 const SIDE: usize = 6;
 const CELLS: usize = SIDE * SIDE;
@@ -52,6 +58,9 @@ struct Args {
     learning_rate: f64,
     #[arg(long, default_value = "/tmp/jev-noesis-role-objectives.json")]
     report: PathBuf,
+    /// Optional directory for immutable, load-validated Planner/Reflector bundles.
+    #[arg(long)]
+    artifacts_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -121,8 +130,21 @@ struct Report {
     planner_objective: &'static str,
     reflector_objective: &'static str,
     semantics: &'static str,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    artifacts: Vec<ArtifactRecord>,
     results: Vec<SeedResult>,
     limitations: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct ArtifactRecord {
+    seed: u64,
+    role: &'static str,
+    path: String,
+    bundle_sha256: String,
+    checkpoint_sha256: String,
+    task_schema_id: Option<String>,
+    parameter_count: usize,
 }
 
 fn main() -> Result<()> {
@@ -140,9 +162,13 @@ fn main() -> Result<()> {
         !args.report.exists(),
         "refusing to overwrite an existing report"
     );
+    if let Some(directory) = &args.artifacts_dir {
+        fs::create_dir_all(directory)?;
+    }
 
     let device = Device::flex();
     let mut results = Vec::new();
+    let mut artifacts = Vec::new();
     for seed in args.seeds.iter().copied() {
         let train = make_split(args.train_mazes, seed, 0x0054_5241_494e);
         let validation = make_split(args.validation_mazes, seed, 0x0056_414c_4944);
@@ -168,6 +194,22 @@ fn main() -> Result<()> {
                 && planner_manifest.mechanism != reflector_manifest.mechanism,
             "role comparison must use independent same-capacity models"
         );
+        if let Some(directory) = &args.artifacts_dir {
+            artifacts.push(write_role_artifact(
+                directory,
+                seed,
+                "planner",
+                &planner,
+                &planner_manifest,
+            )?);
+            artifacts.push(write_role_artifact(
+                directory,
+                seed,
+                "reflector",
+                &reflector,
+                &reflector_manifest,
+            )?);
+        }
         results.push(SeedResult {
             seed,
             train_mazes: train.len(),
@@ -206,6 +248,7 @@ fn main() -> Result<()> {
         planner_objective: "Recurrent action prediction along verifier-constructed routes through two ordered mandatory waypoints and a goal; score complete autonomous ordered-route success.",
         reflector_objective: "Candidate-conditioned recurrent control over generated successful, incomplete, looping, and illegal trajectories; predict continue/revise/explore/backtrack/terminate and localize the observed failure cell.",
         semantics: "Both roles use independent same-capacity Arche models. Planner recurrence carries across one complete route and resets per maze. Reflector recurrence carries within one candidate trajectory and resets for every candidate. Each candidate prefix is evaluated independently.",
+        artifacts,
         results,
         limitations: vec![
             "fixed 6x6 padded grid family; no external benchmark dataset",
@@ -221,6 +264,47 @@ fn main() -> Result<()> {
     fs::write(&args.report, serde_json::to_vec_pretty(&report)?)?;
     println!("wrote {}", args.report.display());
     Ok(())
+}
+
+fn write_role_artifact(
+    directory: &std::path::Path,
+    seed: u64,
+    role: &'static str,
+    model: &ModularNoesisModel,
+    manifest: &ModularNoesisManifest,
+) -> Result<ArtifactRecord> {
+    use sha2::{Digest, Sha256};
+
+    ensure!(
+        manifest.mechanism.canonical_name() == role,
+        "artifact role does not match model manifest"
+    );
+    let checkpoint = checkpoint_bytes(model)?;
+    ensure!(
+        manifest.checkpoint_sha256 == format!("{:x}", Sha256::digest(&checkpoint)),
+        "artifact checkpoint changed after manifest creation"
+    );
+    let manifest_bytes = manifest.to_json_bytes()?;
+    let bundle = encode_artifact_bundle(&manifest_bytes, &checkpoint)?;
+    let bundle_sha256 = format!("{:x}", Sha256::digest(&bundle));
+    let path = directory
+        .canonicalize()?
+        .join(format!("noesis-{role}-seed-{seed}.cgn"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.write_all(&bundle)?;
+    file.sync_all()?;
+    Ok(ArtifactRecord {
+        seed,
+        role,
+        path: path.display().to_string(),
+        bundle_sha256,
+        checkpoint_sha256: manifest.checkpoint_sha256.clone(),
+        task_schema_id: manifest.task_schema_id.clone(),
+        parameter_count: manifest.parameter_count,
+    })
 }
 
 fn new_model(mechanism: NoesisMechanism, device: &Device) -> Result<ModularNoesisModel> {
@@ -1244,5 +1328,34 @@ mod tests {
             .collect::<HashSet<_>>();
         assert!(planner_target < ACTIONS - 1);
         assert_eq!(reflector_targets, HashSet::from([1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn role_artifact_export_is_loadable_hash_pinned_and_never_overwrites() {
+        let directory =
+            std::env::temp_dir().join(format!("cgf-role-objectives-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let device = Device::flex();
+        let model = new_model(NoesisMechanism::Planner, &device).unwrap();
+        let manifest = manifest(&model, NoesisMechanism::Planner, 17, 1).unwrap();
+        let record = write_role_artifact(&directory, 17, "planner", &model, &manifest).unwrap();
+        let bytes = fs::read(&record.path).unwrap();
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            record.bundle_sha256,
+            format!("{:x}", Sha256::digest(&bytes))
+        );
+        let (manifest_bytes, checkpoint) =
+            cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&bytes).unwrap();
+        let loaded = cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes(
+            &manifest_bytes,
+            &checkpoint,
+            device,
+        )
+        .unwrap();
+        assert_eq!(loaded.manifest.checkpoint_sha256, record.checkpoint_sha256);
+        assert_eq!(loaded.manifest.model_id, manifest.model_id);
+        assert!(write_role_artifact(&directory, 17, "planner", &model, &manifest).is_err());
+        fs::remove_dir_all(directory).unwrap();
     }
 }

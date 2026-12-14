@@ -1,5 +1,21 @@
 # Current Rust implementation
 
+## Planner and Reflector artifact export — 2026-12-14
+
+`research/jev-lab/src/bin/noesis_role_objectives.rs` can optionally persist the
+trained Planner and Reflector checkpoints as versioned native Noesis bundles
+using `--artifacts-dir`. Each bundle is validated by the shared loader before
+writing, the report records bundle and checkpoint hashes, and create-new writes
+refuse to overwrite an existing artifact. A regression reloads an exported
+bundle and checks both hashes and overwrite rejection.
+
+A CPU smoke with seed 17, 16/8/8 train/validation/test mazes and one epoch wrote
+both 16,564-parameter artifacts. Planner ordered-route success was 0/8; the
+Reflector's candidate-pool selection score was 0.5. This proves export and
+loader compatibility, not useful competence. The artifacts currently carry no
+task-specific schema and do not enable Planner or Reflector routing on ordinary
+Engine tasks. Runtime integration and stronger training/evaluation remain open.
+
 ## Separate graph Explorer evaluation — 2026-12-14
 
 The research workspace now prepares immutable, input-only held-out graph
