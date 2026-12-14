@@ -31,10 +31,13 @@ Linux CLI recovery regression kills the supervisor after the first checkpoint,
 confirms a live runner still blocks retry, then verifies a new supervisor adopts
 the exact checkpoint bytes and completes the 3,200-update pinned job. The
 dataset and evaluator remain project-authored; this is lifecycle evidence, not
-independent evaluation or useful learned Critic quality. No graph Critic pair
-registry or Engine execution path exists yet. The original graph Solver and
-Maze4x4 schemas are unchanged; the
-compiled shortest-path checker remains the only acceptance authority.
+independent evaluation or useful learned Critic quality. Read-only expert and
+gap catalogs expose inactive graph Critic candidates against the exact Critic
+schema; they mark them unverified and require operator loading, without
+granting execution or permissions. No graph Critic pair registry or Engine
+execution path exists yet. The original graph Solver and Maze4x4 schemas are
+unchanged; the compiled shortest-path checker remains the only acceptance
+authority.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 

@@ -315,21 +315,29 @@ fn native_candidate_options(
     capability: &str,
     requested: &VersionReq,
 ) -> Result<Vec<Value>> {
-    let task_schema_id = match capability {
-        "maze.solve" => {
-            cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID
-        }
-        "path.solve" => cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID,
+    let (task_schema_id, role) = match capability {
+        "maze.solve" => (
+            cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+            "solver",
+        ),
+        "path.solve" => (
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID,
+            "solver",
+        ),
+        "path.critic" => (
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID,
+            "critic",
+        ),
         _ => return Ok(Vec::new()),
     };
 
     // The catalog bridge describes inactive candidates for exact compiled
     // task schemas only; runtime loading and task permissions remain separate.
     let mut statement = db.prepare(
-        "SELECT id,version,architecture_id,architecture_revision,artifact_sha256,artifact_bytes,state FROM native_model_candidates WHERE capability=?1 AND role='solver' ORDER BY version DESC LIMIT 33",
+        "SELECT id,version,architecture_id,architecture_revision,artifact_sha256,artifact_bytes,state FROM native_model_candidates WHERE capability=?1 AND role=?2 ORDER BY version DESC LIMIT 33",
     )?;
     let rows = statement
-        .query_map([capability], |row| {
+        .query_map([capability, role], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, u32>(1)?,
@@ -375,7 +383,7 @@ fn native_candidate_options(
             "candidate_version":version,
             "candidate_semver_version":candidate_version.to_string(),
             "capability":capability,
-            "role":"solver",
+            "role":role,
             "architecture_id":architecture_id,
             "architecture_revision":architecture_revision,
             "artifact_sha256":artifact_sha256,
@@ -872,7 +880,7 @@ mod tests {
     use crate::store::{self, Document};
 
     #[test]
-    fn skill_lookup_exposes_native_solver_candidates_as_unavailable_options() {
+    fn skill_lookup_exposes_native_noesis_candidates_as_unavailable_options() {
         let store = Store::in_memory().unwrap();
         store::bootstrap(&store).unwrap();
         let candidate_id = uuid::Uuid::new_v4().to_string();
@@ -888,6 +896,11 @@ mod tests {
             db.execute(
                 "INSERT INTO native_model_candidates(id,capability,role,version,job_id,spec_sha256,trainer_sha256,architecture_id,architecture_revision,artifact_sha256,artifact_bytes,evaluation_sha256,state,created) VALUES(?1,'path.solve','solver',2,'missing-graph-job',?2,?3,'jev.arche.modular_noesis/v2','2',?4,2048,?5,'inactive',1.0)",
                 rusqlite::params![uuid::Uuid::new_v4().to_string(), "e".repeat(64), "f".repeat(64), "1".repeat(64), "2".repeat(64)],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO native_model_candidates(id,capability,role,version,job_id,spec_sha256,trainer_sha256,architecture_id,architecture_revision,artifact_sha256,artifact_bytes,evaluation_sha256,state,created) VALUES(?1,'path.critic','critic',3,'missing-graph-critic-job',?2,?3,'jev.arche.modular_noesis/v2','2',?4,3072,?5,'inactive',1.0)",
+                rusqlite::params![uuid::Uuid::new_v4().to_string(), "5".repeat(64), "6".repeat(64), "3".repeat(64), "4".repeat(64)],
             )
             .unwrap();
             db.pragma_update(None, "foreign_keys", "ON").unwrap();
@@ -921,6 +934,24 @@ mod tests {
             cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID
         );
         assert_eq!(graph_options[0]["catalog_executable"], false);
+        let critic_options = lookup(&store, "path.critic", "^3").unwrap()
+            ["native_candidate_options"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(critic_options.len(), 1);
+        assert_eq!(critic_options[0]["role"], "critic");
+        assert_eq!(
+            critic_options[0]["task_schema_id"],
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID
+        );
+        assert_eq!(critic_options[0]["catalog_executable"], false);
+        assert_eq!(critic_options[0]["permissions_granted"], false);
+        assert_eq!(critic_options[0]["quality_proven"], false);
+        assert_eq!(
+            critic_options[0]["engine_load_requires_operator_approval"],
+            true
+        );
         assert!(
             lookup(&store, "maze.solve", "^2").unwrap()["native_candidate_options"]
                 .as_array()

@@ -40,6 +40,9 @@ fn inactive_native_candidate_options(
                 "path.solve" => {
                     Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID.to_owned())
                 }
+                "path.critic" => Some(
+                    cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID.to_owned(),
+                ),
                 _ => None,
             },
             candidate_id: candidate.id,
@@ -424,6 +427,18 @@ mod tests {
             graph_options[0].task_schema_id.as_deref(),
             Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID)
         );
+
+        let mut graph_critic = native_candidate("graph-critic", "path.critic", "inactive");
+        graph_critic.role = "critic".into();
+        let critic_options = inactive_native_candidate_options([graph_critic], "path.critic");
+        assert_eq!(critic_options.len(), 1);
+        assert_eq!(critic_options[0].role, "critic");
+        assert_eq!(
+            critic_options[0].task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID)
+        );
+        assert!(!critic_options[0].verified);
+        assert!(critic_options[0].requires_operator_load);
     }
 
     #[test]

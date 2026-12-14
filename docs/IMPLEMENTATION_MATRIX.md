@@ -39,8 +39,10 @@ A Linux supervisor-crash regression kills the parent after the first checkpoint,
 denies retry while the runner still owns its lease, verifies exact checkpoint
 byte adoption after the runner exits, and finishes the 3,200-update job. The
 procedural data and evaluator are project-authored, so this is lifecycle
-evidence only. No graph Critic pair registry, Engine route, or learned
-Solver↔Critic communication exists. The compiled
+evidence only. Read-only expert and gap catalogs expose inactive graph Critic
+candidates against the exact Critic schema; they remain unverified and require
+operator loading, with no execution or permissions granted. No graph Critic pair
+registry, Engine route, or learned Solver↔Critic communication exists. The compiled
 shortest-path checker remains the only acceptance authority.
 
 ## Praxis evaluator execution receipt — 2026-12-14
