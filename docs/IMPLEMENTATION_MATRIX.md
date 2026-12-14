@@ -9773,6 +9773,13 @@ state and single audit event, while retry from the stale revision is refused.
 They do not cover process death at every other training transition or automatic
 restart.
 
+`process_death_after_training_failure_commit_keeps_one_failed_event` adds the
+terminal failure boundary: the fixture job is first started, then a child
+commits `failed` with the fixed `test_failure` reason and is killed after
+commit. Reopening verifies the terminal state and one failure event; retry from
+the pre-failure revision is refused without appending another event. The
+transition still exposes only bounded reason codes, not arbitrary failure text.
+
 Validation: the crash-window and post-commit regressions pass with
 `cargo test --lib process_death_after_ -- --nocapture`. The full
 `cargo fmt --all -- --check`, `cargo check --all-targets`,
@@ -9835,7 +9842,7 @@ report does not approve model selection.
 Validation on this revision: `cargo fmt --all -- --check`,
 `cargo check --all-targets`, `cargo test --all-targets`,
 `cargo clippy --all-targets -- -D warnings`, and `git diff --check` pass. The
-all-target suite reports 988 library passes, 2 ignored, 16 binary passes and all
+all-target suite reports 989 library passes, 2 ignored, 16 binary passes and all
 executed integration targets passing. Existing artifact-dependent and
-installed-client tests remain ignored. Remaining durable transitions and
-automatic supervisor restart are still untested.
+installed-client tests remain ignored. Interrupted/resumed and orphan-recovery
+boundaries plus automatic supervisor restart remain untested.

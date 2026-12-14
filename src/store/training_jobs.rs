@@ -1872,6 +1872,11 @@ mod tests {
                 "cancel" => {
                     store.cancel_training_job(&id, job.revision).unwrap();
                 }
+                "fail" => {
+                    store
+                        .fail_training_job(&id, job.revision, "test_failure")
+                        .unwrap();
+                }
                 other => panic!("unknown child transition action: {other}"),
             }
             panic!("committed transition barrier did not stop the child");
@@ -1885,7 +1890,13 @@ mod tests {
         let database = root.join("fabric.sqlite3");
         let checkpoint_root = root.join("training-checkpoints");
         let store = Store::open(&database).unwrap();
-        let job = store.create_training_job(spec()).unwrap();
+        let mut job = store.create_training_job(spec()).unwrap();
+        if action == "fail" {
+            job = store
+                .start_training_job(&job.id, job.revision, &checkpoint_root)
+                .unwrap();
+            assert_eq!(job.state, TrainingJobState::Running);
+        }
         drop(store);
 
         let marker = root.join("transition-committed");
@@ -1941,6 +1952,7 @@ mod tests {
         let retry = match action {
             "start" => store.start_training_job(&job.id, job.revision, &checkpoint_root),
             "cancel" => store.cancel_training_job(&job.id, job.revision),
+            "fail" => store.fail_training_job(&job.id, job.revision, "test_failure"),
             _ => unreachable!(),
         };
         assert!(retry.is_err());
@@ -1977,6 +1989,16 @@ mod tests {
             "process_death_after_training_cancel_commit_keeps_one_cancelled_event",
             TrainingJobState::Cancelled,
             "cancelled",
+        );
+    }
+
+    #[test]
+    fn process_death_after_training_failure_commit_keeps_one_failed_event() {
+        assert_committed_transition_survives_child_death(
+            "fail",
+            "process_death_after_training_failure_commit_keeps_one_failed_event",
+            TrainingJobState::Failed,
+            "failed",
         );
     }
 
