@@ -64,10 +64,13 @@ candidate route diagnostics, then add a durable inactive Solver/Critic pair
 binding and optional bounded Engine route. Charge both role calls to the
 original task budget, preserve exact pair/artifact pins through replacement
 and rollback, and keep the compiled checker authoritative. In parallel, obtain
-an externally reviewed route snapshot; Moving AI Lab data can supply external
-map topology and endpoints, but not independent dispatch labels. Improve
-standalone Solver performance without weakening the checker. Keep candidate
-evaluation and approval provenance distinct from task verification.
+an externally reviewed route snapshot. The [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
+provide map topology and scenario endpoints in the [documented map/scenario
+format](https://movingai.com/benchmarks/formats.html), under ODbL attribution;
+they do not independently supply CGF's executor-availability or dispatch
+labels. Improve standalone Solver performance without weakening the checker.
+Keep candidate evaluation and approval provenance distinct from task
+verification.
 
 Evidence to advance: `crates/cogfabric-jev-model/src/praxis_task_schema.rs`,
 `src/engine.rs`, `src/store/native_candidates.rs`,
