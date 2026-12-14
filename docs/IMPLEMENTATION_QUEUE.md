@@ -87,7 +87,8 @@ regressions; they do not prove automatic service restart, uninterrupted-run
 equivalence, or neural quality.
 
 The regressions also assert exactly one durable checkpoint event for each
-recovered and interrupted optimizer step.
+adopted orphan checkpoint step and the final checkpoint persisted on
+interruption.
 
 **Next verifiable slice:** exercise recovery around every durable transition,
 including process death during checkpoint adoption and idempotent audit events.
