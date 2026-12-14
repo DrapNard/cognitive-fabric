@@ -1,5 +1,22 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Shared CLI orphan training recovery path — 2026-12-14
+
+**Status: Implemented for the existing format-2 Praxis and Noesis recovery
+paths.** `src/main.rs` now shares run-root and per-job directory validation,
+exclusive run-lease acquisition, bounded checkpoint reads, and the decision
+between adopting a strictly newer validated checkpoint and recording an
+interruption. Praxis outcome/maze-dispatch and Noesis checkpoints still use
+their distinct role-specific validators. The shared path rejects symlinked
+run roots and job directories before lease acquisition or durable state change.
+`orphan_recovery_path_tests::symlinked_training_run_root_is_rejected_without_state_change`
+and `noesis_orphan_recovery_tests::orphan_recovery_waits_for_live_runner_then_adopts_its_checkpoint`
+both passed in a focused binary test run (2 passed). The required formatting,
+all-target check, all-target test, and warning-denied Clippy commands all pass.
+Artifact- and installed-client-dependent smoke tests remain ignored by their
+documented prerequisites. This is manual recovery, not automatic supervisor
+restart or hostile filesystem isolation.
+
 ## Adversarial episodic project memory boundary — 2026-12-13
 
 **Status: Implemented for the Maze4x4 Engine route.** A new Engine regression

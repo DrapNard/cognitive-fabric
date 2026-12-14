@@ -103,12 +103,17 @@ commits can be retried; it returns the same inactive candidate and retains one
 registration event. Both registries reject retries if any pinned job or
 artifact identity differs.
 
-**Next verifiable slice:** inspect whether the CLI's duplicate recovery paths
-can be factored into one lease-safe path without changing bounded checkpoint
-adoption behavior, then test both solver and Praxis families against it. Do not
-add automatic restart unless its ownership and operator gates are enforceable.
-Keep candidates inactive until a separate reviewed selection. Other Praxis
-trainer profiles remain unsupported.
+Praxis and Noesis CLI orphan recovery now share one bounded path and lease
+implementation while retaining their separate checkpoint validators. Both
+reject a symlinked `training-runs` root and per-job run directory before
+acquiring the lease or changing durable job state; a focused regression proves
+the root-symlink denial leaves state and audit events unchanged.
+
+**Next verifiable slice:** connect one non-maze capability gap through reviewed
+data preparation, native training, inactive registration, explicit selection,
+and a subsequent bounded task. Do not add automatic restart unless its
+ownership and operator gates are enforceable. Keep candidates inactive until a
+separate reviewed selection. Other Praxis trainer profiles remain unsupported.
 
 Evidence to advance: `src/training_supervisor.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/`, and the

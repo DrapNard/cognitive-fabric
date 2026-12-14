@@ -1643,6 +1643,56 @@ fn validate_praxis_maze_dispatch_checkpoint_for_job(
     Ok(checkpoint)
 }
 
+fn recover_orphaned_training_job_from_checkpoint(
+    store: &Store,
+    cfg: &Config,
+    job: &cogfabric::store::training_jobs::TrainingJob,
+    expected_revision: u32,
+    validate_checkpoint_step: impl FnOnce(&[u8]) -> Result<u32>,
+) -> Result<(
+    cogfabric::store::training_jobs::TrainingJob,
+    cogfabric::training_supervisor::TrainingRunLease,
+)> {
+    use cogfabric::store::training_jobs::TrainingJobState;
+    anyhow::ensure!(
+        job.state == TrainingJobState::Running && job.revision == expected_revision,
+        "Orphan recovery requires the expected running training job revision"
+    );
+    let run_root = cfg.home.join("training-runs");
+    let run_root_metadata = fs::symlink_metadata(&run_root)?;
+    anyhow::ensure!(
+        run_root_metadata.is_dir() && !run_root_metadata.file_type().is_symlink(),
+        "Training run root must be a real directory"
+    );
+    let run_directory = run_root.join(&job.id);
+    let run_metadata = fs::symlink_metadata(&run_directory)?;
+    anyhow::ensure!(
+        run_metadata.is_dir() && !run_metadata.file_type().is_symlink(),
+        "Training run directory must be a real directory"
+    );
+    let lease = cogfabric::training_supervisor::TrainingRunLease::acquire(
+        &run_directory.join("runner.lock"),
+        false,
+    )?;
+    let orphan_checkpoint = security::read_regular_bytes(
+        &run_directory.join("training-state.ckpt"),
+        cogfabric::store::training_jobs::MAX_CHECKPOINT_BYTES,
+    )
+    .and_then(|bytes| validate_checkpoint_step(&bytes).map(|step| (bytes, step)));
+    let recovered = match orphan_checkpoint {
+        Ok((bytes, step)) if step > job.checkpoint_step.unwrap_or_default() => store
+            .checkpoint_training_job(
+                &job.id,
+                expected_revision,
+                step,
+                &bytes,
+                &cfg.home.join("training-checkpoints"),
+            )?,
+        _ => store.recover_orphaned_training_job(&job.id, expected_revision)?,
+    };
+    Ok((recovered, lease))
+}
+
 fn recover_orphaned_praxis_training_job(
     store: &Store,
     cfg: &Config,
@@ -1672,47 +1722,24 @@ fn recover_orphaned_praxis_training_job(
         &job.spec.trainer_revision,
         &cfg.home.join("training-runners"),
     )?;
-    let run_directory = cfg.home.join("training-runs").join(&job.id);
-    let directory_metadata = fs::symlink_metadata(&run_directory)?;
-    anyhow::ensure!(
-        directory_metadata.is_dir() && !directory_metadata.file_type().is_symlink(),
-        "Praxis run directory must be a real directory"
-    );
-    let lease = cogfabric::training_supervisor::TrainingRunLease::acquire(
-        &run_directory.join("runner.lock"),
-        false,
-    )?;
-    let orphan = security::read_regular_bytes(
-        &run_directory.join("training-state.ckpt"),
-        cogfabric::store::training_jobs::MAX_CHECKPOINT_BYTES,
-    )
-    .and_then(|bytes| {
-        let step = if matches!(
+    recover_orphaned_training_job_from_checkpoint(store, cfg, job, expected_revision, |bytes| {
+        if matches!(
             job.spec.trainer_config,
             Some(TrainingJobConfig::PraxisMazeDispatch { .. })
         ) {
-            validate_praxis_maze_dispatch_checkpoint_for_job(job, &runner.sha256, &bytes)?
-                .metadata
-                .completed_updates
+            Ok(
+                validate_praxis_maze_dispatch_checkpoint_for_job(job, &runner.sha256, bytes)?
+                    .metadata
+                    .completed_updates,
+            )
         } else {
-            validate_praxis_checkpoint_for_job(job, &runner.sha256, &bytes)?
-                .metadata
-                .completed_updates
-        };
-        Ok((bytes, step))
-    });
-    let recovered = match orphan {
-        Ok((bytes, step)) if step > job.checkpoint_step.unwrap_or_default() => store
-            .checkpoint_training_job(
-                &job.id,
-                expected_revision,
-                step,
-                &bytes,
-                &cfg.home.join("training-checkpoints"),
-            )?,
-        _ => store.recover_orphaned_training_job(&job.id, expected_revision)?,
-    };
-    Ok((recovered, lease))
+            Ok(
+                validate_praxis_checkpoint_for_job(job, &runner.sha256, bytes)?
+                    .metadata
+                    .completed_updates,
+            )
+        }
+    })
 }
 
 fn recover_orphaned_noesis_training_job(
@@ -1730,42 +1757,86 @@ fn recover_orphaned_noesis_training_job(
         job.state == TrainingJobState::Running && job.revision == expected_revision,
         "Orphan recovery requires the expected running job revision"
     );
-    let run_root = cfg.home.join("training-runs");
-    let run_root_metadata = fs::symlink_metadata(&run_root)?;
-    anyhow::ensure!(
-        run_root_metadata.is_dir() && !run_root_metadata.file_type().is_symlink(),
-        "Orphaned training run root must be a real directory"
-    );
-    let run_directory = run_root.join(&job.id);
-    let run_metadata = fs::symlink_metadata(&run_directory)?;
-    anyhow::ensure!(
-        run_metadata.is_dir() && !run_metadata.file_type().is_symlink(),
-        "Orphaned training run directory must be a real directory"
-    );
-    let lease = cogfabric::training_supervisor::TrainingRunLease::acquire(
-        &run_directory.join("runner.lock"),
-        false,
-    )?;
-    let orphan_checkpoint = security::read_regular_bytes(
-        &run_directory.join("training-state.ckpt"),
-        cogfabric::store::training_jobs::MAX_CHECKPOINT_BYTES,
-    )
-    .and_then(|bytes| {
-        let checkpoint = validate_noesis_checkpoint_for_job(job, &bytes)?;
-        Ok((bytes, checkpoint.metadata.completed_updates))
-    });
-    let recovered = match orphan_checkpoint {
-        Ok((bytes, step)) if step > job.checkpoint_step.unwrap_or_default() => store
-            .checkpoint_training_job(
-                &job.id,
-                expected_revision,
-                step,
-                &bytes,
-                &cfg.home.join("training-checkpoints"),
-            )?,
-        _ => store.recover_orphaned_training_job(&job.id, expected_revision)?,
+    recover_orphaned_training_job_from_checkpoint(store, cfg, job, expected_revision, |bytes| {
+        Ok(validate_noesis_checkpoint_for_job(job, bytes)?
+            .metadata
+            .completed_updates)
+    })
+}
+
+#[cfg(test)]
+mod orphan_recovery_path_tests {
+    use super::recover_orphaned_training_job_from_checkpoint;
+    use cogfabric::store::training_jobs::{
+        TrainingJobSpec, TrainingJobState, NOESIS_ROLE_TRAINER_REVISION,
     };
-    Ok((recovered, lease))
+    use cogfabric::store::Store;
+    use std::os::unix::fs::{symlink, DirBuilderExt};
+    use uuid::Uuid;
+
+    #[test]
+    fn symlinked_training_run_root_is_rejected_without_state_change() {
+        let root = std::env::temp_dir().join(format!("orphan-run-root-{}", Uuid::new_v4()));
+        let outside = root.join("outside");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&outside)
+            .unwrap();
+        symlink(&outside, root.join("training-runs")).unwrap();
+
+        let store = Store::in_memory().unwrap();
+        let job = store
+            .create_training_job(TrainingJobSpec {
+                format_version: 1,
+                capability: "noesis.solver.orphan_root_test".into(),
+                role: "solver".into(),
+                architecture_id: "arche.graph_recurrent".into(),
+                architecture_revision: "0.1.0".into(),
+                trainer_id: "jev_lab.noesis_roles".into(),
+                trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+                trainer_config: None,
+                dataset_sha256: cogfabric::store::sha256(b"dataset"),
+                train_split_sha256: cogfabric::store::sha256(b"train"),
+                validation_split_sha256: cogfabric::store::sha256(b"validation"),
+                test_split_sha256: cogfabric::store::sha256(b"test"),
+                source: "authored-fixture".into(),
+                license: "CC0".into(),
+                seed: 7,
+                max_epochs: 1,
+                max_updates: 16,
+                max_trainable_parameters: 100_000,
+                max_wall_seconds: 60,
+                max_cuda_vram_bytes: 0,
+            })
+            .unwrap();
+        let running = store
+            .start_training_job(&job.id, job.revision, &root.join("checkpoints"))
+            .unwrap();
+        let config = cogfabric::config::Config {
+            home: root.clone(),
+            ..cogfabric::config::Config::default()
+        };
+
+        assert!(recover_orphaned_training_job_from_checkpoint(
+            &store,
+            &config,
+            &running,
+            running.revision,
+            |_| Ok(1),
+        )
+        .is_err());
+        assert_eq!(
+            store.training_job(&job.id).unwrap().state,
+            TrainingJobState::Running
+        );
+        assert!(!store
+            .training_job_events(&job.id)
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == "interrupted"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
