@@ -158,14 +158,17 @@ documents the simplified `W`-as-blocked mapping, and skips locally unreachable
 cropped cases. This audit is not an independent evaluator or domain review;
 dispatcher labels and availability remain CGF-authored.
 
-**Next verifiable slice:** add an independent evaluator and externally sourced
-dispatch labels for the graph dispatcher, then validate the selected trained
-artifact on held-out cases without granting promotion authority. Keep this
-work separate from the Maze4x4 schema. The external input ledger does not
-supply executor-availability or dispatch labels, and same-runner evaluation
-is not independent evaluation. Obtain independent review of the task contract
-and label source before making quality claims. Other Noesis roles still do
-not participate in ordinary Engine orchestration. The durable pair
+**Next verifiable slice:** add a graph-specific outcome evaluator over
+externally sourced map/scenario inputs. Compare Solver-only, Solver/Critic,
+and dispatcher-selected execution under identical task budgets, and verify
+every answer with the compiled shortest-path checker. Keep executor
+availability and route-choice rules explicitly CGF-authored; Moving AI does
+not provide those labels. The evaluator should be separate from the dispatcher
+trainer and report source hashes, task/resource outcomes and provenance
+without granting promotion authority. Keep this work separate from the
+Maze4x4 schema. Same-runner agreement is not independent outcome evaluation.
+Other Noesis roles still do not participate in ordinary Engine orchestration.
+The durable pair
 selection/reload path, revision exhaustion, active-task pinning, replacement
 and rollback are covered with fixture artifacts; all calls remain under the
 original task budgets and the compiled checker remains authoritative. The
