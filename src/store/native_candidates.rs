@@ -712,6 +712,8 @@ impl Store {
             job.spec.trainer_id == training_jobs::PRAXIS_MAZE_DISPATCH_TRAINER_ID;
         let noesis_graph_path_candidate =
             job.spec.trainer_id == training_jobs::NOESIS_GRAPH_PATH_TRAINER_ID;
+        let noesis_graph_critic_candidate =
+            job.spec.trainer_id == training_jobs::NOESIS_GRAPH_CRITIC_TRAINER_ID;
         let praxis_candidate = job.spec.trainer_id
             == training_jobs::PRAXIS_ORCHESTRATION_TRAINER_ID
             || praxis_maze_dispatch_candidate;
@@ -758,6 +760,20 @@ impl Store {
                                     task_schema_id,
                                     ..
                                 }) if task_schema_id == training_jobs::NOESIS_GRAPH_PATH_SCHEMA_ID
+                            )
+                    } else if noesis_graph_critic_candidate {
+                        job.spec.trainer_revision
+                            == training_jobs::NOESIS_GRAPH_CRITIC_TRAINER_REVISION
+                            && job.spec.role == "critic"
+                            && job.spec.capability == "path.critic"
+                            && job.spec.architecture_id
+                                == training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                            && matches!(
+                                job.spec.trainer_config.as_ref(),
+                                Some(training_jobs::TrainingJobConfig::NoesisGraphCritic {
+                                    task_schema_id,
+                                    ..
+                                }) if task_schema_id == training_jobs::NOESIS_GRAPH_CRITIC_SCHEMA_ID
                             )
                     } else {
                         job.spec.trainer_id == training_jobs::NOESIS_ROLE_TRAINER_ID
@@ -814,23 +830,34 @@ impl Store {
                 test_graphs,
                 ..
             }) if noesis_graph_path_candidate => (*train_graphs, *test_graphs),
+            Some(training_jobs::TrainingJobConfig::NoesisGraphCritic {
+                train_graphs,
+                test_graphs,
+                ..
+            }) if noesis_graph_critic_candidate => (*train_graphs * 4, *test_graphs * 4),
             _ => {
                 return Err(anyhow!(
                     "Native candidate has no supported pinned training configuration"
                 ))
             }
         };
-        let update_multiplier = if praxis_candidate || job.spec.role == "solver" {
-            1
-        } else {
-            2
-        };
+        let update_multiplier =
+            if praxis_candidate || noesis_graph_critic_candidate || job.spec.role == "solver" {
+                1
+            } else {
+                2
+            };
         let expected_updates = u64::from(job.spec.max_epochs)
             .checked_mul(u64::from(train_instances))
             .and_then(|updates| updates.checked_mul(update_multiplier))
             .ok_or_else(|| anyhow!("Training optimizer update total overflow"))?;
         let identity = evaluation.get("dataset_identity");
-        let (expected_metric, expected_evaluator) = if noesis_graph_path_candidate {
+        let (expected_metric, expected_evaluator) = if noesis_graph_critic_candidate {
+            (
+                "same_runner_accuracy",
+                "noesis_graph_critic.same_runner_critic.v1",
+            )
+        } else if noesis_graph_path_candidate {
             (
                 "same_runner_test_success_rate",
                 "noesis_graph_path.same_runner_bfs.v1",
@@ -961,6 +988,15 @@ impl Store {
                         loaded.manifest.task_schema_id.as_deref()
                             == Some(training_jobs::NOESIS_GRAPH_PATH_SCHEMA_ID)
                             && job.spec.capability == "path.solve"
+                    } else if noesis_graph_critic_candidate {
+                        loaded.manifest.task_schema_id.as_deref()
+                            == Some(training_jobs::NOESIS_GRAPH_CRITIC_SCHEMA_ID)
+                            && job.spec.capability == "path.critic"
+                            && loaded.manifest.mechanism
+                                == cogfabric_jev_model::modular_noesis::NoesisMechanism::Critic
+                            && loaded.manifest.training_steps == expected_updates
+                            && loaded.manifest.parameter_count
+                                == training_jobs::NOESIS_GRAPH_CRITIC_PARAMETER_COUNT as usize
                     } else {
                         job.spec.capability != "path.solve"
                             && (job.spec.capability != "maze.solve"
@@ -1253,7 +1289,9 @@ fn native_candidate_evaluation_commit_test_barrier() -> Result<()> {
 mod tests {
     use super::*;
     use crate::store::training_jobs::{
-        TrainingJobConfig, TrainingJobSpec, TrainingResult, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+        TrainingJobConfig, TrainingJobSpec, TrainingResult, NOESIS_GRAPH_CRITIC_PARAMETER_COUNT,
+        NOESIS_GRAPH_CRITIC_SCHEMA_ID, NOESIS_GRAPH_CRITIC_TRAINER_ID,
+        NOESIS_GRAPH_CRITIC_TRAINER_REVISION, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
         NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID,
         NOESIS_GRAPH_PATH_TRAINER_REVISION, NOESIS_LEGACY_TRAINER_REVISION,
         NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID,
@@ -1350,6 +1388,146 @@ mod tests {
         store
             .register_native_candidate(&job.id, artifact_root)
             .unwrap()
+    }
+
+    #[test]
+    fn graph_critic_candidate_registers_inactive_with_exact_schema_and_metric_pins() {
+        let store = Store::in_memory().unwrap();
+        let root = std::env::temp_dir().join(format!("graph-critic-candidate-{}", Uuid::new_v4()));
+        let runner_root = root.join("runners");
+        let artifact_root = root.join("artifacts");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&runner_root)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&artifact_root)
+            .unwrap();
+        let runner = store
+            .register_training_runner(
+                NOESIS_GRAPH_CRITIC_TRAINER_ID,
+                NOESIS_GRAPH_CRITIC_TRAINER_REVISION,
+                b"\x7fELF-reviewed-graph-critic-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "path.critic".into(),
+            role: "critic".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_GRAPH_CRITIC_TRAINER_ID.into(),
+            trainer_revision: NOESIS_GRAPH_CRITIC_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisGraphCritic {
+                train_graphs: 8,
+                validation_graphs: 4,
+                test_graphs: 4,
+                learning_rate_micros: 1_000,
+                task_schema_id: NOESIS_GRAPH_CRITIC_SCHEMA_ID.into(),
+            }),
+            dataset_sha256: hash(b"graph-critic dataset"),
+            train_split_sha256: hash(b"graph-critic train"),
+            validation_split_sha256: hash(b"graph-critic validation"),
+            test_split_sha256: hash(b"graph-critic test"),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            seed: 881,
+            max_epochs: 1,
+            max_updates: 32,
+            max_trainable_parameters: NOESIS_GRAPH_CRITIC_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let job = store.create_training_job(spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+            .unwrap();
+
+        let device = cogfabric_jev_model::cpu_device();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Critic,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_CANDIDATE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        assert_eq!(
+            model.parameter_count(),
+            NOESIS_GRAPH_CRITIC_PARAMETER_COUNT as usize
+        );
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "graph-path-critic-candidate",
+            NoesisMechanism::Critic,
+            &model,
+            32,
+            &checkpoint,
+        );
+        manifest.task_schema_id = Some(NOESIS_GRAPH_CRITIC_SCHEMA_ID.into());
+        let manifest_bytes = manifest.to_json_bytes().unwrap();
+        let bundle = encode_artifact_bundle(&manifest_bytes, &checkpoint).unwrap();
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"noesis_graph_critic.same_runner_critic.v1",
+            "evaluator_independent":false,
+            "held_out_examples":16,
+            "metric_name":"same_runner_accuracy",
+            "metric_value":0.5,
+            "trainer_sha256":runner.sha256,
+            "optimizer_updates":32,
+            "dataset_identity":{
+                "role":"critic","seed":881,"dataset_sha256":job.spec.dataset_sha256,
+                "train_split_sha256":job.spec.train_split_sha256,
+                "validation_split_sha256":job.spec.validation_split_sha256,
+                "test_split_sha256":job.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                TrainingResult {
+                    artifact_sha256: hash(&bundle),
+                    artifact_bytes: bundle.len() as u64,
+                    evaluation_sha256: hash(&evaluation),
+                    evaluation_bytes: evaluation.len() as u64,
+                    evaluator_id: "noesis_graph_critic.same_runner_critic.v1".into(),
+                    held_out_examples: 16,
+                    metric_name: "same_runner_accuracy".into(),
+                    metric_value: 0.5,
+                },
+                &bundle,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+
+        let candidate = store
+            .register_native_candidate(&job.id, &artifact_root)
+            .unwrap();
+        assert_eq!(candidate.capability, "path.critic");
+        assert_eq!(candidate.role, "critic");
+        assert_eq!(candidate.state, "inactive");
+        let (_, registered_bundle) = store
+            .native_candidate_bundle(&candidate.id, &artifact_root)
+            .unwrap();
+        let (registered_manifest, _) =
+            cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&registered_bundle)
+                .unwrap();
+        let registered_manifest: ModularNoesisManifest =
+            serde_json::from_slice(&registered_manifest).unwrap();
+        assert_eq!(
+            registered_manifest.task_schema_id.as_deref(),
+            Some(NOESIS_GRAPH_CRITIC_SCHEMA_ID)
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

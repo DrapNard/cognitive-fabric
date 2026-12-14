@@ -31,10 +31,17 @@ CPU artifact on deterministic route corruptions. Its optimizer checkpoint
 resume pins trainer, architecture, seed, update count and split hashes; a
 regression compares resumed with uninterrupted training. The bounded
 32/8/8-graph smoke scored 24/32, exactly the always-revise baseline, and
-rejected every valid held-out route. Treat the trainer as pipeline evidence
-only. It has no durable job support; there is still no graph Critic pair
-registry, Engine route, or learned message path. Ordinary graph tasks still
-use only the selected Solver and compiled verifier.
+rejected every valid held-out route. The durable graph Critic profile now
+validates preparation, trainer and schema pins, 4x examples/update accounting,
+resumable checkpoints, and completed artifact/report identity; explicit
+registration creates an inactive `path.critic` candidate. A real 8/4/4-graph,
+one-epoch job completed 32 CPU updates and registered with 16 held-out examples
+at same-runner accuracy 0.75. This remains project-authored pipeline evidence,
+not an independent quality result. A Linux crash-recovery test verifies the
+exact orphan checkpoint is adopted only after the runner releases its lease and
+the 3,200-update job completes. There is still no graph Critic pair
+registry, Engine route, or learned message path. Ordinary graph tasks still use
+only the selected Solver and compiled verifier.
 
 A durable CPU job trained Praxis v2 from 512/128/128 generated
 train/validation/test examples (5,120 updates); the same-runner held-out
@@ -62,10 +69,9 @@ the retained trained Praxis v2 artifact in a disposable registry copy, recorded
 receipt after reopen while the candidate remained inactive. The cases and
 teacher remain project-authored.
 
-**Next verifiable slice:** create a durable graph Critic job/profile with exact
-dataset/trainer/checkpoint pins,
-then register it as an inactive artifact. Follow with a durable Solver/Critic
-pair binding and optional bounded Engine route. Charge both role calls to the
+**Next verifiable slice:** bind the inactive graph Critic candidate into a
+versioned Solver/Critic pair contract and durable pair lifecycle, then add an
+optional bounded Engine route. Charge both role calls to the
 original task budget, preserve exact pair/artifact pins through replacement
 and rollback, and keep the compiled checker authoritative. In parallel, obtain
 an externally reviewed route snapshot. The [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)

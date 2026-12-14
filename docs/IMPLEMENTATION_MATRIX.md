@@ -11,9 +11,10 @@ artifact contracts remain unchanged. `research/jev-lab/src/bin/noesis_graph_crit
 trains a CPU Critic on one valid route and three deterministic corruptions per
 procedurally generated graph, pins exact disjoint split hashes, saves a
 schema-bound artifact, reloads the stored bytes and reports held-out control
-and diagnosis metrics. Six trainer tests and six graph-schema/manifest tests
-pass. A real 32/8/8-graph, 10-epoch run (1,280 updates) produced a 12,755-
-parameter artifact and reduced training loss from 1.7630 to 0.5864, but scored
+and diagnosis metrics. Six trainer tests, six graph-schema/manifest tests, and
+focused job/preparation/registration tests pass. A real 32/8/8-graph,
+10-epoch run (1,280 updates) produced a 12,755-parameter artifact and reduced
+training loss from 1.7630 to 0.5864, but scored
 24/32 (0.75) on its held-out set, exactly the always-revise baseline; it
 rejected all eight valid routes. Node diagnosis was 380/404 (0.941), exactly
 the always-clear baseline, with zero recall on 24 positive labels. Dataset
@@ -28,9 +29,18 @@ evidence, not useful or independent Critic quality. The trainer supports
 deterministic resumable model and Adam checkpoints, bound to trainer and
 architecture revisions, seed, planned updates and exact split hashes. Its
 regression confirms an 8-update interruption resumes to the same final loss
-as uninterrupted training and rejects a mismatched split pin. Durable jobs,
-candidate lifecycle, Engine dispatch and learned Solver↔Critic communication
-remain unimplemented. The compiled
+as uninterrupted training and rejects a mismatched split pin. A distinct
+durable `NoesisGraphCritic` job contract validates four generated examples per
+graph, the CPU update budget, preparation report, runner descriptor, checkpoint
+identity, result counts, and Critic artifact schema. A real 8/4/4-graph,
+one-epoch durable CPU job completed 32 updates and 16 held-out examples at
+same-runner accuracy 0.75; exact registration created an inactive candidate.
+A Linux supervisor-crash regression kills the parent after the first checkpoint,
+denies retry while the runner still owns its lease, verifies exact checkpoint
+byte adoption after the runner exits, and finishes the 3,200-update job. The
+procedural data and evaluator are project-authored, so this is lifecycle
+evidence only. No graph Critic pair registry, Engine route, or learned
+Solver↔Critic communication exists. The compiled
 shortest-path checker remains the only acceptance authority.
 
 ## Praxis evaluator execution receipt — 2026-12-14

@@ -21,8 +21,19 @@ functional training/artifact smoke, not useful learned Critic quality. The
 trainer supports deterministic optimizer checkpoint/resume with exact trainer,
 architecture, seed, update-count and split-hash pins; a regression confirms
 resumed training matches an uninterrupted run and rejects a changed split pin.
-It is not wired into durable jobs or Engine execution. The original graph
-Solver and Maze4x4 schemas are unchanged; the
+The durable `NoesisGraphCritic` profile validates its distinct `path.critic`
+role/schema, four examples per graph, CPU update limit, runner descriptor,
+checkpoint pins and completed report/artifact before completing a job. Explicit
+registration creates an inactive native Critic candidate. A real 8/4/4-graph,
+one-epoch CPU job completed 32 updates, recorded 16 held-out examples at
+same-runner accuracy 0.75, and registered the exact artifact as inactive. The
+Linux CLI recovery regression kills the supervisor after the first checkpoint,
+confirms a live runner still blocks retry, then verifies a new supervisor adopts
+the exact checkpoint bytes and completes the 3,200-update pinned job. The
+dataset and evaluator remain project-authored; this is lifecycle evidence, not
+independent evaluation or useful learned Critic quality. No graph Critic pair
+registry or Engine execution path exists yet. The original graph Solver and
+Maze4x4 schemas are unchanged; the
 compiled shortest-path checker remains the only acceptance authority.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14

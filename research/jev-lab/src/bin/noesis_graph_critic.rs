@@ -45,7 +45,7 @@ use std::{
 };
 
 const TRAINER_ID: &str = "jev_lab.noesis_graph_critic";
-const TRAINER_REVISION: &str = "0.1.0";
+const TRAINER_REVISION: &str = "0.1.1";
 const MAX_GRAPHS_PER_SPLIT: usize = 1_000;
 const MAX_UPDATES: usize = 20_000;
 const MAX_EPOCHS: usize = 1_000;
