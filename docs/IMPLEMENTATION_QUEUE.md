@@ -104,11 +104,14 @@ The standalone evaluator now has `snapshot-moving-ai`, a bounded importer for
 Moving AI room `.map` and `.map.scen` inputs. It records both source file hashes,
 source URLs, ODbL attribution, benchmark citation and crop/encoding rules in the
 snapshot. The importer takes local 4x4 windows around adjacent scenario
-endpoints; remaining scenarios are skipped, and it fails if the requested
-count cannot be reached. Crops may not preserve global connectivity, and local
-path lengths are recomputed by CGF. A smoke run on the published `8room_000` inputs created
-12 cases with the default count (snapshot SHA-256
-`176bc342bcc8bfa48cb603333e1d92bcf7053a3835126cf2be10b304d3ad033a`; map
+endpoints; `.`, `G`, and `S` are passable while `W` and other symbols are
+blocked. Crops disconnected under the local cardinal-move contract are
+skipped, and import fails if the requested count cannot be reached. Crops may
+not preserve global connectivity, and the Moving AI diagonal path-cost field is
+not used; local cardinal path lengths are recomputed by CGF. A smoke run on the
+published `8room_000` inputs created 10 accepted cases with the default count
+(snapshot SHA-256
+`a4ee6bc7309e50bc1dd25923d96247d5de05edb9d7f033bee38b7855abc2910e`; map
 SHA-256 `a4bb11d357f47295a07f2f57cd40fca4853fbe87dd476b9a53e3430739e07b99`;
 scenario SHA-256
 `b77e458a339a9edc7077181465fd57a821814b33b2308f2d0ad0246374c4c69f`). The
@@ -118,9 +121,16 @@ evaluation writes a report, but the schema-24 Store ledger still accepts only
 the canonical 18-case snapshot. This is external input provenance, not external
 review or independent evaluation.
 
-**Next verifiable slice:** obtain independent review of the crop mapping and
-the dispatcher task/label design, then extend the immutable evaluation ledger
-to retain external source provenance without weakening its replay checks. The
+An independent code/format audit confirmed the format citation, ODbL attribution
+and archive URL patterns. It found that Moving AI `S` cells are traversable,
+`W` cells have directional terrain semantics, and locally disconnected crops
+could skew the CGF complexity teacher. The importer now keeps `S` passable,
+documents the simplified `W`-as-blocked mapping, and skips locally unreachable
+cropped cases. This audit is not an independent evaluator or domain review;
+dispatcher labels and availability remain CGF-authored.
+
+**Next verifiable slice:** extend the immutable evaluation ledger to retain
+external source provenance without weakening its replay checks. The
 durable pair selection/reload path, revision exhaustion, active-task pinning,
 replacement and rollback are now covered with fixture artifacts; all calls
 remain under the original task budgets and the compiled checker remains

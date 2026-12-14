@@ -30,7 +30,7 @@ pub const MAX_MOVINGAI_MAP_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MOVINGAI_SCENARIO_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MOVINGAI_CELLS: usize = 4_194_304;
 pub const MAX_MOVINGAI_CASES: usize = 256;
-pub const DEFAULT_MOVINGAI_CASES: usize = 12;
+pub const DEFAULT_MOVINGAI_CASES: usize = 10;
 pub const FIXED_CASES: usize = 18;
 pub const MAX_REPORT_BYTES: usize = 2_000_000;
 pub const MAX_EVALUATOR_BYTES: usize = 256 * 1024 * 1024;
@@ -233,7 +233,7 @@ pub fn write_movingai_snapshot(
             license: "ODbL-1.0 (Moving AI benchmark page attribution)".to_owned(),
             attribution: "Nathan Sturtevant / Moving AI Lab, room maps benchmark".to_owned(),
             citation: "N. Sturtevant, Benchmarks for Grid-Based Pathfinding, Transactions on Computational Intelligence and AI in Games 4(2), 144-148, 2012.".to_owned(),
-            transformation: "For each accepted scenario, crop the smallest top-left-anchored 4x4 window containing its endpoints; encode '.' and 'G' as passable and all other map symbols as blocked; pad cells beyond the map as blocked. The crop may not preserve global paths; local path length is recomputed from the crop, and the source optimal-cost field is not used as a dispatcher label.".to_owned(),
+            transformation: "For each accepted scenario, crop the smallest top-left-anchored 4x4 window containing its endpoints; encode '.', 'G', and 'S' as passable, and all other symbols (including 'W') as blocked; pad cells beyond the map as blocked. Skip crops where endpoints are disconnected under the local cardinal-move contract. Cropping can change global connectivity; local reachability and path length are recomputed from the crop, and the source optimal-cost field is not used as a dispatcher label.".to_owned(),
             dispatcher_inputs: "Solver and pair availability plus remaining-call budgets are assigned by the CGF snapshot generator in a fixed four-case cycle; these fields and all dispatcher labels are CGF-authored, not Moving AI annotations.".to_owned(),
         }),
         cases,
@@ -420,6 +420,10 @@ fn movingai_cases(
                 }
             }
         }
+        walls &= !(1 << start) & !(1 << goal);
+        if shortest_distance(walls, start, goal) >= 16 {
+            continue;
+        }
         let (solver_available, pair_available, remaining_calls, call_limit) = match cases.len() % 4
         {
             0 => (false, false, 0, 1),
@@ -434,7 +438,7 @@ fn movingai_cases(
                 line_index + 2
             ),
             observation: MazeExecutorObservation {
-                walls: walls & !(1 << start) & !(1 << goal),
+                walls,
                 start,
                 goal,
                 solver_available,
@@ -453,7 +457,7 @@ fn movingai_cases(
 }
 
 fn is_movingai_passable(cell: u8) -> bool {
-    matches!(cell, b'.' | b'G')
+    matches!(cell, b'.' | b'G' | b'S')
 }
 
 pub fn evaluate_files(
@@ -761,7 +765,7 @@ mod tests {
         let map_path = root.join("sample.map");
         let scenario_path = root.join("sample.map.scen");
         let snapshot_path = root.join("snapshot.json");
-        let map = b"type octile\nheight 4\nwidth 4\nmap\n....\n.@..\n....\n....\n";
+        let map = b"type octile\nheight 4\nwidth 4\nmap\n....\nS@W.\n....\n....\n";
         let scenarios = b"version 1\n0 sample.map 4 4 0 0 2 0 2.0\n0 sample.map 4 4 0 0 0 3 3.0\n";
         fs::write(&map_path, map).unwrap();
         fs::write(&scenario_path, scenarios).unwrap();
@@ -788,6 +792,8 @@ mod tests {
         assert_eq!(snapshot.cases.len(), 2);
         assert_eq!(snapshot.cases[0].case_id, "movingai:sample:0002");
         assert_eq!(snapshot.cases[0].observation.walls & (1 << 5), 1 << 5);
+        assert_eq!(snapshot.cases[0].observation.walls & (1 << 4), 0);
+        assert_eq!(snapshot.cases[0].observation.walls & (1 << 6), 1 << 6);
         assert_eq!(snapshot.cases[0].observation.start, 0);
         assert_eq!(snapshot.cases[0].observation.goal, 2);
         assert!(!snapshot.cases[0].observation.solver_available);
@@ -835,6 +841,27 @@ mod tests {
         assert!(!report.independent_evaluation);
         assert!(report.independence_limit.contains("CGF-authored"));
         assert_eq!(report.feasible_dispatches, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn movingai_snapshot_skips_scenarios_disconnected_by_the_local_crop() {
+        let root = std::env::temp_dir().join(format!("movingai-crop-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let map_path = root.join("blocked.map");
+        let scenario_path = root.join("blocked.map.scen");
+        let snapshot_path = root.join("snapshot.json");
+        let map = b"type octile\nheight 4\nwidth 4\nmap\n.@..\n@@@@\n....\n....\n";
+        let scenarios = b"version 1\n0 blocked.map 4 4 0 0 3 0 5.0\n";
+        fs::write(&map_path, map).unwrap();
+        fs::write(&scenario_path, scenarios).unwrap();
+
+        let error =
+            write_movingai_snapshot(&map_path, &scenario_path, &snapshot_path, 1).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("produced 0 accepted local scenarios"));
+        assert!(!snapshot_path.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
