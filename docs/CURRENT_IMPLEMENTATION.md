@@ -34,10 +34,17 @@ dataset and evaluator remain project-authored; this is lifecycle evidence, not
 independent evaluation or useful learned Critic quality. Read-only expert and
 gap catalogs expose inactive graph Critic candidates against the exact Critic
 schema; they mark them unverified and require operator loading, without
-granting execution or permissions. No graph Critic pair registry or Engine
-execution path exists yet. The original graph Solver and Maze4x4 schemas are
-unchanged; the compiled shortest-path checker remains the only acceptance
-authority.
+granting execution or permissions. Schema 27 now provides an immutable Store
+registry for exact inactive graph Solver/Critic artifacts, including contract
+pins, registration events and operator selection/rollback history. CLI
+registration, listing, selection, rollback and inspection commands are
+available. The server now has an explicitly approved
+`--native-graph-noesis-pair-current-selection` startup option that reloads the
+current binding's exact artifacts and validates the selection pin. End-to-end
+startup validation and graph Engine pair execution remain unverified or
+unimplemented. The
+original graph Solver and Maze4x4 schemas are unchanged; the compiled
+shortest-path checker remains the only acceptance authority.
 
 The model library now defines a versioned graph Solver/Critic message contract
 that pins both role artifact hashes, role-specific graph task schemas, and the
@@ -50,11 +57,15 @@ Schema 27 adds immutable graph pair bindings over the exact inactive `path.solve
 and `path.critic` candidate versions, persisted contract bytes, registration
 events and append-only selection/rollback history. The `Store` API reloads and
 validates both source candidate artifacts before binding, selection or rollback.
-Migration and role-bundle validation tests pass; CLI exposure, startup loading,
-CLI commands now expose registration, listing, operator selection, rollback,
-and selection inspection. The empty-registry CLI smoke passes; end-to-end CLI
-registration from two trained candidates, server startup loading, and graph
-Engine execution are not yet verified or implemented.
+Migration and role-bundle validation tests pass. CLI commands expose
+registration, listing, operator selection, rollback and selection inspection;
+the empty-registry CLI smoke passes. An end-to-end CLI regression now trains
+and registers two graph Solver candidates and one graph Critic candidate,
+binds both exact pairs, selects a replacement, and rolls back to the original
+selection with exact run/contract digests preserved. A server integration test
+starts with the current exact graph pair binding and requires operator
+approval; it does not execute a graph task. Graph Engine pair execution remains
+outstanding.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 

@@ -39,9 +39,16 @@ one-epoch job completed 32 CPU updates and registered with 16 held-out examples
 at same-runner accuracy 0.75. This remains project-authored pipeline evidence,
 not an independent quality result. A Linux crash-recovery test verifies the
 exact orphan checkpoint is adopted only after the runner releases its lease and
-the 3,200-update job completes. There is still no graph Critic pair
-registry, Engine route, or learned message path. Ordinary graph tasks still use
-only the selected Solver and compiled verifier.
+the 3,200-update job completes. Schema 27 and CLI commands now provide a durable
+graph Solver/Critic pair registry with exact role-artifact and contract pins,
+operator selection, rollback and inspection. Linux CLI integration coverage
+now trains and registers two Solver artifacts
+and one Critic artifact, binds both pairs, selects the replacement and rolls
+back to the exact prior selection. The server can load the current exact graph
+pair binding at startup with explicit approval; a server integration test
+starts this configuration without running a graph task. No graph Engine pair
+route or learned message path exists; ordinary graph tasks still use only the
+selected Solver and compiled verifier.
 
 A durable CPU job trained Praxis v2 from 512/128/128 generated
 train/validation/test examples (5,120 updates); the same-runner held-out

@@ -32,14 +32,17 @@ struct Args {
     #[arg(long)]
     allow_client_model_key_evidence: bool,
     /// Pin an immutable native Noesis candidate by ID@VERSION for this server process.
-    #[arg(long = "native-noesis-candidate", action = clap::ArgAction::Append, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_current_selection", "native_noesis_pair_current_selection"])]
+    #[arg(long = "native-noesis-candidate", action = clap::ArgAction::Append, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_current_selection", "native_noesis_pair_current_selection", "native_graph_noesis_pair_current_selection"])]
     native_noesis_candidate: Vec<String>,
     /// Load the persisted current candidate pin for CAPABILITY@ROLE into this server process.
-    #[arg(long = "native-noesis-current-selection", action = clap::ArgAction::Append, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_candidate", "native_noesis_pair_current_selection"])]
+    #[arg(long = "native-noesis-current-selection", action = clap::ArgAction::Append, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_candidate", "native_noesis_pair_current_selection", "native_graph_noesis_pair_current_selection"])]
     native_noesis_current_selection: Vec<String>,
     /// Load the persisted exact Solver→Critic pair selection for this process.
-    #[arg(long, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_candidate", "native_noesis_current_selection"])]
+    #[arg(long, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_candidate", "native_noesis_current_selection", "native_graph_noesis_pair_current_selection"])]
     native_noesis_pair_current_selection: bool,
+    /// Load the persisted graph-path Solver/Critic pair binding for this process.
+    #[arg(long, requires = "approve_native_noesis_candidates", conflicts_with_all = ["native_noesis_candidate", "native_noesis_current_selection", "native_noesis_pair_current_selection"])]
+    native_graph_noesis_pair_current_selection: bool,
     /// Explicitly approve loading pinned native Noesis candidates into this process.
     #[arg(long)]
     approve_native_noesis_candidates: bool,
@@ -124,6 +127,7 @@ async fn main() -> Result<()> {
             || !args.native_noesis_candidate.is_empty()
             || !args.native_noesis_current_selection.is_empty()
             || args.native_noesis_pair_current_selection
+            || args.native_graph_noesis_pair_current_selection
             || args.approve_native_noesis_candidates
             || args.native_praxis_candidate.is_some()
             || args.native_praxis_current_selection.is_some()
@@ -179,7 +183,8 @@ async fn main() -> Result<()> {
     }
     let has_native_noesis_selection = !args.native_noesis_candidate.is_empty()
         || !args.native_noesis_current_selection.is_empty()
-        || args.native_noesis_pair_current_selection;
+        || args.native_noesis_pair_current_selection
+        || args.native_graph_noesis_pair_current_selection;
     if args.allow_native_noesis_reload
         && !args.native_noesis_pair_current_selection
         && args.native_noesis_current_selection.is_empty()
@@ -270,6 +275,19 @@ async fn main() -> Result<()> {
     let engine = Engine::new(cfg, store.clone());
     let engine = if !has_native_noesis_selection {
         engine
+    } else if args.native_graph_noesis_pair_current_selection {
+        let selection = store
+            .current_graph_noesis_pair_binding_selection()?
+            .ok_or_else(|| {
+                anyhow::anyhow!("No current graph Noesis pair binding selection exists")
+            })?;
+        let pair_artifacts = store
+            .graph_noesis_pair_binding_artifacts(&selection.binding_id, &native_candidate_root)?;
+        engine.with_registered_graph_noesis_pair_binding_and_selection(
+            pair_artifacts,
+            selection,
+            args.approve_native_noesis_candidates,
+        )?
     } else if args.native_noesis_pair_current_selection {
         let selection = store
             .current_noesis_pair_candidate_selection()?

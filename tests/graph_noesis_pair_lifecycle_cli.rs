@@ -1,0 +1,345 @@
+#![cfg(target_os = "linux")]
+
+use serde_json::Value;
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use uuid::Uuid;
+
+struct TemporaryHome(PathBuf);
+
+impl TemporaryHome {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("graph-pair-lifecycle-{}", Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TemporaryHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_runner(repository: &Path, binary: &str) -> PathBuf {
+    let manifest = repository.join("research/jev-lab/Cargo.toml");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = Command::new(&cargo)
+        .args(["build", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--bin", binary])
+        .current_dir(repository)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{binary} build failed:\n{}\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let metadata = Command::new(cargo)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .current_dir(repository)
+        .output()
+        .unwrap();
+    assert!(metadata.status.success());
+    let metadata: Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    PathBuf::from(metadata["target_directory"].as_str().unwrap())
+        .join("debug")
+        .join(binary)
+}
+
+fn run(home: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_cogfabric"))
+        .arg("--home")
+        .arg(home)
+        .arg("--json")
+        .args(args)
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn require_success(output: std::process::Output) -> Value {
+    assert!(
+        output.status.success(),
+        "command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn write_private(path: &Path, bytes: &[u8]) {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    use std::io::Write;
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+}
+
+fn prepare_solver(runner: &Path, home: &Path, seed: u64) -> PathBuf {
+    let output = Command::new(runner)
+        .args([
+            "--seed",
+            &seed.to_string(),
+            "--train-graphs",
+            "8",
+            "--validation-graphs",
+            "4",
+            "--test-graphs",
+            "4",
+            "--epochs",
+            "1",
+            "--learning-rate",
+            "0.001",
+            "--prepare-only",
+        ])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "graph Solver preparation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = home.join(format!("solver-preparation-{seed}.json"));
+    write_private(&path, &output.stdout);
+    path
+}
+
+fn prepare_critic(runner: &Path, home: &Path, seed: u64) -> PathBuf {
+    let output = Command::new(runner)
+        .args([
+            "--seed",
+            &seed.to_string(),
+            "--train-graphs",
+            "8",
+            "--validation-graphs",
+            "4",
+            "--test-graphs",
+            "4",
+            "--epochs",
+            "1",
+            "--learning-rate",
+            "0.001",
+            "--prepare-only",
+        ])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "graph Critic preparation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = home.join(format!("critic-preparation-{seed}.json"));
+    write_private(&path, &output.stdout);
+    path
+}
+
+fn register_runner(home: &Path, trainer_id: &str, runner: &Path) {
+    require_success(run(
+        home,
+        &[
+            "training-job",
+            "register-runner",
+            trainer_id,
+            "0.1.1",
+            runner.to_str().unwrap(),
+            "--approve",
+        ],
+    ));
+}
+
+fn train_and_register_candidate(home: &Path, preparation: &Path, capability: &str) -> String {
+    let created = require_success(run(
+        home,
+        &[
+            "training-job",
+            "create-prepared",
+            preparation.to_str().unwrap(),
+            "--capability",
+            capability,
+            "--source",
+            "authored-fixture",
+            "--license",
+            "CC0",
+        ],
+    ));
+    let job_id = created["id"].as_str().unwrap().to_owned();
+    let revision = created["revision"].as_u64().unwrap().to_string();
+    let completed = require_success(run(
+        home,
+        &["training-job", "execute", &job_id, &revision, "--approve"],
+    ));
+    assert_eq!(completed["state"], "completed");
+    let candidate = require_success(run(home, &["native-candidate", "register", &job_id]));
+    assert_eq!(candidate["capability"], capability);
+    assert_eq!(candidate["state"], "inactive");
+    candidate["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn graph_pair_binding_selects_replacement_and_rolls_back_to_exact_previous_pin() {
+    let home = TemporaryHome::new();
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let solver_runner = build_runner(&repository, "noesis_graph_path");
+    let critic_runner = build_runner(&repository, "noesis_graph_critic");
+    register_runner(home.path(), "jev_lab.noesis_graph_path", &solver_runner);
+    register_runner(home.path(), "jev_lab.noesis_graph_critic", &critic_runner);
+
+    let solver_one = train_and_register_candidate(
+        home.path(),
+        &prepare_solver(&solver_runner, home.path(), 77201),
+        "path.solve",
+    );
+    let solver_two = train_and_register_candidate(
+        home.path(),
+        &prepare_solver(&solver_runner, home.path(), 77202),
+        "path.solve",
+    );
+    let critic = train_and_register_candidate(
+        home.path(),
+        &prepare_critic(&critic_runner, home.path(), 77203),
+        "path.critic",
+    );
+
+    let first_binding = require_success(run(
+        home.path(),
+        &[
+            "native-candidate",
+            "register-graph-pair",
+            &solver_one,
+            &critic,
+        ],
+    ));
+    let replacement_binding = require_success(run(
+        home.path(),
+        &[
+            "native-candidate",
+            "register-graph-pair",
+            &solver_two,
+            &critic,
+        ],
+    ));
+    assert_eq!(first_binding["state"], "inactive");
+    assert_eq!(replacement_binding["state"], "inactive");
+    assert_eq!(first_binding["solver_candidate_id"], solver_one);
+    assert_eq!(replacement_binding["solver_candidate_id"], solver_two);
+    assert_eq!(first_binding["critic_candidate_id"], critic);
+    assert_eq!(replacement_binding["critic_candidate_id"], critic);
+    assert_ne!(first_binding["id"], replacement_binding["id"]);
+    assert_ne!(
+        first_binding["pair_run_sha256"],
+        replacement_binding["pair_run_sha256"]
+    );
+
+    let first_selection = require_success(run(
+        home.path(),
+        &[
+            "native-candidate",
+            "select-graph-pair",
+            first_binding["id"].as_str().unwrap(),
+            "--expected-current-revision",
+            "0",
+            "--approve",
+        ],
+    ));
+    assert_eq!(first_selection["revision"], 1);
+    assert_eq!(first_selection["action"], "select");
+    assert_eq!(first_selection["binding_id"], first_binding["id"]);
+    assert_eq!(first_selection["previous_selection_id"], Value::Null);
+
+    let replacement_selection = require_success(run(
+        home.path(),
+        &[
+            "native-candidate",
+            "select-graph-pair",
+            replacement_binding["id"].as_str().unwrap(),
+            "--expected-current-revision",
+            "1",
+            "--approve",
+        ],
+    ));
+    assert_eq!(replacement_selection["revision"], 2);
+    assert_eq!(replacement_selection["action"], "select");
+    assert_eq!(
+        replacement_selection["binding_id"],
+        replacement_binding["id"]
+    );
+    assert_eq!(
+        replacement_selection["previous_selection_id"],
+        first_selection["id"]
+    );
+
+    let rollback = require_success(run(
+        home.path(),
+        &[
+            "native-candidate",
+            "rollback-graph-pair",
+            first_selection["id"].as_str().unwrap(),
+            "--expected-current-revision",
+            "2",
+            "--approve",
+        ],
+    ));
+    assert_eq!(rollback["revision"], 3);
+    assert_eq!(rollback["action"], "rollback");
+    assert_eq!(rollback["binding_id"], first_selection["binding_id"]);
+    assert_eq!(
+        rollback["binding_version"],
+        first_selection["binding_version"]
+    );
+    assert_eq!(
+        rollback["pair_run_sha256"],
+        first_selection["pair_run_sha256"]
+    );
+    assert_eq!(
+        rollback["pair_contract_sha256"],
+        first_selection["pair_contract_sha256"]
+    );
+    assert_eq!(
+        rollback["rollback_target_selection_id"],
+        first_selection["id"]
+    );
+    assert_eq!(
+        rollback["previous_selection_id"],
+        replacement_selection["id"]
+    );
+
+    let current = require_success(run(
+        home.path(),
+        &["native-candidate", "current-graph-pair-selection"],
+    ));
+    assert_eq!(current, rollback);
+    let history = require_success(run(
+        home.path(),
+        &["native-candidate", "graph-pair-selection-history"],
+    ));
+    assert_eq!(history.as_array().unwrap().len(), 3);
+    assert_eq!(history[0], first_selection);
+    assert_eq!(history[1], replacement_selection);
+    assert_eq!(history[2], rollback);
+}

@@ -41,8 +41,14 @@ byte adoption after the runner exits, and finishes the 3,200-update job. The
 procedural data and evaluator are project-authored, so this is lifecycle
 evidence only. Read-only expert and gap catalogs expose inactive graph Critic
 candidates against the exact Critic schema; they remain unverified and require
-operator loading, with no execution or permissions granted. No graph Critic pair
-registry, Engine route, or learned Solver↔Critic communication exists. The compiled
+operator loading, with no execution or permissions granted. Schema 27 and CLI
+commands now provide an immutable graph Solver/Critic pair registry with exact
+role-artifact and contract pins plus selection/rollback history. The server
+loads the current graph pair binding with explicit approval; an integration
+test verifies server startup with the exact selected binding, but does not
+execute a graph task. End-to-end CLI registration from trained
+candidates, Engine routing and learned Solver↔Critic communication remain
+unimplemented. The compiled
 shortest-path checker remains the only acceptance authority.
 
 The model library defines a versioned graph Solver/Critic message contract
@@ -51,10 +57,14 @@ shared message width. Existing Maze pair serialization preserves its digest.
 Schema 27 now adds an immutable Store registry over exact inactive `path.solve`
 and `path.critic` candidates, persisted contract bytes, registration events,
 and append-only selection/rollback history. Store methods revalidate the two
-candidate artifacts before binding, selection or rollback. The migration and
-artifact-pair validation tests pass. CLI commands expose registration, listing,
-selection, rollback and inspection; only the empty-registry CLI smoke is covered.
-Startup loading and graph Engine execution remain unimplemented.
+candidate artifacts before binding, selection or rollback. Migration, artifact
+pair validation and empty-registry CLI smoke tests pass. CLI commands expose
+registration, listing, selection, rollback and inspection. Full registration
+from trained candidates and graph Engine execution remain unimplemented. A
+Linux server integration test exercises startup loading, and a Linux CLI
+integration test exercises genuine small CPU training, registration
+of two pair bindings, selection, replacement and rollback to the exact earlier
+pin.
 
 ## Praxis evaluator execution receipt — 2026-12-14
 

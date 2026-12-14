@@ -56,6 +56,11 @@ fn native_noesis_candidate_schema_matches(
                 && manifest.task_schema_id.as_deref()
                     == Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID)
         }
+        "path.critic" => {
+            mechanism == NoesisMechanism::Critic
+                && manifest.task_schema_id.as_deref()
+                    == Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID)
+        }
         _ => true,
     }
 }
@@ -134,6 +139,18 @@ impl From<&crate::store::noesis_pair_candidates::NoesisPairCandidateSelection>
     fn from(
         selection: &crate::store::noesis_pair_candidates::NoesisPairCandidateSelection,
     ) -> Self {
+        Self {
+            id: selection.id.clone(),
+            revision: selection.revision,
+            action: selection.action.clone(),
+        }
+    }
+}
+
+impl From<&crate::store::graph_noesis_pairs::GraphNoesisPairBindingSelection>
+    for NativeSelectionIdentity
+{
+    fn from(selection: &crate::store::graph_noesis_pairs::GraphNoesisPairBindingSelection) -> Self {
         Self {
             id: selection.id.clone(),
             revision: selection.revision,
@@ -1251,6 +1268,110 @@ impl Engine {
             candidate_id: candidate.id.clone(),
             candidate_version: candidate.version,
             native_selection: selection.as_ref().map(NativeSelectionIdentity::from),
+        })));
+        Ok(engine)
+    }
+
+    /// Load the exact graph-path Solver/Critic roles from a durable pair
+    /// binding. This pins both source candidates and the contract in this
+    /// Engine; it does not enable a graph pair route by itself.
+    pub fn with_registered_graph_noesis_pair_binding_and_selection(
+        self,
+        artifacts: crate::store::graph_noesis_pairs::GraphNoesisPairArtifacts,
+        selection: crate::store::graph_noesis_pairs::GraphNoesisPairBindingSelection,
+        human_approve: bool,
+    ) -> Result<Self> {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Graph Noesis pair loading requires operator approval"
+        );
+        let binding = &artifacts.binding;
+        anyhow::ensure!(
+            binding.state == "inactive"
+                && selection.binding_id == binding.id
+                && selection.binding_version == binding.version
+                && selection.pair_run_sha256 == binding.pair_run_sha256
+                && selection.pair_contract_sha256 == binding.pair_contract_sha256
+                && selection.revision > 0
+                && matches!(selection.action.as_str(), "select" | "rollback"),
+            "Graph Noesis pair selection does not match the exact binding"
+        );
+        let current = self
+            .store
+            .current_graph_noesis_pair_binding_selection()?
+            .context("No current graph Noesis pair selection exists")?;
+        anyhow::ensure!(
+            current == selection,
+            "Graph Noesis pair selection changed during loading"
+        );
+        anyhow::ensure!(
+            artifacts.contract.pair_training_run_sha256 == binding.pair_run_sha256
+                && artifacts.contract.contract_sha256()? == binding.pair_contract_sha256,
+            "Graph Noesis pair contract does not match its durable binding"
+        );
+        let bundles = std::collections::BTreeMap::from([
+            (NoesisMechanism::Solver, artifacts.solver_bundle.clone()),
+            (NoesisMechanism::Critic, artifacts.critic_bundle.clone()),
+        ]);
+        let mut engine = self.with_modular_noesis_bundles(bundles, true)?;
+        let mut models = engine
+            .modular_noesis_models
+            .as_ref()
+            .expect("graph pair bundle loader populated Noesis models")
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
+        artifacts.contract.validate(
+            &models[&NoesisMechanism::Solver].model.manifest,
+            &models[&NoesisMechanism::Critic].model.manifest,
+        )?;
+        for (mechanism, candidate, capability) in [
+            (
+                NoesisMechanism::Solver,
+                &artifacts.solver_candidate,
+                "path.solve",
+            ),
+            (
+                NoesisMechanism::Critic,
+                &artifacts.critic_candidate,
+                "path.critic",
+            ),
+        ] {
+            let loaded = models
+                .get_mut(&mechanism)
+                .ok_or_else(|| anyhow::anyhow!("Selected graph pair role was not loaded"))?;
+            anyhow::ensure!(
+                candidate.state == "inactive"
+                    && candidate.role == mechanism.canonical_name()
+                    && candidate.capability == capability
+                    && loaded.artifact_sha256 == candidate.artifact_sha256
+                    && loaded.model.manifest.task_schema_id.as_deref()
+                        == Some(if mechanism == NoesisMechanism::Solver {
+                            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID
+                        } else {
+                            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID
+                        }),
+                "Graph pair role artifact no longer matches its registered candidate"
+            );
+            loaded.native_candidate = Some((candidate.id.clone(), candidate.version));
+            loaded.native_capability = Some(capability.to_owned());
+            loaded.native_selection = Some(NativeSelectionIdentity::from(&selection));
+        }
+        let solver = models[&NoesisMechanism::Solver].clone();
+        let critic = models[&NoesisMechanism::Critic].clone();
+        drop(models);
+        let contract_sha256 = artifacts.contract.contract_sha256()?;
+        engine.modular_noesis_pair = Some(Arc::new(std::sync::RwLock::new(LoadedNoesisPair {
+            solver,
+            critic,
+            contract: artifacts.contract,
+            contract_sha256,
+            artifact_sha256: binding.pair_run_sha256.clone(),
+            candidate_id: binding.id.clone(),
+            candidate_version: binding.version,
+            native_selection: Some(NativeSelectionIdentity::from(&selection)),
         })));
         Ok(engine)
     }
