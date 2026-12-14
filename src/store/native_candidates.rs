@@ -541,6 +541,11 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        #[cfg(test)]
+        drop(connection);
+        #[cfg(test)]
+        native_candidate_selection_commit_test_barrier()?;
+        #[cfg(not(test))]
         drop(connection);
         self.native_candidate_selection(&selection.id)
     }
@@ -620,6 +625,11 @@ impl Store {
         };
         insert_native_model_selection(&tx, &selection)?;
         tx.commit()?;
+        #[cfg(test)]
+        drop(connection);
+        #[cfg(test)]
+        native_candidate_selection_commit_test_barrier()?;
+        #[cfg(not(test))]
         drop(connection);
         self.native_candidate_selection(&selection.id)
     }
@@ -1130,6 +1140,27 @@ fn native_candidate_registration_commit_test_barrier() -> Result<()> {
         .open(marker)?;
     use std::io::Write;
     file.write_all(b"native candidate registration committed")?;
+    file.sync_all()?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+fn native_candidate_selection_commit_test_barrier() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(marker) = std::env::var_os("CGF_TEST_NATIVE_CANDIDATE_SELECTION_COMMIT_BARRIER")
+    else {
+        return Ok(());
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)?;
+    use std::io::Write;
+    file.write_all(b"native candidate selection committed")?;
     file.sync_all()?;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -2039,21 +2070,130 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    fn kill_after_native_selection_commit(
+        database: &Path,
+        candidate: &NativeModelCandidate,
+        artifact_root: &Path,
+        action: &str,
+        expected_revision: u32,
+        rollback_target: Option<&str>,
+        marker: &Path,
+    ) {
+        const CHILD_DB: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_DB";
+        const CHILD_ROOT: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_ROOT";
+        const CHILD_ACTION: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_ACTION";
+        const CHILD_ID: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_ID";
+        const CHILD_CAPABILITY: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_CAPABILITY";
+        const CHILD_ROLE: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_ROLE";
+        const CHILD_VERSION: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_VERSION";
+        const CHILD_ARTIFACT: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_ARTIFACT";
+        const CHILD_REVISION: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_REVISION";
+        const CHILD_TARGET: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_TARGET";
+        const BARRIER: &str = "CGF_TEST_NATIVE_CANDIDATE_SELECTION_COMMIT_BARRIER";
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "completed_praxis_maze_dispatch_job_registers_as_exact_inactive_candidate",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, database)
+            .env(CHILD_ROOT, artifact_root)
+            .env(CHILD_ACTION, action)
+            .env(CHILD_ID, &candidate.id)
+            .env(CHILD_CAPABILITY, &candidate.capability)
+            .env(CHILD_ROLE, &candidate.role)
+            .env(CHILD_VERSION, candidate.version.to_string())
+            .env(CHILD_ARTIFACT, &candidate.artifact_sha256)
+            .env(CHILD_REVISION, expected_revision.to_string())
+            .env(BARRIER, marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(target) = rollback_target {
+            command.env(CHILD_TARGET, target);
+        }
+        let mut child = command.spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(None) if marker.exists() => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out waiting for committed native {action}");
+                }
+                Ok(Some(status)) => {
+                    panic!("native {action} child exited before commit barrier: {status}")
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("failed to inspect native {action} child: {error}");
+                }
+            }
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+    }
+
     #[test]
     fn completed_praxis_maze_dispatch_job_registers_as_exact_inactive_candidate() {
         const CHILD_DB: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_DB";
         const CHILD_JOB: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_JOB";
         const CHILD_ROOT: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_ROOT";
+        const CHILD_ACTION: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_ACTION";
+        const CHILD_ID: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_ID";
+        const CHILD_CAPABILITY: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_CAPABILITY";
+        const CHILD_ROLE: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_ROLE";
+        const CHILD_VERSION: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_VERSION";
+        const CHILD_ARTIFACT: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_ARTIFACT";
+        const CHILD_REVISION: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_REVISION";
+        const CHILD_TARGET: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_TARGET";
         const BARRIER: &str = "CGF_TEST_NATIVE_CANDIDATE_COMMIT_BARRIER";
 
         if let Some(database) = std::env::var_os(CHILD_DB) {
-            let job_id = std::env::var(CHILD_JOB).unwrap();
             let artifact_root = std::path::PathBuf::from(std::env::var_os(CHILD_ROOT).unwrap());
             let store = Store::open(&std::path::PathBuf::from(database)).unwrap();
-            store
-                .register_native_candidate(&job_id, &artifact_root)
-                .unwrap();
-            panic!("candidate registration commit barrier did not stop the child");
+            let action = std::env::var(CHILD_ACTION).unwrap();
+            match action.as_str() {
+                "register" => {
+                    let job_id = std::env::var(CHILD_JOB).unwrap();
+                    store
+                        .register_native_candidate(&job_id, &artifact_root)
+                        .unwrap();
+                }
+                "select" => {
+                    store
+                        .select_native_candidate(
+                            &std::env::var(CHILD_ID).unwrap(),
+                            &std::env::var(CHILD_CAPABILITY).unwrap(),
+                            &std::env::var(CHILD_ROLE).unwrap(),
+                            std::env::var(CHILD_VERSION).unwrap().parse().unwrap(),
+                            &std::env::var(CHILD_ARTIFACT).unwrap(),
+                            std::env::var(CHILD_REVISION).unwrap().parse().unwrap(),
+                            true,
+                            &artifact_root,
+                        )
+                        .unwrap();
+                }
+                "rollback" => {
+                    store
+                        .rollback_native_candidate_selection(
+                            &std::env::var(CHILD_CAPABILITY).unwrap(),
+                            &std::env::var(CHILD_ROLE).unwrap(),
+                            &std::env::var(CHILD_TARGET).unwrap(),
+                            std::env::var(CHILD_REVISION).unwrap().parse().unwrap(),
+                            true,
+                            &artifact_root,
+                        )
+                        .unwrap();
+                }
+                action => panic!("unknown native candidate child action: {action}"),
+            }
+            panic!("native candidate {action} commit barrier did not stop the child");
         }
 
         let root = std::env::temp_dir().join(format!("native-praxis-dispatch-{}", Uuid::new_v4()));
@@ -2179,6 +2319,7 @@ mod tests {
             .env(CHILD_DB, &database)
             .env(CHILD_JOB, &job.id)
             .env(CHILD_ROOT, &artifact_root)
+            .env(CHILD_ACTION, "register")
             .env(BARRIER, &marker)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2333,6 +2474,112 @@ mod tests {
                 &artifact_root,
             )
             .is_err());
+        assert_eq!(
+            store.native_model_candidates().unwrap()[0].state,
+            "inactive"
+        );
+
+        let selection_database = root.join("fabric.sqlite3");
+        let select_marker = root.join("native-selection-committed");
+        drop(store);
+        kill_after_native_selection_commit(
+            &selection_database,
+            &candidate,
+            &artifact_root,
+            "select",
+            0,
+            None,
+            &select_marker,
+        );
+        let store = Store::open(&selection_database).unwrap();
+        let first = store
+            .native_candidate_selection_current(&candidate.capability, &candidate.role)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.action, "select");
+        assert_eq!(
+            store
+                .native_candidate_selection_history(&candidate.capability, &candidate.role)
+                .unwrap(),
+            vec![first.clone()]
+        );
+        assert!(store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert_eq!(
+            store
+                .native_candidate_selection_history(&candidate.capability, &candidate.role)
+                .unwrap()
+                .len(),
+            1
+        );
+        let second = store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                1,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(second.revision, 2);
+        drop(store);
+
+        let rollback_marker = root.join("native-rollback-committed");
+        kill_after_native_selection_commit(
+            &selection_database,
+            &candidate,
+            &artifact_root,
+            "rollback",
+            2,
+            Some(&first.id),
+            &rollback_marker,
+        );
+        let store = Store::open(&selection_database).unwrap();
+        let history = store
+            .native_candidate_selection_history(&candidate.capability, &candidate.role)
+            .unwrap();
+        assert_eq!(history.len(), 3);
+        let rollback = history.last().unwrap();
+        assert_eq!(rollback.revision, 3);
+        assert_eq!(rollback.action, "rollback");
+        assert_eq!(
+            rollback.rollback_target_selection_id.as_deref(),
+            Some(first.id.as_str())
+        );
+        assert_eq!(
+            rollback.previous_selection_id.as_deref(),
+            Some(second.id.as_str())
+        );
+        assert!(store
+            .rollback_native_candidate_selection(
+                &candidate.capability,
+                &candidate.role,
+                &first.id,
+                2,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert_eq!(
+            store
+                .native_candidate_selection_history(&candidate.capability, &candidate.role)
+                .unwrap(),
+            history
+        );
         assert_eq!(
             store.native_model_candidates().unwrap()[0].state,
             "inactive"

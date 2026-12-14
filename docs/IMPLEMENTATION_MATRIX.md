@@ -9814,10 +9814,23 @@ Reopening shows the exact rollback target and a stale revision-2 retry leaves
 history at three entries. Candidates remain inactive; this records the host
 selection pin and does not prove process loading or Engine activation.
 
-Validation: the focused process-death test passes, along with
-`cargo fmt --all -- --check`, `cargo check --all-targets`,
-`cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, and
-`git diff --check`. The library suite reports 988 passed and 2 ignored. These
+Native single-candidate selection and rollback have the same process-death
+coverage in `completed_praxis_maze_dispatch_job_registers_as_exact_inactive_candidate`.
+The test kills a child after revision 1 selection commit, reopens the file-backed
+database, and confirms the exact history plus stale revision-0 rejection. It
+then commits revision 2, kills a rollback child after revision 3 commits, and
+checks the exact earlier target and predecessor IDs, stale revision-2 rejection,
+and unchanged inactive candidate state. The test-only commit barrier is absent
+from production builds; selection remains an operator startup pin, not model
+activation or a safety approval.
+
+Validation on this revision: `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets`, and
+`cargo clippy --all-targets -- -D warnings` pass, as does `git diff --check`.
+The all-target test run reports 988 library tests passed and 2
+ignored, 16 binary tests passed, and all executed integration targets passed.
+Existing artifact-dependent and installed-client tests remain ignored. These
 tests cover the Praxis maze-dispatch and Solver/Critic pair registration paths
-and the Solver/Critic pair evaluation, selection and rollback paths. Native
-single-candidate selection/rollback crash boundaries remain untested.
+and the native candidate and Solver/Critic pair evaluation, selection and
+rollback paths. Remaining durable transitions and automatic supervisor restart
+are still untested.
