@@ -43,6 +43,14 @@ fn inactive_native_candidate_options(
                 "path.critic" => Some(
                     cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID.to_owned(),
                 ),
+                "path.explore" => Some(
+                    cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID
+                        .to_owned(),
+                ),
+                "waypoint.plan" => Some(
+                    cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID
+                        .to_owned(),
+                ),
                 _ => None,
             },
             candidate_id: candidate.id,
@@ -279,7 +287,33 @@ pub fn select_noesis_pair_candidate_from_gap(
     })
 }
 
-/// Select one exact native Solver candidate offered for a recorded task gap.
+fn native_gap_profile(capability: &str) -> Option<(&'static str, &'static str)> {
+    match capability {
+        "maze.solve" => Some((
+            "solver",
+            cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+        )),
+        "path.solve" => Some((
+            "solver",
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID,
+        )),
+        "path.explore" => Some((
+            "explorer",
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID,
+        )),
+        "path.critic" => Some((
+            "critic",
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID,
+        )),
+        "waypoint.plan" => Some((
+            "planner",
+            cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
+        )),
+        _ => None,
+    }
+}
+
+/// Select one exact inactive native candidate offered for a recorded task gap.
 /// Selection remains an operator pin; this does not load a model or grant tools.
 pub fn select_native_candidate_from_gap(
     store: &Store,
@@ -294,28 +328,23 @@ pub fn select_native_candidate_from_gap(
     if !approve {
         bail!("Selecting a native candidate from a capability gap requires --approve")
     }
-    if !matches!(capability, "maze.solve" | "path.solve") {
-        bail!("Gap-based native Solver selection supports only maze.solve and path.solve")
-    }
+    let (expected_role, expected_schema) = native_gap_profile(capability)
+        .ok_or_else(|| anyhow::anyhow!("No native gap-selection route supports this capability"))?;
     let preparation = prepare(store, task, capability)?;
     let option = preparation
         .inactive_native_candidates
         .iter()
         .find(|option| option.candidate_id == candidate_id)
         .ok_or_else(|| anyhow::anyhow!("Candidate is not an exact inactive option for this gap"))?;
-    let expected_schema = match capability {
-        "maze.solve" => {
-            cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID
-        }
-        "path.solve" => cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID,
-        _ => unreachable!("capability support was checked above"),
-    };
-    if option.role != "solver"
+    if option.role != expected_role
         || option.capability != capability
         || option.task_schema_id.as_deref() != Some(expected_schema)
+        || option.architecture_id
+            != cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID
+        || option.architecture_revision != "2"
         || option.verified
     {
-        bail!("Gap candidate does not match the supported native Solver task contract")
+        bail!("Gap candidate does not match the supported native task contract")
     }
     let selection = store.select_native_candidate_from_gap(
         &option.candidate_id,
@@ -439,6 +468,42 @@ mod tests {
         );
         assert!(!critic_options[0].verified);
         assert!(critic_options[0].requires_operator_load);
+
+        let mut graph_explorer = native_candidate("graph-explorer", "path.explore", "inactive");
+        graph_explorer.role = "explorer".into();
+        let explorer_options = inactive_native_candidate_options([graph_explorer], "path.explore");
+        assert_eq!(explorer_options[0].role, "explorer");
+        assert_eq!(
+            explorer_options[0].task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID)
+        );
+
+        let mut waypoint_planner =
+            native_candidate("waypoint-planner", "waypoint.plan", "inactive");
+        waypoint_planner.role = "planner".into();
+        let planner_options =
+            inactive_native_candidate_options([waypoint_planner], "waypoint.plan");
+        assert_eq!(planner_options[0].role, "planner");
+        assert_eq!(
+            planner_options[0].task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID)
+        );
+
+        assert_eq!(
+            native_gap_profile("path.explore"),
+            Some((
+                "explorer",
+                cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID
+            ))
+        );
+        assert_eq!(
+            native_gap_profile("waypoint.plan"),
+            Some((
+                "planner",
+                cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID
+            ))
+        );
+        assert!(native_gap_profile("path.executor.dispatch.v1").is_none());
     }
 
     #[test]

@@ -5348,6 +5348,17 @@ impl Engine {
                     serde_json::from_str(raw_task)?;
                 task.validate()?;
                 let Some(planner) = self.loaded_native_waypoint_planner()? else {
+                    self.store.event(
+                        &id,
+                        "capability_gap",
+                        "praxis",
+                        json!({
+                            "format_version":1,
+                            "missing":["waypoint.plan"],
+                            "task_schema_id":cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
+                            "action":"Record the gap for operator-reviewed expert preparation; no permissions granted"
+                        }),
+                    )?;
                     session.stop_reason = "waypoint_planner_unavailable".into();
                     return Ok((
                         "No approved ordered-waypoint Planner is loaded for this task.".into(),
@@ -7567,6 +7578,20 @@ mod tests {
         assert_eq!(outcome.calls, 0);
         assert!(backend.0.lock().unwrap().is_empty());
         assert_eq!(outcome.stop_reason, "waypoint_planner_unavailable");
+        let task = store.task(&outcome.task_id).unwrap();
+        assert!(task["events"].as_array().unwrap().iter().any(|event| {
+            event["kind"] == "capability_gap"
+                && event["source"] == "praxis"
+                && event["payload"]["missing"] == serde_json::json!(["waypoint.plan"])
+                && event["payload"]["task_schema_id"]
+                    == cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID
+        }));
+        let preparation = crate::gaps::prepare(&store, &outcome.task_id, "waypoint.plan").unwrap();
+        assert!(preparation.gap_event_id > 0);
+        assert_eq!(preparation.gap_checksum.len(), 64);
+        assert!(preparation.inactive_native_candidates.is_empty());
+        assert!(!preparation.candidate_created);
+        assert!(!preparation.permissions_granted);
     }
 
     #[tokio::test]

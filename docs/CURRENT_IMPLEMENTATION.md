@@ -46,10 +46,24 @@ regression compares resumed and uninterrupted validation loss and rejects split
 drift. A seed-17, 16/8/8, one-epoch single-role CPU run produced 0/8 complete
 routes. This removes the paired Reflector compute from a Planner experiment,
 and the durable profile now validates and supervises this Planner-only run.
-Reflector has no corresponding durable profile or Engine route.
+The generic format-2 Noesis lifecycle supports Reflector on the separate 4×4
+role objective; the waypoint-specific Reflector objective has no equivalent
+durable profile or Engine route.
+
+When a valid `waypoint6x6:{...}` task arrives without a matching selected
+Planner, Engine now records the exact `waypoint.plan` capability gap. The
+operator gap workflow exposes compatible inactive candidates, and
+`native-candidate select-from-gap` accepts the waypoint Planner only when its
+role, architecture revision, schema, gap checksum, and candidate identity
+match. Selection remains an explicit, revision-checked pin; the candidate
+stays inactive and the event grants no permission. A later Engine task can load
+that exact selection and route through it. Store/Engine regressions cover gap
+discovery, no-candidate preparation, selection, subsequent bounded inference,
+and the independent Rust route checker. This is profile-specific evolution
+wiring, not automated general expert discovery or evidence of useful planning.
 
 Verification on 2026-12-14: root `cargo fmt --all -- --check`,
-`cargo check --all-targets`, `cargo test --all-targets` (1,034 library tests,
+`cargo check --all-targets`, `cargo test --all-targets` (1,035 library tests,
 25 CLI tests, and every enabled integration target passed; four library tests
 and artifact/client-dependent tests remain ignored), and
 `cargo clippy --all-targets -- -D warnings` pass. The research trainer's eight

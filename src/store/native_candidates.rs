@@ -1826,8 +1826,8 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn completed_waypoint_planner_job_registers_as_inactive_schema_pinned_candidate() {
+    #[tokio::test]
+    async fn completed_waypoint_planner_job_selects_from_gap_and_executes_later_task() {
         use cogfabric_jev_model::waypoint6x6_schema::*;
 
         let root = std::env::temp_dir().join(format!(
@@ -1848,7 +1848,7 @@ mod tests {
             .mode(0o700)
             .create(&runner_root)
             .unwrap();
-        let store = Store::in_memory().unwrap();
+        let store = std::sync::Arc::new(Store::in_memory().unwrap());
         let runner = store
             .register_training_runner(
                 NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
@@ -1956,19 +1956,45 @@ mod tests {
         assert_eq!(candidate.capability, "waypoint.plan");
         assert_eq!(candidate.role, "planner");
         assert_eq!(candidate.state, "inactive");
-        let selection = store
-            .select_native_candidate(
-                &candidate.id,
-                "waypoint.plan",
-                "planner",
-                candidate.version,
-                &candidate.artifact_sha256,
-                0,
-                true,
-                &artifact_root,
+        let gap_task = store
+            .create_task("Find a waypoint Planner for a recorded gap", "standard")
+            .unwrap();
+        store
+            .event(
+                &gap_task,
+                "capability_gap",
+                "praxis",
+                json!({
+                    "missing":["waypoint.plan"],
+                    "task_schema_id":WAYPOINT6X6_PLANNER_SCHEMA_ID
+                }),
             )
             .unwrap();
+        let selected = crate::gaps::select_native_candidate_from_gap(
+            &store,
+            &gap_task,
+            "waypoint.plan",
+            &candidate.id,
+            0,
+            true,
+            &artifact_root,
+        )
+        .unwrap();
+        let selection = selected.selection;
         assert_eq!(selection.action, "select");
+        assert_eq!(selection.candidate_id, candidate.id);
+        assert!(!selected.verified);
+        assert!(!selected.permissions_granted);
+        assert!(selected.requires_operator_load);
+        let selection_event = store.task(&gap_task).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["kind"] == "native_candidate_selected_from_gap")
+            .cloned()
+            .unwrap();
+        assert_eq!(selection_event["payload"]["permissions_granted"], false);
+        assert_eq!(selection_event["payload"]["verified"], false);
         assert_eq!(
             store
                 .native_candidate_selection_current("waypoint.plan", "planner")
@@ -1988,6 +2014,49 @@ mod tests {
             Some(WAYPOINT6X6_PLANNER_SCHEMA_ID)
         );
         assert_eq!(checkpoint_bytes, checkpoint);
+
+        let engine = crate::engine::Engine::new(
+            crate::config::Config {
+                interpret_goals: false,
+                max_calls: 16,
+                max_cycles: 12,
+                ..crate::config::Config::default()
+            },
+            store.clone(),
+        )
+        .with_registered_modular_noesis_candidates_with_selections(
+            [(
+                NoesisMechanism::Planner,
+                (candidate.clone(), artifact, Some(selection.clone())),
+            )]
+            .into(),
+            true,
+        )
+        .unwrap();
+        let task = Waypoint6x6Task {
+            walls: vec![false; 36],
+            start: 0,
+            waypoint_a: 1,
+            waypoint_b: 2,
+            goal: 3,
+        };
+        let outcome = engine
+            .run_profile(
+                &format!("waypoint6x6:{}", serde_json::to_string(&task).unwrap()),
+                "research",
+                crate::engine::ExecutionProfile::Full,
+            )
+            .await
+            .unwrap();
+        assert!(outcome.calls <= 16);
+        assert!(outcome.cycles <= 12);
+        let events = store.task(&outcome.task_id).unwrap();
+        let events = events["events"].as_array().unwrap();
+        assert!(events.iter().any(|event| {
+            event["kind"] == "native_waypoint_task_pin"
+                && event["payload"]["candidate_id"] == candidate.id
+                && event["payload"]["selection_id"] == selection.id
+        }));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2188,6 +2257,76 @@ mod tests {
         store
             .register_native_candidate(&job.id, artifact_root)
             .unwrap()
+    }
+
+    #[test]
+    fn graph_explorer_and_critic_candidates_select_from_exact_gap_profiles() {
+        let root =
+            std::env::temp_dir().join(format!("graph-role-gap-selection-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let artifact_root = root.join("artifacts");
+        let runner_root = root.join("runners");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&artifact_root)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        let store = Store::in_memory().unwrap();
+        let explorer_runner = store
+            .register_training_runner(
+                NOESIS_GRAPH_EXPLORER_TRAINER_ID,
+                NOESIS_GRAPH_EXPLORER_TRAINER_REVISION,
+                b"\x7fELF-graph-explorer-gap-selection-fixture",
+                &runner_root,
+            )
+            .unwrap();
+        let critic_runner = store
+            .register_training_runner(
+                NOESIS_GRAPH_CRITIC_TRAINER_ID,
+                NOESIS_GRAPH_CRITIC_TRAINER_REVISION,
+                b"\x7fELF-graph-critic-gap-selection-fixture",
+                &runner_root,
+            )
+            .unwrap();
+        let explorer =
+            completed_graph_explorer_candidate(&store, &explorer_runner.sha256, &artifact_root);
+        let critic =
+            completed_graph_critic_candidate(&store, &critic_runner.sha256, &artifact_root);
+
+        for (candidate, capability) in [(&explorer, "path.explore"), (&critic, "path.critic")] {
+            let objective = format!("Find a {capability} candidate");
+            let task = store.create_task(&objective, "standard").unwrap();
+            store
+                .event(
+                    &task,
+                    "capability_gap",
+                    "praxis",
+                    json!({"missing":[capability]}),
+                )
+                .unwrap();
+            let selected = crate::gaps::select_native_candidate_from_gap(
+                &store,
+                &task,
+                capability,
+                &candidate.id,
+                0,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+            assert_eq!(selected.selection.candidate_id, candidate.id);
+            assert_eq!(selected.selection.capability, capability);
+            assert!(!selected.verified);
+            assert!(!selected.permissions_granted);
+            assert!(selected.requires_operator_load);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

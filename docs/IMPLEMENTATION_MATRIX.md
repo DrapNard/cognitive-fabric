@@ -10216,8 +10216,29 @@ run explicitly and passed.
 | Requirement | Status | Evidence | Remaining work |
 | --- | --- | --- | --- |
 | Train and prepare the exact Planner profile with resumable state | Experimental | `research/jev-lab/src/bin/noesis_role_objectives.rs` pins `waypoint.plan`, `jev.noesis.grid36-waypoint-planner/v1`, split hashes, trainer revision and optimizer checkpoint identity; deterministic CPU preparation and resume tests pass | Project-generated data and same-runner evaluation do not establish competence or generalization |
-| Run Planner through the durable training-job supervisor | Implemented | `TrainingJobConfig::NoesisWaypointPlan`, preparation-report validation, runner descriptor checks, bounded CPU/update profile, job/runner/split-pinned checkpoint validation and completion artifact/report checks; CLI end-to-end job `12f82592-1f2f-42d0-9dc5-e7466be7ff7b` completed | The lifecycle supports this one narrow waypoint Planner profile; Reflector and other Noesis roles remain separate or unsupported |
-| Register and explicitly select the completed Planner candidate | Implemented | Candidate `b220c983-52ed-4ea4-a2f4-df4044efb4d8` was registered inactive from the completed job and selected in the disposable Store; Store regression covers inactive registration and explicit selection | Selection records operator intent, not independent competence approval or general production activation |
+| Run Planner through the durable training-job supervisor | Implemented | `TrainingJobConfig::NoesisWaypointPlan`, preparation-report validation, runner descriptor checks, bounded CPU/update profile, job/runner/split-pinned checkpoint validation and completion artifact/report checks; CLI end-to-end job `12f82592-1f2f-42d0-9dc5-e7466be7ff7b` completed | This profile covers only the waypoint Planner objective; the generic format-2 lifecycle supports other Noesis roles on their separate task profiles |
+| Register and explicitly select the completed Planner candidate from a task gap | Implemented | Engine records `waypoint.plan` when no selected Planner is loaded; `native-candidate select-from-gap` validates exact role, architecture revision, schema, gap checksum and candidate pins; Store regression registers a completed profile fixture, selects it from the exact gap, then runs a later bounded Engine task with selection and artifact pins | The regression uses fixture weights; the real CPU job scored 0/8 held-out routes, so this is lifecycle and routing evidence only |
 | Load the selected Planner in CLI Ask/Serve | Partial | Startup loader resolves only the explicitly selected candidate, validates current artifact/schema pins, and loads it into Engine; real `ask` loaded the candidate and safely exhausted the one-call/one-cycle budget with a verifier-rejected route | The seed-17, 16/8/8 CPU run scored 0/8 complete held-out routes; this proves wiring only, not useful learned planning |
 
 The recorded run used runner SHA-256 `557b9a9f4566afed3cf780ad30957d84db3eb20c3e5e3b0e42bc1381b0737cf8`; the candidate remains explicitly selected only in a disposable local home. No capability is granted by candidate selection: task-scoped policy and independent Rust route verification remain enforced.
+
+## Native candidate selection from capability gaps — Partial, 2026-12-14
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Offer task-schema-pinned Noesis candidates for exact gaps | Implemented for `maze.solve`, `path.solve`, `path.explore`, `path.critic`, and `waypoint.plan` | `src/gaps.rs` maps each exact capability to its role and task schema; incompatible architecture revision, role, schema, active state, or unverified candidate metadata fails closed | Praxis dispatcher candidates and pair candidates use their own selection contracts; broader capability families need reviewed route/schema mappings |
+| Select a completed candidate from the gap that requested it | Implemented for those five Noesis profiles | `select_native_candidate_from_gap` requires `model.select`, explicit approval and expected current revision; `Store` revalidates the candidate bundle and exact gap event checksum in the append-only selection transaction; payloads remain `verified=false` and `permissions_granted=false` | Selection does not itself load the process or establish competence; the operator must separately load the explicit current pin |
+| Detect a missing waypoint Planner during ordinary task admission | Implemented | Engine records `capability_gap` for exact `waypoint.plan` schema when a valid waypoint task arrives without a matching selected Planner; the fail-closed regression passes that recorded event to the gap preparation API | Automated requirement creation, dataset preparation and training are not launched without operator review; this mechanism is currently specific to the waypoint task contract |
+| Execute the selected gap candidate on a later task | Experimental | `completed_waypoint_planner_job_selects_from_gap_and_executes_later_task` registers a completed fixture job, selects through the recorded gap, loads the current selection, and confirms the following task trace carries the candidate and selection pins under bounded inference and Rust verification | Fixture weights validate wiring only; the actual CPU artifact scored 0/8 held-out routes |
+
+The generic format-2 Noesis lifecycle already supports Solver, Critic, Explorer, Planner, and Reflector; this section describes gap-selection coverage for the listed task-specific profiles, not generic role training or automatic expert creation.
+
+Validation for this slice: `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets --quiet` (1,035 library
+tests passed, 4 ignored, 25 CLI tests passed, and all enabled integrations
+passed), `cargo clippy --all-targets -- -D warnings`, and `git diff --check`.
+Focused regressions cover missing-Planner gap recording and preparation,
+waypoint candidate selection plus later Engine routing, and graph Explorer and
+Critic selection from exact gap profiles. Candidate weights in the routing
+regression are fixtures, and the actual waypoint artifact remains 0/8 on its
+same-runner held-out route set.
