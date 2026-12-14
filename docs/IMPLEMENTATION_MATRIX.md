@@ -13,6 +13,11 @@ artifact. Store regressions cover exact-gap rejection, idempotency, runner
 gating, job provenance and reopening the database. Profiles outside the
 reviewed graph Solver/Critic pair remain unsupported. The Expert Factory still
 needs general profile dispatch, automated evaluation and activation policy.
+`tests/graph_noesis_pair_lifecycle_cli.rs` now trains one Solver through this
+requirement path, registers it as an inactive candidate, and runs it later as
+part of the explicitly selected Solver/Critic pair in Engine and the server.
+The test uses authored 8/4/4 graph data and validates wiring only; it does not
+measure learned Solver competence.
 
 Relevant files: `src/store/expert_requirements.rs`, `src/store.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`.

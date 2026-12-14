@@ -241,6 +241,54 @@ fn train_and_register_candidate(home: &Path, preparation: &Path, capability: &st
     candidate["id"].as_str().unwrap().to_owned()
 }
 
+fn train_and_register_candidate_from_gap(
+    home: &Path,
+    preparation: &Path,
+    gap_task: &str,
+) -> String {
+    let requirement = require_success(run(
+        home,
+        &[
+            "training-job",
+            "create-requirement-from-gap",
+            gap_task,
+            preparation.to_str().unwrap(),
+            "--capability",
+            "path.solve",
+            "--source",
+            "authored-fixture",
+            "--license",
+            "CC0",
+        ],
+    ));
+    assert_eq!(requirement["gap_task_id"], gap_task);
+    assert_eq!(requirement["capability"], "path.solve");
+
+    let job = require_success(run(
+        home,
+        &[
+            "training-job",
+            "create-from-gap",
+            requirement["id"].as_str().unwrap(),
+        ],
+    ));
+    assert_eq!(
+        job["expert_requirement"]["requirement_id"],
+        requirement["id"]
+    );
+    let job_id = job["id"].as_str().unwrap().to_owned();
+    let revision = job["revision"].as_u64().unwrap().to_string();
+    let completed = require_success(run(
+        home,
+        &["training-job", "execute", &job_id, &revision, "--approve"],
+    ));
+    assert_eq!(completed["state"], "completed");
+    let candidate = require_success(run(home, &["native-candidate", "register", &job_id]));
+    assert_eq!(candidate["capability"], "path.solve");
+    assert_eq!(candidate["state"], "inactive");
+    candidate["id"].as_str().unwrap().to_owned()
+}
+
 #[tokio::test]
 async fn graph_pair_binding_selects_rolls_back_and_executes_exact_trained_artifacts() {
     let home = TemporaryHome::new();
@@ -251,10 +299,24 @@ async fn graph_pair_binding_selects_rolls_back_and_executes_exact_trained_artifa
     register_runner(home.path(), "jev_lab.noesis_graph_path", &solver_runner);
     register_runner(home.path(), "jev_lab.noesis_graph_critic", &critic_runner);
 
-    let solver_one = train_and_register_candidate(
+    let gap_store = Store::open(&home.path().join("fabric.sqlite3")).unwrap();
+    let gap_task = gap_store
+        .create_task("Train a Solver for a recorded graph-path gap", "standard")
+        .unwrap();
+    gap_store
+        .event(
+            &gap_task,
+            "capability_gap",
+            "praxis",
+            serde_json::json!({"missing":["path.solve"]}),
+        )
+        .unwrap();
+    drop(gap_store);
+
+    let solver_one = train_and_register_candidate_from_gap(
         home.path(),
         &prepare_solver(&solver_runner, home.path(), 77201),
-        "path.solve",
+        &gap_task,
     );
     let solver_two = train_and_register_candidate(
         home.path(),

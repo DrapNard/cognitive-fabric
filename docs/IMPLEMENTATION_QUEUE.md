@@ -130,8 +130,11 @@ Schema 28 now adds an immutable Expert Requirement ledger bound to an exact
 capability-gap event and reviewed graph Solver/Critic preparation profile;
 `training-job create-from-gap` creates one job only after the pinned runner is
 installed. This is a bounded requirement-to-job path, not a general Expert
-Factory. General gap dispatch, automatic supervisor restart, several Praxis trainer
-profiles and independent neural evaluation are still absent. A focused Noesis
+Factory. The graph pair lifecycle integration now executes a real CPU Solver
+job through the requirement path, registers it as an inactive candidate, then
+uses it after explicit pair selection in Engine and the server. General gap
+dispatch, automatic supervisor restart, several Praxis trainer profiles and
+independent neural evaluation are still absent. A focused Noesis
 recovery regression now holds an actual child on the inherited OS lease,
 verifies that orphan recovery refuses
 while it is live, then verifies adoption of the exact newer valid checkpoint
