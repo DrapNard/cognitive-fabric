@@ -9767,13 +9767,16 @@ only under `cfg(test)`.
 checkpoint is adopted by the CLI and used to resume the pinned Noesis runner.
 Together, the store crash-window tests and CLI recovery test cover checkpoint
 adoption and completion file publication before transaction commit, plus
-subsequent retry and orphan recovery. They do not cover process death at every
-other training transition or automatic restart.
+subsequent retry and orphan recovery. Additional subprocess tests kill after
+queued-job start and cancellation transactions commit; reopening verifies the
+state and single audit event, while retry from the stale revision is refused.
+They do not cover process death at every other training transition or automatic
+restart.
 
-Validation: both crash-window regressions pass with
+Validation: the crash-window and post-commit regressions pass with
 `cargo test --lib process_death_after_ -- --nocapture`. The full
 `cargo fmt --all -- --check`, `cargo check --all-targets`,
 `cargo test --all-targets`, and `cargo clippy --all-targets -- -D warnings`
-checks pass; the library suite ran 987 tests. The all-target run retains
-existing ignored artifact-dependent and installed-client tests. No live
+checks pass; 987 library tests passed and 2 were ignored. The all-target run
+retains existing ignored artifact-dependent and installed-client tests. No live
 provider, physical-memory behavior or automatic supervisor restart was tested.

@@ -1403,6 +1403,8 @@ impl Store {
         ensure!(changed == 1, "Training job changed concurrently");
         insert_event(&tx, id, revision, event, payload, timestamp)?;
         tx.commit()?;
+        #[cfg(test)]
+        training_transition_commit_test_barrier()?;
         drop(connection);
         self.training_job(id)
     }
@@ -1420,6 +1422,24 @@ fn training_publication_test_barrier() -> Result<()> {
         .open(marker)?;
     use std::io::Write;
     file.write_all(b"training artifacts published")?;
+    file.sync_all()?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+fn training_transition_commit_test_barrier() -> Result<()> {
+    let Some(marker) = std::env::var_os("CGF_TEST_TRAINING_TRANSITION_COMMIT_BARRIER") else {
+        return Ok(());
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)?;
+    use std::io::Write;
+    file.write_all(b"training transition committed")?;
     file.sync_all()?;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -1824,6 +1844,140 @@ mod tests {
             metric_value: 0.5,
         };
         (result, artifact, evaluation)
+    }
+
+    fn assert_committed_transition_survives_child_death(
+        action: &'static str,
+        test_name: &'static str,
+        expected_state: TrainingJobState,
+        event_kind: &'static str,
+    ) {
+        const CHILD_DB: &str = "CGF_TEST_TRANSITION_CHILD_DB";
+        const CHILD_JOB: &str = "CGF_TEST_TRANSITION_CHILD_JOB";
+        const CHILD_ROOT: &str = "CGF_TEST_TRANSITION_CHILD_ROOT";
+        const CHILD_ACTION: &str = "CGF_TEST_TRANSITION_CHILD_ACTION";
+        const BARRIER: &str = "CGF_TEST_TRAINING_TRANSITION_COMMIT_BARRIER";
+
+        if let Some(database) = std::env::var_os(CHILD_DB) {
+            let id = std::env::var(CHILD_JOB).unwrap();
+            let checkpoint_root = PathBuf::from(std::env::var_os(CHILD_ROOT).unwrap());
+            let store = Store::open(&PathBuf::from(database)).unwrap();
+            let job = store.training_job(&id).unwrap();
+            match std::env::var(CHILD_ACTION).unwrap().as_str() {
+                "start" => {
+                    store
+                        .start_training_job(&id, job.revision, &checkpoint_root)
+                        .unwrap();
+                }
+                "cancel" => {
+                    store.cancel_training_job(&id, job.revision).unwrap();
+                }
+                other => panic!("unknown child transition action: {other}"),
+            }
+            panic!("committed transition barrier did not stop the child");
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "training-transition-crash-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        let database = root.join("fabric.sqlite3");
+        let checkpoint_root = root.join("training-checkpoints");
+        let store = Store::open(&database).unwrap();
+        let job = store.create_training_job(spec()).unwrap();
+        drop(store);
+
+        let marker = root.join("transition-committed");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([test_name, "--nocapture"])
+            .env(CHILD_DB, &database)
+            .env(CHILD_JOB, &job.id)
+            .env(CHILD_ROOT, &checkpoint_root)
+            .env(CHILD_ACTION, action)
+            .env(BARRIER, &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(None) if marker.exists() => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out waiting for committed transition barrier");
+                }
+                Ok(Some(status)) => {
+                    panic!("transition child exited before commit barrier: {status}")
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("failed to inspect transition child: {error}");
+                }
+            }
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+
+        let store = Store::open(&database).unwrap();
+        let committed = store.training_job(&job.id).unwrap();
+        assert_eq!(committed.revision, job.revision + 1);
+        assert_eq!(committed.state, expected_state);
+        let events = store.training_job_events(&job.id).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == event_kind)
+                .count(),
+            1
+        );
+
+        let retry = match action {
+            "start" => store.start_training_job(&job.id, job.revision, &checkpoint_root),
+            "cancel" => store.cancel_training_job(&job.id, job.revision),
+            _ => unreachable!(),
+        };
+        assert!(retry.is_err());
+        let unchanged = store.training_job(&job.id).unwrap();
+        assert_eq!(unchanged.revision, committed.revision);
+        assert_eq!(unchanged.state, expected_state);
+        assert_eq!(
+            store
+                .training_job_events(&job.id)
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind == event_kind)
+                .count(),
+            1
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn process_death_after_training_start_commit_keeps_one_started_event() {
+        assert_committed_transition_survives_child_death(
+            "start",
+            "process_death_after_training_start_commit_keeps_one_started_event",
+            TrainingJobState::Running,
+            "started",
+        );
+    }
+
+    #[test]
+    fn process_death_after_training_cancel_commit_keeps_one_cancelled_event() {
+        assert_committed_transition_survives_child_death(
+            "cancel",
+            "process_death_after_training_cancel_commit_keeps_one_cancelled_event",
+            TrainingJobState::Cancelled,
+            "cancelled",
+        );
     }
 
     fn noesis_pair_spec() -> TrainingJobSpec {

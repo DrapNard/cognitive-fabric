@@ -94,14 +94,15 @@ exact immutable blob is retained, and retry records one event. Subprocess tests
 are killed after publishing and syncing either the content-addressed checkpoint
 file or both completion blobs, before their SQLite state transitions; the
 parent verifies unchanged state, surviving exact blobs and successful retry
-with exactly one transition event.
+with exactly one transition event. Store subprocess tests also die just after
+the queued-job start or cancellation transaction commits; reopening shows the
+committed state and one audit event, and a stale retry cannot append a second.
 
-**Next verifiable slice:** extend process-death checks to the remaining durable
-transitions, especially runner start, cancellation and candidate registration,
-with idempotent audit-event assertions. Add automatic bounded supervisor
-restart only if it can preserve lease ownership, operator approval, and retry
-limits. Keep candidates inactive until a separate reviewed selection. Other
-Praxis trainer profiles remain unsupported.
+**Next verifiable slice:** extend process-death checks to candidate registration
+and the remaining durable transitions, with idempotent audit-event assertions.
+Add automatic bounded supervisor restart only if it can preserve lease
+ownership, operator approval, and retry limits. Keep candidates inactive until a
+separate reviewed selection. Other Praxis trainer profiles remain unsupported.
 
 Evidence to advance: `src/training_supervisor.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/`, and the
