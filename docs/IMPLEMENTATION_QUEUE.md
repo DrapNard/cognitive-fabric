@@ -115,16 +115,25 @@ action vocabulary, directed adjacency features, masked legal route decoding,
 fixed recurrent dimensions and multi-label shortest-successor targets. The
 Maze4x4 schema remains unchanged. A dedicated deterministic CPU runner now
 prepares exactly disjoint splits, trains the native Solver, exports and reloads
-the task-schema artifact, and runs its graph decoder on held-out graphs. Its
-8/4/4, 32-update smoke reached a shortest route on 1/4 test graphs; this is
-same-runner evidence from a tiny procedural sample.
+the task-schema artifact, and runs its graph decoder on held-out graphs. The
+runner supports optimizer checkpoint resume and exact dataset pins. The durable
+CLI now creates graph jobs from strict preparation reports, validates the
+registered runner descriptor, resumes graph checkpoints and verifies the
+finished report and artifact under the shared SQLite supervisor lifecycle. A
+real 8/4/4-graph, 16-update job completed and recorded a same-runner score of
+1/4 shortest paths. This is evidence for the training/job pipeline only.
 
-**Next verifiable slice:** bind this trainer to a durable, resumable graph job
-contract with strict preparation pins, resource limits and a graph-specific
-checkpoint validator. Then add graph-aware candidate registration, explicit
-selection, capability-gap discovery and bounded Engine execution. Do not
-relabel Maze4x4 artifacts or let registration imply activation. Do not add
-automatic restart unless its ownership and operator gates are enforceable.
+Completed graph jobs now bind to an inactive candidate with graph-specific
+artifact and evaluation provenance. The candidate is discoverable in the
+Expert Network catalog and can be selected explicitly from a recorded
+`path.solve` gap without granting task permissions or claiming availability.
+
+**Next verifiable slice:** implement the schema-pinned graph Engine route and
+exact task-local `noesis:path.solve` grant. Charge inference, cycles, wall time,
+cancellation and resource admission to the original task; require the compiled
+shortest-path verifier to accept the proposal. Do not relabel Maze4x4 artifacts
+or let registration imply activation. Do not add automatic restart unless its
+ownership and operator gates are enforceable.
 Other Praxis trainer profiles remain unsupported.
 
 Evidence to advance: `src/training_supervisor.rs`,
@@ -137,10 +146,11 @@ training/evolution sections in the matrix.
 dependency-aware lifecycle. Native model candidates, skills, providers, tools
 and MCP/client-owned capabilities still have distinct execution and discovery
 paths; arbitrary executable experts are not generally loaded or dispatched.
-`skill-lookup` now exposes a read-only, bounded list for the exact `maze.solve`
-Solver capability with version, architecture, artifact and required schema
-pins. The catalog marks them non-executable; it does not infer process load
-state, and selection, operator load and task authorization remain separate.
+`skill-lookup` exposes read-only, bounded options for the exact `maze.solve`
+and `path.solve` Solver schemas with candidate version, architecture and
+artifact pins. The catalog marks them non-executable; it does not infer process
+load state, and selection, operator load and task authorization remain
+separate.
 
 **Next verifiable slice:** define a versioned native expert binding that joins
 catalog metadata to an exact candidate artifact and task schema while keeping

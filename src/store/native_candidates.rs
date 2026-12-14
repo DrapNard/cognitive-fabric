@@ -710,6 +710,8 @@ impl Store {
         );
         let praxis_maze_dispatch_candidate =
             job.spec.trainer_id == training_jobs::PRAXIS_MAZE_DISPATCH_TRAINER_ID;
+        let noesis_graph_path_candidate =
+            job.spec.trainer_id == training_jobs::NOESIS_GRAPH_PATH_TRAINER_ID;
         let praxis_candidate = job.spec.trainer_id
             == training_jobs::PRAXIS_ORCHESTRATION_TRAINER_ID
             || praxis_maze_dispatch_candidate;
@@ -743,15 +745,32 @@ impl Store {
                             })
                     }
                 } else {
-                    job.spec.trainer_id == training_jobs::NOESIS_ROLE_TRAINER_ID
-                        && training_jobs::supports_noesis_single_role_revision(
-                            &job.spec.trainer_revision,
-                        )
-                        && matches!(
-                            job.spec.role.as_str(),
-                            "solver" | "critic" | "explorer" | "planner" | "reflector"
-                        )
-                        && job.spec.architecture_id == training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                    if noesis_graph_path_candidate {
+                        job.spec.trainer_revision
+                            == training_jobs::NOESIS_GRAPH_PATH_TRAINER_REVISION
+                            && job.spec.role == "solver"
+                            && job.spec.capability == "path.solve"
+                            && job.spec.architecture_id
+                                == training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                            && matches!(
+                                job.spec.trainer_config.as_ref(),
+                                Some(training_jobs::TrainingJobConfig::NoesisGraphPath {
+                                    task_schema_id,
+                                    ..
+                                }) if task_schema_id == training_jobs::NOESIS_GRAPH_PATH_SCHEMA_ID
+                            )
+                    } else {
+                        job.spec.trainer_id == training_jobs::NOESIS_ROLE_TRAINER_ID
+                            && training_jobs::supports_noesis_single_role_revision(
+                                &job.spec.trainer_revision,
+                            )
+                            && matches!(
+                                job.spec.role.as_str(),
+                                "solver" | "critic" | "explorer" | "planner" | "reflector"
+                            )
+                            && job.spec.architecture_id
+                                == training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                    }
                 },
             "Native candidate requires a supported supervised Jev job contract"
         );
@@ -790,6 +809,11 @@ impl Store {
                 test_examples,
                 ..
             }) if praxis_maze_dispatch_candidate => (*train_examples, *test_examples),
+            Some(training_jobs::TrainingJobConfig::NoesisGraphPath {
+                train_graphs,
+                test_graphs,
+                ..
+            }) if noesis_graph_path_candidate => (*train_graphs, *test_graphs),
             _ => {
                 return Err(anyhow!(
                     "Native candidate has no supported pinned training configuration"
@@ -806,7 +830,12 @@ impl Store {
             .and_then(|updates| updates.checked_mul(update_multiplier))
             .ok_or_else(|| anyhow!("Training optimizer update total overflow"))?;
         let identity = evaluation.get("dataset_identity");
-        let (expected_metric, expected_evaluator) = if praxis_maze_dispatch_candidate {
+        let (expected_metric, expected_evaluator) = if noesis_graph_path_candidate {
+            (
+                "same_runner_test_success_rate",
+                "noesis_graph_path.same_runner_bfs.v1",
+            )
+        } else if praxis_maze_dispatch_candidate {
             (
                 "test_dispatch_accuracy",
                 "praxis_maze_dispatch.same_runner_test_split.v1",
@@ -928,12 +957,19 @@ impl Store {
                     && loaded.manifest.mechanism.canonical_name() == job.spec.role
                     && loaded.manifest.parameter_count
                         <= job.spec.max_trainable_parameters as usize
-                    && (job.spec.capability != "maze.solve"
-                        || loaded.manifest.task_schema_id.as_deref()
-                            == Some(
-                                cogfabric_jev_model::modular_noesis::
-                                    MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
-                            )),
+                    && if noesis_graph_path_candidate {
+                        loaded.manifest.task_schema_id.as_deref()
+                            == Some(training_jobs::NOESIS_GRAPH_PATH_SCHEMA_ID)
+                            && job.spec.capability == "path.solve"
+                    } else {
+                        job.spec.capability != "path.solve"
+                            && (job.spec.capability != "maze.solve"
+                                || loaded.manifest.task_schema_id.as_deref()
+                                    == Some(
+                                        cogfabric_jev_model::modular_noesis::
+                                            MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+                                    ))
+                    },
                 "Native artifact does not match the completed job contract"
             );
         }
@@ -1133,7 +1169,17 @@ impl Store {
             )?;
             ensure!(
                 loaded.manifest.architecture_id == candidate.architecture_id
-                    && loaded.manifest.mechanism.canonical_name() == candidate.role,
+                    && loaded.manifest.mechanism.canonical_name() == candidate.role
+                    && match candidate.capability.as_str() {
+                        "maze.solve" => loaded.manifest.task_schema_id.as_deref()
+                            == Some(
+                                cogfabric_jev_model::modular_noesis::
+                                    MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+                            ),
+                        "path.solve" => loaded.manifest.task_schema_id.as_deref()
+                            == Some(training_jobs::NOESIS_GRAPH_PATH_SCHEMA_ID),
+                        _ => true,
+                    },
                 "Native candidate manifest identity changed"
             );
         }
@@ -1207,7 +1253,9 @@ fn native_candidate_evaluation_commit_test_barrier() -> Result<()> {
 mod tests {
     use super::*;
     use crate::store::training_jobs::{
-        TrainingJobConfig, TrainingJobSpec, TrainingResult, NOESIS_LEGACY_TRAINER_REVISION,
+        TrainingJobConfig, TrainingJobSpec, TrainingResult, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+        NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID,
+        NOESIS_GRAPH_PATH_TRAINER_REVISION, NOESIS_LEGACY_TRAINER_REVISION,
         NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID,
         NOESIS_ROLE_TRAINER_REVISION, PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
         PRAXIS_MAZE_DISPATCH_TRAINER_ID, PRAXIS_MAZE_DISPATCH_TRAINER_REVISION,
@@ -1431,6 +1479,171 @@ mod tests {
                 && event["payload"]["checker"] == "maze4x4/v1"
                 && event["payload"]["verified"].is_boolean()
         }));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn graph_path_job_registers_an_inactive_schema_pinned_candidate() {
+        let store = Store::in_memory().unwrap();
+        let root = std::env::temp_dir().join(format!("graph-path-candidate-{}", Uuid::new_v4()));
+        let runner_root = root.join("runners");
+        let artifact_root = root.join("artifacts");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&runner_root)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&artifact_root)
+            .unwrap();
+        let runner = store
+            .register_training_runner(
+                NOESIS_GRAPH_PATH_TRAINER_ID,
+                NOESIS_GRAPH_PATH_TRAINER_REVISION,
+                b"\x7fELF-reviewed-graph-path-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let job_spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "path.solve".into(),
+            role: "solver".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_GRAPH_PATH_TRAINER_ID.into(),
+            trainer_revision: NOESIS_GRAPH_PATH_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisGraphPath {
+                train_graphs: 8,
+                validation_graphs: 4,
+                test_graphs: 4,
+                learning_rate_micros: 1_000,
+                task_schema_id: NOESIS_GRAPH_PATH_SCHEMA_ID.into(),
+            }),
+            dataset_sha256: hash(b"graph-path dataset"),
+            train_split_sha256: hash(b"graph-path train"),
+            validation_split_sha256: hash(b"graph-path validation"),
+            test_split_sha256: hash(b"graph-path test"),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            seed: 881,
+            max_epochs: 1,
+            max_updates: 8,
+            max_trainable_parameters: NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let job = store.create_training_job(job_spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+            .unwrap();
+
+        let device = cogfabric_jev_model::cpu_device();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Solver,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CANDIDATE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "graph-path-solver-candidate",
+            NoesisMechanism::Solver,
+            &model,
+            8,
+            &checkpoint,
+        );
+        manifest.task_schema_id = Some(NOESIS_GRAPH_PATH_SCHEMA_ID.into());
+        let bundle =
+            encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"noesis_graph_path.same_runner_bfs.v1",
+            "evaluator_independent":false,
+            "held_out_examples":4,
+            "metric_name":"same_runner_test_success_rate",
+            "metric_value":0.25,
+            "trainer_sha256":runner.sha256,
+            "optimizer_updates":8,
+            "dataset_identity":{
+                "role":"solver","seed":881,"dataset_sha256":job.spec.dataset_sha256,
+                "train_split_sha256":job.spec.train_split_sha256,
+                "validation_split_sha256":job.spec.validation_split_sha256,
+                "test_split_sha256":job.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                TrainingResult {
+                    artifact_sha256: hash(&bundle),
+                    artifact_bytes: bundle.len() as u64,
+                    evaluation_sha256: hash(&evaluation),
+                    evaluation_bytes: evaluation.len() as u64,
+                    evaluator_id: "noesis_graph_path.same_runner_bfs.v1".into(),
+                    held_out_examples: 4,
+                    metric_name: "same_runner_test_success_rate".into(),
+                    metric_value: 0.25,
+                },
+                &bundle,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+
+        let candidate = store
+            .register_native_candidate(&job.id, &artifact_root)
+            .unwrap();
+        assert_eq!(candidate.capability, "path.solve");
+        assert_eq!(candidate.role, "solver");
+        assert_eq!(candidate.state, "inactive");
+        let (_, registered_bundle) = store
+            .native_candidate_bundle(&candidate.id, &artifact_root)
+            .unwrap();
+        let (manifest_bytes, _) =
+            cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&registered_bundle)
+                .unwrap();
+        let registered_manifest: ModularNoesisManifest =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(
+            registered_manifest.task_schema_id.as_deref(),
+            Some(NOESIS_GRAPH_PATH_SCHEMA_ID)
+        );
+        let gap_task = store
+            .create_task("Find a graph-path Solver for a recorded gap", "standard")
+            .unwrap();
+        store
+            .event(
+                &gap_task,
+                "capability_gap",
+                "praxis",
+                json!({"missing":["path.solve"]}),
+            )
+            .unwrap();
+        let selected = crate::gaps::select_native_candidate_from_gap(
+            &store,
+            &gap_task,
+            "path.solve",
+            &candidate.id,
+            0,
+            true,
+            &artifact_root,
+        )
+        .unwrap();
+        assert_eq!(selected.selection.candidate_id, candidate.id);
+        assert_eq!(
+            selected.selection.artifact_sha256,
+            candidate.artifact_sha256
+        );
+        assert!(!selected.verified);
+        assert!(!selected.permissions_granted);
+        assert!(selected.requires_operator_load);
         std::fs::remove_dir_all(root).unwrap();
     }
 

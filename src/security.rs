@@ -179,6 +179,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "cognitive.infer"
                 | "maze.solve"
                 | "maze.solve.pair"
+                | "path.solve"
         ),
         "praxis" => matches!(
             capability,
@@ -336,6 +337,7 @@ mod tests {
                 "network.connect",
                 "candidate.promote",
                 "path.verify",
+                "path.solve",
             ] {
                 assert!(policy.authorize(&task, role, capability).is_err());
             }

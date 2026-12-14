@@ -30,6 +30,10 @@ pub const NOESIS_ROLE_TRAINER_REVISION: &str = "0.1.6";
 pub const NOESIS_ROLE_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
 pub const NOESIS_ROLE_PARAMETER_COUNT: u32 = 9_912;
 pub const NOESIS_PAIR_PARAMETER_COUNT: u32 = NOESIS_ROLE_PARAMETER_COUNT * 2;
+pub const NOESIS_GRAPH_PATH_TRAINER_ID: &str = "jev_lab.noesis_graph_path";
+pub const NOESIS_GRAPH_PATH_TRAINER_REVISION: &str = "0.1.1";
+pub const NOESIS_GRAPH_PATH_SCHEMA_ID: &str = "jev.noesis.graph64-shortest-path/v1";
+pub const NOESIS_GRAPH_PATH_PARAMETER_COUNT: u32 = 12_731;
 pub const PRAXIS_ORCHESTRATION_TRAINER_ID: &str = "jev_lab.praxis_orchestration";
 pub const PRAXIS_ORCHESTRATION_TRAINER_REVISION: &str = "0.1.4";
 pub const PRAXIS_ORCHESTRATION_ARCHITECTURE_ID: &str = "jev_shared_recurrent_graph_v2";
@@ -96,6 +100,13 @@ pub enum TrainingJobConfig {
         learning_rate_micros: u32,
         pair_run_sha256: String,
         teacher_model_sha256: String,
+    },
+    NoesisGraphPath {
+        train_graphs: u32,
+        validation_graphs: u32,
+        test_graphs: u32,
+        learning_rate_micros: u32,
+        task_schema_id: String,
     },
     PraxisOrchestration {
         train_episodes: u32,
@@ -270,6 +281,46 @@ impl TrainingJobSpec {
                 ensure!(
                     updates <= 20_000 && updates <= self.max_updates,
                     "Noesis pair training exceeds the pinned 3x update budget"
+                );
+            }
+            (
+                2,
+                Some(TrainingJobConfig::NoesisGraphPath {
+                    train_graphs,
+                    validation_graphs,
+                    test_graphs,
+                    learning_rate_micros,
+                    task_schema_id,
+                }),
+            ) => {
+                ensure!(
+                    self.trainer_id == NOESIS_GRAPH_PATH_TRAINER_ID
+                        && self.trainer_revision == NOESIS_GRAPH_PATH_TRAINER_REVISION
+                        && self.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                        && self.architecture_revision == "2"
+                        && self.role == "solver"
+                        && self.capability == "path.solve"
+                        && task_schema_id == NOESIS_GRAPH_PATH_SCHEMA_ID,
+                    "Durable graph-path jobs require the reviewed native Solver contract"
+                );
+                ensure!(
+                    (8..=2_000).contains(train_graphs)
+                        && (4..=2_000).contains(validation_graphs)
+                        && (4..=2_000).contains(test_graphs)
+                        && (1..=20_000).contains(learning_rate_micros)
+                        && (1..=1_000).contains(&self.max_epochs)
+                        && self
+                            .max_epochs
+                            .checked_mul(*train_graphs)
+                            .is_some_and(|updates| {
+                                updates <= 20_000 && updates <= self.max_updates
+                            }),
+                    "Graph-path training configuration exceeds supported bounds"
+                );
+                ensure!(
+                    self.max_cuda_vram_bytes == 0
+                        && self.max_trainable_parameters >= NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+                    "Graph-path trainer requires CPU mode and sufficient parameter capacity"
                 );
             }
             (
@@ -1083,6 +1134,11 @@ impl Store {
                 test_instances,
                 ..
             }) => (*train_instances, *test_instances),
+            Some(TrainingJobConfig::NoesisGraphPath {
+                train_graphs,
+                test_graphs,
+                ..
+            }) => (*train_graphs, *test_graphs),
             Some(TrainingJobConfig::PraxisOrchestration {
                 train_episodes,
                 test_episodes,
@@ -1621,6 +1677,8 @@ fn validate_runner_identity(trainer_id: &str, trainer_revision: &str) -> Result<
     ensure!(
         (trainer_id == NOESIS_ROLE_TRAINER_ID
             && supports_noesis_single_role_revision(trainer_revision))
+            || (trainer_id == NOESIS_GRAPH_PATH_TRAINER_ID
+                && trainer_revision == NOESIS_GRAPH_PATH_TRAINER_REVISION)
             || (trainer_id == PRAXIS_ORCHESTRATION_TRAINER_ID
                 && trainer_revision == PRAXIS_ORCHESTRATION_TRAINER_REVISION)
             || (trainer_id == PRAXIS_MAZE_DISPATCH_TRAINER_ID
@@ -2230,6 +2288,37 @@ mod tests {
         }
     }
 
+    fn noesis_graph_path_spec() -> TrainingJobSpec {
+        TrainingJobSpec {
+            format_version: 2,
+            capability: "path.solve".into(),
+            role: "solver".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_GRAPH_PATH_TRAINER_ID.into(),
+            trainer_revision: NOESIS_GRAPH_PATH_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisGraphPath {
+                train_graphs: 8,
+                validation_graphs: 4,
+                test_graphs: 4,
+                learning_rate_micros: 1_000,
+                task_schema_id: NOESIS_GRAPH_PATH_SCHEMA_ID.into(),
+            }),
+            dataset_sha256: sha256(b"graph-dataset"),
+            train_split_sha256: sha256(b"graph-train"),
+            validation_split_sha256: sha256(b"graph-validation"),
+            test_split_sha256: sha256(b"graph-test"),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed: 48127,
+            max_epochs: 2,
+            max_updates: 16,
+            max_trainable_parameters: NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+            max_wall_seconds: 3600,
+            max_cuda_vram_bytes: 0,
+        }
+    }
+
     #[test]
     fn paired_noesis_job_pins_lineage_and_requires_combined_cpu_budgets() {
         let pair = noesis_pair_spec();
@@ -2249,6 +2338,34 @@ mod tests {
         }
         assert!(bad.validate().is_err());
         let mut bad = pair;
+        bad.max_cuda_vram_bytes = 1;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn graph_path_job_pins_capability_schema_dimensions_and_update_budget() {
+        let graph = noesis_graph_path_spec();
+        graph.validate().unwrap();
+        validate_runner_identity(
+            NOESIS_GRAPH_PATH_TRAINER_ID,
+            NOESIS_GRAPH_PATH_TRAINER_REVISION,
+        )
+        .unwrap();
+        assert!(validate_runner_identity(NOESIS_GRAPH_PATH_TRAINER_ID, "0.1.0").is_err());
+        let mut bad = graph.clone();
+        bad.capability = "maze.solve".into();
+        assert!(bad.validate().is_err());
+        let mut bad = graph.clone();
+        if let Some(TrainingJobConfig::NoesisGraphPath { task_schema_id, .. }) =
+            bad.trainer_config.as_mut()
+        {
+            task_schema_id.push_str("-other");
+        }
+        assert!(bad.validate().is_err());
+        let mut bad = graph.clone();
+        bad.max_updates = 15;
+        assert!(bad.validate().is_err());
+        let mut bad = graph;
         bad.max_cuda_vram_bytes = 1;
         assert!(bad.validate().is_err());
     }

@@ -31,6 +31,28 @@ struct LoadedNoesisMechanism {
     native_selection: Option<NativeSelectionIdentity>,
 }
 
+fn native_noesis_candidate_schema_matches(
+    capability: &str,
+    mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+    manifest: &cogfabric_jev_model::modular_noesis::ModularNoesisManifest,
+) -> bool {
+    use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+    match capability {
+        "maze.solve" => mechanism == NoesisMechanism::Solver
+            && manifest.task_schema_id.as_deref()
+                == Some(
+                    cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+                ),
+        "path.solve" => {
+            mechanism == NoesisMechanism::Solver
+                && manifest.task_schema_id.as_deref()
+                    == Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID)
+        }
+        _ => true,
+    }
+}
+
 #[derive(Clone)]
 struct LoadedNoesisPair {
     solver: LoadedNoesisMechanism,
@@ -1249,6 +1271,14 @@ impl Engine {
             if pinned.model.manifest.architecture_id != candidate.architecture_id {
                 bail!("Registered native candidate architecture identity changed")
             }
+            anyhow::ensure!(
+                native_noesis_candidate_schema_matches(
+                    &candidate.capability,
+                    mechanism,
+                    &pinned.model.manifest,
+                ),
+                "Registered native candidate capability does not match its task schema"
+            );
             if let Some(selection) = &selection {
                 anyhow::ensure!(
                     selection.capability == candidate.capability
@@ -1397,7 +1427,8 @@ impl Engine {
         anyhow::ensure!(
             model.manifest.mechanism == mechanism
                 && model.manifest.training_steps > 0
-                && model.manifest.architecture_id == candidate.architecture_id,
+                && model.manifest.architecture_id == candidate.architecture_id
+                && native_noesis_candidate_schema_matches(capability, mechanism, &model.manifest,),
             "Selected Noesis candidate manifest does not match its registry identity"
         );
         let artifact_sha256 = crate::store::sha256(&bundle);
@@ -5300,6 +5331,51 @@ mod expert_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_noesis_capability_requires_its_exact_task_schema() {
+        use cogfabric_jev_model::modular_noesis::{
+            ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
+        };
+
+        let device = cogfabric_jev_model::cpu_device();
+        let graph_model = ModularNoesisModel::new(
+            NoesisMechanism::Solver,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CANDIDATE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let graph_checkpoint = cogfabric_jev_model::checkpoint_bytes(&graph_model).unwrap();
+        let mut graph_manifest = ModularNoesisManifest::for_model(
+            "graph-schema-fixture",
+            NoesisMechanism::Solver,
+            &graph_model,
+            1,
+            &graph_checkpoint,
+        );
+        graph_manifest.task_schema_id =
+            Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID.into());
+        assert!(native_noesis_candidate_schema_matches(
+            "path.solve",
+            NoesisMechanism::Solver,
+            &graph_manifest,
+        ));
+        assert!(!native_noesis_candidate_schema_matches(
+            "maze.solve",
+            NoesisMechanism::Solver,
+            &graph_manifest,
+        ));
+        assert!(!native_noesis_candidate_schema_matches(
+            "path.solve",
+            NoesisMechanism::Critic,
+            &graph_manifest,
+        ));
+    }
+
     #[tokio::test]
     async fn explicit_inline_tools_use_one_call_without_retrieved_evidence() {
         for profile in [

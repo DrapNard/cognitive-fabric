@@ -315,14 +315,16 @@ fn native_candidate_options(
     capability: &str,
     requested: &VersionReq,
 ) -> Result<Vec<Value>> {
-    use cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID;
+    let task_schema_id = match capability {
+        "maze.solve" => {
+            cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID
+        }
+        "path.solve" => cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID,
+        _ => return Ok(Vec::new()),
+    };
 
-    // The catalog bridge is intentionally limited to the exact native
-    // Maze4x4 Solver contract. It describes inactive candidates only; runtime
-    // loading and task permissions remain separate decisions.
-    if capability != "maze.solve" {
-        return Ok(Vec::new());
-    }
+    // The catalog bridge describes inactive candidates for exact compiled
+    // task schemas only; runtime loading and task permissions remain separate.
     let mut statement = db.prepare(
         "SELECT id,version,architecture_id,architecture_revision,artifact_sha256,artifact_bytes,state FROM native_model_candidates WHERE capability=?1 AND role='solver' ORDER BY version DESC LIMIT 33",
     )?;
@@ -378,7 +380,7 @@ fn native_candidate_options(
             "architecture_revision":architecture_revision,
             "artifact_sha256":artifact_sha256,
             "artifact_bytes":artifact_bytes,
-            "task_schema_id":MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+            "task_schema_id":task_schema_id,
             "catalog_state":"registered_inactive",
             "catalog_executable":false,
             "engine_load_requires_current_selection":true,
@@ -883,6 +885,11 @@ mod tests {
                 rusqlite::params![candidate_id, "b".repeat(64), "c".repeat(64), artifact_sha256, "d".repeat(64)],
             )
             .unwrap();
+            db.execute(
+                "INSERT INTO native_model_candidates(id,capability,role,version,job_id,spec_sha256,trainer_sha256,architecture_id,architecture_revision,artifact_sha256,artifact_bytes,evaluation_sha256,state,created) VALUES(?1,'path.solve','solver',2,'missing-graph-job',?2,?3,'jev.arche.modular_noesis/v2','2',?4,2048,?5,'inactive',1.0)",
+                rusqlite::params![uuid::Uuid::new_v4().to_string(), "e".repeat(64), "f".repeat(64), "1".repeat(64), "2".repeat(64)],
+            )
+            .unwrap();
             db.pragma_update(None, "foreign_keys", "ON").unwrap();
         }
 
@@ -904,6 +911,16 @@ mod tests {
         assert!(option["runtime_loaded"].is_null());
         assert_eq!(option["permissions_granted"], false);
         assert_eq!(option["quality_proven"], false);
+        let graph_options = lookup(&store, "path.solve", "^2").unwrap()["native_candidate_options"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(graph_options.len(), 1);
+        assert_eq!(
+            graph_options[0]["task_schema_id"],
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID
+        );
+        assert_eq!(graph_options[0]["catalog_executable"], false);
         assert!(
             lookup(&store, "maze.solve", "^2").unwrap()["native_candidate_options"]
                 .as_array()

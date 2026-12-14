@@ -18,6 +18,7 @@ pub struct InactiveNativeCandidateOption {
     pub artifact_sha256: String,
     pub architecture_id: String,
     pub architecture_revision: String,
+    pub task_schema_id: Option<String>,
     pub state: &'static str,
     pub verified: bool,
     pub requires_operator_load: bool,
@@ -31,6 +32,16 @@ fn inactive_native_candidate_options(
         .into_iter()
         .filter(|candidate| candidate.capability == capability && candidate.state == "inactive")
         .map(|candidate| InactiveNativeCandidateOption {
+            task_schema_id: match candidate.capability.as_str() {
+                "maze.solve" => Some(
+                    cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID
+                        .to_owned(),
+                ),
+                "path.solve" => {
+                    Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID.to_owned())
+                }
+                _ => None,
+            },
             candidate_id: candidate.id,
             capability: candidate.capability,
             role: candidate.role,
@@ -265,7 +276,7 @@ pub fn select_noesis_pair_candidate_from_gap(
     })
 }
 
-/// Select one exact native Solver candidate offered for a recorded maze gap.
+/// Select one exact native Solver candidate offered for a recorded task gap.
 /// Selection remains an operator pin; this does not load a model or grant tools.
 pub fn select_native_candidate_from_gap(
     store: &Store,
@@ -280,8 +291,8 @@ pub fn select_native_candidate_from_gap(
     if !approve {
         bail!("Selecting a native candidate from a capability gap requires --approve")
     }
-    if capability != "maze.solve" {
-        bail!("Gap-based native dispatch is currently supported only for maze.solve")
+    if !matches!(capability, "maze.solve" | "path.solve") {
+        bail!("Gap-based native Solver selection supports only maze.solve and path.solve")
     }
     let preparation = prepare(store, task, capability)?;
     let option = preparation
@@ -289,8 +300,19 @@ pub fn select_native_candidate_from_gap(
         .iter()
         .find(|option| option.candidate_id == candidate_id)
         .ok_or_else(|| anyhow::anyhow!("Candidate is not an exact inactive option for this gap"))?;
-    if option.role != "solver" || option.capability != capability || option.verified {
-        bail!("Gap candidate does not match the supported maze Solver dispatch contract")
+    let expected_schema = match capability {
+        "maze.solve" => {
+            cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID
+        }
+        "path.solve" => cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID,
+        _ => unreachable!("capability support was checked above"),
+    };
+    if option.role != "solver"
+        || option.capability != capability
+        || option.task_schema_id.as_deref() != Some(expected_schema)
+        || option.verified
+    {
+        bail!("Gap candidate does not match the supported native Solver task contract")
     }
     let selection = store.select_native_candidate_from_gap(
         &option.candidate_id,
@@ -393,6 +415,15 @@ mod tests {
         assert_eq!(options[0].state, "inactive");
         assert!(!options[0].verified);
         assert!(options[0].requires_operator_load);
+
+        let mut graph = native_candidate("graph-solver", "path.solve", "inactive");
+        graph.role = "solver".into();
+        let graph_options = inactive_native_candidate_options([graph], "path.solve");
+        assert_eq!(graph_options.len(), 1);
+        assert_eq!(
+            graph_options[0].task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID)
+        );
     }
 
     #[test]

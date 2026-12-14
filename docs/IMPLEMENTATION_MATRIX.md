@@ -18,16 +18,17 @@ acceptance authority. All 40 `cogfabric-jev-model` tests and all 6
 bridge regressions. `cargo fmt --all -- --check`, `cargo check --all-targets`,
 and `cargo clippy --all-targets -- -D warnings` also pass.
 
-`research/jev-lab/src/bin/noesis_graph_path.rs` now provides a dedicated
-bounded CPU training/evaluation runner. It generates reproducible, exactly
-disjoint train/validation/test graph splits; trains the native Noesis Solver
-with shortest-successor multi-label loss; exports the schema-pinned manifest
-and checkpoint; reloads the artifact through `LoadedModularNoesis`; and routes
+`research/jev-lab/src/bin/noesis_graph_path.rs` provides a dedicated bounded
+CPU trainer, dataset preparation mode, immutable descriptor and resumable
+optimizer checkpoint. It generates reproducible, exactly disjoint
+train/validation/test graph splits; trains the native Noesis Solver with
+shortest-successor multi-label loss; exports the schema-pinned manifest and
+checkpoint; reloads the artifact through `LoadedModularNoesis`; and routes
 held-out tasks with the graph decoder. The report hashes all split identities,
 labels evaluation as same-runner, and records the independent-in-process BFS
-path check. Its descriptor identifies `path.solve`, limits graphs, parameters
-and updates, and states that resume is unsupported. Two runner tests verify
-deterministic split generation and legal shortest-path checking.
+path check. Its descriptor pins `path.solve`, schema, parameters and resource
+limits. Three runner tests cover split generation, route checking and resumed
+versus uninterrupted CPU training.
 
 A CPU smoke with seed 77124, 8/4/4 graphs and 32 optimizer updates produced a
 12,731-parameter artifact and executed its reloaded model on four held-out
@@ -35,10 +36,31 @@ graphs; one route was shortest (1/4). Training loss changed from 0.55965 to
 0.54997 and validation loss was 0.42286. This is a pipeline smoke only: the
 sample is tiny and project-generated, and evaluation is not independent.
 
-Durable graph job/checkpoint recovery, candidate registry binding, capability-
-gap selection and native Engine execution remain unimplemented. This runner
-does not make the existing Maze4x4-trained candidate valid for graph tasks,
-and the smoke does not demonstrate useful graph-path competence.
+Durable CLI integration is now wired through `TrainingJobConfig::NoesisGraphPath`,
+strict preparation parsing, runner registration/descriptor validation,
+job-pinned checkpoint resume, report/artifact verification, and the existing
+SQLite supervisor lifecycle. A real CPU job used seed 94422, 8/4/4 graphs and
+16 updates; it completed with a 12,731-parameter artifact, then stored its
+same-runner held-out metric of 0.25 (1/4) in the durable job result. This did
+not register or activate a native candidate, and the evaluation remains
+procedural and non-independent.
+
+Completed graph jobs can now register as immutable inactive `path.solve`
+Solver candidates. Registration checks the exact graph trainer revision,
+task schema, role, same-runner evaluation provenance, update count, and loaded
+artifact manifest. Candidate bundle reads revalidate the task schema. The
+Expert Network lookup and recorded-gap flow expose the exact graph schema and
+allow explicit operator selection while keeping candidates non-executable,
+unverified, and permission-free. Tests cover graph registration,
+schema-pinned catalog lookup, and gap discovery metadata.
+
+A native `path.solve` Engine route is still missing, so selection cannot yet
+produce graph inference. The candidate lifecycle remains incomplete until a
+bounded route accounts for task calls, cycles, cancellation, wall time and
+resource admission, pins the selected artifact, and lets the original Rust
+shortest-path checker decide acceptance. The runner does not make the existing
+Maze4x4-trained candidate valid for graph tasks, and these smokes do not
+demonstrate useful graph-path competence.
 
 ## Shared CLI orphan training recovery path — 2026-12-14
 
