@@ -10241,16 +10241,15 @@ contract pins each candidate's Praxis role, observation schema, architecture
 identity and revision, then rechecks the exact gap event checksum and
 content-addressed artifact in the Store transaction. The Praxis candidate
 remains inactive and the selection response remains unverified; loading and
-task permissions are separate operations. Regression coverage exercises a
-completed inactive maze dispatcher selected from its exact recorded gap, plus
-mapping checks for both Praxis schemas. Graph dispatcher selection is mapped
-and schema checked; a completed graph candidate's gap-selection path still
-needs its own lifecycle integration test.
+task permissions are separate operations. Store regressions exercise completed
+inactive maze and graph dispatchers selected from their exact recorded gaps,
+plus mapping checks for both Praxis schemas. The graph test confirms its
+candidate remains inactive and its selection grants no verification or
+permissions; a separate operator load is still required.
 
-Validation for this slice: `cargo fmt --all -- --check`, the focused `gaps` and
-Praxis candidate selection regressions, `cargo check --all-targets`, and
-`cargo test --all-targets` passed. `cargo clippy --all-targets -- -D warnings`
-and `git diff --check` passed.
+Validation for this slice: `cargo fmt --all -- --check`, the focused graph
+Praxis gap-selection regression, `cargo check --all-targets`,
+`cargo clippy --all-targets -- -D warnings`, and `git diff --check` passed.
 
 Validation for this slice: `cargo fmt --all -- --check`,
 `cargo check --all-targets`, `cargo test --all-targets --quiet` (1,035 library

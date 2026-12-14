@@ -6499,10 +6499,11 @@ exact Praxis role, observation schema, architecture ID and revision. Selection
 still requires the exact recorded gap, explicit approval and expected current
 revision; the Store rechecks the gap checksum and candidate bundle in one
 transaction. The candidate remains inactive and unverified, and selection
-does not grant permissions or load a process. A regression selects a completed
-Maze4x4 dispatcher only from its recorded gap; schema mapping tests cover both
-Praxis dispatchers. A separate completed graph-dispatch candidate lifecycle
-test remains to be added.
+does not grant permissions or load a process. Store regressions select completed
+Maze4x4 and graph dispatchers only from their exact recorded gaps; schema
+mapping tests cover both Praxis dispatchers. The graph lifecycle regression
+also confirms selection preserves the inactive candidate state and grants
+neither verification nor permissions.
 
 ## Native selection and rollback history — 2026-12-12
 

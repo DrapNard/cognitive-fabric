@@ -4176,6 +4176,199 @@ mod tests {
     }
 
     #[test]
+    fn completed_praxis_graph_dispatch_candidate_selects_from_exact_capability_gap() {
+        use crate::store::training_jobs::{
+            PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT, PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
+            PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
+        };
+        use cogfabric_jev_model::praxis_graph_dispatch_schema;
+
+        let root = std::env::temp_dir().join(format!(
+            "praxis-graph-dispatch-gap-selection-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        let runner_root = root.join("runners");
+        let artifact_root = root.join("artifacts");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&artifact_root)
+            .unwrap();
+        let store = Store::open(&root.join("fabric.sqlite3")).unwrap();
+        let runner = store
+            .register_training_runner(
+                PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
+                PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
+                b"\x7fELF-reviewed-praxis-graph-dispatch-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let job_spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "path.executor.dispatch.v1".into(),
+            role: "praxis".into(),
+            architecture_id: PRAXIS_ORCHESTRATION_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: PRAXIS_GRAPH_DISPATCH_TRAINER_ID.into(),
+            trainer_revision: PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::PraxisGraphDispatch {
+                train_examples: 8,
+                validation_examples: 4,
+                test_examples: 4,
+                learning_rate_micros: 1_000,
+            }),
+            dataset_sha256: hash(b"praxis graph-dispatch gap dataset"),
+            train_split_sha256: hash(b"praxis graph-dispatch gap train"),
+            validation_split_sha256: hash(b"praxis graph-dispatch gap validation"),
+            test_split_sha256: hash(b"praxis graph-dispatch gap test"),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            seed: 8722,
+            max_epochs: 1,
+            max_updates: 8,
+            max_trainable_parameters: PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let job = store.create_training_job(job_spec.clone()).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+            .unwrap();
+        let device = cogfabric_jev_model::cpu_device();
+        let model = cogfabric_jev_model::PraxisModel::new(
+            praxis_graph_dispatch_schema::OBSERVATION_WIDTH,
+            32,
+            8,
+            praxis_graph_dispatch_schema::ACTION_COUNT,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let manifest =
+            cogfabric_jev_model::ArtifactManifest::for_praxis_graph_path_executor_dispatch(
+                "praxis.graph-dispatch.gap-selection-fixture",
+                &model,
+                8,
+                &checkpoint,
+            )
+            .unwrap();
+        let bundle = cogfabric_jev_model::encode_jev_artifact_bundle(
+            &manifest.to_json_bytes().unwrap(),
+            &checkpoint,
+        )
+        .unwrap();
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"praxis_graph_path_dispatch.same_runner_test_split.v1",
+            "evaluator_independent":false,
+            "held_out_examples":4,
+            "metric_name":"test_dispatch_accuracy",
+            "metric_value":0.25,
+            "trainer_sha256":runner.sha256,
+            "optimizer_updates":8,
+            "dataset_identity":{
+                "role":"praxis","capability":"path.executor.dispatch.v1","seed":8722,
+                "dataset_sha256":job.spec.dataset_sha256,
+                "train_split_sha256":job.spec.train_split_sha256,
+                "validation_split_sha256":job.spec.validation_split_sha256,
+                "test_split_sha256":job.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                TrainingResult {
+                    artifact_sha256: hash(&bundle),
+                    artifact_bytes: bundle.len() as u64,
+                    evaluation_sha256: hash(&evaluation),
+                    evaluation_bytes: evaluation.len() as u64,
+                    evaluator_id: "praxis_graph_path_dispatch.same_runner_test_split.v1".into(),
+                    held_out_examples: 4,
+                    metric_name: "test_dispatch_accuracy".into(),
+                    metric_value: 0.25,
+                },
+                &bundle,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+        let candidate = store
+            .register_native_candidate(&job.id, &artifact_root)
+            .unwrap();
+        assert_eq!(candidate.capability, "path.executor.dispatch.v1");
+        assert_eq!(candidate.role, "praxis");
+        assert_eq!(candidate.state, "inactive");
+
+        let gap_task = store
+            .create_task("Find a graph-path dispatcher for this gap", "standard")
+            .unwrap();
+        store
+            .event(
+                &gap_task,
+                "capability_gap",
+                "praxis",
+                json!({
+                    "missing":["path.executor.dispatch.v1"],
+                    "task_schema_id":praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID
+                }),
+            )
+            .unwrap();
+        let selection = crate::gaps::select_native_candidate_from_gap(
+            &store,
+            &gap_task,
+            "path.executor.dispatch.v1",
+            &candidate.id,
+            0,
+            true,
+            &artifact_root,
+        )
+        .unwrap();
+        assert_eq!(selection.selection.action, "select");
+        assert_eq!(selection.selection.candidate_id, candidate.id);
+        assert!(!selection.verified);
+        assert!(!selection.permissions_granted);
+        assert!(selection.requires_operator_load);
+        assert_eq!(
+            store
+                .native_candidate_selection_current("path.executor.dispatch.v1", "praxis")
+                .unwrap()
+                .unwrap()
+                .candidate_id,
+            candidate.id
+        );
+        let candidate_state: String = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM native_model_candidates WHERE id=?1",
+                [&candidate.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(candidate_state, "inactive");
+        let event = store.task(&gap_task).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["kind"] == "native_candidate_selected_from_gap")
+            .cloned()
+            .unwrap();
+        assert_eq!(event["payload"]["permissions_granted"], false);
+        assert_eq!(event["payload"]["verified"], false);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn completed_praxis_maze_dispatch_job_registers_as_exact_inactive_candidate() {
         const CHILD_DB: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_DB";
         const CHILD_JOB: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_JOB";
