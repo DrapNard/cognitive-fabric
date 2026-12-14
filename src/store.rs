@@ -13,6 +13,7 @@ use uuid::Uuid;
 #[cfg(test)]
 #[path = "store/agent_sessions_migration_tests.rs"]
 mod agent_sessions_migration_tests;
+pub mod expert_requirements;
 pub mod graph_noesis_pairs;
 pub mod native_candidates;
 pub mod noesis_pair_candidates;
@@ -62,7 +63,61 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 27;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 28;
+
+const EXPERT_REQUIREMENTS_SCHEMA_V28: &str = r#"
+CREATE TABLE IF NOT EXISTS expert_requirements (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ capability TEXT NOT NULL CHECK(length(CAST(capability AS BLOB)) BETWEEN 1 AND 96),
+ version INTEGER NOT NULL CHECK(version BETWEEN 1 AND 1000000),
+ gap_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+ gap_event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE RESTRICT,
+ gap_checksum TEXT NOT NULL CHECK(length(gap_checksum)=64 AND gap_checksum NOT GLOB '*[^0-9a-f]*'),
+ requirement_json TEXT NOT NULL CHECK(length(CAST(requirement_json AS BLOB)) BETWEEN 2 AND 16384),
+ requirement_sha256 TEXT NOT NULL CHECK(length(requirement_sha256)=64 AND requirement_sha256 NOT GLOB '*[^0-9a-f]*'),
+ created REAL NOT NULL,
+ UNIQUE(capability,version),
+ UNIQUE(id,version,requirement_sha256,gap_task_id,gap_event_id,gap_checksum),
+ UNIQUE(capability,gap_task_id,gap_event_id,gap_checksum,requirement_sha256)
+);
+CREATE TRIGGER IF NOT EXISTS expert_requirements_quota BEFORE INSERT ON expert_requirements
+WHEN (SELECT count(*) FROM expert_requirements)>=256
+BEGIN SELECT RAISE(ABORT,'Expert requirement capacity exhausted'); END;
+CREATE TRIGGER IF NOT EXISTS expert_requirements_no_update BEFORE UPDATE ON expert_requirements BEGIN
+ SELECT RAISE(ABORT,'Expert requirements are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS expert_requirements_no_delete BEFORE DELETE ON expert_requirements BEGIN
+ SELECT RAISE(ABORT,'Expert requirements are retained'); END;
+CREATE INDEX IF NOT EXISTS expert_requirements_capability_version ON expert_requirements(capability,version DESC);
+CREATE TABLE IF NOT EXISTS expert_requirement_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ requirement_id TEXT NOT NULL REFERENCES expert_requirements(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind='created'),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS expert_requirement_events_requirement ON expert_requirement_events(requirement_id,id);
+CREATE TRIGGER IF NOT EXISTS expert_requirement_events_no_update BEFORE UPDATE ON expert_requirement_events BEGIN
+ SELECT RAISE(ABORT,'Expert requirement events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS expert_requirement_events_no_delete BEFORE DELETE ON expert_requirement_events BEGIN
+ SELECT RAISE(ABORT,'Expert requirement events are append-only'); END;
+CREATE TABLE IF NOT EXISTS training_job_expert_requirements (
+ job_id TEXT PRIMARY KEY REFERENCES training_jobs(id) ON DELETE RESTRICT,
+ requirement_id TEXT NOT NULL UNIQUE,
+ requirement_version INTEGER NOT NULL CHECK(requirement_version BETWEEN 1 AND 1000000),
+ requirement_sha256 TEXT NOT NULL CHECK(length(requirement_sha256)=64 AND requirement_sha256 NOT GLOB '*[^0-9a-f]*'),
+ gap_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+ gap_event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE RESTRICT,
+ gap_checksum TEXT NOT NULL CHECK(length(gap_checksum)=64 AND gap_checksum NOT GLOB '*[^0-9a-f]*'),
+ created REAL NOT NULL,
+ FOREIGN KEY(requirement_id,requirement_version,requirement_sha256,gap_task_id,gap_event_id,gap_checksum)
+   REFERENCES expert_requirements(id,version,requirement_sha256,gap_task_id,gap_event_id,gap_checksum) ON DELETE RESTRICT
+);
+CREATE TRIGGER IF NOT EXISTS training_job_expert_requirements_no_update BEFORE UPDATE ON training_job_expert_requirements BEGIN
+ SELECT RAISE(ABORT,'Training job expert requirement pins are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS training_job_expert_requirements_no_delete BEFORE DELETE ON training_job_expert_requirements BEGIN
+ SELECT RAISE(ABORT,'Training job expert requirement pins are retained'); END;
+PRAGMA user_version=28;
+"#;
 
 const GRAPH_NOESIS_PAIR_BINDINGS_SCHEMA_V27: &str = r#"
 CREATE UNIQUE INDEX native_model_candidates_exact_pin
@@ -1423,6 +1478,9 @@ impl Store {
         }
         if version < 27 {
             tx.execute_batch(GRAPH_NOESIS_PAIR_BINDINGS_SCHEMA_V27)?;
+        }
+        if version < 28 {
+            tx.execute_batch(EXPERT_REQUIREMENTS_SCHEMA_V28)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -3171,7 +3229,10 @@ mod tests {
             drop(db);
             let db = store.lock().unwrap();
             db.execute_batch(
-                "DROP TABLE graph_noesis_pair_binding_selections;
+                "DROP TABLE training_job_expert_requirements;
+                 DROP TABLE expert_requirement_events;
+                 DROP TABLE expert_requirements;
+                 DROP TABLE graph_noesis_pair_binding_selections;
                  DROP TABLE graph_noesis_pair_binding_events;
                  DROP TABLE graph_noesis_pair_bindings;
                  DROP INDEX native_model_candidates_exact_pin;
@@ -3185,7 +3246,7 @@ mod tests {
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 27);
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
         let tables: i64 = db
             .query_row(
                 "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('graph_noesis_pair_bindings','graph_noesis_pair_binding_events','graph_noesis_pair_binding_selections')",
@@ -3209,6 +3270,47 @@ mod tests {
             .current_graph_noesis_pair_binding_selection()
             .unwrap()
             .is_none());
+        drop(migrated);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_twenty_seven_migrates_immutable_expert_requirement_tables() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        let task = store
+            .create_task("preserve migration history", "standard")
+            .unwrap();
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch(
+                "DROP TABLE training_job_expert_requirements;
+                 DROP TABLE expert_requirement_events;
+                 DROP TABLE expert_requirements;
+                 PRAGMA user_version=27;",
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let migrated = Store::open(&path).unwrap();
+        let db = migrated.lock().unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        let tables: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('expert_requirements','expert_requirement_events','training_job_expert_requirements')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 3);
+        assert!(db
+            .query_row("SELECT 1 FROM tasks WHERE id=?1", [&task], |_| Ok(()))
+            .is_ok());
+        drop(db);
         drop(migrated);
         std::fs::remove_file(path).unwrap();
     }

@@ -126,7 +126,11 @@ CPU-fixture gap-to-subsequent-task coverage. A larger durable Praxis dispatch
 job also completed and registered an inactive candidate, then exercised
 subsequent execution after an explicit pin in the isolated smoke registry. Its
 held-out metric came from the same runner, not an independent evaluator.
-General gap dispatch, automatic supervisor restart, several Praxis trainer
+Schema 28 now adds an immutable Expert Requirement ledger bound to an exact
+capability-gap event and reviewed graph Solver/Critic preparation profile;
+`training-job create-from-gap` creates one job only after the pinned runner is
+installed. This is a bounded requirement-to-job path, not a general Expert
+Factory. General gap dispatch, automatic supervisor restart, several Praxis trainer
 profiles and independent neural evaluation are still absent. A focused Noesis
 recovery regression now holds an actual child on the inherited OS lease,
 verifies that orphan recovery refuses

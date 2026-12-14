@@ -1429,6 +1429,34 @@ enum TrainingJobAction {
         #[arg(long, default_value_t = 3600)]
         max_wall_seconds: u32,
     },
+    /// Record a versioned, immutable expert requirement from an exact capability gap.
+    CreateRequirementFromGap {
+        task: String,
+        report: PathBuf,
+        #[arg(long)]
+        capability: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        license: String,
+        #[arg(long, default_value_t = 3600)]
+        max_wall_seconds: u32,
+    },
+    /// Create one bounded training job from an existing expert requirement.
+    CreateFromGap {
+        requirement_id: String,
+    },
+    /// List immutable expert requirements.
+    Requirements {
+        #[arg(long)]
+        capability: Option<String>,
+        #[arg(long, default_value_t = 64)]
+        limit: u32,
+    },
+    /// Inspect one immutable expert requirement.
+    Requirement {
+        id: String,
+    },
     /// Install immutable, hash-pinned native trainer bytes after operator review.
     RegisterRunner {
         trainer_id: String,
@@ -5758,6 +5786,14 @@ async fn run_cli() -> Result<()> {
                 source,
                 license,
                 max_wall_seconds,
+            }
+            | TrainingJobAction::CreateRequirementFromGap {
+                report,
+                capability,
+                source,
+                license,
+                max_wall_seconds,
+                ..
             } => {
                 let bytes = security::read_regular_bytes(
                     report,
@@ -5837,6 +5873,21 @@ async fn run_cli() -> Result<()> {
                     store
                         .create_training_job(prepared_spec.expect("create spec was preflighted"))?,
                 )?
+            }
+            TrainingJobAction::CreateRequirementFromGap { task, .. } => {
+                serde_json::to_value(store.create_expert_requirement_from_gap(
+                    task,
+                    prepared_spec.expect("requirement spec was preflighted"),
+                )?)?
+            }
+            TrainingJobAction::CreateFromGap { requirement_id } => serde_json::to_value(
+                store.create_training_job_from_expert_requirement(requirement_id)?,
+            )?,
+            TrainingJobAction::Requirements { capability, limit } => {
+                serde_json::to_value(store.expert_requirements(capability.as_deref(), *limit)?)?
+            }
+            TrainingJobAction::Requirement { id } => {
+                serde_json::to_value(store.expert_requirement(id)?)?
             }
             TrainingJobAction::RegisterRunner {
                 trainer_id,
@@ -8300,6 +8351,7 @@ mod noesis_checkpoint_job_validation_tests {
             checkpoint_step: None,
             result_json: None,
             trainer_sha256: Some("1".repeat(64)),
+            expert_requirement: None,
             created: 0.0,
             updated: 0.0,
         }
@@ -8457,6 +8509,7 @@ mod praxis_checkpoint_job_validation_tests {
             checkpoint_step: None,
             result_json: None,
             trainer_sha256: Some(runner_hash.clone()),
+            expert_requirement: None,
             created: 0.0,
             updated: 0.0,
         };
@@ -8543,6 +8596,7 @@ mod praxis_checkpoint_job_validation_tests {
             checkpoint_step: None,
             result_json: None,
             trainer_sha256: Some(runner_hash.clone()),
+            expert_requirement: None,
             created: 0.0,
             updated: 0.0,
         };

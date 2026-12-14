@@ -1,5 +1,22 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Gap-bound Expert Requirements — 2026-12-14
+
+**Status: Partial / Experimental.** Schema 28 stores immutable expert
+requirements with a checksum of the exact Praxis capability-gap event, a
+versioned reviewed graph Solver/Critic `TrainingJobSpec`, and append-only
+creation evidence. The CLI can create, inspect and list requirements and create
+one durable training job from a requirement after its exact native trainer is
+installed. Job provenance retains the requirement and original gap pins; the
+path grants no capabilities and does not activate or promote the trained
+artifact. Store regressions cover exact-gap rejection, idempotency, runner
+gating, job provenance and reopening the database. Profiles outside the
+reviewed graph Solver/Critic pair remain unsupported. The Expert Factory still
+needs general profile dispatch, automated evaluation and activation policy.
+
+Relevant files: `src/store/expert_requirements.rs`, `src/store.rs`,
+`src/store/training_jobs.rs`, `src/main.rs`.
+
 ## Graph-path Critic schema and CPU trainer — 2026-12-14
 
 **Status: Partial / Experimental.** `graph_path_schema.rs` now defines a

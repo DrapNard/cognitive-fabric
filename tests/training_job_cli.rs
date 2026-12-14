@@ -59,6 +59,108 @@ fn cli_requires_approval_and_rejects_a_runner_with_an_invalid_descriptor() {
 }
 
 #[test]
+fn cli_persists_gap_bound_expert_requirement_and_requires_its_exact_runner() {
+    let home = std::env::temp_dir().join(format!("cgf-expert-requirement-cli-{}", Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+    let store = cogfabric::store::Store::open(&home.join("fabric.sqlite3")).unwrap();
+    let task = store
+        .create_task("Find a graph path Solver", "standard")
+        .unwrap();
+    store
+        .event(
+            &task,
+            "capability_gap",
+            "praxis",
+            serde_json::json!({"missing":["path.solve"]}),
+        )
+        .unwrap();
+    drop(store);
+
+    let report = home.join("graph-path-preparation.json");
+    fs::write(
+        &report,
+        serde_json::json!({
+            "format_version":1,
+            "experiment":"jev_noesis_graph_path_dataset_preparation_v1",
+            "trainer_id":"jev_lab.noesis_graph_path",
+            "trainer_revision":"0.1.1",
+            "architecture_id":"jev.arche.modular_noesis/v2",
+            "architecture_revision":"2",
+            "task_schema_id":"jev.noesis.graph64-shortest-path/v1",
+            "role":"solver",
+            "capability":"path.solve",
+            "seed":48127,
+            "train_graphs":8,
+            "validation_graphs":4,
+            "test_graphs":4,
+            "epochs":2,
+            "learning_rate":0.001,
+            "max_optimizer_updates":16,
+            "parameter_count":12731,
+            "dataset":{
+                "seed":48127,
+                "train_graphs":8,
+                "validation_graphs":4,
+                "test_graphs":4,
+                "train_sha256":"a".repeat(64),
+                "validation_sha256":"b".repeat(64),
+                "test_sha256":"c".repeat(64),
+                "dataset_sha256":"d".repeat(64)
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let requirement = require_success(run(
+        &home,
+        &[
+            "training-job",
+            "create-requirement-from-gap",
+            &task,
+            report.to_str().unwrap(),
+            "--capability",
+            "path.solve",
+            "--source",
+            "authored-fixture",
+            "--license",
+            "CC0",
+        ],
+    ));
+    assert_eq!(requirement["capability"], "path.solve");
+    assert_eq!(requirement["version"], 1);
+    assert_eq!(requirement["gap_task_id"], task);
+    assert_eq!(
+        require_success(run(
+            &home,
+            &["training-job", "requirements", "--capability", "path.solve",],
+        ))[0]["id"],
+        requirement["id"]
+    );
+    assert_eq!(
+        require_success(run(
+            &home,
+            &[
+                "training-job",
+                "requirement",
+                requirement["id"].as_str().unwrap(),
+            ],
+        ))["requirement_sha256"],
+        requirement["requirement_sha256"]
+    );
+    let missing_runner = run(
+        &home,
+        &[
+            "training-job",
+            "create-from-gap",
+            requirement["id"].as_str().unwrap(),
+        ],
+    );
+    assert!(!missing_runner.status.success());
+    assert!(String::from_utf8_lossy(&missing_runner.stderr).contains("trainer is not installed"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn native_candidate_cli_lists_registry_and_refuses_unknown_jobs() {
     let home = std::env::temp_dir().join(format!("cgf-native-candidate-cli-{}", Uuid::new_v4()));
     fs::create_dir(&home).unwrap();

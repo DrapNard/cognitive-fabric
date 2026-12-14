@@ -513,8 +513,21 @@ pub struct TrainingJob {
     pub checkpoint_step: Option<u32>,
     pub result_json: Option<String>,
     pub trainer_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expert_requirement: Option<TrainingJobExpertRequirement>,
     pub created: f64,
     pub updated: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrainingJobExpertRequirement {
+    pub requirement_id: String,
+    pub requirement_version: u32,
+    pub requirement_sha256: String,
+    pub gap_task_id: String,
+    pub gap_event_id: i64,
+    pub gap_checksum: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -632,6 +645,91 @@ impl Store {
             0,
             "created",
             serde_json::json!({"spec_sha256":checksum,"permissions_granted":false,"automatic_promotion":false}),
+            timestamp,
+        )?;
+        tx.commit()?;
+        drop(connection);
+        self.training_job(&id)
+    }
+
+    /// Create exactly one durable training job from an immutable gap-bound requirement.
+    pub fn create_training_job_from_expert_requirement(
+        &self,
+        requirement_id: &str,
+    ) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        uuid::Uuid::parse_str(requirement_id)?;
+        let requirement = self.expert_requirement(requirement_id)?;
+        requirement.spec.validate()?;
+        let raw = serde_json::to_string(&requirement.spec)?;
+        let spec_sha256 = sha256(raw.as_bytes());
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(existing_id) = tx
+            .query_row(
+                "SELECT job_id FROM training_job_expert_requirements WHERE requirement_id=?1",
+                [requirement_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            drop(connection);
+            return self.training_job(&existing_id);
+        }
+        let current = super::expert_requirements::read_requirement(&tx, requirement_id)?
+            .ok_or_else(|| anyhow::anyhow!("Expert requirement disappeared before job creation"))?;
+        ensure!(
+            current.requirement_sha256 == requirement.requirement_sha256
+                && current.version == requirement.version
+                && current.gap_checksum == requirement.gap_checksum,
+            "Expert requirement changed before job creation"
+        );
+        super::expert_requirements::validate_gap_pin(
+            &tx,
+            &current.gap_task_id,
+            current.gap_event_id,
+            &current.gap_checksum,
+            &current.capability,
+        )?;
+        let registered: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM training_runners WHERE trainer_id=?1 AND trainer_revision=?2)",
+            params![requirement.spec.trainer_id,requirement.spec.trainer_revision],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            registered,
+            "Expert requirement trainer is not installed with the exact pinned revision"
+        );
+        let count: u64 =
+            tx.query_row("SELECT count(*) FROM training_jobs", [], |row| row.get(0))?;
+        ensure!(count < MAX_TRAINING_JOBS, "Training job capacity exhausted");
+        let timestamp = now();
+        tx.execute(
+            "INSERT INTO training_jobs(id,format_version,spec_json,spec_sha256,state,revision,created,updated) VALUES(?1,1,?2,?3,'queued',0,?4,?4)",
+            params![id,raw,spec_sha256,timestamp],
+        )?;
+        tx.execute(
+            "INSERT INTO training_job_expert_requirements(job_id,requirement_id,requirement_version,requirement_sha256,gap_task_id,gap_event_id,gap_checksum,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id,requirement.id,requirement.version,requirement.requirement_sha256,requirement.gap_task_id,requirement.gap_event_id,requirement.gap_checksum,timestamp],
+        )?;
+        insert_event(
+            &tx,
+            &id,
+            0,
+            "created",
+            serde_json::json!({
+                "spec_sha256":spec_sha256,
+                "expert_requirement_id":requirement.id,
+                "expert_requirement_version":requirement.version,
+                "expert_requirement_sha256":requirement.requirement_sha256,
+                "gap_task_id":requirement.gap_task_id,
+                "gap_event_id":requirement.gap_event_id,
+                "gap_checksum":requirement.gap_checksum,
+                "automatic_promotion":false,
+                "permissions_granted":false
+            }),
             timestamp,
         )?;
         tx.commit()?;
@@ -1618,6 +1716,34 @@ fn read_job(db: &rusqlite::Connection, id: &str) -> Result<Option<TrainingJob>> 
         );
         let spec: TrainingJobSpec = serde_json::from_str(&record.spec_json)?;
         spec.validate()?;
+        let expert_requirement = db
+            .query_row(
+                "SELECT requirement_id,requirement_version,requirement_sha256,gap_task_id,gap_event_id,gap_checksum FROM training_job_expert_requirements WHERE job_id=?1",
+                [id],
+                |row| Ok(TrainingJobExpertRequirement {
+                    requirement_id: row.get(0)?,
+                    requirement_version: row.get(1)?,
+                    requirement_sha256: row.get(2)?,
+                    gap_task_id: row.get(3)?,
+                    gap_event_id: row.get(4)?,
+                    gap_checksum: row.get(5)?,
+                }),
+            )
+            .optional()?;
+        if let Some(pin) = &expert_requirement {
+            let requirement = super::expert_requirements::read_requirement(db, &pin.requirement_id)?
+                .ok_or_else(|| anyhow::anyhow!("Training job expert requirement is missing"))?;
+            ensure!(
+                pin.requirement_version == requirement.version
+                    && pin.requirement_sha256 == requirement.requirement_sha256
+                    && pin.gap_task_id == requirement.gap_task_id
+                    && pin.gap_event_id == requirement.gap_event_id
+                    && pin.gap_checksum == requirement.gap_checksum
+                    && sha256(serde_json::to_string(&requirement.spec)?.as_bytes())
+                        == record.spec_sha256,
+                "Training job expert requirement provenance mismatch"
+            );
+        }
         Ok(TrainingJob {
             id: id.to_string(),
             spec,
@@ -1629,6 +1755,7 @@ fn read_job(db: &rusqlite::Connection, id: &str) -> Result<Option<TrainingJob>> 
             checkpoint_step: record.checkpoint_step,
             result_json: record.result_json,
             trainer_sha256: record.trainer_sha256,
+            expert_requirement,
             created: record.created,
             updated: record.updated,
         })

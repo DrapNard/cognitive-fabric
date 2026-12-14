@@ -4264,7 +4264,7 @@ The seven responsibilities currently map to these modules:
 | Noesis | `reasoning.rs`: shared-budget model roles, revisions, stagnation detection and independent verification status |
 | Expert Network | `registry.rs`: immutable reference manifests, dependencies, lifecycle and task version snapshots |
 | Cognitive Fabric | `wire.rs`, `service.rs`, `store.rs`, `agent/protocol.rs`: typed owner-local IPC, durable state/evidence and SQLite/FTS5; optional `crates/cogfabric-server` HTTP transport builds on the core |
-| Evolution Engine | `evolution.rs`, candidate storage: quarantined immutable artifacts and explicit lifecycle |
+| Evolution Engine | `evolution.rs`, candidate storage, `store/expert_requirements.rs`, `store/training_jobs.rs`: quarantined immutable artifacts and explicit lifecycle; schema-28 gap-bound Expert Requirements can create one reviewed graph Solver/Critic training job after its pinned runner is installed. General gap dispatch, broad expert-profile instantiation, automated independent evaluation and activation remain incomplete. |
 | Security & Evaluation Kernel | `security.rs`, `evaluation.rs`: task-bound dispatch authorization and independent deterministic gates |
 
 Inference now traverses a bounded FlatBuffers Tokio broker with runtime-owned
