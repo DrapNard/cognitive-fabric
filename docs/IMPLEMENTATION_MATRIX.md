@@ -9780,3 +9780,23 @@ Validation: the crash-window and post-commit regressions pass with
 checks pass; 987 library tests passed and 2 were ignored. The all-target run
 retains existing ignored artifact-dependent and installed-client tests. No live
 provider, physical-memory behavior or automatic supervisor restart was tested.
+
+## Inactive candidate registration after process death — 2026-12-14
+
+`register_native_candidate` now returns the existing candidate if registration
+was already committed for the same completed job and every immutable job,
+trainer, architecture, artifact and evaluation pin still matches. A mismatch
+fails closed; retry does not allocate another version or append another event.
+`completed_praxis_maze_dispatch_job_registers_as_exact_inactive_candidate`
+uses a file-backed store and kills a child at a test-only barrier immediately
+after the registration transaction commits. Reopening confirms one inactive
+candidate and one `registered_inactive` event; retry returns the same candidate
+and preserves those counts. The barrier is compiled only under `cfg(test)`.
+
+Validation: the focused process-death test passes, along with
+`cargo fmt --all -- --check`, `cargo check --all-targets`,
+`cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, and
+`git diff --check`. The library suite reports 987 passed and 2 ignored. This
+verifies the exact Praxis maze-dispatch registration path; pair registration,
+evaluation-record persistence and activation/rollback crash boundaries remain
+untested.

@@ -944,6 +944,48 @@ impl Store {
             runner_registered,
             "Training job trainer is no longer registered"
         );
+        let existing: Option<NativeModelCandidate> = tx
+            .query_row(
+                "SELECT id,capability,role,version,job_id,spec_sha256,trainer_sha256,architecture_id,architecture_revision,artifact_sha256,artifact_bytes,evaluation_sha256,state,created FROM native_model_candidates WHERE job_id=?1",
+                [&job.id],
+                |row| {
+                    Ok(NativeModelCandidate {
+                        id: row.get(0)?,
+                        capability: row.get(1)?,
+                        role: row.get(2)?,
+                        version: row.get(3)?,
+                        job_id: row.get(4)?,
+                        spec_sha256: row.get(5)?,
+                        trainer_sha256: row.get(6)?,
+                        architecture_id: row.get(7)?,
+                        architecture_revision: row.get(8)?,
+                        artifact_sha256: row.get(9)?,
+                        artifact_bytes: row.get(10)?,
+                        evaluation_sha256: row.get(11)?,
+                        state: row.get(12)?,
+                        created: row.get(13)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            ensure!(
+                existing.capability == job.spec.capability
+                    && existing.role == job.spec.role
+                    && existing.job_id == job.id
+                    && existing.spec_sha256 == job.spec_sha256
+                    && existing.trainer_sha256 == trainer_sha256
+                    && existing.architecture_id == job.spec.architecture_id
+                    && existing.architecture_revision == job.spec.architecture_revision
+                    && existing.artifact_sha256 == result.artifact_sha256
+                    && existing.artifact_bytes == result.artifact_bytes
+                    && existing.evaluation_sha256 == result.evaluation_sha256
+                    && existing.state == "inactive",
+                "Existing native candidate does not match the completed job pins"
+            );
+            tx.commit()?;
+            return Ok(existing);
+        }
         let previous: Option<u32> = tx.query_row(
             "SELECT max(version) FROM native_model_candidates WHERE capability=?1 AND role=?2",
             params![job.spec.capability, job.spec.role],
@@ -980,6 +1022,8 @@ impl Store {
             params![candidate.id, serde_json::to_string(&json!({"job_id":candidate.job_id,"state":"inactive","evaluation_independent":false}))?, candidate.created],
         )?;
         tx.commit()?;
+        #[cfg(test)]
+        native_candidate_registration_commit_test_barrier()?;
         Ok(candidate)
     }
 
@@ -1073,6 +1117,26 @@ impl Store {
 }
 
 #[cfg(test)]
+fn native_candidate_registration_commit_test_barrier() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(marker) = std::env::var_os("CGF_TEST_NATIVE_CANDIDATE_COMMIT_BARRIER") else {
+        return Ok(());
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)?;
+    use std::io::Write;
+    file.write_all(b"native candidate registration committed")?;
+    file.sync_all()?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::training_jobs::{
@@ -1089,6 +1153,7 @@ mod tests {
     use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::process::{Command, Stdio};
 
     fn hash(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
@@ -1976,8 +2041,29 @@ mod tests {
 
     #[test]
     fn completed_praxis_maze_dispatch_job_registers_as_exact_inactive_candidate() {
-        let store = Store::in_memory().unwrap();
+        const CHILD_DB: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_DB";
+        const CHILD_JOB: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_JOB";
+        const CHILD_ROOT: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_ROOT";
+        const BARRIER: &str = "CGF_TEST_NATIVE_CANDIDATE_COMMIT_BARRIER";
+
+        if let Some(database) = std::env::var_os(CHILD_DB) {
+            let job_id = std::env::var(CHILD_JOB).unwrap();
+            let artifact_root = std::path::PathBuf::from(std::env::var_os(CHILD_ROOT).unwrap());
+            let store = Store::open(&std::path::PathBuf::from(database)).unwrap();
+            store
+                .register_native_candidate(&job_id, &artifact_root)
+                .unwrap();
+            panic!("candidate registration commit barrier did not stop the child");
+        }
+
         let root = std::env::temp_dir().join(format!("native-praxis-dispatch-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        let database = root.join("fabric.sqlite3");
+        let store = Store::open(&database).unwrap();
         let runner_root = root.join("runners");
         let artifact_root = root.join("artifacts");
         std::fs::DirBuilder::new()
@@ -2083,9 +2169,80 @@ mod tests {
             )
             .unwrap();
 
+        drop(store);
+        let marker = root.join("candidate-registration-committed");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "completed_praxis_maze_dispatch_job_registers_as_exact_inactive_candidate",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, &database)
+            .env(CHILD_JOB, &job.id)
+            .env(CHILD_ROOT, &artifact_root)
+            .env(BARRIER, &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(None) if marker.exists() => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out waiting for committed candidate registration");
+                }
+                Ok(Some(status)) => {
+                    panic!("candidate child exited before commit barrier: {status}")
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("failed to inspect candidate child: {error}");
+                }
+            }
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+
+        let store = Store::open(&database).unwrap();
+        let committed = store.native_model_candidates().unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].state, "inactive");
+        let registration_events: u64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM native_model_candidate_events WHERE candidate_id=?1 AND kind='registered_inactive'",
+                [&committed[0].id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(registration_events, 1);
         let candidate = store
             .register_native_candidate(&job.id, &artifact_root)
             .unwrap();
+        assert_eq!(candidate.id, committed[0].id);
+        assert_eq!(candidate.version, committed[0].version);
+        assert_eq!(
+            store.native_model_candidates().unwrap().len(),
+            1,
+            "retry after an unknown committed result must not duplicate the candidate"
+        );
+        let registration_events: u64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM native_model_candidate_events WHERE candidate_id=?1 AND kind='registered_inactive'",
+                [&candidate.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(registration_events, 1);
         assert_eq!(candidate.capability, "maze.executor.dispatch.v1");
         assert_eq!(candidate.role, "praxis");
         assert_eq!(candidate.state, "inactive");
@@ -2294,9 +2451,24 @@ mod tests {
             store.native_model_candidates().unwrap(),
             vec![candidate.clone()]
         );
-        assert!(store
+        let retried = store
             .register_native_candidate(&job.id, &artifact_root)
-            .is_err());
+            .unwrap();
+        assert_eq!(retried, candidate);
+        assert_eq!(
+            store.native_model_candidates().unwrap(),
+            vec![retried.clone()]
+        );
+        let registration_events: u64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM native_model_candidate_events WHERE candidate_id=?1 AND kind='registered_inactive'",
+                [&retried.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(registration_events, 1);
         let report_bytes = serde_json::to_vec(&json!({
             "format_version":1,
             "evaluator_id":"jev_lab.noesis_solver_evaluator",
