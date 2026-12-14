@@ -296,7 +296,7 @@ mod tests {
         );
         assert_eq!(mask[2 * 5], 0);
         assert_eq!(mask[4 * 5], 1);
-        assert_eq!(mask[0 * 5], 1);
+        assert_eq!(mask[0], 1);
         let (input, input_mask) = task.model_input(1).unwrap();
         assert_eq!(input.observation_features, features);
         assert_eq!(input.candidate_features, vec![0.0; 5]);
@@ -321,7 +321,7 @@ mod tests {
         // preserves it as Critic input instead of silently repairing it.
         let (input, mask) = task.critic_input(&[0, 3]).unwrap();
         input.validate(NoesisMechanism::Critic).unwrap();
-        assert_eq!(mask[0 * 5 + 3], 0);
+        assert_eq!(mask[3], 0);
         assert_eq!(
             input.observation_features.len(),
             5 * GRAPH_PATH_OBSERVATION_WIDTH
@@ -352,7 +352,7 @@ mod tests {
         logits[GRAPH_PATH_NODE_LIMIT - 1] = 100.0;
         logits[4] = 10.0;
         logits[1] = 20.0;
-        logits[1 * GRAPH_PATH_OUTPUT_WIDTH + 3] = 10.0;
+        logits[GRAPH_PATH_OUTPUT_WIDTH + 3] = 10.0;
         let (path, reached) = task.decode_route_prefix(&logits).unwrap();
         assert_eq!(path, vec![0, 1, 3]);
         assert!(reached);

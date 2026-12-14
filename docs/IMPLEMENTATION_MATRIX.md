@@ -45,6 +45,11 @@ operator loading, with no execution or permissions granted. No graph Critic pair
 registry, Engine route, or learned Solver↔Critic communication exists. The compiled
 shortest-path checker remains the only acceptance authority.
 
+The model library defines a versioned graph Solver/Critic message contract
+pinning both role artifact hashes, role-specific graph task schemas, and the
+shared message width. Existing Maze pair serialization preserves its digest.
+The graph contract has no durable candidate registry or Engine consumer.
+
 ## Praxis evaluator execution receipt — 2026-12-14
 
 **Status: Partial / Experimental.** The operator-approved

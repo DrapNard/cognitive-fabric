@@ -39,6 +39,12 @@ execution path exists yet. The original graph Solver and Maze4x4 schemas are
 unchanged; the compiled shortest-path checker remains the only acceptance
 authority.
 
+The model library now defines a versioned graph Solver/Critic message contract
+that pins both role artifact hashes, role-specific graph task schemas, and the
+shared message width. Legacy Maze pair contract serialization omits the new
+optional task-schema field, preserving its existing contract digest. The graph
+pair contract does not yet have a durable candidate registry or Engine consumer.
+
 ## Episode-backed lesson review and retrieval — 2026-12-14
 
 Schema 25 stores bounded, immutable project-memory proposals separately from

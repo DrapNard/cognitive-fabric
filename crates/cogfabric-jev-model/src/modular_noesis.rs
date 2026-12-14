@@ -811,6 +811,10 @@ pub struct ModularNoesisPairContract {
     pub message_width: usize,
     /// Hash of the paired run configuration, data, and split identities.
     pub pair_training_run_sha256: String,
+    /// Task Solver schema for graph-specific contracts. The Critic schema is
+    /// derived from and validated against the pinned receiver manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_schema_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -824,6 +828,9 @@ pub const MODULAR_NOESIS_PAIR_CONTRACT_VERSION: u16 = 1;
 pub const MODULAR_NOESIS_PAIR_SCHEMA_ID: &str = "jev.noesis.solver-critic-message/v1";
 pub const MODULAR_NOESIS_BIDIRECTIONAL_PAIR_CONTRACT_VERSION: u16 = 2;
 pub const MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID: &str = "jev.noesis.solver-critic-message/v2";
+pub const MODULAR_NOESIS_GRAPH_PATH_PAIR_CONTRACT_VERSION: u16 = 3;
+pub const MODULAR_NOESIS_GRAPH_PATH_PAIR_SCHEMA_ID: &str =
+    "jev.noesis.graph64-solver-critic-message/v1";
 pub const MAX_MODULAR_NOESIS_PAIR_CONTRACT_BYTES: usize = 4096;
 
 impl ModularNoesisPairContract {
@@ -851,6 +858,7 @@ impl ModularNoesisPairContract {
             receiver_artifact_sha256: receiver.checkpoint_sha256.clone(),
             message_width: sender.message_width,
             pair_training_run_sha256: pair_training_run_sha256.into(),
+            task_schema_id: None,
         })
     }
 
@@ -878,7 +886,37 @@ impl ModularNoesisPairContract {
             receiver_artifact_sha256: critic.checkpoint_sha256.clone(),
             message_width: solver.message_width,
             pair_training_run_sha256: pair_training_run_sha256.into(),
+            task_schema_id: None,
         })
+    }
+
+    /// Bind independently trained graph-path Solver and Critic artifacts.
+    /// The pair contract fixes the task schema while each role keeps its own
+    /// role-specific schema and independently pinned checkpoint.
+    pub fn graph_path_solver_critic(
+        solver: &ModularNoesisManifest,
+        critic: &ModularNoesisManifest,
+        pair_training_run_sha256: &str,
+    ) -> Result<Self> {
+        solver.validate_metadata()?;
+        critic.validate_metadata()?;
+        ensure!(
+            solver.mechanism == NoesisMechanism::Solver
+                && critic.mechanism == NoesisMechanism::Critic
+                && solver.task_schema_id.as_deref()
+                    == Some(super::graph_path_schema::GRAPH_PATH_SCHEMA_ID)
+                && critic.task_schema_id.as_deref()
+                    == Some(super::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID)
+                && solver.message_width == critic.message_width
+                && is_sha256(pair_training_run_sha256),
+            "Graph-path Solver/Critic roles, schemas, or message dimensions are incompatible"
+        );
+        let mut contract =
+            Self::solver_critic_bidirectional(solver, critic, pair_training_run_sha256)?;
+        contract.format_version = MODULAR_NOESIS_GRAPH_PATH_PAIR_CONTRACT_VERSION;
+        contract.schema_id = MODULAR_NOESIS_GRAPH_PATH_PAIR_SCHEMA_ID.into();
+        contract.task_schema_id = Some(super::graph_path_schema::GRAPH_PATH_SCHEMA_ID.into());
+        Ok(contract)
     }
 
     pub fn validate(
@@ -886,12 +924,20 @@ impl ModularNoesisPairContract {
         sender: &ModularNoesisManifest,
         receiver: &ModularNoesisManifest,
     ) -> Result<()> {
-        let expected = match self.direction {
-            NoesisMessageDirection::SolverToCritic => {
-                Self::solver_to_critic(sender, receiver, &self.pair_training_run_sha256)?
-            }
-            NoesisMessageDirection::SolverCriticBidirectional => {
-                Self::solver_critic_bidirectional(sender, receiver, &self.pair_training_run_sha256)?
+        let expected = if self.task_schema_id.is_some() {
+            Self::graph_path_solver_critic(sender, receiver, &self.pair_training_run_sha256)?
+        } else {
+            match self.direction {
+                NoesisMessageDirection::SolverToCritic => {
+                    Self::solver_to_critic(sender, receiver, &self.pair_training_run_sha256)?
+                }
+                NoesisMessageDirection::SolverCriticBidirectional => {
+                    Self::solver_critic_bidirectional(
+                        sender,
+                        receiver,
+                        &self.pair_training_run_sha256,
+                    )?
+                }
             }
         };
         ensure!(
@@ -936,10 +982,17 @@ impl ModularNoesisPairContract {
         ensure!(
             ((self.format_version == MODULAR_NOESIS_PAIR_CONTRACT_VERSION
                 && self.schema_id == MODULAR_NOESIS_PAIR_SCHEMA_ID
-                && self.direction == NoesisMessageDirection::SolverToCritic)
+                && self.direction == NoesisMessageDirection::SolverToCritic
+                && self.task_schema_id.is_none())
                 || (self.format_version == MODULAR_NOESIS_BIDIRECTIONAL_PAIR_CONTRACT_VERSION
                     && self.schema_id == MODULAR_NOESIS_BIDIRECTIONAL_PAIR_SCHEMA_ID
-                    && self.direction == NoesisMessageDirection::SolverCriticBidirectional))
+                    && self.direction == NoesisMessageDirection::SolverCriticBidirectional
+                    && self.task_schema_id.is_none())
+                || (self.format_version == MODULAR_NOESIS_GRAPH_PATH_PAIR_CONTRACT_VERSION
+                    && self.schema_id == MODULAR_NOESIS_GRAPH_PATH_PAIR_SCHEMA_ID
+                    && self.direction == NoesisMessageDirection::SolverCriticBidirectional
+                    && self.task_schema_id.as_deref()
+                        == Some(super::graph_path_schema::GRAPH_PATH_SCHEMA_ID)))
                 && (1..=MAX_REASONING_PEER_WIDTH).contains(&self.message_width)
                 && valid_model_id(&self.sender_model_id)
                 && valid_model_id(&self.receiver_model_id)
@@ -1241,6 +1294,9 @@ mod tests {
         assert_eq!(contract.schema_id, MODULAR_NOESIS_PAIR_SCHEMA_ID);
         assert_eq!(contract.message_width, 4);
         assert_eq!(contract.contract_sha256().unwrap().len(), 64);
+        assert!(!String::from_utf8(contract.to_json_bytes().unwrap())
+            .unwrap()
+            .contains("task_schema_id"));
         let bidirectional =
             ModularNoesisPairContract::solver_critic_bidirectional(&sender, &receiver, &run_sha256)
                 .unwrap();
@@ -1301,6 +1357,82 @@ mod tests {
         let mut wrong_direction = serde_json::to_value(&contract).unwrap();
         wrong_direction["direction"] = serde_json::Value::String("critic_to_solver".into());
         assert!(serde_json::from_value::<ModularNoesisPairContract>(wrong_direction).is_err());
+    }
+
+    #[test]
+    fn graph_path_pair_contract_pins_role_schemas_and_artifacts() {
+        use super::super::graph_path_schema::{
+            GRAPH_PATH_CANDIDATE_WIDTH, GRAPH_PATH_CRITIC_CANDIDATE_WIDTH,
+            GRAPH_PATH_CRITIC_SCHEMA_ID, GRAPH_PATH_HIDDEN_WIDTH, GRAPH_PATH_MESSAGE_WIDTH,
+            GRAPH_PATH_OBSERVATION_WIDTH, GRAPH_PATH_OUTPUT_WIDTH, GRAPH_PATH_SCHEMA_ID,
+        };
+
+        let device = Device::flex();
+        let make_manifest = |mechanism, model_id: &str, candidate_width, task_schema_id: &str| {
+            let model = ModularNoesisModel::new(
+                mechanism,
+                GRAPH_PATH_OBSERVATION_WIDTH,
+                candidate_width,
+                GRAPH_PATH_HIDDEN_WIDTH,
+                GRAPH_PATH_MESSAGE_WIDTH,
+                GRAPH_PATH_OUTPUT_WIDTH,
+                &device,
+            )
+            .unwrap();
+            let checkpoint = checkpoint_bytes(&model).unwrap();
+            let mut manifest =
+                ModularNoesisManifest::for_model(model_id, mechanism, &model, 16, &checkpoint);
+            manifest.task_schema_id = Some(task_schema_id.into());
+            manifest
+        };
+        let solver = make_manifest(
+            NoesisMechanism::Solver,
+            "graph-solver-v1",
+            GRAPH_PATH_CANDIDATE_WIDTH,
+            GRAPH_PATH_SCHEMA_ID,
+        );
+        let critic = make_manifest(
+            NoesisMechanism::Critic,
+            "graph-critic-v1",
+            GRAPH_PATH_CRITIC_CANDIDATE_WIDTH,
+            GRAPH_PATH_CRITIC_SCHEMA_ID,
+        );
+        let run_sha256 = "a".repeat(64);
+        let contract =
+            ModularNoesisPairContract::graph_path_solver_critic(&solver, &critic, &run_sha256)
+                .unwrap();
+        contract.validate(&solver, &critic).unwrap();
+        assert_eq!(
+            contract.format_version,
+            MODULAR_NOESIS_GRAPH_PATH_PAIR_CONTRACT_VERSION
+        );
+        assert_eq!(contract.schema_id, MODULAR_NOESIS_GRAPH_PATH_PAIR_SCHEMA_ID);
+        assert_eq!(
+            contract.task_schema_id.as_deref(),
+            Some(GRAPH_PATH_SCHEMA_ID)
+        );
+        assert_eq!(contract.message_width, GRAPH_PATH_MESSAGE_WIDTH);
+        assert_eq!(contract.sender_artifact_sha256, solver.checkpoint_sha256);
+        assert_eq!(contract.receiver_artifact_sha256, critic.checkpoint_sha256);
+        assert_eq!(
+            ModularNoesisPairContract::from_json_bytes(&contract.to_json_bytes().unwrap()).unwrap(),
+            contract
+        );
+
+        let mut wrong_critic_schema = critic.clone();
+        wrong_critic_schema.task_schema_id = Some(GRAPH_PATH_SCHEMA_ID.into());
+        assert!(ModularNoesisPairContract::graph_path_solver_critic(
+            &solver,
+            &wrong_critic_schema,
+            &run_sha256
+        )
+        .is_err());
+        let mut wrong_solver_artifact = solver.clone();
+        wrong_solver_artifact.model_id = "other-graph-solver".into();
+        assert!(contract.validate(&wrong_solver_artifact, &critic).is_err());
+        let mut wrong_contract_schema = contract.clone();
+        wrong_contract_schema.task_schema_id = Some("jev.noesis.unknown-graph/v1".into());
+        assert!(wrong_contract_schema.to_json_bytes().is_err());
     }
 
     fn input(candidate: f32) -> ModularNoesisInput {

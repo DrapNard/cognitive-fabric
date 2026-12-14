@@ -69,9 +69,10 @@ the retained trained Praxis v2 artifact in a disposable registry copy, recorded
 receipt after reopen while the candidate remained inactive. The cases and
 teacher remain project-authored.
 
-**Next verifiable slice:** bind the inactive graph Critic candidate into a
-versioned Solver/Critic pair contract and durable pair lifecycle, then add an
-optional bounded Engine route. Charge both role calls to the
+**Next verifiable slice:** consume the model library's versioned graph
+Solver/Critic message contract in a durable pair registry that binds exact
+inactive Solver and Critic candidates, then add an optional bounded Engine
+route. Charge both role calls to the
 original task budget, preserve exact pair/artifact pins through replacement
 and rollback, and keep the compiled checker authoritative. In parallel, obtain
 an externally reviewed route snapshot. The [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
