@@ -42,7 +42,8 @@ a second execute is denied. After the test stops the orphan and waits for lease
 release, a fresh CLI adopts the exact checkpoint bytes, resumes the same real
 trainer to a later checkpoint, and persists the optimizer state through an
 interrupted exit. Pair and Praxis tests also verify their checkpoint identity
-pins. These tests cover manual Linux retry for these three supported profiles;
+pins, and all three assert one durable event per recovered/interrupted step.
+These tests cover manual Linux retry for these three supported profiles;
 they do not prove automatic service restart, every crash boundary,
 byte-identical uninterrupted training, or model quality.
 

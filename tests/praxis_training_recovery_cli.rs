@@ -413,4 +413,14 @@ fn cli_recovers_orphaned_praxis_actor_critic_from_its_exact_checkpoint() {
         .collect::<Vec<_>>();
     assert!(checkpoint_events.contains(&(orphan_step as u64)));
     assert!(checkpoint_events.contains(&(resumed_step as u64)));
+    for step in [orphan_step, resumed_step] {
+        assert_eq!(
+            checkpoint_events
+                .iter()
+                .filter(|event_step| **event_step == u64::from(step))
+                .count(),
+            1,
+            "checkpoint step {step} must have exactly one durable event"
+        );
+    }
 }

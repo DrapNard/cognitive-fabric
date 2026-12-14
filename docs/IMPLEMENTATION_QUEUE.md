@@ -86,9 +86,12 @@ also check their training identity pins. These are Linux process-recovery
 regressions; they do not prove automatic service restart, uninterrupted-run
 equivalence, or neural quality.
 
-**Next verifiable slice:** exercise duplicate execution/cancellation and
-recovery around every durable transition, including process death during
-checkpoint adoption and idempotent audit events. Then add automatic bounded
+The regressions also assert exactly one durable checkpoint event for each
+recovered and interrupted optimizer step.
+
+**Next verifiable slice:** exercise recovery around every durable transition,
+including process death during checkpoint adoption and idempotent audit events.
+Then add automatic bounded
 supervisor restart only if it can preserve lease ownership, operator approval,
 and retry limits. Keep candidates inactive until a separate reviewed
 selection. Other Praxis trainer profiles remain unsupported.

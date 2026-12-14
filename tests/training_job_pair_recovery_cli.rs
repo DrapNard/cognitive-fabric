@@ -458,6 +458,16 @@ fn cli_recovers_solver_critic_pair_checkpoint_with_exact_pair_identity() {
         .collect::<Vec<_>>();
     assert!(checkpoint_events.contains(&(orphan_step as u64)));
     assert!(checkpoint_events.contains(&(resumed_step as u64)));
+    for step in [orphan_step, resumed_step] {
+        assert_eq!(
+            checkpoint_events
+                .iter()
+                .filter(|event_step| **event_step == u64::from(step))
+                .count(),
+            1,
+            "checkpoint step {step} must have exactly one durable event"
+        );
+    }
 
     drop(store);
 }
