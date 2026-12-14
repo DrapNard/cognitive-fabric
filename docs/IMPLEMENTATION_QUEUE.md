@@ -205,18 +205,27 @@ Evidence to advance: `src/episodic_memory.rs`, `src/project_memory/`,
 ## Priority 6 — Aggregate resource, residency and device enforcement
 
 **Status: Partial.** Rust enforces task budgets, queues, cancellation and
-declared resource profiles; GPU observation is optional. Aggregate model weight
-residency, physical GPU memory enforcement, model-load cost and process-isolated
-inference are not established. Durable Noesis/Praxis training profiles are
-currently CPU-only and bounded by host process limits.
+declared resource profiles; GPU observation is optional. `resource_admission`
+supports bounded immutable resident declarations: configured pool admission
+charges the aggregate host/device footprint once per backbone, rejects working
+allocations that exceed the remainder, and pins the declaration digest into
+resource intents. Tests cover invalid/stale live catalogs, shared consumers,
+concurrent dispatch pressure, cancellation/quarantine accounting and CPU-only
+operation. This is arithmetic over operator declarations, not measured memory.
+The external managed load/replacement/unload lifecycle is not dynamically bound
+to the resident pool; physical GPU memory enforcement, model-load cost and
+process-isolated inference remain unestablished. Durable Noesis/Praxis training
+profiles are currently CPU-only and bounded by host process limits.
 
-**Next verifiable slice:** add conservative aggregate resident-capacity
-admission and lifecycle tests for approved model load/replacement/unload,
-including stale declarations, concurrent requests, rollback and CPU-only
-operation. Do not present observation as physical enforcement.
+**Next verifiable slice:** bind one explicitly approved managed model load and
+unload lifecycle to a revisioned resident reservation, with crash recovery,
+unknown provider outcomes, stale inventory and rollback tests. Keep the existing
+static declaration path clearly distinguished until provider lifecycle and
+physical usage can be measured. Do not present observation as enforcement.
 
-Evidence to advance: `src/resource_scheduler/`, `src/managed_residency/`,
-`src/gpu/`, `src/config.rs`, and the resource-enforcement matrix rows.
+Evidence to advance: `src/resource_scheduler/{resident,admission,configured}.rs`,
+`src/residency/managed.rs`, `src/residency/lifecycle.rs`, `src/gpu/`,
+`src/config.rs`, and the resource-enforcement matrix rows.
 
 ## Priority 7 — Full release audit
 
