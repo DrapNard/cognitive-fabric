@@ -1529,10 +1529,11 @@ containment, filesystem/network isolation, a GPU/VRAM cap, or recovery after the
 supervisor itself crashes. SQLite polling is synchronous and may block briefly
 under local database contention.
 
-A Linux integration regression now covers one supervisor-crash recovery path:
-the trainer inherits the per-job flock descriptor, a second CLI attempt is
-denied while that runner remains alive, and after the runner exits a fresh CLI
-validates and adopts its exact newer checkpoint before resuming the pinned
-trainer. This does not contain descendants that deliberately close the lease or
-create a new session, and it does not provide automatic service restart or
-physical filesystem/GPU isolation.
+Linux integration regressions now cover supervisor-crash recovery for the real
+CPU Noesis Solver, Solver/Critic pair, and supported Praxis outcome actor-critic
+trainers. Each runner inherits the per-job flock descriptor, a second CLI
+attempt is denied while that runner remains alive, and after it exits a fresh
+CLI validates and adopts its exact checkpoint before resuming the pinned
+trainer. These tests cover manual retry only. They do not contain descendants
+that deliberately close the lease or create a new session, provide automatic
+service restart, or enforce physical filesystem/GPU isolation.

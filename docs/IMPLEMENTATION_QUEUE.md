@@ -68,19 +68,24 @@ verifies that orphan recovery refuses
 while it is live, then verifies adoption of the exact newer valid checkpoint
 after it exits.
 
-`tests/training_job_recovery_cli.rs` now covers the complete manual CLI restart
-path with the real Noesis runner: it kills the supervisor after checkpoint 8,
-confirms another CLI execution is denied while the runner retains the lock,
-then stops the orphan and verifies a fresh CLI adopts those exact bytes and
-resumes training to a later checkpoint. The test interrupts after that
-checkpoint and confirms durable storage; it does not prove automatic service
-restart or uninterrupted-run equivalence.
+`tests/training_job_recovery_cli.rs`,
+`tests/training_job_pair_recovery_cli.rs`, and
+`tests/praxis_training_recovery_cli.rs` now cover manual CLI restart with real
+CPU Solver, Solver/Critic pair, and supported Praxis outcome actor-critic
+trainers. Each kills the supervisor after a valid optimizer checkpoint,
+confirms a second CLI execution is denied while the orphan retains its lease,
+then stops it and verifies exact checkpoint adoption, real training progress,
+and durable checkpoint metadata after interruption. Pair and Praxis recovery
+also check their training identity pins. These are Linux process-recovery
+regressions; they do not prove automatic service restart, uninterrupted-run
+equivalence, or neural quality.
 
-**Next verifiable slice:** exercise this recovery contract with a real
-Solver/Critic pair and the supported Praxis trainer profile, including a crash
-around checkpoint adoption and duplicate-event checks. Keep candidates
-inactive until a separate reviewed selection. Automatic service restart and
-unsupported Praxis trainer profiles remain separate gaps.
+**Next verifiable slice:** exercise duplicate execution/cancellation and
+recovery around every durable transition, including process death during
+checkpoint adoption and idempotent audit events. Then add automatic bounded
+supervisor restart only if it can preserve lease ownership, operator approval,
+and retry limits. Keep candidates inactive until a separate reviewed
+selection. Other Praxis trainer profiles remain unsupported.
 
 Evidence to advance: `src/training_supervisor.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/`, and the

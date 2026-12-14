@@ -9453,12 +9453,13 @@ and operator approval.
 
 | Requirement | Status | Evidence | Remaining work |
 |---|---|---|---|
-| Durable bounded job specifications, revisions and audit | Partial | `src/store/training_jobs.rs`, schema-13 migration, supervised `training-job execute`; `research/jev-lab/src/bin/noesis_roles.rs`; migration, descriptor, hash-pin, output-bundle, transition and audit tests; separate CPU format-2 jobs now trained all five Noesis roles | `create-prepared` builds queued specs from strict reports, with capability/source/license still supplied by the operator. Noesis single-role and Praxis bounded outcome actor-critic optimizer recovery are implemented experimentally; other Praxis profiles remain unsupported. Same-runner metrics are not independent; outputs remain inactive until operator selection. |
+| Durable bounded job specifications, revisions and audit | Partial | `src/store/training_jobs.rs`, schema-13 migration, supervised `training-job execute`; `research/jev-lab/src/bin/noesis_roles.rs`; migration, descriptor, hash-pin, output-bundle, transition and audit tests; separate CPU format-2 jobs now trained all five Noesis roles | `create-prepared` builds queued specs from strict reports, with capability/source/license still supplied by the operator. Noesis single-role and Solver/Critic pair plus Praxis bounded outcome actor-critic optimizer recovery are implemented experimentally; other Praxis profiles remain unsupported. Same-runner metrics are not independent; outputs remain inactive until operator selection. |
 | Checkpoint and output artifact persistence | Implemented as content-addressed file storage | Private job directories, SHA-256 checks, no-follow reads, immutable SQL inventory, 64 MB per-file and 1 GB total limits | This is local integrity/quota accounting, not hostile-owner isolation or host filesystem quotas; crash or audit failure may leave unreferenced files. |
-| Explicit checkpoint continuation, cancellation and orphan recovery | Partial | Revision-checked state transitions; generic resume verifies saved checkpoint bytes; Noesis format-2 and bounded Praxis outcome actor-critic resumes validate versioned model/Adam envelopes and exact training identity; `src/training_supervisor.rs` gives the runner an inherited per-job OS lease, allowing an operator retry to recover a `running` job only after every lease holder exits; `tests/training_job_recovery_cli.rs` kills a live CLI supervisor after step 8, confirms a second CLI is denied while the real runner retains the lock, then releases the runner and verifies exact checkpoint adoption and real trainer resume through a later interrupted checkpoint | Other Praxis trainer profiles are unsupported; legacy running jobs without leases cannot be auto-recovered; descendants can close inherited descriptors or create a new session, and hard filesystem/GPU bounds remain incomplete. |
+| Explicit checkpoint continuation, cancellation and orphan recovery | Partial | Revision-checked state transitions; generic resume verifies saved checkpoint bytes; Noesis format-2 and bounded Praxis outcome actor-critic resumes validate versioned model/Adam envelopes and exact training identity; `src/training_supervisor.rs` gives the runner an inherited per-job OS lease, allowing an operator retry to recover a `running` job only after every lease holder exits; `tests/training_job_recovery_cli.rs`, `tests/training_job_pair_recovery_cli.rs`, and `tests/praxis_training_recovery_cli.rs` each kill a live CLI supervisor, confirm a second CLI is denied while the real runner retains the lock, then verify exact checkpoint adoption and a later persisted checkpoint for Solver, Solver/Critic pair, and Praxis outcome actor-critic respectively | Other Praxis trainer profiles are unsupported; tests exercise manual Linux retry, not automatic service restart or every crash boundary; legacy running jobs without leases cannot be auto-recovered; descendants can close inherited descriptors or create a new session, and hard filesystem/GPU bounds remain incomplete. |
 | Held-out report recording and candidate handoff | Partial | `TrainingResult` binds same-runner report/artifact hashes; schema 16 separately records the pinned native Solver evaluator report against an inactive candidate and artifact | Evaluator executable SHA is self-declared; the evaluator remains semantically non-independent and is not an approval or safety gate. |
 
-Focused validation passes six training-job store tests and one CLI workflow test.
+Focused recovery validation passes all three Linux CLI integrations for the
+Noesis Solver, Solver/Critic pair, and Praxis outcome actor-critic profiles.
 The full `cargo test --all-targets` run on 2026-12-12 passes 939 root-library
 tests (one intentionally ignored), all enabled binary tests, and all integration
 targets, including the all-role durable Noesis HTTP regression. The corrected
@@ -9468,6 +9469,11 @@ also passes; it now guarantees a changed digest even when the original begins wi
 `cargo check --workspace --all-targets`, and
 `cargo clippy --workspace --all-targets -- -D warnings` pass. Artifact-dependent
 Engine smokes and installed OpenCode tests remain intentionally ignored.
+
+On 2026-12-14, `cargo fmt --all -- --check`, `git diff --check`,
+`cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings`, and
+`cargo test --all-targets` pass with these recovery regressions included.
+Optional installed-client and trained-artifact tests remain environment-gated.
 
 That milestone is now implemented for single Solver candidates: schema 16
 stores a separate evaluator report bound to the supplied evaluator binary,
