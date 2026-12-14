@@ -31,6 +31,19 @@ The project-authored held-out fixture in
 the measured result is precision@3 1.000 and recall@3 0.667, with one expected
 alternate-wording miss. Those labels are not external or independent review.
 
+## Cross-process Noesis runner recovery — 2026-12-14
+
+`tests/training_job_recovery_cli.rs` builds and registers the reviewed CPU
+Noesis trainer, prepares a pinned Solver job, and launches it through the real
+CLI. After checkpoint step 8, the test kills only the supervisor process. The
+still-running trainer retains the inherited per-job file lock, and a second
+`training-job execute` is denied. Once the orphan runner is killed, a fresh CLI
+execution adopts the saved checkpoint; the test compares the exact
+`--resume-state` bytes with that checkpoint, waits for the real trainer to
+advance, interrupts it, and verifies the newer optimizer checkpoint is stored
+in SQLite. This proves one Linux process-recovery path, not crash recovery at
+every boundary, byte-identical uninterrupted training, or model quality.
+
 ## Praxis dispatcher held-out evaluator and report ledger — 2026-12-13
 
 `research/jev-lab/src/praxis_maze_evaluation.rs` defines a fixed 18-case,

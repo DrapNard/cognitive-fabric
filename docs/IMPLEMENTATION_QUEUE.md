@@ -68,11 +68,19 @@ verifies that orphan recovery refuses
 while it is live, then verifies adoption of the exact newer valid checkpoint
 after it exits.
 
-**Next verifiable slice:** add a cross-process CLI restart regression that
-leaves a runner alive after its supervisor exits, refuses concurrent execution
-while the inherited lease is held, then resumes from the exact adopted
-checkpoint after the runner exits. Keep candidates inactive until a separate
-reviewed selection.
+`tests/training_job_recovery_cli.rs` now covers the complete manual CLI restart
+path with the real Noesis runner: it kills the supervisor after checkpoint 8,
+confirms another CLI execution is denied while the runner retains the lock,
+then stops the orphan and verifies a fresh CLI adopts those exact bytes and
+resumes training to a later checkpoint. The test interrupts after that
+checkpoint and confirms durable storage; it does not prove automatic service
+restart or uninterrupted-run equivalence.
+
+**Next verifiable slice:** exercise this recovery contract with a real
+Solver/Critic pair and the supported Praxis trainer profile, including a crash
+around checkpoint adoption and duplicate-event checks. Keep candidates
+inactive until a separate reviewed selection. Automatic service restart and
+unsupported Praxis trainer profiles remain separate gaps.
 
 Evidence to advance: `src/training_supervisor.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/`, and the
