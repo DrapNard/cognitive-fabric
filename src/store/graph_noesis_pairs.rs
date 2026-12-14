@@ -592,4 +592,74 @@ mod tests {
         wrong_contract.task_schema_id = Some("jev.noesis.unknown-graph/v1".into());
         assert!(wrong_contract.to_json_bytes().is_err());
     }
+
+    #[test]
+    fn selection_revision_exhaustion_preserves_the_current_selection() {
+        let store = Store::in_memory().unwrap();
+        let binding = GraphNoesisPairBinding {
+            id: Uuid::new_v4().to_string(),
+            version: 1,
+            solver_candidate_id: Uuid::new_v4().to_string(),
+            solver_candidate_version: 1,
+            solver_artifact_sha256: "a".repeat(64),
+            critic_candidate_id: Uuid::new_v4().to_string(),
+            critic_candidate_version: 1,
+            critic_artifact_sha256: "b".repeat(64),
+            pair_run_sha256: "c".repeat(64),
+            pair_contract_sha256: "d".repeat(64),
+            state: "inactive".into(),
+            created: 1.0,
+        };
+        let connection = store.lock().unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "OFF")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO graph_noesis_pair_bindings(id,version,solver_candidate_id,solver_candidate_version,solver_artifact_sha256,critic_candidate_id,critic_candidate_version,critic_artifact_sha256,pair_run_sha256,pair_contract_sha256,pair_contract_json,state,created) VALUES(?1,1,?2,1,?3,?4,1,?5,?6,?7,'{}','inactive',1.0)",
+                rusqlite::params![
+                    binding.id,
+                    binding.solver_candidate_id,
+                    binding.solver_artifact_sha256,
+                    binding.critic_candidate_id,
+                    binding.critic_artifact_sha256,
+                    binding.pair_run_sha256,
+                    binding.pair_contract_sha256,
+                ],
+            )
+            .unwrap();
+        let exhausted_selection_id = Uuid::new_v4().to_string();
+        connection
+            .execute(
+                "INSERT INTO graph_noesis_pair_binding_selections(id,revision,action,binding_id,binding_version,pair_run_sha256,pair_contract_sha256,previous_selection_id,rollback_target_selection_id,created) VALUES(?1,1000000,'select',?2,1,?3,?4,NULL,NULL,1.0)",
+                rusqlite::params![
+                    exhausted_selection_id,
+                    binding.id,
+                    binding.pair_run_sha256,
+                    binding.pair_contract_sha256,
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        let error = store
+            .append_graph_pair_selection(&binding, 1_000_000, "select", None)
+            .unwrap_err();
+        assert!(error.to_string().contains("selection revision exhausted"));
+        assert_eq!(
+            store
+                .current_graph_noesis_pair_binding_selection()
+                .unwrap()
+                .unwrap()
+                .id,
+            exhausted_selection_id
+        );
+        assert_eq!(
+            store
+                .graph_noesis_pair_binding_selection_history()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }

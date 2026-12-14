@@ -1390,6 +1390,105 @@ mod tests {
             .unwrap()
     }
 
+    fn completed_graph_critic_candidate(
+        store: &Store,
+        runner_sha256: &str,
+        artifact_root: &std::path::Path,
+    ) -> NativeModelCandidate {
+        let spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "path.critic".into(),
+            role: "critic".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_GRAPH_CRITIC_TRAINER_ID.into(),
+            trainer_revision: NOESIS_GRAPH_CRITIC_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisGraphCritic {
+                train_graphs: 8,
+                validation_graphs: 4,
+                test_graphs: 4,
+                learning_rate_micros: 1_000,
+                task_schema_id: NOESIS_GRAPH_CRITIC_SCHEMA_ID.into(),
+            }),
+            dataset_sha256: hash(b"in-flight pair critic dataset"),
+            train_split_sha256: hash(b"in-flight pair critic train"),
+            validation_split_sha256: hash(b"in-flight pair critic validation"),
+            test_split_sha256: hash(b"in-flight pair critic test"),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            seed: 912,
+            max_epochs: 1,
+            max_updates: 32,
+            max_trainable_parameters: NOESIS_GRAPH_CRITIC_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let job = store.create_training_job(spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, runner_sha256)
+            .unwrap();
+        let device = cogfabric_jev_model::cpu_device();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Critic,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_CANDIDATE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "in-flight-pair-graph-critic",
+            NoesisMechanism::Critic,
+            &model,
+            32,
+            &checkpoint,
+        );
+        manifest.task_schema_id = Some(NOESIS_GRAPH_CRITIC_SCHEMA_ID.into());
+        let bundle =
+            encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"noesis_graph_critic.same_runner_critic.v1",
+            "evaluator_independent":false,
+            "held_out_examples":16,
+            "metric_name":"same_runner_accuracy",
+            "metric_value":0.5,
+            "trainer_sha256":runner_sha256,
+            "optimizer_updates":32,
+            "dataset_identity":{
+                "role":"critic","seed":912,"dataset_sha256":job.spec.dataset_sha256,
+                "train_split_sha256":job.spec.train_split_sha256,
+                "validation_split_sha256":job.spec.validation_split_sha256,
+                "test_split_sha256":job.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                TrainingResult {
+                    artifact_sha256: hash(&bundle),
+                    artifact_bytes: bundle.len() as u64,
+                    evaluation_sha256: hash(&evaluation),
+                    evaluation_bytes: evaluation.len() as u64,
+                    evaluator_id: "noesis_graph_critic.same_runner_critic.v1".into(),
+                    held_out_examples: 16,
+                    metric_name: "same_runner_accuracy".into(),
+                    metric_value: 0.5,
+                },
+                &bundle,
+                &evaluation,
+                artifact_root,
+            )
+            .unwrap();
+        store
+            .register_native_candidate(&job.id, artifact_root)
+            .unwrap()
+    }
+
     #[test]
     fn graph_critic_candidate_registers_inactive_with_exact_schema_and_metric_pins() {
         let store = Store::in_memory().unwrap();
@@ -2060,6 +2159,207 @@ mod tests {
         );
         assert_eq!(rollback_pin["payload"]["selection_id"], rollback.id);
         assert_eq!(rollback_pin["payload"]["selection_action"], "rollback");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn graph_pair_sqlite_reload_during_inference_preserves_task_pins() {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let store = std::sync::Arc::new(Store::in_memory().unwrap());
+        let root = std::env::temp_dir().join(format!("graph-pair-reload-{}", Uuid::new_v4()));
+        let runner_root = root.join("runners");
+        let artifact_root = root.join("artifacts");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&runner_root)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&artifact_root)
+            .unwrap();
+        let solver_runner = store
+            .register_training_runner(
+                NOESIS_GRAPH_PATH_TRAINER_ID,
+                NOESIS_GRAPH_PATH_TRAINER_REVISION,
+                b"\x7fELF-reviewed-in-flight-solver-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let critic_runner = store
+            .register_training_runner(
+                NOESIS_GRAPH_CRITIC_TRAINER_ID,
+                NOESIS_GRAPH_CRITIC_TRAINER_REVISION,
+                b"\x7fELF-reviewed-in-flight-critic-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let solver_spec = |seed| TrainingJobSpec {
+            format_version: 2,
+            capability: "path.solve".into(),
+            role: "solver".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_GRAPH_PATH_TRAINER_ID.into(),
+            trainer_revision: NOESIS_GRAPH_PATH_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisGraphPath {
+                train_graphs: 8,
+                validation_graphs: 4,
+                test_graphs: 4,
+                learning_rate_micros: 1_000,
+                task_schema_id: NOESIS_GRAPH_PATH_SCHEMA_ID.into(),
+            }),
+            dataset_sha256: hash(format!("pair reload dataset {seed}").as_bytes()),
+            train_split_sha256: hash(format!("pair reload train {seed}").as_bytes()),
+            validation_split_sha256: hash(format!("pair reload validation {seed}").as_bytes()),
+            test_split_sha256: hash(format!("pair reload test {seed}").as_bytes()),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            seed,
+            max_epochs: 1,
+            max_updates: 8,
+            max_trainable_parameters: NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let solver_v1 = completed_graph_path_candidate(
+            &store,
+            solver_spec(913),
+            &solver_runner.sha256,
+            &artifact_root,
+            "in-flight-pair-solver-v1",
+        );
+        let solver_v2 = completed_graph_path_candidate(
+            &store,
+            solver_spec(914),
+            &solver_runner.sha256,
+            &artifact_root,
+            "in-flight-pair-solver-v2",
+        );
+        let critic =
+            completed_graph_critic_candidate(&store, &critic_runner.sha256, &artifact_root);
+        let binding_v1 = store
+            .register_graph_noesis_pair_binding(&solver_v1.id, &critic.id, &artifact_root)
+            .unwrap();
+        let selected_v1 = store
+            .select_graph_noesis_pair_binding(&binding_v1.id, 0, true, &artifact_root)
+            .unwrap();
+        let binding_v2 = store
+            .register_graph_noesis_pair_binding(&solver_v2.id, &critic.id, &artifact_root)
+            .unwrap();
+        let initial_artifacts = store
+            .graph_noesis_pair_binding_artifacts(&binding_v1.id, &artifact_root)
+            .unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = std::sync::Arc::new(crate::engine::NativeGraphInferenceTestGate {
+            mechanism: NoesisMechanism::Solver,
+            started: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(release_rx),
+            used: std::sync::atomic::AtomicBool::new(false),
+        });
+        let engine = crate::engine::Engine::new(crate::config::Config::default(), store.clone())
+            .with_registered_graph_noesis_pair_binding_and_selection(
+                initial_artifacts,
+                selected_v1.clone(),
+                true,
+            )
+            .unwrap()
+            .with_graph_inference_test_gate(gate.clone());
+        let running_engine = engine.clone();
+        let running = tokio::spawn(async move {
+            running_engine
+                .run_until(
+                    r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                    "research",
+                    std::future::pending::<()>(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), gate.started.notified())
+            .await
+            .expect("version-1 pair Solver inference should be active before SQLite reload");
+
+        let selected_v2 = store
+            .select_graph_noesis_pair_binding(
+                &binding_v2.id,
+                selected_v1.revision,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        let replacement = engine
+            .reload_current_graph_noesis_pair_binding(selected_v2.revision, &artifact_root, true)
+            .unwrap();
+        assert_eq!(replacement.candidate_id, binding_v2.id);
+        assert_eq!(
+            replacement.solver_artifact_sha256,
+            solver_v2.artifact_sha256
+        );
+
+        release_tx.send(()).unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), running)
+            .await
+            .expect("in-flight pair task should finish after releasing its worker")
+            .unwrap();
+        let task_pin = |task_id: &str| {
+            let trace = store.task(task_id).unwrap();
+            trace["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["kind"] == "native_graph_path_task_pin")
+                .unwrap()
+                .clone()
+        };
+        let old_pin = task_pin(&outcome.task_id);
+        assert_eq!(old_pin["payload"]["pair_binding_id"], binding_v1.id);
+        assert_eq!(old_pin["payload"]["candidate_id"], solver_v1.id);
+        assert_eq!(old_pin["payload"]["critic_candidate_id"], critic.id);
+        assert_eq!(old_pin["payload"]["selection_id"], selected_v1.id);
+        assert_eq!(
+            old_pin["payload"]["pair_contract_sha256"],
+            binding_v1.pair_contract_sha256
+        );
+
+        let replacement_outcome = engine
+            .run(
+                r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        let replacement_pin = task_pin(&replacement_outcome.task_id);
+        assert_eq!(replacement_pin["payload"]["pair_binding_id"], binding_v2.id);
+        assert_eq!(replacement_pin["payload"]["candidate_id"], solver_v2.id);
+        assert_eq!(replacement_pin["payload"]["critic_candidate_id"], critic.id);
+        assert_eq!(replacement_pin["payload"]["selection_id"], selected_v2.id);
+
+        let rollback = store
+            .rollback_graph_noesis_pair_binding_selection(
+                &selected_v1.id,
+                selected_v2.revision,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        let restored = engine
+            .reload_current_graph_noesis_pair_binding(rollback.revision, &artifact_root, true)
+            .unwrap();
+        assert_eq!(restored.candidate_id, binding_v1.id);
+        let rollback_outcome = engine
+            .run(
+                r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        let rollback_pin = task_pin(&rollback_outcome.task_id);
+        assert_eq!(rollback_pin["payload"]["pair_binding_id"], binding_v1.id);
+        assert_eq!(rollback_pin["payload"]["candidate_id"], solver_v1.id);
+        assert_eq!(rollback_pin["payload"]["selection_id"], rollback.id);
         std::fs::remove_dir_all(root).unwrap();
     }
 

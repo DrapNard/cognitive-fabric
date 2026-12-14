@@ -62,12 +62,17 @@ revision-checked SQLite transaction; the trained lifecycle test exercises
 replacement and rollback reloads between tasks. A held-worker regression
 swaps both in-memory registries during Solver inference and proves the active
 task retains the original pair while later tasks use replacement and restored
-registries. Graph task startup snapshots the pair before reading standalone
-roles; a mixed-registry test covers that transition window. It does not exercise
-SQLite selection reload during held inference.
-Next, cover revision exhaustion and the durable selection/reload path while a
-pair task is in flight. Ordinary unpaired graph tasks continue to use the
-selected Solver and compiled verifier.
+registries. `graph_pair_sqlite_reload_during_inference_preserves_task_pins`
+selects and reloads a replacement from SQLite while Solver inference is held,
+checks that the active task retains the original Solver, Critic, pair-contract
+and selection pins, verifies a later task sees the replacement, then rolls back
+and reloads the original pair. `selection_revision_exhaustion_preserves_the_current_selection`
+confirms the append-only selection ledger rejects revision 1,000,001 without
+changing its latest selection. These pair lifecycle cases use fixture
+artifacts and establish pinning and storage behavior, not learned quality.
+Graph task startup snapshots the pair before reading standalone roles; a
+mixed-registry test covers that transition window. Ordinary unpaired graph
+tasks continue to use the selected Solver and compiled verifier.
 
 A durable CPU job trained Praxis v2 from 512/128/128 generated
 train/validation/test examples (5,120 updates); the same-runner held-out
@@ -95,12 +100,12 @@ the retained trained Praxis v2 artifact in a disposable registry copy, recorded
 receipt after reopen while the candidate remained inactive. The cases and
 teacher remain project-authored.
 
-**Next verifiable slice:** cover revision exhaustion and exercise durable
-selection/reload during in-flight work for the graph Solver/Critic route. The
-held-worker map test uses fixture artifacts and direct registry replacement;
-the durable SQLite selection path is currently tested between tasks. Both
-calls already share the original task's budgets and the compiled checker
-remains authoritative. In parallel, obtain an externally reviewed route snapshot. The
+**Next verifiable slice:** obtain an externally reviewed route snapshot. The
+durable pair selection/reload path, revision exhaustion, active-task pinning,
+replacement and rollback are now covered with fixture artifacts; all calls
+remain under the original task budgets and the compiled checker remains
+authoritative. The held-inference case establishes runtime lifecycle behavior,
+not learned route quality. The
 [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
 provide map topology and scenario endpoints in the [documented map/scenario
 format](https://movingai.com/benchmarks/formats.html), under ODbL attribution;

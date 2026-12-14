@@ -91,16 +91,19 @@ under a revision-checked SQLite transaction and explicit operator approval.
 The trained CLI lifecycle integration selects the replacement binding,
 reloads it into an already-running Engine, executes a task against the new
 pair, rolls back to the exact earlier selection, and reloads that binding.
-Those swaps occur between tasks. A held-worker Engine regression separately
-swaps both live role and pair registries during Solver inference, verifies the
-active task retains its original pair pins, and checks subsequent tasks against
-replacement and restored registries. It uses fixture artifacts and direct
-registry swaps; replacement through the durable SQLite selection path while
-inference is held remains untested. Graph task startup snapshots the pair
-before it reads the standalone role map. A mixed-registry regression confirms
-a task starting during a live map transition uses one coherent pair generation
-instead of combining role artifacts from different selections. This is runtime
-lifecycle evidence, not learned quality.
+Those swaps occur between tasks. The
+`graph_pair_sqlite_reload_during_inference_preserves_task_pins` regression
+holds Solver inference, appends and reloads a replacement through the durable
+SQLite selection path, and confirms the active trace retains its original
+Solver, Critic, pair-contract and selection pins. A later task uses the new
+binding; an authorized rollback and reload returns subsequent work to the
+original binding. `selection_revision_exhaustion_preserves_the_current_selection`
+verifies exhaustion leaves the latest append-only selection unchanged. These
+tests use fixture artifacts and prove runtime lifecycle behavior, not learned
+quality. Graph task startup snapshots the pair before it reads the standalone
+role map. A mixed-registry regression confirms a task starting during a live
+map transition uses one coherent pair generation instead of combining role
+artifacts from different selections.
 
 The model library defines a versioned graph Solver/Critic message contract
 pinning both role artifact hashes, role-specific graph task schemas, and the
