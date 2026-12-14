@@ -6906,6 +6906,186 @@ mod tests {
             .unwrap()
             .iter()
             .all(|event| event["kind"] != "verification"));
+
+        // Hold one pair task inside Solver inference while the Engine's live
+        // pair registry changes. The active task must keep the original pair
+        // snapshot; later tasks must observe the replacement as a whole.
+        let (replacement_candidate, replacement_bundle) = graph_solver_candidate_fixture();
+        let (replacement_manifest, replacement_checkpoint) =
+            decode_artifact_bundle(&replacement_bundle).unwrap();
+        let replacement_model =
+            LoadedModularNoesis::load_bytes_flex(&replacement_manifest, &replacement_checkpoint)
+                .unwrap();
+        let replacement_solver = LoadedNoesisMechanism {
+            artifact_sha256: replacement_candidate.artifact_sha256.clone(),
+            model: Arc::new(replacement_model),
+            native_candidate: Some((replacement_candidate.id.clone(), 1)),
+            native_capability: Some("path.solve".into()),
+            native_selection: None,
+        };
+        let replacement_pair_run_sha256 = crate::store::sha256(
+            format!(
+                "cgf.graph-noesis-pair/v1\n{}\n{}\n{}\n{}\n{}\n{}",
+                replacement_candidate.id,
+                replacement_candidate.version,
+                replacement_candidate.artifact_sha256,
+                critic_candidate.id,
+                critic_candidate.version,
+                critic_candidate.artifact_sha256,
+            )
+            .as_bytes(),
+        );
+        let replacement_contract = ModularNoesisPairContract::graph_path_solver_critic(
+            &replacement_solver.model.manifest,
+            &engine
+                .modular_noesis_pair
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .critic
+                .model
+                .manifest,
+            &replacement_pair_run_sha256,
+        )
+        .unwrap();
+        let replacement_contract_sha256 = replacement_contract.contract_sha256().unwrap();
+        let replacement_pair = LoadedNoesisPair {
+            solver: replacement_solver,
+            critic: engine
+                .modular_noesis_pair
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .critic
+                .clone(),
+            contract: replacement_contract,
+            contract_sha256: replacement_contract_sha256.clone(),
+            artifact_sha256: replacement_pair_run_sha256.clone(),
+            candidate_id: "graph-pair-binding-replacement".into(),
+            candidate_version: 2,
+            native_selection: None,
+        };
+        let pair_registry = engine.modular_noesis_pair.as_ref().unwrap().clone();
+        let model_registry = engine.modular_noesis_models.as_ref().unwrap().clone();
+        let original_pair = pair_registry.read().unwrap().clone();
+        let original_models = model_registry.read().unwrap().clone();
+        let mut replacement_models = original_models.clone();
+        replacement_models.insert(NoesisMechanism::Solver, replacement_pair.solver.clone());
+        replacement_models.insert(NoesisMechanism::Critic, replacement_pair.critic.clone());
+        let (pair_release_tx, pair_release_rx) = std::sync::mpsc::channel();
+        let pair_gate = Arc::new(NativeGraphInferenceTestGate {
+            mechanism: NoesisMechanism::Solver,
+            started: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(pair_release_rx),
+            used: std::sync::atomic::AtomicBool::new(false),
+        });
+        let gated_engine = engine
+            .clone()
+            .with_graph_inference_test_gate(pair_gate.clone());
+        let in_flight = tokio::spawn(async move {
+            gated_engine
+                .run_until(
+                    r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                    "research",
+                    std::future::pending::<()>(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            pair_gate.started.notified(),
+        )
+        .await
+        .expect("pair Solver worker should be active before replacement");
+        *pair_registry.write().unwrap() = replacement_pair;
+        *model_registry.write().unwrap() = replacement_models;
+        pair_release_tx.send(()).unwrap();
+        let in_flight = tokio::time::timeout(std::time::Duration::from_secs(2), in_flight)
+            .await
+            .expect("in-flight pair task should settle after its worker exits")
+            .unwrap();
+        assert_eq!(in_flight.status, "completed");
+        let in_flight_events = store.task(&in_flight.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let in_flight_pin = in_flight_events
+            .iter()
+            .find(|event| event["kind"] == "native_graph_path_task_pin")
+            .unwrap();
+        assert_eq!(
+            in_flight_pin["payload"]["pair_binding_id"],
+            original_pair.candidate_id
+        );
+        assert_eq!(
+            in_flight_pin["payload"]["candidate_id"],
+            solver_candidate.id
+        );
+        assert_eq!(
+            in_flight_pin["payload"]["pair_contract_sha256"],
+            original_pair.contract_sha256
+        );
+
+        let replacement_outcome = engine
+            .run(
+                r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            replacement_outcome.status.as_str(),
+            "completed" | "failed"
+        ));
+        let replacement_events = store.task(&replacement_outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let replacement_pin = replacement_events
+            .iter()
+            .find(|event| event["kind"] == "native_graph_path_task_pin")
+            .unwrap();
+        assert_eq!(
+            replacement_pin["payload"]["pair_binding_id"],
+            "graph-pair-binding-replacement"
+        );
+        assert_eq!(
+            replacement_pin["payload"]["candidate_id"],
+            replacement_candidate.id
+        );
+        assert_eq!(
+            replacement_pin["payload"]["pair_contract_sha256"],
+            replacement_contract_sha256
+        );
+        *pair_registry.write().unwrap() = original_pair.clone();
+        *model_registry.write().unwrap() = original_models;
+        let rollback_outcome = engine
+            .run(
+                r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            rollback_outcome.status.as_str(),
+            "completed" | "failed"
+        ));
+        let rollback_events = store.task(&rollback_outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let rollback_pin = rollback_events
+            .iter()
+            .find(|event| event["kind"] == "native_graph_path_task_pin")
+            .unwrap();
+        assert_eq!(
+            rollback_pin["payload"]["pair_binding_id"],
+            original_pair.candidate_id
+        );
+        assert_eq!(rollback_pin["payload"]["candidate_id"], solver_candidate.id);
     }
 
     #[tokio::test]

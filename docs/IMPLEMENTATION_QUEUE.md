@@ -59,10 +59,13 @@ execution, and compiled verification. This is integration evidence, not
 learned route quality. Critic cancellation has a resource-release regression.
 The Engine can now reload the current exact pair under operator approval and a
 revision-checked SQLite transaction; the trained lifecycle test exercises
-replacement and rollback reloads between tasks. Next, cover revision
-exhaustion and prove an in-flight task keeps its original pair while live
-selection changes. Ordinary unpaired graph tasks continue to use the selected
-Solver and compiled verifier.
+replacement and rollback reloads between tasks. A held-worker regression
+swaps both in-memory registries during Solver inference and proves the active
+task retains the original pair while later tasks use replacement and restored
+registries. It does not exercise SQLite selection reload during held inference.
+Next, cover revision exhaustion and the durable selection/reload path while a
+pair task is in flight. Ordinary unpaired graph tasks continue to use the
+selected Solver and compiled verifier.
 
 A durable CPU job trained Praxis v2 from 512/128/128 generated
 train/validation/test examples (5,120 updates); the same-runner held-out
@@ -90,12 +93,12 @@ the retained trained Praxis v2 artifact in a disposable registry copy, recorded
 receipt after reopen while the candidate remained inactive. The cases and
 teacher remain project-authored.
 
-**Next verifiable slice:** cover revision exhaustion and in-flight replacement
-and rollback pinning for the graph Solver/Critic route. Between-task reload is
-now implemented and tested; active tasks still need a held-worker regression
-showing they retain their original role and contract pins. Both calls already
-share the original task's budgets and the compiled checker remains
-authoritative. In parallel, obtain an externally reviewed route snapshot. The
+**Next verifiable slice:** cover revision exhaustion and exercise durable
+selection/reload during in-flight work for the graph Solver/Critic route. The
+held-worker map test uses fixture artifacts and direct registry replacement;
+the durable SQLite selection path is currently tested between tasks. Both
+calls already share the original task's budgets and the compiled checker
+remains authoritative. In parallel, obtain an externally reviewed route snapshot. The
 [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
 provide map topology and scenario endpoints in the [documented map/scenario
 format](https://movingai.com/benchmarks/formats.html), under ODbL attribution;

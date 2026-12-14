@@ -69,10 +69,13 @@ under a revision-checked SQLite transaction and explicit operator approval.
 The trained CLI lifecycle integration selects the replacement binding,
 reloads it into an already-running Engine, executes a task against the new
 pair, rolls back to the exact earlier selection, and reloads that binding.
-Those swaps occur between tasks; concurrent in-flight replacement remains
-untested. The loader's staged validation and task-local pair snapshot preserve
-the intended pinning boundary, but that concurrency property still needs a
-direct regression. This is runtime lifecycle evidence, not learned quality.
+Those swaps occur between tasks. A held-worker Engine regression separately
+swaps both live role and pair registries during Solver inference, verifies the
+active task retains its original pair pins, and checks subsequent tasks against
+replacement and restored registries. It uses fixture artifacts and direct
+registry swaps; replacement through the durable SQLite selection path while
+inference is held remains untested. This is runtime lifecycle evidence, not
+learned quality.
 
 The model library defines a versioned graph Solver/Critic message contract
 pinning both role artifact hashes, role-specific graph task schemas, and the

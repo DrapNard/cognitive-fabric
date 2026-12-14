@@ -82,8 +82,12 @@ trained role candidates and pair hashes and includes Critic execution plus
 compiled verification. The lifecycle regression also reloads the replacement
 selection into an already-running Engine, executes a task against it, rolls
 back to the earlier exact selection, and reloads that binding. The swaps run
-between tasks; concurrent in-flight replacement remains to be verified. These
-trivial graph runs establish integration only, not learned reasoning quality.
+between tasks. A held-worker Engine regression separately swaps both live role
+and pair registries during Solver inference, verifies the active task trace
+keeps its original pair pins, then checks subsequent work against replacement
+and restored registries. It does not exercise SQLite selection reload during
+the held inference. These trivial graph runs establish integration only, not
+learned reasoning quality.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 
