@@ -1482,9 +1482,9 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn graph_path_job_registers_an_inactive_schema_pinned_candidate() {
-        let store = Store::in_memory().unwrap();
+    #[tokio::test]
+    async fn graph_path_job_registers_an_inactive_schema_pinned_candidate() {
+        let store = std::sync::Arc::new(Store::in_memory().unwrap());
         let root = std::env::temp_dir().join(format!("graph-path-candidate-{}", Uuid::new_v4()));
         let runner_root = root.join("runners");
         let artifact_root = root.join("artifacts");
@@ -1644,6 +1644,39 @@ mod tests {
         assert!(!selected.verified);
         assert!(!selected.permissions_granted);
         assert!(selected.requires_operator_load);
+        let (selected_candidate, selected_bundle) = store
+            .native_candidate_bundle(&selected.selection.candidate_id, &artifact_root)
+            .unwrap();
+        let engine = crate::engine::Engine::new(crate::config::Config::default(), store.clone())
+            .with_registered_modular_noesis_candidates_with_selections(
+                [(
+                    cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver,
+                    (
+                        selected_candidate,
+                        selected_bundle,
+                        Some(selected.selection.clone()),
+                    ),
+                )]
+                .into(),
+                true,
+            )
+            .unwrap();
+        let outcome = engine
+            .run(
+                r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "completed");
+        assert!(store.task(&outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event["kind"] == "native_graph_path_task_pin"
+                    && event["payload"]["selection_id"] == selected.selection.id
+            }));
         std::fs::remove_dir_all(root).unwrap();
     }
 

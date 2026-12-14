@@ -196,6 +196,35 @@ impl GraphPathTask {
         }
         Ok((path, current == self.goal))
     }
+
+    /// Select one legal unvisited successor from the current node's action
+    /// logits. An empty result means the model proposed no remaining edge.
+    pub fn decode_route_step(
+        &self,
+        current: usize,
+        visited: &[usize],
+        logits: &[f32],
+    ) -> Result<Option<usize>> {
+        self.validate()?;
+        ensure!(
+            current < self.node_ids.len()
+                && !visited.is_empty()
+                && visited.last() == Some(&current)
+                && visited.iter().all(|node| *node < self.node_ids.len())
+                && logits.len() == GRAPH_PATH_OUTPUT_WIDTH
+                && logits.iter().all(|value| value.is_finite()),
+            "Graph-path step input does not match the v1 action schema"
+        );
+        Ok(self
+            .edges
+            .iter()
+            .filter_map(|[from, to]| (*from == current && !visited.contains(to)).then_some(*to))
+            .max_by(|left, right| {
+                logits[*left]
+                    .total_cmp(&logits[*right])
+                    .then_with(|| right.cmp(left))
+            }))
+    }
 }
 
 #[cfg(test)]
@@ -249,6 +278,22 @@ mod tests {
         let (path, reached) = task.decode_route_prefix(&logits).unwrap();
         assert_eq!(path, vec![0, 1, 3]);
         assert!(reached);
+    }
+
+    #[test]
+    fn graph_path_step_decoder_masks_non_edges_and_visited_nodes() {
+        let task = task();
+        let mut logits = vec![-10.0; GRAPH_PATH_OUTPUT_WIDTH];
+        logits[3] = 100.0;
+        logits[4] = 10.0;
+        assert_eq!(task.decode_route_step(0, &[0], &logits).unwrap(), Some(4));
+        assert!(task
+            .decode_route_step(4, &[0, 4], &logits)
+            .unwrap()
+            .is_none());
+        assert!(task
+            .decode_route_step(0, &[0], &[f32::NAN; GRAPH_PATH_OUTPUT_WIDTH])
+            .is_err());
     }
 
     #[test]

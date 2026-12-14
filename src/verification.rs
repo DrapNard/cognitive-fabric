@@ -230,6 +230,15 @@ impl Criterion {
             Self::FiniteDomain(_) => "constraints.verify",
         }
     }
+
+    pub(crate) fn graph_path_task(
+        &self,
+    ) -> Result<Option<cogfabric_jev_model::graph_path_schema::GraphPathTask>> {
+        match self {
+            Self::ShortestPath(criterion) => Ok(Some(criterion.graph_path_task()?)),
+            _ => Ok(None),
+        }
+    }
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Ordering(_) => "dependency_order/v1",

@@ -65,6 +65,12 @@ impl TaskPolicy {
         Self::scoped(task, &[("noesis", "maze.solve")])
     }
 
+    /// Task-local grant for the typed native graph-path Solver. The separate
+    /// Praxis verifier grant is required before accepting any proposed path.
+    pub(crate) fn native_graph_path_solver(task: &str) -> Result<Self> {
+        Self::scoped(task, &[("noesis", "path.solve")])
+    }
+
     /// Task-local authority for one registered Solver→Critic pair inference on
     /// the fixed 4x4 maze schema. It does not grant tools or external effects.
     pub(crate) fn native_maze_pair_solver(task: &str) -> Result<Self> {
@@ -375,6 +381,26 @@ mod tests {
         assert!(policy
             .authorize(&task, "noesis", "maze.route.select")
             .is_err());
+    }
+
+    #[test]
+    fn native_graph_path_solver_grant_is_task_and_role_scoped() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let policy = TaskPolicy::native_graph_path_solver(&task).unwrap();
+        policy.authorize(&task, "noesis", "path.solve").unwrap();
+        assert!(policy.authorize(&other, "noesis", "path.solve").is_err());
+        assert!(policy.authorize(&task, "praxis", "path.solve").is_err());
+        for capability in [
+            "path.verify",
+            "maze.solve",
+            "cognitive.infer",
+            "llm.generate",
+            "shell.execute",
+            "network.connect",
+        ] {
+            assert!(policy.authorize(&task, "noesis", capability).is_err());
+        }
     }
 
     #[test]

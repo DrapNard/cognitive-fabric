@@ -126,14 +126,24 @@ real 8/4/4-graph, 16-update job completed and recorded a same-runner score of
 Completed graph jobs now bind to an inactive candidate with graph-specific
 artifact and evaluation provenance. The candidate is discoverable in the
 Expert Network catalog and can be selected explicitly from a recorded
-`path.solve` gap without granting task permissions or claiming availability.
+`path.solve` gap without granting task permissions. A schema-pinned Engine
+route now charges each source-node inference to the original task's call/cycle
+budget, uses task-local `noesis:path.solve` authorization, pins the selected
+artifact and selection, and delegates acceptance to the compiled shortest-path
+checker.
 
-**Next verifiable slice:** implement the schema-pinned graph Engine route and
-exact task-local `noesis:path.solve` grant. Charge inference, cycles, wall time,
-cancellation and resource admission to the original task; require the compiled
-shortest-path verifier to accept the proposal. Do not relabel Maze4x4 artifacts
-or let registration imply activation. Do not add automatic restart unless its
-ownership and operator gates are enforceable.
+A real end-to-end run registered the actual completed job artifact, selected
+it, loaded that selection in `cogfabric-server`, and completed an authenticated
+one-edge `path:` request in RESEARCH mode (1 call, 1 cycle). The result verifies
+the lifecycle bridge only; the tiny task and 1/4 held-out score do not establish
+learned graph-path competence. A fixture-based Engine regression additionally
+covers an unreachable graph and call-budget exhaustion without BFS fallback.
+
+**Next verifiable slice:** add graph-route regressions for cancellation,
+wall-clock exhaustion and shared resource-pool admission, then broaden the
+registered expert route beyond this graph Solver. Do not relabel Maze4x4
+artifacts or let registration imply activation. Do not add automatic restart
+unless its ownership and operator gates are enforceable.
 Other Praxis trainer profiles remain unsupported.
 
 Evidence to advance: `src/training_supervisor.rs`,
@@ -152,11 +162,14 @@ artifact pins. The catalog marks them non-executable; it does not infer process
 load state, and selection, operator load and task authorization remain
 separate.
 
-**Next verifiable slice:** define a versioned native expert binding that joins
-catalog metadata to an exact candidate artifact and task schema while keeping
-task-local permissions independent. Then route one approved expert through an
-in-flight version pin and rollback test; catalog presence alone must never
-authorize execution.
+The selected Maze4x4 and graph-path Solvers now have task-specific Engine
+routes, exact artifact pins and independent compiled checkers. This does not
+make native candidates a general Expert Network provider; capability schemas
+and execution adapters remain explicit per task family.
+
+**Next verifiable slice:** define a versioned native expert binding for
+additional task families and test in-flight version pinning, replacement and
+rollback. Catalog presence alone must never authorize execution.
 
 Evidence to advance: `src/registry.rs`, `src/gaps.rs`,
 `src/store/native_candidates.rs`, `src/store/noesis_pair_candidates.rs`, and

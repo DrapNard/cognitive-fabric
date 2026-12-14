@@ -50,17 +50,38 @@ Solver candidates. Registration checks the exact graph trainer revision,
 task schema, role, same-runner evaluation provenance, update count, and loaded
 artifact manifest. Candidate bundle reads revalidate the task schema. The
 Expert Network lookup and recorded-gap flow expose the exact graph schema and
-allow explicit operator selection while keeping candidates non-executable,
-unverified, and permission-free. Tests cover graph registration,
+allow explicit operator selection. Candidates remain unverified and
+permission-free until an Engine instance loads an exact candidate. Tests cover
 schema-pinned catalog lookup, and gap discovery metadata.
 
-A native `path.solve` Engine route is still missing, so selection cannot yet
-produce graph inference. The candidate lifecycle remains incomplete until a
-bounded route accounts for task calls, cycles, cancellation, wall time and
-resource admission, pins the selected artifact, and lets the original Rust
-shortest-path checker decide acceptance. The runner does not make the existing
-Maze4x4-trained candidate valid for graph tasks, and these smokes do not
-demonstrate useful graph-path competence.
+The Engine now loads only a role/capability/schema-compatible graph candidate
+and routes nontrivial `path:` tasks through its selected native Solver. Each
+source-node inference consumes the original task's call and cycle budget, local
+compute admission and optional resource-pool allocation. A separate task-local
+`noesis:path.solve` grant does not include verification or tools; the original
+Rust shortest-path checker decides acceptance. The task trace pins the
+selected artifact and records each source-node inference. The route fails
+closed on exhausted budgets and does not fall back after selecting a native
+candidate. The integration regression covers a reachable one-edge graph, an
+unreachable graph, and call-budget exhaustion. Wall-clock and cancellation
+behavior are bounded in code but do not yet have graph-route specific
+regressions.
+
+A real end-to-end run reused the completed 8/4/4-graph durable job (seed
+94422, 16 updates, 12,731 parameters, same-runner held-out score 1/4),
+registered its actual artifact as an inactive candidate, selected it
+explicitly, and loaded that exact current selection into `cogfabric-server`.
+An authenticated RESEARCH-mode request solved the one-edge path as
+`["a","b"]`; the response reported one native call, one cycle, and verified
+completion. Its trace binds the actual artifact hash, candidate/version,
+selection ID/revision, graph schema, source-node inference, and compiled
+verifier result. This functional smoke validates the real lifecycle bridge,
+not learned competence: the task is trivial and the trainer's tiny same-runner
+held-out score was 0.25.
+
+This verifies the selected graph candidate execution path, not useful learned
+graph-path competence. The runner does not make a Maze4x4-trained candidate
+valid for graph tasks, and its reported 1/4 score remains same-runner evidence.
 
 ## Shared CLI orphan training recovery path — 2026-12-14
 
