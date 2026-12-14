@@ -1604,7 +1604,7 @@ enum NativeCandidateAction {
         #[arg(long, required = true)]
         approve: bool,
     },
-    /// Select one exact native Solver candidate surfaced by a maze or graph-path gap.
+    /// Select one exact native candidate surfaced by a supported capability gap.
     SelectFromGap {
         task_id: String,
         capability: String,

@@ -55,6 +55,13 @@ fn inactive_native_candidate_options(
                     cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID
                         .to_owned(),
                 ),
+                "maze.executor.dispatch.v1" => {
+                    Some(cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID.to_owned())
+                }
+                "path.executor.dispatch.v1" => Some(
+                    cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID
+                        .to_owned(),
+                ),
                 _ => None,
             },
             candidate_id: candidate.id,
@@ -291,31 +298,59 @@ pub fn select_noesis_pair_candidate_from_gap(
     })
 }
 
-fn native_gap_profile(capability: &str) -> Option<(&'static str, &'static str)> {
+fn native_gap_profile(
+    capability: &str,
+) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    let noesis_architecture = cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID;
+    let praxis_architecture = crate::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID;
     match capability {
         "maze.solve" => Some((
             "solver",
             cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
+            noesis_architecture,
+            "2",
         )),
         "path.solve" => Some((
             "solver",
             cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID,
+            noesis_architecture,
+            "2",
         )),
         "path.explore" => Some((
             "explorer",
             cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID,
+            noesis_architecture,
+            "2",
         )),
         "path.critic" => Some((
             "critic",
             cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID,
+            noesis_architecture,
+            "2",
         )),
         "waypoint.plan" => Some((
             "planner",
             cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
+            noesis_architecture,
+            "2",
         )),
         "waypoint.reflect" => Some((
             "reflector",
             cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID,
+            noesis_architecture,
+            "2",
+        )),
+        "maze.executor.dispatch.v1" => Some((
+            "praxis",
+            cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID,
+            praxis_architecture,
+            "2",
+        )),
+        "path.executor.dispatch.v1" => Some((
+            "praxis",
+            cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID,
+            praxis_architecture,
+            "2",
         )),
         _ => None,
     }
@@ -336,8 +371,10 @@ pub fn select_native_candidate_from_gap(
     if !approve {
         bail!("Selecting a native candidate from a capability gap requires --approve")
     }
-    let (expected_role, expected_schema) = native_gap_profile(capability)
-        .ok_or_else(|| anyhow::anyhow!("No native gap-selection route supports this capability"))?;
+    let (expected_role, expected_schema, expected_architecture, expected_architecture_revision) =
+        native_gap_profile(capability).ok_or_else(|| {
+            anyhow::anyhow!("No native gap-selection route supports this capability")
+        })?;
     let preparation = prepare(store, task, capability)?;
     let option = preparation
         .inactive_native_candidates
@@ -347,9 +384,8 @@ pub fn select_native_candidate_from_gap(
     if option.role != expected_role
         || option.capability != capability
         || option.task_schema_id.as_deref() != Some(expected_schema)
-        || option.architecture_id
-            != cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID
-        || option.architecture_revision != "2"
+        || option.architecture_id != expected_architecture
+        || option.architecture_revision != expected_architecture_revision
         || option.verified
     {
         bail!("Gap candidate does not match the supported native task contract")
@@ -508,28 +544,96 @@ mod tests {
             Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID)
         );
 
+        let mut maze_dispatch = native_candidate(
+            "maze-praxis-dispatch",
+            "maze.executor.dispatch.v1",
+            "inactive",
+        );
+        maze_dispatch.role = "praxis".into();
+        maze_dispatch.architecture_id =
+            crate::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID.into();
+        let maze_dispatch_options =
+            inactive_native_candidate_options([maze_dispatch], "maze.executor.dispatch.v1");
+        assert_eq!(maze_dispatch_options.len(), 1);
+        assert_eq!(maze_dispatch_options[0].role, "praxis");
+        assert_eq!(
+            maze_dispatch_options[0].architecture_id,
+            crate::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+        );
+        assert_eq!(maze_dispatch_options[0].architecture_revision, "2");
+        assert_eq!(
+            maze_dispatch_options[0].task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID)
+        );
+
+        let mut graph_dispatch = native_candidate(
+            "graph-praxis-dispatch",
+            "path.executor.dispatch.v1",
+            "inactive",
+        );
+        graph_dispatch.role = "praxis".into();
+        graph_dispatch.architecture_id =
+            crate::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID.into();
+        let graph_dispatch_options =
+            inactive_native_candidate_options([graph_dispatch], "path.executor.dispatch.v1");
+        assert_eq!(graph_dispatch_options.len(), 1);
+        assert_eq!(graph_dispatch_options[0].role, "praxis");
+        assert_eq!(
+            graph_dispatch_options[0].architecture_id,
+            crate::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+        );
+        assert_eq!(graph_dispatch_options[0].architecture_revision, "2");
+        assert_eq!(
+            graph_dispatch_options[0].task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID)
+        );
+
         assert_eq!(
             native_gap_profile("path.explore"),
             Some((
                 "explorer",
-                cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID
+                cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID,
+                cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID,
+                "2"
             ))
         );
         assert_eq!(
             native_gap_profile("waypoint.plan"),
             Some((
                 "planner",
-                cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID
+                cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
+                cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID,
+                "2"
             ))
         );
         assert_eq!(
             native_gap_profile("waypoint.reflect"),
             Some((
                 "reflector",
-                cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID
+                cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID,
+                cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID,
+                "2"
             ))
         );
-        assert!(native_gap_profile("path.executor.dispatch.v1").is_none());
+        assert_eq!(
+            native_gap_profile("maze.executor.dispatch.v1"),
+            Some((
+                "praxis",
+                cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID,
+                crate::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+                "2"
+            ))
+        );
+        assert_eq!(
+            native_gap_profile("path.executor.dispatch.v1"),
+            Some((
+                "praxis",
+                cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID,
+                crate::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+                "2"
+            ))
+        );
+        assert!(native_gap_profile("praxis.orchestration").is_none());
     }
 
     #[test]

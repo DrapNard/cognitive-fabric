@@ -4833,6 +4833,69 @@ mod tests {
             store.native_model_candidates().unwrap()[0].state,
             "inactive"
         );
+
+        let gap_task = store
+            .create_task("Find a maze executor from this capability gap", "standard")
+            .unwrap();
+        store
+            .event(
+                &gap_task,
+                "capability_gap",
+                "praxis",
+                json!({
+                    "format_version":1,
+                    "missing":["maze.executor.dispatch.v1"],
+                    "task_schema_id":cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID
+                }),
+            )
+            .unwrap();
+        let preparation =
+            crate::gaps::prepare(&store, &gap_task, "maze.executor.dispatch.v1").unwrap();
+        assert_eq!(preparation.inactive_native_candidates.len(), 1);
+        assert_eq!(
+            preparation.inactive_native_candidates[0].candidate_id,
+            candidate.id
+        );
+        assert_eq!(
+            preparation.inactive_native_candidates[0]
+                .task_schema_id
+                .as_deref(),
+            Some(cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID)
+        );
+        assert!(!preparation.permissions_granted);
+        let gap_selection = crate::gaps::select_native_candidate_from_gap(
+            &store,
+            &gap_task,
+            "maze.executor.dispatch.v1",
+            &candidate.id,
+            3,
+            true,
+            &artifact_root,
+        )
+        .unwrap();
+        assert_eq!(gap_selection.selection.revision, 4);
+        assert_eq!(gap_selection.selection.candidate_id, candidate.id);
+        assert!(!gap_selection.permissions_granted);
+        assert!(!gap_selection.verified);
+        assert!(gap_selection.requires_operator_load);
+        assert_eq!(
+            store
+                .native_candidate_selection_current("maze.executor.dispatch.v1", "praxis")
+                .unwrap()
+                .unwrap()
+                .id,
+            gap_selection.selection.id
+        );
+        assert_eq!(
+            store.native_model_candidates().unwrap()[0].state,
+            "inactive"
+        );
+        assert!(store.task(&gap_task).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "native_candidate_selected_from_gap"));
+
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -10226,12 +10226,31 @@ The recorded earlier Planner run used runner SHA-256 `557b9a9f4566afed3cf780ad30
 
 | Requirement | Status | Evidence | Remaining work |
 | --- | --- | --- | --- |
-| Offer task-schema-pinned Noesis candidates for exact gaps | Implemented for `maze.solve`, `path.solve`, `path.explore`, `path.critic`, and `waypoint.plan` | `src/gaps.rs` maps each exact capability to its role and task schema; incompatible architecture revision, role, schema, active state, or unverified candidate metadata fails closed | Praxis dispatcher candidates and pair candidates use their own selection contracts; broader capability families need reviewed route/schema mappings |
-| Select a completed candidate from the gap that requested it | Implemented for those five Noesis profiles | `select_native_candidate_from_gap` requires `model.select`, explicit approval and expected current revision; `Store` revalidates the candidate bundle and exact gap event checksum in the append-only selection transaction; payloads remain `verified=false` and `permissions_granted=false` | Selection does not itself load the process or establish competence; the operator must separately load the explicit current pin |
+| Offer task-schema-pinned native candidates for exact gaps | Implemented for `maze.solve`, `path.solve`, `path.explore`, `path.critic`, `waypoint.plan`, `waypoint.reflect`, `maze.executor.dispatch.v1`, and `path.executor.dispatch.v1` | `src/gaps.rs` maps each capability to its exact role, observation/task schema, architecture ID and revision; incompatible identity, active state, or unverified candidate metadata fails closed | Other task schemas and generic expert capabilities still need reviewed mappings |
+| Select a completed candidate from the gap that requested it | Implemented for the listed Noesis and Praxis profiles | `select_native_candidate_from_gap` requires `model.select`, explicit approval and expected current revision; `Store` revalidates the candidate bundle and exact gap event checksum in the append-only selection transaction. Praxis maze-dispatch integration test selects only from its recorded gap; payload remains `verified=false`, permissions remain absent, and selection still requires a separate load | Selection does not itself load the process or establish competence; the operator must separately load the explicit current pin |
 | Detect a missing waypoint Planner during ordinary task admission | Implemented | Engine records `capability_gap` for exact `waypoint.plan` schema when a valid waypoint task arrives without a matching selected Planner; the fail-closed regression passes that recorded event to the gap preparation API | Automated requirement creation, dataset preparation and training are not launched without operator review; this mechanism is currently specific to the waypoint task contract |
 | Execute the selected gap candidate on a later task | Experimental | `completed_waypoint_planner_job_selects_from_gap_and_executes_later_task` registers a completed fixture job, selects through the recorded gap, loads the current selection, and confirms the following task trace carries the candidate and selection pins under bounded inference and Rust verification | Fixture weights validate wiring only; the actual CPU artifact scored 0/8 held-out routes |
 
 The generic format-2 Noesis lifecycle already supports Solver, Critic, Explorer, Planner, and Reflector; this section describes gap-selection coverage for the listed task-specific profiles, not generic role training or automatic expert creation.
+
+## Praxis candidates surfaced by exact capability gaps — Partial, 2026-12-15
+
+Capability-gap preparation and selection now recognize the task-specific
+Praxis maze and graph dispatchers alongside Noesis candidates. The selection
+contract pins each candidate's Praxis role, observation schema, architecture
+identity and revision, then rechecks the exact gap event checksum and
+content-addressed artifact in the Store transaction. The Praxis candidate
+remains inactive and the selection response remains unverified; loading and
+task permissions are separate operations. Regression coverage exercises a
+completed inactive maze dispatcher selected from its exact recorded gap, plus
+mapping checks for both Praxis schemas. Graph dispatcher selection is mapped
+and schema checked; a completed graph candidate's gap-selection path still
+needs its own lifecycle integration test.
+
+Validation for this slice: `cargo fmt --all -- --check`, the focused `gaps` and
+Praxis candidate selection regressions, `cargo check --all-targets`, and
+`cargo test --all-targets` passed. `cargo clippy --all-targets -- -D warnings`
+and `git diff --check` passed.
 
 Validation for this slice: `cargo fmt --all -- --check`,
 `cargo check --all-targets`, `cargo test --all-targets --quiet` (1,035 library

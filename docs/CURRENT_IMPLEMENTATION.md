@@ -6491,6 +6491,19 @@ guarded native Noesis startup/reload path remains a separate operator action.
 The command is limited to `maze.solve`; capability labels do not drive general
 expert routing.
 
+## Praxis candidates in capability-gap selection — 2026-12-15
+
+Gap reports and `native-candidate select-from-gap` now recognize the task
+specific Praxis Maze4x4 and graph-path dispatchers. Each route is pinned to its
+exact Praxis role, observation schema, architecture ID and revision. Selection
+still requires the exact recorded gap, explicit approval and expected current
+revision; the Store rechecks the gap checksum and candidate bundle in one
+transaction. The candidate remains inactive and unverified, and selection
+does not grant permissions or load a process. A regression selects a completed
+Maze4x4 dispatcher only from its recorded gap; schema mapping tests cover both
+Praxis dispatchers. A separate completed graph-dispatch candidate lifecycle
+test remains to be added.
+
 ## Native selection and rollback history — 2026-12-12
 
 Schema 17 adds append-only selection pins for exact native candidate ID,
