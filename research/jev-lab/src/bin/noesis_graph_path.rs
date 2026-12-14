@@ -838,7 +838,7 @@ mod tests {
         let mut seen = BTreeSet::new();
         let train = make_split(8, seed ^ 0x0054_5241_494e, &mut seen).unwrap();
         let validation = make_split(4, seed ^ 0x0056_414c_4944, &mut seen).unwrap();
-        let test = make_split(4, seed ^ 0x0054_4553_54, &mut seen).unwrap();
+        let test = make_split(4, seed ^ 0x0000_5445_5354, &mut seen).unwrap();
         let dataset = dataset_identity(seed, &train, &validation, &test).unwrap();
         let checkpoint_path = std::env::temp_dir().join(format!(
             "cgf-graph-path-checkpoint-{}-{}.ckpt",

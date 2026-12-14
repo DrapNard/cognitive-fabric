@@ -1197,7 +1197,7 @@ mod tests {
         let dataset =
             dataset_identity(seed, &train_graphs, &validation_graphs, &test_graphs).unwrap();
         let train = examples(&train_graphs).unwrap();
-        let updates = 1 * train.len();
+        let updates = train.len();
         let checkpoint_path =
             std::env::temp_dir().join(format!("cgf-graph-critic-{}.ckpt", uuid::Uuid::new_v4()));
         let base_args = Args {

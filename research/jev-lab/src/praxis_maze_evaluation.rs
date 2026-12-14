@@ -22,8 +22,15 @@ pub const EVALUATOR_ID: &str = "jev_lab.praxis_maze_dispatch_evaluator";
 pub const EVALUATOR_REVISION: &str = "0.1.0";
 pub const SNAPSHOT_GENERATOR_ID: &str = "jev_lab.praxis_maze_dispatch_snapshot";
 pub const SNAPSHOT_GENERATOR_REVISION: &str = "1";
+pub const MOVINGAI_SNAPSHOT_GENERATOR_ID: &str = "jev_lab.movingai_room_dispatch_snapshot";
+pub const MOVINGAI_SNAPSHOT_GENERATOR_REVISION: &str = "1";
 pub const MAX_SNAPSHOT_BYTES: usize = 2_000_000;
 pub const MAX_CASES: usize = 1024;
+pub const MAX_MOVINGAI_MAP_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_MOVINGAI_SCENARIO_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_MOVINGAI_CELLS: usize = 4_194_304;
+pub const MAX_MOVINGAI_CASES: usize = 256;
+pub const DEFAULT_MOVINGAI_CASES: usize = 12;
 pub const FIXED_CASES: usize = 18;
 pub const MAX_REPORT_BYTES: usize = 2_000_000;
 pub const MAX_EVALUATOR_BYTES: usize = 256 * 1024 * 1024;
@@ -36,7 +43,26 @@ pub struct PraxisMazeSnapshot {
     pub generator_id: String,
     pub generator_revision: String,
     pub split: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_source: Option<PraxisMazeExternalSource>,
     pub cases: Vec<PraxisMazeCase>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PraxisMazeExternalSource {
+    pub dataset_id: String,
+    pub map_file: String,
+    pub scenario_file: String,
+    pub map_sha256: String,
+    pub scenario_sha256: String,
+    pub map_url: String,
+    pub scenario_url: String,
+    pub license: String,
+    pub attribution: String,
+    pub citation: String,
+    pub transformation: String,
+    pub dispatcher_inputs: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -141,6 +167,7 @@ pub fn fixed_snapshot() -> Result<PraxisMazeSnapshot> {
         generator_id: SNAPSHOT_GENERATOR_ID.to_owned(),
         generator_revision: SNAPSHOT_GENERATOR_REVISION.to_owned(),
         split: "held_out_test".to_owned(),
+        external_source: None,
         cases,
     };
     validate_snapshot(&snapshot)?;
@@ -149,6 +176,73 @@ pub fn fixed_snapshot() -> Result<PraxisMazeSnapshot> {
 
 pub fn write_snapshot(path: &Path) -> Result<String> {
     let snapshot = fixed_snapshot()?;
+    write_snapshot_value(path, &snapshot)
+}
+
+pub fn write_movingai_snapshot(
+    map_path: &Path,
+    scenario_path: &Path,
+    output_path: &Path,
+    requested_cases: usize,
+) -> Result<String> {
+    ensure!(
+        (1..=MAX_MOVINGAI_CASES).contains(&requested_cases),
+        "requested Moving AI case count is outside its bound"
+    );
+    let map_bytes = read_regular(map_path, MAX_MOVINGAI_MAP_BYTES)?;
+    let scenario_bytes = read_regular(scenario_path, MAX_MOVINGAI_SCENARIO_BYTES)?;
+    let map_sha256 = sha256(&map_bytes);
+    let scenario_sha256 = sha256(&scenario_bytes);
+    let map_name = map_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("Moving AI map path has no UTF-8 filename"))?;
+    let scenario_name = scenario_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("Moving AI scenario path has no UTF-8 filename"))?;
+    validate_source_filename(map_name)?;
+    validate_source_filename(scenario_name)?;
+    ensure!(
+        map_name.ends_with(".map") && scenario_name.ends_with(".map.scen"),
+        "Moving AI inputs must be a .map file and its .map.scen file"
+    );
+    let grid = parse_movingai_map(&map_bytes)?;
+    let cases = movingai_cases(&grid, &scenario_bytes, map_name, requested_cases)?;
+    let dataset_id = map_name
+        .strip_suffix(".map")
+        .ok_or_else(|| anyhow::anyhow!("Moving AI map name is malformed"))?;
+    let snapshot = PraxisMazeSnapshot {
+        format_version: 1,
+        generator_id: MOVINGAI_SNAPSHOT_GENERATOR_ID.to_owned(),
+        generator_revision: MOVINGAI_SNAPSHOT_GENERATOR_REVISION.to_owned(),
+        split: "external_held_out_inputs".to_owned(),
+        external_source: Some(PraxisMazeExternalSource {
+            dataset_id: format!("movingai.room.{dataset_id}"),
+            map_file: map_name.to_owned(),
+            scenario_file: scenario_name.to_owned(),
+            map_sha256,
+            scenario_sha256,
+            map_url: format!(
+                "https://www.movingai.com/benchmarks/room/{map_name}.zip"
+            ),
+            scenario_url: format!(
+                "https://www.movingai.com/benchmarks/room/{}.map-scen.zip",
+                dataset_id
+            ),
+            license: "ODbL-1.0 (Moving AI benchmark page attribution)".to_owned(),
+            attribution: "Nathan Sturtevant / Moving AI Lab, room maps benchmark".to_owned(),
+            citation: "N. Sturtevant, Benchmarks for Grid-Based Pathfinding, Transactions on Computational Intelligence and AI in Games 4(2), 144-148, 2012.".to_owned(),
+            transformation: "For each accepted scenario, crop the smallest top-left-anchored 4x4 window containing its endpoints; encode '.' and 'G' as passable and all other map symbols as blocked; pad cells beyond the map as blocked. The crop may not preserve global paths; local path length is recomputed from the crop, and the source optimal-cost field is not used as a dispatcher label.".to_owned(),
+            dispatcher_inputs: "Solver and pair availability plus remaining-call budgets are assigned by the CGF snapshot generator in a fixed four-case cycle; these fields and all dispatcher labels are CGF-authored, not Moving AI annotations.".to_owned(),
+        }),
+        cases,
+    };
+    validate_snapshot(&snapshot)?;
+    write_snapshot_value(output_path, &snapshot)
+}
+
+fn write_snapshot_value(path: &Path, snapshot: &PraxisMazeSnapshot) -> Result<String> {
     let bytes = serde_json::to_vec_pretty(&snapshot)?;
     ensure!(
         bytes.len() <= MAX_SNAPSHOT_BYTES,
@@ -156,6 +250,210 @@ pub fn write_snapshot(path: &Path) -> Result<String> {
     );
     write_new_private(path, &bytes)?;
     Ok(sha256(&bytes))
+}
+
+#[derive(Debug)]
+struct MovingAiGrid {
+    width: usize,
+    height: usize,
+    cells: Vec<u8>,
+}
+
+fn parse_movingai_map(bytes: &[u8]) -> Result<MovingAiGrid> {
+    let text = std::str::from_utf8(bytes)?;
+    let mut lines = text.lines();
+    ensure!(
+        lines.next() == Some("type octile"),
+        "unsupported Moving AI map type"
+    );
+    let height = parse_header_dimension(lines.next(), "height")?;
+    let width = parse_header_dimension(lines.next(), "width")?;
+    ensure!(
+        lines.next() == Some("map"),
+        "Moving AI map is missing its grid marker"
+    );
+    ensure!(
+        width > 0
+            && height > 0
+            && width
+                .checked_mul(height)
+                .is_some_and(|n| n <= MAX_MOVINGAI_CELLS),
+        "Moving AI map dimensions exceed their bound"
+    );
+    let rows = lines.collect::<Vec<_>>();
+    ensure!(
+        rows.len() == height,
+        "Moving AI map row count does not match its header"
+    );
+    let mut cells = Vec::with_capacity(width * height);
+    for row in rows {
+        ensure!(
+            row.len() == width,
+            "Moving AI map row width does not match its header"
+        );
+        ensure!(
+            row.bytes()
+                .all(|cell| matches!(cell, b'.' | b'G' | b'@' | b'O' | b'T' | b'S' | b'W')),
+            "Moving AI map contains an unsupported cell symbol"
+        );
+        cells.extend_from_slice(row.as_bytes());
+    }
+    Ok(MovingAiGrid {
+        width,
+        height,
+        cells,
+    })
+}
+
+fn parse_header_dimension(line: Option<&str>, key: &str) -> Result<usize> {
+    let line = line.ok_or_else(|| anyhow::anyhow!("Moving AI map is missing {key}"))?;
+    let mut fields = line.split_ascii_whitespace();
+    ensure!(
+        fields.next() == Some(key),
+        "Moving AI map header has an invalid {key} field"
+    );
+    let value = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Moving AI map is missing the {key} value"))?
+        .parse::<usize>()?;
+    ensure!(
+        fields.next().is_none(),
+        "Moving AI map {key} header has extra fields"
+    );
+    Ok(value)
+}
+
+fn validate_source_filename(filename: &str) -> Result<()> {
+    ensure!(
+        !filename.is_empty()
+            && filename.len() <= 128
+            && !filename.starts_with('.')
+            && filename
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')),
+        "Moving AI filename contains unsupported characters"
+    );
+    Ok(())
+}
+
+fn movingai_cases(
+    grid: &MovingAiGrid,
+    scenario_bytes: &[u8],
+    map_name: &str,
+    requested_cases: usize,
+) -> Result<Vec<PraxisMazeCase>> {
+    let text = std::str::from_utf8(scenario_bytes)?;
+    let mut lines = text.lines();
+    let version = lines.next().unwrap_or_default();
+    ensure!(
+        matches!(version, "version 1" | "version 1.0"),
+        "unsupported Moving AI scenario version"
+    );
+    let mut cases = Vec::with_capacity(requested_cases);
+    for (line_index, line) in lines.enumerate() {
+        if cases.len() == requested_cases {
+            break;
+        }
+        ensure!(
+            line.len() <= 1024,
+            "Moving AI scenario row exceeds its byte limit"
+        );
+        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+        ensure!(
+            fields.len() == 9,
+            "Moving AI scenario row must contain nine fields"
+        );
+        let scenario_map = Path::new(fields[1])
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow::anyhow!("Moving AI scenario map reference is invalid"))?;
+        ensure!(
+            scenario_map == map_name,
+            "Moving AI scenario references a different map"
+        );
+        let width = fields[2].parse::<usize>()?;
+        let height = fields[3].parse::<usize>()?;
+        ensure!(
+            width == grid.width && height == grid.height,
+            "Moving AI scenario dimensions do not match its map"
+        );
+        let start_x = fields[4].parse::<usize>()?;
+        let start_y = fields[5].parse::<usize>()?;
+        let goal_x = fields[6].parse::<usize>()?;
+        let goal_y = fields[7].parse::<usize>()?;
+        let optimal_cost = fields[8].parse::<f64>()?;
+        ensure!(
+            optimal_cost.is_finite() && optimal_cost >= 0.0,
+            "scenario optimal cost is invalid"
+        );
+        if start_x >= grid.width
+            || goal_x >= grid.width
+            || start_y >= grid.height
+            || goal_y >= grid.height
+            || start_x.abs_diff(goal_x) > 3
+            || start_y.abs_diff(goal_y) > 3
+            || (start_x == goal_x && start_y == goal_y)
+        {
+            continue;
+        }
+        let start_global = start_y * grid.width + start_x;
+        let goal_global = goal_y * grid.width + goal_x;
+        if !is_movingai_passable(grid.cells[start_global])
+            || !is_movingai_passable(grid.cells[goal_global])
+        {
+            continue;
+        }
+        let origin_x = start_x.min(goal_x).min(grid.width.saturating_sub(4));
+        let origin_y = start_y.min(goal_y).min(grid.height.saturating_sub(4));
+        let start = ((start_y - origin_y) * 4 + (start_x - origin_x)) as u8;
+        let goal = ((goal_y - origin_y) * 4 + (goal_x - origin_x)) as u8;
+        let mut walls = 0xffff_u16;
+        for local_y in 0..4 {
+            for local_x in 0..4 {
+                let x = origin_x + local_x;
+                let y = origin_y + local_y;
+                if x < grid.width
+                    && y < grid.height
+                    && is_movingai_passable(grid.cells[y * grid.width + x])
+                {
+                    walls &= !(1 << (local_y * 4 + local_x));
+                }
+            }
+        }
+        let (solver_available, pair_available, remaining_calls, call_limit) = match cases.len() % 4
+        {
+            0 => (false, false, 0, 1),
+            1 => (true, false, 1, 2),
+            2 => (false, true, 3, 3),
+            _ => (true, true, 3, 4),
+        };
+        cases.push(PraxisMazeCase {
+            case_id: format!(
+                "movingai:{}:{:04}",
+                map_name.trim_end_matches(".map"),
+                line_index + 2
+            ),
+            observation: MazeExecutorObservation {
+                walls: walls & !(1 << start) & !(1 << goal),
+                start,
+                goal,
+                solver_available,
+                pair_available,
+                remaining_calls,
+                call_limit,
+            },
+        });
+    }
+    ensure!(
+        cases.len() == requested_cases,
+        "Moving AI inputs produced {} accepted local scenarios; {requested_cases} were requested",
+        cases.len()
+    );
+    Ok(cases)
+}
+
+fn is_movingai_passable(cell: u8) -> bool {
+    matches!(cell, b'.' | b'G')
 }
 
 pub fn evaluate_files(
@@ -183,10 +481,12 @@ pub fn evaluate_files(
     );
     let snapshot: PraxisMazeSnapshot = serde_json::from_slice(&snapshot_bytes)?;
     validate_snapshot(&snapshot)?;
-    ensure!(
-        snapshot == fixed_snapshot()?,
-        "snapshot bytes do not match the fixed Praxis held-out case set"
-    );
+    if snapshot.external_source.is_none() {
+        ensure!(
+            snapshot == fixed_snapshot()?,
+            "snapshot bytes do not match the fixed Praxis held-out case set"
+        );
+    }
 
     let (manifest_bytes, checkpoint_bytes) = decode_jev_artifact_bundle(&artifact)?;
     let model = LoadedJevArtifact::load_bytes(
@@ -261,7 +561,11 @@ pub fn evaluate_files(
         teacher_matches,
         feasible_dispatches,
         resource_device: "cpu".to_owned(),
-        max_inference_calls: FIXED_CASES as u32,
+        max_inference_calls: if snapshot.external_source.is_some() {
+            MAX_MOVINGAI_CASES as u32
+        } else {
+            FIXED_CASES as u32
+        },
         inference_calls: cases,
         max_wall_millis: MAX_WALL_MILLIS,
         elapsed_millis,
@@ -269,7 +573,11 @@ pub fn evaluate_files(
         metric_value: f64::from(teacher_matches) / f64::from(cases),
         feasibility_rate: f64::from(feasible_dispatches) / f64::from(cases),
         independent_evaluation: false,
-        independence_limit: "Project-authored synthetic cases and teacher policy; separate execution does not establish independent authorship, external provenance, trusted execution, neural safety, or general competence.".to_owned(),
+        independence_limit: if snapshot.external_source.is_some() {
+            "Map topology and scenario endpoints come from an external benchmark; dispatcher availability, labels, evaluator implementation and execution remain CGF-authored, with no external review or trusted execution.".to_owned()
+        } else {
+            "Project-authored synthetic cases and teacher policy; separate execution does not establish independent authorship, external provenance, trusted execution, neural safety, or general competence.".to_owned()
+        },
         case_scores: scores,
     };
     let report_bytes = serde_json::to_vec_pretty(&report)?;
@@ -281,14 +589,47 @@ pub fn evaluate_files(
 }
 
 pub fn validate_snapshot(snapshot: &PraxisMazeSnapshot) -> Result<()> {
+    let source_valid = match &snapshot.external_source {
+        None => {
+            snapshot.generator_id == SNAPSHOT_GENERATOR_ID
+                && snapshot.generator_revision == SNAPSHOT_GENERATOR_REVISION
+                && snapshot.split == "held_out_test"
+        }
+        Some(source) => {
+            snapshot.generator_id == MOVINGAI_SNAPSHOT_GENERATOR_ID
+                && snapshot.generator_revision == MOVINGAI_SNAPSHOT_GENERATOR_REVISION
+                && snapshot.split == "external_held_out_inputs"
+                && validate_source_filename(&source.map_file).is_ok()
+                && validate_source_filename(&source.scenario_file).is_ok()
+                && source.dataset_id
+                    == format!("movingai.room.{}", source.map_file.trim_end_matches(".map"))
+                && source.map_file.ends_with(".map")
+                && source.scenario_file == format!("{}.scen", source.map_file)
+                && is_sha256(&source.map_sha256)
+                && is_sha256(&source.scenario_sha256)
+                && source.map_url
+                    == format!(
+                        "https://www.movingai.com/benchmarks/room/{}.zip",
+                        source.map_file
+                    )
+                && source.scenario_url
+                    == format!(
+                        "https://www.movingai.com/benchmarks/room/{}.map-scen.zip",
+                        source.map_file.trim_end_matches(".map")
+                    )
+                && source.license == "ODbL-1.0 (Moving AI benchmark page attribution)"
+                && !source.attribution.is_empty()
+                && !source.citation.is_empty()
+                && !source.transformation.is_empty()
+                && !source.dispatcher_inputs.is_empty()
+        }
+    };
     ensure!(
         snapshot.format_version == 1
-            && snapshot.generator_id == SNAPSHOT_GENERATOR_ID
-            && snapshot.generator_revision == SNAPSHOT_GENERATOR_REVISION
-            && snapshot.split == "held_out_test"
+            && source_valid
             && !snapshot.cases.is_empty()
             && snapshot.cases.len() <= MAX_CASES,
-        "Praxis snapshot does not match the fixed held-out contract"
+        "Praxis snapshot does not match a supported held-out contract"
     );
     let mut ids = std::collections::BTreeSet::new();
     for case in &snapshot.cases {
@@ -382,6 +723,13 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,6 +752,90 @@ mod tests {
         let mut malformed = snapshot;
         malformed.cases[0].case_id = malformed.cases[1].case_id.clone();
         assert!(validate_snapshot(&malformed).is_err());
+    }
+
+    #[test]
+    fn movingai_snapshot_pins_sources_and_keeps_dispatcher_inputs_authored() {
+        let root = std::env::temp_dir().join(format!("movingai-praxis-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let map_path = root.join("sample.map");
+        let scenario_path = root.join("sample.map.scen");
+        let snapshot_path = root.join("snapshot.json");
+        let map = b"type octile\nheight 4\nwidth 4\nmap\n....\n.@..\n....\n....\n";
+        let scenarios = b"version 1\n0 sample.map 4 4 0 0 2 0 2.0\n0 sample.map 4 4 0 0 0 3 3.0\n";
+        fs::write(&map_path, map).unwrap();
+        fs::write(&scenario_path, scenarios).unwrap();
+
+        let snapshot_sha256 =
+            write_movingai_snapshot(&map_path, &scenario_path, &snapshot_path, 2).unwrap();
+        let snapshot_bytes = read_regular(&snapshot_path, MAX_SNAPSHOT_BYTES).unwrap();
+        assert_eq!(snapshot_sha256, sha256(&snapshot_bytes));
+        let snapshot: PraxisMazeSnapshot = serde_json::from_slice(&snapshot_bytes).unwrap();
+        validate_snapshot(&snapshot).unwrap();
+        let source = snapshot.external_source.as_ref().unwrap();
+        assert_eq!(source.dataset_id, "movingai.room.sample");
+        assert_eq!(
+            source.scenario_url,
+            "https://www.movingai.com/benchmarks/room/sample.map-scen.zip"
+        );
+        assert_eq!(source.map_sha256, sha256(map));
+        assert_eq!(source.scenario_sha256, sha256(scenarios));
+        assert_eq!(
+            source.license,
+            "ODbL-1.0 (Moving AI benchmark page attribution)"
+        );
+        assert!(source.dispatcher_inputs.contains("CGF-authored"));
+        assert_eq!(snapshot.cases.len(), 2);
+        assert_eq!(snapshot.cases[0].case_id, "movingai:sample:0002");
+        assert_eq!(snapshot.cases[0].observation.walls & (1 << 5), 1 << 5);
+        assert_eq!(snapshot.cases[0].observation.start, 0);
+        assert_eq!(snapshot.cases[0].observation.goal, 2);
+        assert!(!snapshot.cases[0].observation.solver_available);
+        assert!(!snapshot.cases[0].observation.pair_available);
+        assert!(snapshot.cases[1].observation.solver_available);
+
+        let mut tampered = snapshot.clone();
+        tampered.external_source.as_mut().unwrap().map_sha256 = "f".repeat(64);
+        assert!(validate_snapshot(&tampered).is_ok());
+        tampered.external_source.as_mut().unwrap().map_sha256 = "invalid".into();
+        assert!(validate_snapshot(&tampered).is_err());
+
+        let artifact_path = root.join("artifact.bundle");
+        let device = cogfabric_jev_model::cpu_device();
+        let model = PraxisModel::new(
+            cogfabric_jev_model::praxis_task_schema::OBSERVATION_WIDTH,
+            16,
+            8,
+            cogfabric_jev_model::praxis_task_schema::ACTION_COUNT,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = checkpoint_bytes(&model).unwrap();
+        let manifest = ArtifactManifest::for_praxis_maze_executor_dispatch(
+            "praxis.movingai-evaluator-test",
+            &model,
+            1,
+            &checkpoint,
+        )
+        .unwrap();
+        let artifact =
+            encode_jev_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+        fs::write(&artifact_path, &artifact).unwrap();
+        let (report, _) = evaluate_files(
+            &artifact_path,
+            &sha256(&artifact),
+            &snapshot_path,
+            &snapshot_sha256,
+            b"evaluator-binary-fixture",
+        )
+        .unwrap();
+        assert_eq!(report.cases, 2);
+        assert_eq!(report.max_inference_calls, MAX_MOVINGAI_CASES as u32);
+        assert_eq!(report.snapshot_generator_id, MOVINGAI_SNAPSHOT_GENERATOR_ID);
+        assert!(!report.independent_evaluation);
+        assert!(report.independence_limit.contains("CGF-authored"));
+        assert_eq!(report.feasible_dispatches, 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -444,6 +876,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.cases, 18);
+        assert_eq!(report.max_inference_calls, FIXED_CASES as u32);
         assert_eq!(report.feasible_dispatches, 18);
         assert_eq!(report.metric_name, "held_out_teacher_agreement");
         assert!(!report.independent_evaluation);

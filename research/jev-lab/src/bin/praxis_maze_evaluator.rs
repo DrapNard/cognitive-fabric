@@ -3,7 +3,8 @@
 use anyhow::{ensure, Result};
 use clap::{Parser, Subcommand};
 use cogfabric_jev_lab::praxis_maze_evaluation::{
-    evaluate_files, read_regular, write_snapshot, MAX_EVALUATOR_BYTES, MAX_REPORT_BYTES,
+    evaluate_files, read_regular, write_movingai_snapshot, write_snapshot, DEFAULT_MOVINGAI_CASES,
+    MAX_EVALUATOR_BYTES, MAX_MOVINGAI_CASES, MAX_REPORT_BYTES,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -29,6 +30,18 @@ enum Command {
     Snapshot {
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Create a provenance-pinned 4x4 input snapshot from Moving AI room data.
+    SnapshotMovingAi {
+        #[arg(long)]
+        map: PathBuf,
+        #[arg(long)]
+        scenarios: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Number of accepted local scenarios to take, in source order.
+        #[arg(long, default_value_t = DEFAULT_MOVINGAI_CASES)]
+        cases: usize,
     },
     /// Evaluate an exact artifact bundle against the fixed snapshot.
     Evaluate {
@@ -66,6 +79,19 @@ fn main() -> Result<()> {
         Command::Snapshot { output } => {
             let sha256 = write_snapshot(&output)?;
             println!("{{\"snapshot_sha256\":\"{sha256}\"}}");
+        }
+        Command::SnapshotMovingAi {
+            map,
+            scenarios,
+            output,
+            cases,
+        } => {
+            ensure!(
+                cases <= MAX_MOVINGAI_CASES,
+                "case count exceeds the Moving AI snapshot limit"
+            );
+            let sha256 = write_movingai_snapshot(&map, &scenarios, &output, cases)?;
+            println!("{{\"snapshot_sha256\":\"{sha256}\",\"cases\":{cases}}}");
         }
         Command::Evaluate {
             artifact_bundle,

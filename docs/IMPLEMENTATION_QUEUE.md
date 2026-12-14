@@ -100,7 +100,27 @@ the retained trained Praxis v2 artifact in a disposable registry copy, recorded
 receipt after reopen while the candidate remained inactive. The cases and
 teacher remain project-authored.
 
-**Next verifiable slice:** obtain an externally reviewed route snapshot. The
+The standalone evaluator now has `snapshot-moving-ai`, a bounded importer for
+Moving AI room `.map` and `.map.scen` inputs. It records both source file hashes,
+source URLs, ODbL attribution, benchmark citation and crop/encoding rules in the
+snapshot. The importer takes local 4x4 windows around adjacent scenario
+endpoints; remaining scenarios are skipped, and it fails if the requested
+count cannot be reached. Crops may not preserve global connectivity, and local
+path lengths are recomputed by CGF. A smoke run on the published `8room_000` inputs created
+12 cases with the default count (snapshot SHA-256
+`176bc342bcc8bfa48cb603333e1d92bcf7053a3835126cf2be10b304d3ad033a`; map
+SHA-256 `a4bb11d357f47295a07f2f57cd40fca4853fbe87dd476b9a53e3430739e07b99`;
+scenario SHA-256
+`b77e458a339a9edc7077181465fd57a821814b33b2308f2d0ad0246374c4c69f`). The
+room map and scenario endpoints are externally sourced, while executor
+availability and dispatch labels remain CGF-authored. External snapshot
+evaluation writes a report, but the schema-24 Store ledger still accepts only
+the canonical 18-case snapshot. This is external input provenance, not external
+review or independent evaluation.
+
+**Next verifiable slice:** obtain independent review of the crop mapping and
+the dispatcher task/label design, then extend the immutable evaluation ledger
+to retain external source provenance without weakening its replay checks. The
 durable pair selection/reload path, revision exhaustion, active-task pinning,
 replacement and rollback are now covered with fixture artifacts; all calls
 remain under the original task budgets and the compiled checker remains

@@ -153,6 +153,18 @@ outputs from that exact artifact and canonical snapshot, and rejects any
 report whose snapshot hash or per-case decisions differ. It then appends the
 exact report bytes/hash and metadata to schema 24. Schema 26 adds an optional
 immutable execution receipt for operator-supervised runs.
+
+`praxis_maze_evaluator snapshot-moving-ai` imports bounded Moving AI room map
+and scenario files into the same 4x4 Praxis observation contract. It hashes the
+uncompressed source bytes and records the source URLs, ODbL attribution,
+citation, transformation and CGF-authored dispatcher-input schedule. The
+transformation uses adjacent scenario endpoints, a 4x4 crop and a declared
+passability mapping; it does not treat the benchmark's optimal-cost field as a
+dispatcher label, and crops may change global connectivity. The published
+`8room_000` inputs produced 12 local scenarios.
+The external snapshot can be evaluated by the standalone evaluator, but its
+report is not accepted by the schema-24 fixed-18-case ledger. No independent
+review of this transformation or dispatcher-label design has occurred.
 `native-candidate run-praxis-evaluation` copies the supplied executable into a
 private temporary directory and invokes the snapshot and evaluation commands
 without a shell. Each process has 30-second wall and CPU limits, a 1 GiB
