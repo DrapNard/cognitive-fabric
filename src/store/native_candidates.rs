@@ -1119,6 +1119,11 @@ impl Store {
                 !praxis_candidate && job.spec.role == "solver",
                 "maze.solve candidates require the native Noesis Solver role"
             );
+        } else if job.spec.capability == "waypoint.plan" {
+            ensure!(
+                job.spec.role == "planner",
+                "waypoint.plan requires the Planner role"
+            );
         }
         let trainer_sha256 = job
             .trainer_sha256
@@ -1378,6 +1383,12 @@ impl Store {
                                         cogfabric_jev_model::modular_noesis::
                                             MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID,
                                     ))
+                            && (job.spec.capability != "waypoint.plan"
+                                || cogfabric_jev_model::waypoint6x6_schema::candidate_matches_waypoint_planner(
+                                    &job.spec.capability,
+                                    loaded.manifest.mechanism,
+                                    &loaded.manifest,
+                                ))
                     },
                 "Native artifact does not match the completed job contract"
             );
@@ -1589,6 +1600,13 @@ impl Store {
                             == Some(training_jobs::NOESIS_GRAPH_PATH_SCHEMA_ID),
                         "path.explore" => loaded.manifest.task_schema_id.as_deref()
                             == Some(training_jobs::NOESIS_GRAPH_EXPLORER_SCHEMA_ID),
+                        "waypoint.plan" => {
+                            cogfabric_jev_model::waypoint6x6_schema::candidate_matches_waypoint_planner(
+                                &candidate.capability,
+                                loaded.manifest.mechanism,
+                                &loaded.manifest,
+                            )
+                        }
                         _ => true,
                     },
                 "Native candidate manifest identity changed"

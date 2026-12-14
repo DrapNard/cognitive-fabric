@@ -1642,6 +1642,283 @@ impl Engine {
         Ok(loaded)
     }
 
+    fn loaded_native_waypoint_planner(&self) -> Result<Option<LoadedNoesisMechanism>> {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let Some(models) = &self.modular_noesis_models else {
+            return Ok(None);
+        };
+        let loaded = models
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?
+            .get(&NoesisMechanism::Planner)
+            .filter(|model| model.native_capability.as_deref() == Some("waypoint.plan"))
+            .cloned();
+        if let Some(model) = &loaded {
+            anyhow::ensure!(
+                model.native_candidate.is_some()
+                    && native_noesis_candidate_schema_matches(
+                        "waypoint.plan",
+                        NoesisMechanism::Planner,
+                        &model.model.manifest,
+                    )
+                    && model.model.manifest.training_steps > 0,
+                "Loaded ordered-waypoint Planner does not match its native candidate contract"
+            );
+        }
+        Ok(loaded)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_native_waypoint_planner(
+        &self,
+        task_id: &str,
+        task: cogfabric_jev_model::waypoint6x6_schema::Waypoint6x6Task,
+        loaded: LoadedNoesisMechanism,
+        session: &mut Session,
+        deadline: Instant,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(String, String)> {
+        use cogfabric_jev_model::{
+            modular_noesis::{NoesisMechanism, MAX_REASONING_STEPS},
+            waypoint6x6_schema::{WAYPOINT6X6_CELLS, WAYPOINT6X6_MAX_ROUTE_STEPS},
+        };
+
+        task.validate()?;
+        anyhow::ensure!(
+            loaded.native_capability.as_deref() == Some("waypoint.plan")
+                && loaded.native_candidate.is_some()
+                && native_noesis_candidate_schema_matches(
+                    "waypoint.plan",
+                    NoesisMechanism::Planner,
+                    &loaded.model.manifest,
+                ),
+            "Native ordered-waypoint Planner does not match its registered candidate schema"
+        );
+        let candidate = loaded
+            .native_candidate
+            .as_ref()
+            .expect("validated ordered-waypoint Planner candidate");
+        let policy = crate::security::TaskPolicy::native_waypoint_planner(task_id)?;
+        policy.authorize(task_id, "noesis", "waypoint.plan")?;
+        self.store.event(
+            task_id,
+            "policy_snapshot",
+            "security-kernel",
+            policy.snapshot(),
+        )?;
+        self.store.event(
+            task_id,
+            "policy",
+            "security-kernel",
+            json!({
+                "task_id":task_id,
+                "actor":"noesis",
+                "capability":"waypoint.plan",
+                "allowed":true,
+                "task_schema_id":cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID
+            }),
+        )?;
+        let selection = loaded.native_selection.as_ref();
+        let task_sha256 = crate::store::sha256(&serde_json::to_vec(&task)?);
+        self.store.event(
+            task_id,
+            "native_waypoint_task_pin",
+            "praxis",
+            json!({
+                "format_version":1,
+                "task_schema_id":cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
+                "task_sha256":task_sha256,
+                "candidate_id":candidate.0,
+                "candidate_version":candidate.1,
+                "artifact_sha256":loaded.artifact_sha256,
+                "selection_id":selection.map(|pin|pin.id.as_str()),
+                "selection_revision":selection.map(|pin|pin.revision),
+                "selection_action":selection.map(|pin|pin.action.as_str()),
+                "verified":false
+            }),
+        )?;
+
+        let dimensions = loaded.model.dimensions();
+        anyhow::ensure!(
+            dimensions.observation_width
+                == cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_OBSERVATION_WIDTH
+                && dimensions.candidate_width
+                    == cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_CANDIDATE_WIDTH
+                && dimensions.hidden_width
+                    == cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_HIDDEN_WIDTH
+                && dimensions.message_width
+                    == cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_MESSAGE_WIDTH
+                && dimensions.output_width
+                    == cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_OUTPUT_WIDTH,
+            "Native ordered-waypoint Planner dimensions changed after loading"
+        );
+        let entity_ids = (0..WAYPOINT6X6_CELLS)
+            .map(|cell| format!("cell-{cell:02}"))
+            .collect::<Vec<_>>();
+        let mut state = loaded.model.initialize_state(entity_ids)?;
+        let mut current = task.start;
+        let mut stage = 0;
+        let mut route = vec![current];
+        let mut visited = [false; WAYPOINT6X6_CELLS];
+        visited[current] = true;
+        for route_step in 0..WAYPOINT6X6_MAX_ROUTE_STEPS {
+            if stage == 3 && current == task.goal {
+                break;
+            }
+            if session.remaining_calls() == 0
+                || session.remaining_cycles() == 0
+                || Instant::now() >= deadline
+            {
+                session.stop_reason = "budget_exhausted".into();
+                break;
+            }
+            if *cancel.borrow() {
+                session.stop_reason = "cancelled".into();
+                break;
+            }
+            let max_steps = session.remaining_cycles().min(MAX_REASONING_STEPS);
+            let (input, attention_mask) = task.model_input(current, stage)?;
+            let mut inference_cancel = cancel.clone();
+            let inference = self
+                .infer_modular_noesis_pinned(
+                    NoesisMechanism::Planner,
+                    loaded.clone(),
+                    input,
+                    attention_mask,
+                    vec![0.0; dimensions.message_width],
+                    state,
+                    max_steps,
+                    0.0,
+                    wait_for_native_cancel(&mut inference_cancel),
+                )
+                .await;
+            let inference = match inference {
+                Ok(inference) => inference,
+                Err(_) if *cancel.borrow() => {
+                    session.stop_reason = "cancelled".into();
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            session.resources.calls = session.resources.calls.saturating_add(1);
+            session.resources.cycles = session
+                .resources
+                .cycles
+                .saturating_add(inference.steps as u32);
+            session.resources.inference_ms += inference.elapsed_ms;
+            state = inference.state;
+            let row_start = current
+                .checked_mul(dimensions.output_width)
+                .ok_or_else(|| anyhow::anyhow!("Waypoint Planner output row overflow"))?;
+            let row_end = row_start + dimensions.output_width;
+            let row = inference
+                .candidate_logits
+                .get(row_start..row_end)
+                .context("Waypoint Planner output is missing the current-cell row")?;
+            anyhow::ensure!(
+                row.iter().all(|value| value.is_finite()),
+                "Waypoint Planner produced non-finite action logits"
+            );
+            let mut masked = row.to_vec();
+            let mut legal_action = false;
+            for (action, value) in masked.iter_mut().take(4).enumerate() {
+                match task.apply_action(current, action) {
+                    Ok(next) if !visited[next] => legal_action = true,
+                    _ => *value = f32::NEG_INFINITY,
+                }
+            }
+            masked[4] = f32::NEG_INFINITY;
+            let selected_action = masked
+                .iter()
+                .enumerate()
+                .max_by(|left, right| left.1.total_cmp(right.1))
+                .map(|(index, _)| index)
+                .filter(|_| legal_action);
+            let next_cell = selected_action
+                .and_then(|action| task.apply_action(current, action).ok())
+                .filter(|next| !visited[*next]);
+            self.store.event(
+                task_id,
+                "native_waypoint_planner_step",
+                "noesis",
+                json!({
+                    "format_version":1,
+                    "route_step":route_step,
+                    "current_cell":current,
+                    "waypoint_stage":stage,
+                    "candidate_id":candidate.0,
+                    "candidate_version":candidate.1,
+                    "artifact_sha256":loaded.artifact_sha256,
+                    "inference_task_id":inference.task_id,
+                    "inference_steps":inference.steps,
+                    "row_logits_sha256":crate::store::sha256(&serde_json::to_vec(row)?),
+                    "proposed_action":selected_action,
+                    "accepted_next_cell":next_cell,
+                    "legal_action_available":legal_action,
+                    "verified":false
+                }),
+            )?;
+            let Some(next) = next_cell else {
+                break;
+            };
+            route.push(next);
+            visited[next] = true;
+            current = next;
+            if stage == 0 && current == task.waypoint_a {
+                stage = 1;
+            } else if stage == 1 && current == task.waypoint_b {
+                stage = 2;
+            } else if stage == 2 && current == task.goal {
+                stage = 3;
+            }
+        }
+
+        if *cancel.borrow() {
+            session.stop_reason = "cancelled".into();
+            return Ok((
+                "The native ordered-waypoint Planner was cancelled.".into(),
+                "cancelled".into(),
+            ));
+        }
+        session.authorize_tool("path.verify")?;
+        let verification = task.verify_route(&route);
+        session.verification_attempted = true;
+        session.has_solution = true;
+        let verified = verification.is_ok();
+        let answer = serde_json::to_string(&json!({
+            "route":route,
+            "verified":verified,
+            "source":"native_waypoint_planner"
+        }))?;
+        self.store.event(
+            task_id,
+            "verification",
+            "verifier-r",
+            json!({
+                "checker":"compiled_waypoint6x6/v1",
+                "task_schema_id":cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
+                "candidate_id":candidate.0,
+                "candidate_version":candidate.1,
+                "artifact_sha256":loaded.artifact_sha256,
+                "answer_sha256":crate::store::sha256(answer.as_bytes()),
+                "verified":verified,
+                "reason":verification.err().map(|error| error.to_string().chars().take(200).collect::<String>())
+            }),
+        )?;
+        if verified {
+            session.verified = true;
+            session.verified_criterion = Some("waypoint6x6/v1");
+            session.stop_reason = "verified".into();
+            Ok((answer, "completed".into()))
+        } else if session.stop_reason == "budget_exhausted" {
+            Ok((answer, "exhausted".into()))
+        } else {
+            session.stop_reason = "native_waypoint_proposal_rejected".into();
+            Ok((answer, "rejected".into()))
+        }
+    }
+
     fn loaded_native_graph_path_explorer(&self) -> Result<Option<LoadedNoesisMechanism>> {
         use cogfabric_jev_model::modular_noesis::NoesisMechanism;
 
@@ -5062,6 +5339,40 @@ impl Engine {
             self.cfg.language_model().is_some() && profile != ExecutionProfile::Alone;
         let execution = async {
             session.record_verifier_provider_snapshot(query)?;
+            if let Some(raw_task) = query.strip_prefix("waypoint6x6:") {
+                anyhow::ensure!(
+                    raw_task.len() <= 4096,
+                    "Ordered-waypoint task exceeds its input byte limit"
+                );
+                let task: cogfabric_jev_model::waypoint6x6_schema::Waypoint6x6Task =
+                    serde_json::from_str(raw_task)?;
+                task.validate()?;
+                let Some(planner) = self.loaded_native_waypoint_planner()? else {
+                    session.stop_reason = "waypoint_planner_unavailable".into();
+                    return Ok((
+                        "No approved ordered-waypoint Planner is loaded for this task.".into(),
+                        "unsupported".into(),
+                    ));
+                };
+                if profile != ExecutionProfile::Full {
+                    session.stop_reason = "waypoint_planner_requires_full_profile".into();
+                    return Ok((
+                        "The native ordered-waypoint Planner is available only in the full execution profile."
+                            .into(),
+                        "unsupported".into(),
+                    ));
+                }
+                return self
+                    .run_native_waypoint_planner(
+                        &id,
+                        task,
+                        planner,
+                        &mut session,
+                        deadline,
+                        native_cancel_rx.clone(),
+                    )
+                    .await;
+            }
             if let Some(criterion) = crate::verification::Criterion::from_query(query)? {
                 if let Some(graph) = criterion.graph_path_task()? {
                     // Snapshot the pair before consulting the standalone role
@@ -7125,6 +7436,226 @@ mod tests {
             NoesisMechanism::Reflector,
             &planner_manifest,
         ));
+    }
+
+    #[tokio::test]
+    async fn ordinary_ordered_waypoint_task_executes_a_pinned_planner_under_the_rust_checker() {
+        use cogfabric_jev_model::{
+            modular_noesis::{
+                encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
+            },
+            waypoint6x6_schema::{
+                Waypoint6x6Task, WAYPOINT6X6_CANDIDATE_WIDTH, WAYPOINT6X6_HIDDEN_WIDTH,
+                WAYPOINT6X6_MESSAGE_WIDTH, WAYPOINT6X6_OBSERVATION_WIDTH, WAYPOINT6X6_OUTPUT_WIDTH,
+                WAYPOINT6X6_PLANNER_SCHEMA_ID,
+            },
+        };
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let device = cogfabric_jev_model::cpu_device();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Planner,
+            WAYPOINT6X6_OBSERVATION_WIDTH,
+            WAYPOINT6X6_CANDIDATE_WIDTH,
+            WAYPOINT6X6_HIDDEN_WIDTH,
+            WAYPOINT6X6_MESSAGE_WIDTH,
+            WAYPOINT6X6_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "waypoint-engine-integration-fixture",
+            NoesisMechanism::Planner,
+            &model,
+            1,
+            &checkpoint,
+        );
+        manifest.task_schema_id = Some(WAYPOINT6X6_PLANNER_SCHEMA_ID.into());
+        let bundle =
+            encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+        let engine = Engine::with_backend(
+            Config {
+                backend: "openai-local".into(),
+                interpret_goals: false,
+                max_calls: 16,
+                max_cycles: 12,
+                ..Config::default()
+            },
+            store.clone(),
+            Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new()))),
+        )
+        .with_modular_noesis_bundles(
+            std::collections::BTreeMap::from([(NoesisMechanism::Planner, bundle)]),
+            true,
+        )
+        .unwrap();
+        {
+            let mut registry = engine
+                .modular_noesis_models
+                .as_ref()
+                .unwrap()
+                .write()
+                .unwrap();
+            let planner = registry.get_mut(&NoesisMechanism::Planner).unwrap();
+            planner.native_candidate = Some(("waypoint-fixture-candidate".into(), 1));
+            planner.native_capability = Some("waypoint.plan".into());
+        }
+        let task = Waypoint6x6Task {
+            walls: vec![false; 36],
+            start: 0,
+            waypoint_a: 1,
+            waypoint_b: 2,
+            goal: 3,
+        };
+        let query = format!("waypoint6x6:{}", serde_json::to_string(&task).unwrap());
+        let outcome = engine
+            .run_profile(&query, "deep", ExecutionProfile::Full)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome.status.as_str(),
+            "completed" | "rejected" | "exhausted"
+        ));
+        assert!(outcome.calls <= 16);
+        assert!(outcome.cycles <= 12);
+        let trace = store.task(&outcome.task_id).unwrap();
+        let events = trace["events"].as_array().unwrap();
+        assert!(events.iter().any(|event| {
+            event["kind"] == "native_waypoint_task_pin"
+                && event["payload"]["candidate_id"] == "waypoint-fixture-candidate"
+        }));
+        assert!(events
+            .iter()
+            .any(|event| event["kind"] == "native_waypoint_planner_step"));
+        let verification = events
+            .iter()
+            .find(|event| event["kind"] == "verification")
+            .unwrap();
+        assert_eq!(
+            verification["payload"]["verified"].as_bool().unwrap(),
+            outcome.status == "completed"
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_waypoint_task_fails_closed_when_no_approved_planner_is_loaded() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let backend = Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new())));
+        let engine = Engine::with_backend(
+            Config {
+                backend: "openai-local".into(),
+                interpret_goals: false,
+                ..Config::default()
+            },
+            store.clone(),
+            backend.clone(),
+        );
+        let task = cogfabric_jev_model::waypoint6x6_schema::Waypoint6x6Task {
+            walls: vec![false; 36],
+            start: 0,
+            waypoint_a: 1,
+            waypoint_b: 2,
+            goal: 3,
+        };
+        let query = format!("waypoint6x6:{}", serde_json::to_string(&task).unwrap());
+        let outcome = engine
+            .run_profile(&query, "deep", ExecutionProfile::Full)
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "unsupported");
+        assert_eq!(outcome.calls, 0);
+        assert!(backend.0.lock().unwrap().is_empty());
+        assert_eq!(outcome.stop_reason, "waypoint_planner_unavailable");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a trained 6x6 waypoint Planner bundle"]
+    async fn trained_waypoint_planner_artifact_executes_through_engine() {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let bundle_path = std::env::var("CGF_WAYPOINT6X6_PLANNER_BUNDLE").unwrap();
+        let bundle = std::fs::read(bundle_path).unwrap();
+        let bundle_sha256 = crate::store::sha256(&bundle);
+        let (manifest_bytes, checkpoint) =
+            cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&bundle).unwrap();
+        let loaded = cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes(
+            &manifest_bytes,
+            &checkpoint,
+            cogfabric_jev_model::cpu_device(),
+        )
+        .unwrap();
+        assert!(native_noesis_candidate_schema_matches(
+            "waypoint.plan",
+            NoesisMechanism::Planner,
+            &loaded.manifest
+        ));
+        let store = Arc::new(Store::in_memory().unwrap());
+        let engine = Engine::with_backend(
+            Config {
+                backend: "openai-local".into(),
+                interpret_goals: false,
+                max_calls: 16,
+                max_cycles: 16,
+                ..Config::default()
+            },
+            store.clone(),
+            Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new()))),
+        )
+        .with_modular_noesis_bundles(
+            std::collections::BTreeMap::from([(NoesisMechanism::Planner, bundle)]),
+            true,
+        )
+        .unwrap();
+        {
+            let mut registry = engine
+                .modular_noesis_models
+                .as_ref()
+                .unwrap()
+                .write()
+                .unwrap();
+            let planner = registry.get_mut(&NoesisMechanism::Planner).unwrap();
+            planner.native_candidate = Some(("trained-waypoint-candidate-fixture".into(), 1));
+            planner.native_capability = Some("waypoint.plan".into());
+        }
+        let task = cogfabric_jev_model::waypoint6x6_schema::Waypoint6x6Task {
+            walls: vec![false; 36],
+            start: 0,
+            waypoint_a: 2,
+            waypoint_b: 20,
+            goal: 35,
+        };
+        let query = format!("waypoint6x6:{}", serde_json::to_string(&task).unwrap());
+        let outcome = engine
+            .run_profile(&query, "deep", ExecutionProfile::Full)
+            .await
+            .unwrap();
+        eprintln!(
+            "trained waypoint Planner Engine smoke: status={}, calls={}, cycles={}",
+            outcome.status, outcome.calls, outcome.cycles
+        );
+        assert!(matches!(
+            outcome.status.as_str(),
+            "completed" | "rejected" | "exhausted"
+        ));
+        assert!(outcome.calls <= 16 && outcome.cycles <= 16);
+        let events = store.task(&outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(events.iter().any(|event| {
+            event["kind"] == "native_waypoint_task_pin"
+                && event["payload"]["artifact_sha256"] == bundle_sha256
+        }));
+        assert!(events
+            .iter()
+            .any(|event| event["kind"] == "native_waypoint_planner_step"));
+        assert!(events.iter().any(|event| {
+            event["kind"] == "verification"
+                && event["payload"]["checker"] == "compiled_waypoint6x6/v1"
+                && event["payload"]["verified"].as_bool().unwrap()
+                    == (outcome.status == "completed")
+        }));
     }
 
     pub(super) fn graph_solver_candidate_fixture() -> (

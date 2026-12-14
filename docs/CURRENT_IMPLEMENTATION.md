@@ -11,10 +11,35 @@ experiment manifests now pin `jev.noesis.grid36-waypoint-planner/v1`, and
 registered `waypoint.plan` artifacts must match the Planner role and all five
 schema dimensions.
 
-The contract is groundwork only: no durable job profile prepares/registers
-these experiment artifacts, and ordinary Engine tasks do not yet route through
-this Planner. The one-epoch seed-17 Planner scored 0/8 complete routes, so this
-schema work does not establish useful learned planning.
+Ordinary Full-profile Engine tasks using `waypoint6x6:{...}` now route through
+a loaded `waypoint.plan` candidate when one is present. The runner persists the
+exact task, candidate, artifact and selection pins; charges each inference
+against task call/cycle limits; masks walls, boundaries and revisits; and
+records every proposal before the independent Rust checker accepts or rejects
+the ordered route. Tasks fail closed when no approved matching Planner is
+loaded. A task-scoped policy grants `waypoint.plan` to Noesis and keeps route
+verification separate under Praxis. The current experiment artifacts still
+cannot be registered through the durable training-job lifecycle, so production
+candidate loading remains unconnected to this experiment.
+
+The focused Engine regression with fixture weights passes. A separate ignored
+Engine test loaded the actual seed-17 trained bundle with test-only candidate
+metadata, executed three bounded calls/cycles, and recorded an exhausted,
+verifier-rejected route. The same one-epoch training run scored 0/8 complete
+routes. This verifies model-to-task wiring and rejection behavior, not useful
+learned planning. The objective experiment still has no durable training-job
+profile, so its bundles cannot yet enter the native candidate registry through
+the supervised job lifecycle.
+
+Verification on 2026-12-14: root `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets` (1,031 library tests,
+23 CLI tests, and all enabled integrations passed; four library tests and
+artifact/client-dependent integrations remain ignored), and
+`cargo clippy --all-targets -- -D warnings` pass. The 3 schema tests, 4
+`noesis_role_objectives` tests, task-scoped policy regression, fail-closed
+Engine regression, fixture-backed Engine route, and opt-in trained-bundle
+Engine smoke also pass. The trained-bundle smoke uses test-only candidate
+metadata and does not validate Store registration or server startup.
 
 ## Planner and Reflector artifact export — 2026-12-14
 
@@ -26,11 +51,11 @@ refuse to overwrite an existing artifact. A regression reloads an exported
 bundle and checks both hashes and overwrite rejection.
 
 A CPU smoke with seed 17, 16/8/8 train/validation/test mazes and one epoch wrote
-both 16,564-parameter artifacts. Planner ordered-route success was 0/8; the
-Reflector's candidate-pool selection score was 0.5. This proves export and
-loader compatibility, not useful competence. The artifacts currently carry no
-task-specific schema and do not enable Planner or Reflector routing on ordinary
-Engine tasks. Runtime integration and stronger training/evaluation remain open.
+both 16,564-parameter artifacts. The Planner bundle carries the exact waypoint
+schema; Planner ordered-route success was 0/8 and Reflector candidate-pool
+selection was 0.5. This proves export and loader compatibility, not useful
+competence. Only the Planner now has a task-specific Engine route; Reflector
+integration, durable job registration and stronger evaluation remain open.
 
 ## Separate graph Explorer evaluation — 2026-12-14
 

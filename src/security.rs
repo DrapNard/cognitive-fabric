@@ -71,6 +71,15 @@ impl TaskPolicy {
         Self::scoped(task, &[("noesis", "path.solve")])
     }
 
+    /// Task-local grant for the ordered-waypoint Planner; the Rust route
+    /// checker remains a separate capability.
+    pub(crate) fn native_waypoint_planner(task: &str) -> Result<Self> {
+        Self::scoped(
+            task,
+            &[("noesis", "waypoint.plan"), ("praxis", "path.verify")],
+        )
+    }
+
     pub(crate) fn native_graph_path_solver_with_explorer(task: &str) -> Result<Self> {
         Self::scoped(
             task,
@@ -222,6 +231,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "path.solve"
                 | "path.explore"
                 | "path.critic"
+                | "waypoint.plan"
         ),
         "praxis" => matches!(
             capability,
@@ -462,6 +472,24 @@ mod tests {
         ] {
             assert!(policy.authorize(&task, "noesis", capability).is_err());
         }
+    }
+
+    #[test]
+    fn waypoint_planner_grant_is_task_scoped_and_verification_is_separate() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let policy = TaskPolicy::native_waypoint_planner(&task).unwrap();
+        policy.authorize(&task, "noesis", "waypoint.plan").unwrap();
+        policy.authorize(&task, "praxis", "path.verify").unwrap();
+        for (actor, capability) in [
+            ("praxis", "waypoint.plan"),
+            ("noesis", "path.verify"),
+            ("noesis", "maze.solve"),
+            ("noesis", "shell.execute"),
+        ] {
+            assert!(policy.authorize(&task, actor, capability).is_err());
+        }
+        assert!(policy.authorize(&other, "noesis", "waypoint.plan").is_err());
     }
 
     #[test]
