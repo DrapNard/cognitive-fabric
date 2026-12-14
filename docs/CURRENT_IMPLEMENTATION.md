@@ -31,11 +31,21 @@ learned planning. The objective experiment still has no durable training-job
 profile, so its bundles cannot yet enter the native candidate registry through
 the supervised job lifecycle.
 
+The research runner now offers `--planner-only` and `--prepare-only` modes.
+Planner-only training emits one schema-pinned Planner bundle and hashes the
+exact deterministic train, validation, and test splits; preparation creates
+the same split identity without training. `--describe` reports the pinned
+dimensions and explicitly says checkpoint resume is unsupported. A seed-17,
+16/8/8, one-epoch single-role CPU run produced 0/8 complete routes. This
+removes the paired Reflector compute from a Planner experiment, but it does not
+yet create a supervised training job, checkpoint/resume the run, register a
+candidate, or activate one through the registry.
+
 Verification on 2026-12-14: root `cargo fmt --all -- --check`,
 `cargo check --all-targets`, `cargo test --all-targets` (1,031 library tests,
 23 CLI tests, and all enabled integrations passed; four library tests and
 artifact/client-dependent integrations remain ignored), and
-`cargo clippy --all-targets -- -D warnings` pass. The 3 schema tests, 4
+`cargo clippy --all-targets -- -D warnings` pass. The 3 schema tests, 6
 `noesis_role_objectives` tests, task-scoped policy regression, fail-closed
 Engine regression, fixture-backed Engine route, and opt-in trained-bundle
 Engine smoke also pass. The trained-bundle smoke uses test-only candidate

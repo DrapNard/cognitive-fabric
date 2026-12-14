@@ -61,9 +61,18 @@ struct Args {
     /// Optional directory for immutable, load-validated Planner/Reflector bundles.
     #[arg(long)]
     artifacts_dir: Option<PathBuf>,
+    /// Train and evaluate only the ordered-waypoint Planner role.
+    #[arg(long, default_value_t = false)]
+    planner_only: bool,
+    /// Emit the deterministic Planner split and resource contract without training.
+    #[arg(long, default_value_t = false)]
+    prepare_only: bool,
+    /// Print the pinned durable Planner runner descriptor without initializing a model.
+    #[arg(long, default_value_t = false)]
+    describe: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 struct Maze {
     active: Vec<bool>,
     walls: Vec<bool>,
@@ -147,8 +156,111 @@ struct ArtifactRecord {
     parameter_count: usize,
 }
 
+#[derive(Serialize)]
+struct PlannerOnlyDatasetIdentity {
+    seed: u64,
+    train_mazes: usize,
+    validation_mazes: usize,
+    test_mazes: usize,
+    train_sha256: String,
+    validation_sha256: String,
+    test_sha256: String,
+    dataset_sha256: String,
+}
+
+struct PlannerOnlySplits {
+    train: Vec<Maze>,
+    validation: Vec<Maze>,
+    test: Vec<Maze>,
+    dataset: PlannerOnlyDatasetIdentity,
+}
+
+#[derive(Serialize)]
+struct PlannerOnlyReport {
+    format_version: u16,
+    experiment: &'static str,
+    status: &'static str,
+    trainer_id: &'static str,
+    trainer_revision: &'static str,
+    architecture_id: &'static str,
+    architecture_revision: &'static str,
+    task_schema_id: &'static str,
+    role: &'static str,
+    capability: &'static str,
+    seed: u64,
+    epochs: usize,
+    learning_rate: f64,
+    optimizer_updates: usize,
+    parameter_count: usize,
+    train_loss_start: f64,
+    train_loss_end: f64,
+    validation_action_accuracy: f64,
+    test_complete_ordered_route_success: f64,
+    evaluator_independent: bool,
+    dataset: PlannerOnlyDatasetIdentity,
+    artifact: Option<ArtifactRecord>,
+}
+
+#[derive(Serialize)]
+struct PlannerPreparationReport {
+    format_version: u16,
+    experiment: &'static str,
+    trainer_id: &'static str,
+    trainer_revision: &'static str,
+    architecture_id: &'static str,
+    architecture_revision: &'static str,
+    task_schema_id: &'static str,
+    role: &'static str,
+    capability: &'static str,
+    seed: u64,
+    train_mazes: usize,
+    validation_mazes: usize,
+    test_mazes: usize,
+    epochs: usize,
+    learning_rate: f64,
+    optimizer_updates: usize,
+    max_optimizer_updates: usize,
+    parameter_count: usize,
+    dataset: PlannerOnlyDatasetIdentity,
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.describe {
+        ensure!(
+            !args.planner_only && !args.prepare_only,
+            "Runner description cannot be combined with training modes"
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "format_version":1,
+                "trainer_id":"jev_lab.noesis_waypoint_planner",
+                "trainer_revision":"0.1.0",
+                "architecture_id":"jev_shared_recurrent_graph_v2",
+                "architecture_revision":"2",
+                "task_schema_id":cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
+                "role":"planner",
+                "capability":"waypoint.plan",
+                "device":"flex-cpu",
+                "observation_width":10,
+                "candidate_width":3,
+                "hidden_width":32,
+                "message_width":8,
+                "output_width":5,
+                "parameter_count":16_564,
+                "max_mazes_per_split":512,
+                "max_optimizer_updates":20_000,
+                "supports_prepare_only":true,
+                "supports_checkpoint_resume":false
+            })
+        );
+        return Ok(());
+    }
+    ensure!(
+        !args.prepare_only || args.planner_only,
+        "Planner dataset preparation requires --planner-only"
+    );
     ensure!(!args.seeds.is_empty(), "at least one seed is required");
     ensure!(
         (16..=1024).contains(&args.train_mazes)
@@ -162,8 +274,26 @@ fn main() -> Result<()> {
         !args.report.exists(),
         "refusing to overwrite an existing report"
     );
-    if let Some(directory) = &args.artifacts_dir {
-        fs::create_dir_all(directory)?;
+    if !args.prepare_only {
+        if let Some(directory) = &args.artifacts_dir {
+            fs::create_dir_all(directory)?;
+        }
+    }
+
+    if args.planner_only {
+        ensure!(
+            args.seeds.len() == 1,
+            "Planner-only mode requires exactly one seed"
+        );
+        if args.prepare_only {
+            let report = prepare_planner_only(&args, args.seeds[0])?;
+            write_report_new(&args.report, &serde_json::to_vec_pretty(&report)?)?;
+        } else {
+            let report = run_planner_only(&args, args.seeds[0], &Device::flex())?;
+            write_report_new(&args.report, &serde_json::to_vec_pretty(&report)?)?;
+        }
+        println!("wrote {}", args.report.display());
+        return Ok(());
     }
 
     let device = Device::flex();
@@ -264,6 +394,134 @@ fn main() -> Result<()> {
     fs::write(&args.report, serde_json::to_vec_pretty(&report)?)?;
     println!("wrote {}", args.report.display());
     Ok(())
+}
+
+fn write_report_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn planner_only_splits(args: &Args, seed: u64) -> Result<PlannerOnlySplits> {
+    use sha2::{Digest, Sha256};
+
+    let train = make_split(args.train_mazes, seed, 0x0054_5241_494e);
+    let validation = make_split(args.validation_mazes, seed, 0x0056_414c_4944);
+    let test = make_split(args.test_mazes, seed, 0x5445_5354);
+    ensure!(
+        splits_disjoint(&train, &validation, &test),
+        "Planner-only train, validation, and test splits overlap"
+    );
+    let split_hash = |mazes: &[Maze]| -> Result<String> {
+        Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(mazes)?)))
+    };
+    let train_sha256 = split_hash(&train)?;
+    let validation_sha256 = split_hash(&validation)?;
+    let test_sha256 = split_hash(&test)?;
+    let dataset_sha256 = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            "jev.noesis.grid36-waypoint-planner/v1",
+            seed,
+            &train_sha256,
+            &validation_sha256,
+            &test_sha256
+        ))?)
+    );
+    let dataset = PlannerOnlyDatasetIdentity {
+        seed,
+        train_mazes: train.len(),
+        validation_mazes: validation.len(),
+        test_mazes: test.len(),
+        train_sha256,
+        validation_sha256,
+        test_sha256,
+        dataset_sha256,
+    };
+    Ok(PlannerOnlySplits {
+        train,
+        validation,
+        test,
+        dataset,
+    })
+}
+
+fn prepare_planner_only(args: &Args, seed: u64) -> Result<PlannerPreparationReport> {
+    let splits = planner_only_splits(args, seed)?;
+    let parameter_count = new_model(NoesisMechanism::Planner, &Device::flex())?.parameter_count();
+    let optimizer_updates = args
+        .epochs
+        .checked_mul(splits.train.len())
+        .ok_or_else(|| anyhow::anyhow!("Planner-only optimizer update count overflow"))?;
+    Ok(PlannerPreparationReport {
+        format_version: 1,
+        experiment: "jev_noesis_waypoint_planner_dataset_preparation_v1",
+        trainer_id: "jev_lab.noesis_waypoint_planner",
+        trainer_revision: "0.1.0",
+        architecture_id: "jev_shared_recurrent_graph_v2",
+        architecture_revision: "2",
+        task_schema_id: cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
+        role: "planner",
+        capability: "waypoint.plan",
+        seed,
+        train_mazes: splits.train.len(),
+        validation_mazes: splits.validation.len(),
+        test_mazes: splits.test.len(),
+        epochs: args.epochs,
+        learning_rate: args.learning_rate,
+        optimizer_updates,
+        max_optimizer_updates: optimizer_updates,
+        parameter_count,
+        dataset: splits.dataset,
+    })
+}
+
+fn run_planner_only(args: &Args, seed: u64, device: &Device) -> Result<PlannerOnlyReport> {
+    let splits = planner_only_splits(args, seed)?;
+
+    let (model, train_loss) = train_planner(args, seed, &splits.train, device)?;
+    let validation_action_accuracy = planner_action_accuracy(&model, &splits.validation, device)?;
+    let test_complete_ordered_route_success =
+        planner_rollout_success(&model, &splits.test, device)?;
+    let planner_manifest = manifest(&model, NoesisMechanism::Planner, seed, args.epochs)?;
+    let artifact = args
+        .artifacts_dir
+        .as_ref()
+        .map(|directory| write_role_artifact(directory, seed, "planner", &model, &planner_manifest))
+        .transpose()?;
+    let optimizer_updates = args
+        .epochs
+        .checked_mul(splits.train.len())
+        .ok_or_else(|| anyhow::anyhow!("Planner-only optimizer update count overflow"))?;
+
+    Ok(PlannerOnlyReport {
+        format_version: 1,
+        experiment: "jev_noesis_waypoint_planner_single_role_v1",
+        status: "experimental_not_general_reasoning_evidence",
+        trainer_id: "jev_lab.noesis_waypoint_planner",
+        trainer_revision: "0.1.0",
+        architecture_id: "jev_shared_recurrent_graph_v2",
+        architecture_revision: "2",
+        task_schema_id: cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
+        role: "planner",
+        capability: "waypoint.plan",
+        seed,
+        epochs: args.epochs,
+        learning_rate: args.learning_rate,
+        optimizer_updates,
+        parameter_count: planner_manifest.parameter_count,
+        train_loss_start: train_loss.0,
+        train_loss_end: train_loss.1,
+        validation_action_accuracy,
+        test_complete_ordered_route_success,
+        evaluator_independent: false,
+        dataset: splits.dataset,
+        artifact,
+    })
 }
 
 fn write_role_artifact(
@@ -1250,6 +1508,107 @@ fn manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planner_only_mode_emits_one_schema_pinned_artifact_and_split_hashes() {
+        use cogfabric_jev_model::{
+            modular_noesis::{decode_artifact_bundle, LoadedModularNoesis},
+            waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
+        };
+
+        let directory =
+            std::env::temp_dir().join(format!("jev-planner-only-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let artifacts_dir = directory.join("artifacts");
+        fs::create_dir(&artifacts_dir).unwrap();
+        let args = Args {
+            seeds: vec![17],
+            train_mazes: 16,
+            validation_mazes: 8,
+            test_mazes: 8,
+            epochs: 1,
+            learning_rate: 0.001,
+            report: directory.join("report.json"),
+            artifacts_dir: Some(artifacts_dir.clone()),
+            planner_only: true,
+            prepare_only: false,
+            describe: false,
+        };
+
+        let report = run_planner_only(&args, 17, &Device::flex()).unwrap();
+        let artifact = report.artifact.as_ref().unwrap();
+        let bundle = fs::read(&artifact.path).unwrap();
+        let (manifest_bytes, checkpoint) = decode_artifact_bundle(&bundle).unwrap();
+        let loaded =
+            LoadedModularNoesis::load_bytes(&manifest_bytes, &checkpoint, Device::flex()).unwrap();
+
+        assert_eq!(
+            report.experiment,
+            "jev_noesis_waypoint_planner_single_role_v1"
+        );
+        assert_eq!(report.capability, "waypoint.plan");
+        assert_eq!(report.optimizer_updates, 16);
+        assert_eq!(report.parameter_count, 16_564);
+        assert_eq!(artifact.role, "planner");
+        assert_eq!(
+            artifact.task_schema_id.as_deref(),
+            Some(WAYPOINT6X6_PLANNER_SCHEMA_ID)
+        );
+        assert_eq!(
+            loaded.manifest.task_schema_id.as_deref(),
+            Some(WAYPOINT6X6_PLANNER_SCHEMA_ID)
+        );
+        assert_eq!(report.dataset.train_mazes, 16);
+        assert_eq!(report.dataset.validation_mazes, 8);
+        assert_eq!(report.dataset.test_mazes, 8);
+        for hash in [
+            &report.dataset.train_sha256,
+            &report.dataset.validation_sha256,
+            &report.dataset.test_sha256,
+            &report.dataset.dataset_sha256,
+        ] {
+            assert_eq!(hash.len(), 64);
+        }
+        assert!(!report.evaluator_independent);
+        assert_eq!(fs::read_dir(&artifacts_dir).unwrap().count(), 1);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn planner_preparation_is_deterministic_and_does_not_train_or_write_artifacts() {
+        use cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID;
+
+        let directory =
+            std::env::temp_dir().join(format!("jev-planner-preparation-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let args = Args {
+            seeds: vec![17],
+            train_mazes: 16,
+            validation_mazes: 8,
+            test_mazes: 8,
+            epochs: 1,
+            learning_rate: 0.001,
+            report: directory.join("prepared.json"),
+            artifacts_dir: None,
+            planner_only: true,
+            prepare_only: true,
+            describe: false,
+        };
+
+        let first = prepare_planner_only(&args, 17).unwrap();
+        let second = prepare_planner_only(&args, 17).unwrap();
+        assert_eq!(first.task_schema_id, WAYPOINT6X6_PLANNER_SCHEMA_ID);
+        assert_eq!(first.capability, "waypoint.plan");
+        assert_eq!(first.optimizer_updates, 16);
+        assert_eq!(first.max_optimizer_updates, 16);
+        assert_eq!(first.parameter_count, 16_564);
+        assert_eq!(
+            serde_json::to_value(first).unwrap(),
+            serde_json::to_value(second).unwrap()
+        );
+        assert!(!args.report.exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn paired_waypoint_splits_are_disjoint_and_routes_visit_checkpoints_in_order() {
