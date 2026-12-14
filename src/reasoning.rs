@@ -242,6 +242,10 @@ impl Session {
         self.call_limit
     }
 
+    pub(crate) fn cycle_limit(&self) -> usize {
+        self.cycle_limit
+    }
+
     pub(crate) fn remaining_calls(&self) -> usize {
         self.call_limit
             .saturating_sub(self.resources.calls as usize)

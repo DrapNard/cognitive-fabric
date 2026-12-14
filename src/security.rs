@@ -97,6 +97,18 @@ impl TaskPolicy {
         )
     }
 
+    /// Task-local authority for one typed Praxis choice among already loaded
+    /// graph-path Noesis routes. It cannot grant path solving or verification.
+    pub(crate) fn praxis_graph_route_selection(task: &str) -> Result<Self> {
+        Self::scoped(
+            task,
+            &[
+                ("praxis", "cognitive.infer"),
+                ("praxis", "graph.route.select"),
+            ],
+        )
+    }
+
     fn reasoning_scoped(task: &str, finite_search: bool) -> Result<Self> {
         let mut grants = vec![
             ("interface", "llm.generate"),
@@ -204,6 +216,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "sql.query"
                 | "cognitive.infer"
                 | "maze.route.select"
+                | "graph.route.select"
         ),
         "human-cli" => matches!(
             capability,
@@ -385,6 +398,30 @@ mod tests {
         }
         assert!(policy
             .authorize(&task, "noesis", "maze.route.select")
+            .is_err());
+    }
+
+    #[test]
+    fn praxis_graph_route_selection_is_task_scoped_and_cannot_grant_executors() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let policy = TaskPolicy::praxis_graph_route_selection(&task).unwrap();
+        policy
+            .authorize(&task, "praxis", "graph.route.select")
+            .unwrap();
+        policy
+            .authorize(&task, "praxis", "cognitive.infer")
+            .unwrap();
+        for (actor, capability) in [
+            ("praxis", "path.solve"),
+            ("praxis", "path.verify"),
+            ("praxis", "shell.execute"),
+            ("noesis", "graph.route.select"),
+        ] {
+            assert!(policy.authorize(&task, actor, capability).is_err());
+        }
+        assert!(policy
+            .authorize(&other, "praxis", "graph.route.select")
             .is_err());
     }
 

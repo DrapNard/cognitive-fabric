@@ -38,8 +38,14 @@ configured memory and wall-time bounds, pins checkpoint recovery to the job,
 runner and dataset, validates final report/artifact bytes, and successfully
 completed an 8/4/4-example job. The result registered as an inactive
 candidate. Its 25% same-runner agreement on four examples is wiring evidence,
-not executor quality. Independent evaluation and Engine integration remain
-absent; graph tasks therefore still bypass Praxis.
+not executor quality. Engine integration now routes full-profile graph tasks
+through the selected graph dispatcher when a verified Solver or pair fits the
+remaining call/cycle budget. The Engine computes availability, masks
+unavailable actions, records exact Praxis/Noesis pins, and leaves compiled
+shortest-path verification authoritative. It skips dispatch if the extra call
+would leave no executor budget. Solver, pair, masked-route, skip and
+low-budget-bypass regressions pass. Independent evaluation and
+graph-dispatch-specific selection rollback remain absent.
 
 The graph-path schema now has a distinct Critic proposal input contract, and
 `research/jev-lab/src/bin/noesis_graph_critic.rs` trains/reloads a separate
@@ -88,7 +94,9 @@ changing its latest selection. These pair lifecycle cases use fixture
 artifacts and establish pinning and storage behavior, not learned quality.
 Graph task startup snapshots the pair before reading standalone roles; a
 mixed-registry test covers that transition window. Ordinary unpaired graph
-tasks continue to use the selected Solver and compiled verifier.
+tasks use the selected graph Praxis dispatcher when one is loaded and budget
+permits; otherwise they continue to use the selected Solver and compiled
+verifier.
 
 A durable CPU job trained Praxis v2 from 512/128/128 generated
 train/validation/test examples (5,120 updates); the same-runner held-out
@@ -148,18 +156,19 @@ documents the simplified `W`-as-blocked mapping, and skips locally unreachable
 cropped cases. This audit is not an independent evaluator or domain review;
 dispatcher labels and availability remain CGF-authored.
 
-**Next verifiable slice:** route ordinary graph tasks through the distinct
-Praxis dispatcher with exact candidate pins, feasibility masks, budget
-admission, cancellation and compiled verification. Keep that work separate
-from the Maze4x4 schema. The external ledger does not
-supply independently sourced executor-availability or dispatch labels, and
-same-runner evaluation is not independent evaluation. Obtain independent
-review of the task contract and label source before making quality claims. The
-durable pair selection/reload path, revision
-exhaustion, active-task pinning, replacement and rollback are now covered with
-fixture artifacts; all calls remain under the original task budgets and the
-compiled checker remains authoritative. The held-inference case establishes
-runtime lifecycle behavior, not learned route quality. The
+**Next verifiable slice:** exercise the graph dispatcher through its durable
+candidate lifecycle: operator selection, exact startup selection pins,
+replacement and rollback, then a later Engine task that traces the selected
+dispatcher identity. Keep this work separate from the Maze4x4 schema. The
+external ledger does not supply independently sourced executor-availability or
+dispatch labels, and same-runner evaluation is not independent evaluation.
+Obtain independent review of the task contract and label source before making
+quality claims. Other Noesis roles still do not participate in ordinary Engine
+orchestration. The durable pair selection/reload path, revision exhaustion,
+active-task pinning, replacement and rollback are covered with fixture
+artifacts; all calls remain under the original task budgets and the compiled
+checker remains authoritative. The held-inference case establishes runtime
+lifecycle behavior, not learned route quality. The
 [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
 provide map topology and scenario endpoints in the [documented map/scenario
 format](https://movingai.com/benchmarks/formats.html), under ODbL attribution;

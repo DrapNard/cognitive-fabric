@@ -19,9 +19,16 @@ report/artifact validation and bounded CPU wall time. A real 8/4/4-example,
 one-epoch job completed and registered its schema-pinned artifact as an
 inactive candidate. Same-runner agreement was 25% on four examples; this only
 validates job wiring, not learned dispatch quality. Candidate activation is
-still operator-controlled, independent evaluation is absent, and Engine graph
-routing remains unimplemented; ordinary graph tasks continue through the
-existing direct Noesis path.
+still operator-controlled and independent evaluation is absent. In Full
+execution, Engine now supplies Rust-validated graph Solver/pair availability
+and remaining task budgets, masks infeasible actions, records the dispatcher
+and selected artifact pins, and invokes only the selected Noesis route. The
+existing compiled shortest-path checker remains authoritative. Dispatch is
+skipped when it would leave no executor budget, preserving direct Solver use
+in one-cycle modes. Engine tests cover a masked pair proposal, Solver and pair
+execution, no-route skip, low-budget bypass, scoped policy denials and
+verification traces. Learned route quality, independent evaluation and
+graph-dispatch-specific selection rollback remain unverified.
 
 ## Graph-path Critic proposal schema — 2026-12-14
 

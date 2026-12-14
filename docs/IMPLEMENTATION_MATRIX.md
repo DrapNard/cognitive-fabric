@@ -19,9 +19,15 @@ checkpoints and output artifacts, and recovers orphaned runs. A real 8/4/4
 example, one-epoch job completed and registered the result as an inactive
 candidate; the 25% same-runner agreement on four examples is wiring evidence,
 not learned quality. Candidate activation remains operator-controlled and
-independent evaluation is absent. Engine routing and rollback coverage for
-this capability remain unimplemented; graph tasks still enter the direct
-Noesis route. The separate Maze4x4 Praxis contract is unchanged.
+independent evaluation is absent. Full-profile Engine tasks now pass bounded,
+host-computed executor availability and remaining budgets to the dispatcher;
+the Engine masks unavailable routes, records artifact/selection pins, executes
+only the selected graph Solver or pair, and retains compiled path verification.
+When dispatch leaves no executor budget, Engine skips it and preserves the
+direct Solver route. Engine regressions cover Solver routing, pair routing,
+masked pair proposals, no-route skip, one-cycle bypass, policy scope and
+verification. Learned route quality and graph-dispatch selection rollback are
+not established. The separate Maze4x4 Praxis contract is unchanged.
 
 Relevant files: `crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs`,
 `crates/cogfabric-jev-model/src/graph_path_schema.rs`.
@@ -30,8 +36,8 @@ Relevant files: `crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs`
 
 **Status: Partial / Experimental.** Schema 28 stores immutable expert
 requirements with a checksum of the exact Praxis capability-gap event, a
-versioned reviewed graph Solver/Critic or Praxis maze-dispatch
-`TrainingJobSpec`, and append-only
+versioned reviewed graph Solver/Critic, Praxis maze-dispatch, or Praxis
+graph-path-dispatch `TrainingJobSpec`, and append-only
 creation evidence. The CLI can create, inspect and list requirements and create
 one durable training job from a requirement after its exact native trainer is
 installed. Job provenance retains the requirement and original gap pins; the
