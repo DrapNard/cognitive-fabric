@@ -75,7 +75,12 @@ swaps the loaded role map to a second candidate and rolls it back while the
 worker remains active, and verifies the task trace stays pinned to its original
 candidate, version and artifact. It then releases the worker and verifies both
 resources are reclaimed without recording a route step. This map-snapshot test
-does not exercise the durable selection/reload transaction.
+complements `graph_path_candidate_selection_reload_and_rollback_preserve_inflight_pins`,
+which selects an actual second durable candidate and reloads it while version-1
+inference is held. The active task retains the version-1 candidate/version/hash;
+the next task uses version 2; an appended rollback selection and authorized
+reload return subsequent tasks to version 1. This covers the durable lifecycle
+for the graph-path Solver but does not demonstrate broader expert routing.
 `detached_graph_inference_worker_retains_slots_until_compute_finishes`
 separately verifies detached cleanup ownership.
 

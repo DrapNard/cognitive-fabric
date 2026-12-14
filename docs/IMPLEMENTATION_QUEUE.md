@@ -146,15 +146,17 @@ lease until compute exits. A route-specific active-inference cancellation test
 now gates the real worker, verifies the task returns cancelled while the local
 slot and dispatched resource lease remain retained, swaps the loaded map to a
 second candidate and back, and checks the in-flight task's exact original
-candidate/version/artifact pin before releasing the worker. Durable selection
-and reload during that active task remain untested.
+candidate/version/artifact pin before releasing the worker. A durable graph-path
+integration test also selects and reloads a second candidate during held
+version-1 inference, proves later tasks use version 2, appends an authorized
+rollback selection, reloads version 1, and proves later tasks use that pin.
 
 **Next verifiable slice:** broaden the selected native expert route beyond the
 graph Solver, with an explicit versioned task schema, exact artifact pins,
 resource admission, independent verification, and in-flight replacement and
 rollback coverage across task families. The graph route now has map-level
-in-flight pin/rollback and cancellation coverage; selection-driven in-flight
-replacement and other expert routes still need lifecycle coverage.
+and durable selection-driven in-flight pin, replacement and rollback coverage;
+other task families and expert roles still need lifecycle coverage.
 Do not relabel Maze4x4 artifacts or let registration imply activation. Do not
 add automatic restart unless its ownership and operator gates are enforceable.
 Other Praxis trainer profiles remain unsupported.

@@ -1274,6 +1274,84 @@ mod tests {
         format!("{:x}", Sha256::digest(bytes))
     }
 
+    fn completed_graph_path_candidate(
+        store: &Store,
+        mut spec: TrainingJobSpec,
+        runner_sha256: &str,
+        artifact_root: &std::path::Path,
+        model_id: &str,
+    ) -> NativeModelCandidate {
+        let seed = spec.seed;
+        spec.dataset_sha256 = hash(format!("graph-path dataset {seed}").as_bytes());
+        spec.train_split_sha256 = hash(format!("graph-path train {seed}").as_bytes());
+        spec.validation_split_sha256 = hash(format!("graph-path validation {seed}").as_bytes());
+        spec.test_split_sha256 = hash(format!("graph-path test {seed}").as_bytes());
+        let job = store.create_training_job(spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, runner_sha256)
+            .unwrap();
+        let device = cogfabric_jev_model::cpu_device();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Solver,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CANDIDATE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            model_id,
+            NoesisMechanism::Solver,
+            &model,
+            8,
+            &checkpoint,
+        );
+        manifest.task_schema_id = Some(NOESIS_GRAPH_PATH_SCHEMA_ID.into());
+        let bundle =
+            encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"noesis_graph_path.same_runner_bfs.v1",
+            "evaluator_independent":false,
+            "held_out_examples":4,
+            "metric_name":"same_runner_test_success_rate",
+            "metric_value":0.25,
+            "trainer_sha256":runner_sha256,
+            "optimizer_updates":8,
+            "dataset_identity":{
+                "role":"solver","seed":seed,"dataset_sha256":job.spec.dataset_sha256,
+                "train_split_sha256":job.spec.train_split_sha256,
+                "validation_split_sha256":job.spec.validation_split_sha256,
+                "test_split_sha256":job.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                TrainingResult {
+                    artifact_sha256: hash(&bundle),
+                    artifact_bytes: bundle.len() as u64,
+                    evaluation_sha256: hash(&evaluation),
+                    evaluation_bytes: evaluation.len() as u64,
+                    evaluator_id: "noesis_graph_path.same_runner_bfs.v1".into(),
+                    held_out_examples: 4,
+                    metric_name: "same_runner_test_success_rate".into(),
+                    metric_value: 0.25,
+                },
+                &bundle,
+                &evaluation,
+                artifact_root,
+            )
+            .unwrap();
+        store
+            .register_native_candidate(&job.id, artifact_root)
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn maze_candidate_selected_from_recorded_gap_routes_a_later_task() {
         let store = std::sync::Arc::new(Store::in_memory().unwrap());
@@ -1483,7 +1561,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn graph_path_job_registers_an_inactive_schema_pinned_candidate() {
+    async fn graph_path_candidate_selection_reload_and_rollback_preserve_inflight_pins() {
         let store = std::sync::Arc::new(Store::in_memory().unwrap());
         let root = std::env::temp_dir().join(format!("graph-path-candidate-{}", Uuid::new_v4()));
         let runner_root = root.join("runners");
@@ -1647,6 +1725,22 @@ mod tests {
         let (selected_candidate, selected_bundle) = store
             .native_candidate_bundle(&selected.selection.candidate_id, &artifact_root)
             .unwrap();
+        let mut replacement_spec = job.spec.clone();
+        replacement_spec.seed = 882;
+        let replacement = completed_graph_path_candidate(
+            &store,
+            replacement_spec,
+            &runner.sha256,
+            &artifact_root,
+            "graph-path-solver-candidate-v2",
+        );
+        assert_eq!(replacement.version, 2);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = std::sync::Arc::new(crate::engine::NativeGraphInferenceTestGate {
+            started: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(release_rx),
+            used: std::sync::atomic::AtomicBool::new(false),
+        });
         let engine = crate::engine::Engine::new(crate::config::Config::default(), store.clone())
             .with_registered_modular_noesis_candidates_with_selections(
                 [(
@@ -1660,23 +1754,133 @@ mod tests {
                 .into(),
                 true,
             )
+            .unwrap()
+            .with_graph_inference_test_gate(gate.clone());
+        let running_engine = engine.clone();
+        let running = tokio::spawn(async move {
+            running_engine
+                .run_until(
+                    r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                    "research",
+                    std::future::pending::<()>(),
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), gate.started.notified())
+            .await
+            .expect("version-1 graph inference should be active before selection changes");
+
+        let selected_v2 = store
+            .select_native_candidate(
+                &replacement.id,
+                &replacement.capability,
+                &replacement.role,
+                replacement.version,
+                &replacement.artifact_sha256,
+                selected.selection.revision,
+                true,
+                &artifact_root,
+            )
             .unwrap();
-        let outcome = engine
+        let replacement_identity = engine
+            .reload_current_native_noesis_candidate(
+                "path.solve",
+                NoesisMechanism::Solver,
+                selected_v2.revision,
+                &artifact_root,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            replacement_identity.native_candidate,
+            Some((replacement.id.clone(), 2))
+        );
+        release_tx.send(()).unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), running)
+            .await
+            .expect("in-flight version-1 task should finish after releasing its worker")
+            .unwrap();
+        assert_eq!(outcome.status, "completed");
+        let trace_pin = |task_id: &str| {
+            let trace = store.task(task_id).unwrap();
+            trace["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["kind"] == "native_graph_path_task_pin")
+                .unwrap()
+                .clone()
+        };
+        let in_flight_pin = trace_pin(&outcome.task_id);
+        assert_eq!(in_flight_pin["payload"]["candidate_id"], candidate.id);
+        assert_eq!(in_flight_pin["payload"]["candidate_version"], 1);
+        assert_eq!(
+            in_flight_pin["payload"]["artifact_sha256"],
+            candidate.artifact_sha256
+        );
+        assert_eq!(
+            in_flight_pin["payload"]["selection_id"],
+            selected.selection.id
+        );
+
+        let replacement_outcome = engine
             .run(
                 r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
                 "research",
             )
             .await
             .unwrap();
-        assert_eq!(outcome.status, "completed");
-        assert!(store.task(&outcome.task_id).unwrap()["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|event| {
-                event["kind"] == "native_graph_path_task_pin"
-                    && event["payload"]["selection_id"] == selected.selection.id
-            }));
+        assert_eq!(replacement_outcome.status, "completed");
+        let replacement_pin = trace_pin(&replacement_outcome.task_id);
+        assert_eq!(replacement_pin["payload"]["candidate_id"], replacement.id);
+        assert_eq!(replacement_pin["payload"]["candidate_version"], 2);
+        assert_eq!(
+            replacement_pin["payload"]["artifact_sha256"],
+            replacement.artifact_sha256
+        );
+        assert_eq!(replacement_pin["payload"]["selection_id"], selected_v2.id);
+
+        let rollback = store
+            .rollback_native_candidate_selection(
+                "path.solve",
+                "solver",
+                &selected.selection.id,
+                selected_v2.revision,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        let rollback_identity = engine
+            .reload_current_native_noesis_candidate(
+                "path.solve",
+                NoesisMechanism::Solver,
+                rollback.revision,
+                &artifact_root,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            rollback_identity.native_candidate,
+            Some((candidate.id.clone(), 1))
+        );
+        let rollback_outcome = engine
+            .run(
+                r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rollback_outcome.status, "completed");
+        let rollback_pin = trace_pin(&rollback_outcome.task_id);
+        assert_eq!(rollback_pin["payload"]["candidate_id"], candidate.id);
+        assert_eq!(rollback_pin["payload"]["candidate_version"], 1);
+        assert_eq!(
+            rollback_pin["payload"]["artifact_sha256"],
+            candidate.artifact_sha256
+        );
+        assert_eq!(rollback_pin["payload"]["selection_id"], rollback.id);
+        assert_eq!(rollback_pin["payload"]["selection_action"], "rollback");
         std::fs::remove_dir_all(root).unwrap();
     }
 

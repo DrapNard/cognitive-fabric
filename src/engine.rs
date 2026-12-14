@@ -32,10 +32,10 @@ struct LoadedNoesisMechanism {
 }
 
 #[cfg(test)]
-struct NativeGraphInferenceTestGate {
-    started: tokio::sync::Notify,
-    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-    used: std::sync::atomic::AtomicBool,
+pub(crate) struct NativeGraphInferenceTestGate {
+    pub(crate) started: tokio::sync::Notify,
+    pub(crate) release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    pub(crate) used: std::sync::atomic::AtomicBool,
 }
 
 fn native_noesis_candidate_schema_matches(
@@ -385,6 +385,15 @@ fn own_native_graph_inference<T: Send + 'static>(
 }
 
 impl Engine {
+    #[cfg(test)]
+    pub(crate) fn with_graph_inference_test_gate(
+        mut self,
+        gate: Arc<NativeGraphInferenceTestGate>,
+    ) -> Self {
+        self.graph_inference_test_gate = Some(gate);
+        self
+    }
+
     pub fn new(cfg: Config, store: Arc<Store>) -> Self {
         let process_inference = cfg.inference_process;
         let backend = Arc::new(LocalBackend(cfg.clone()));
