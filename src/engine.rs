@@ -33,6 +33,7 @@ struct LoadedNoesisMechanism {
 
 #[cfg(test)]
 pub(crate) struct NativeGraphInferenceTestGate {
+    pub(crate) mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
     pub(crate) started: tokio::sync::Notify,
     pub(crate) release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     pub(crate) used: std::sync::atomic::AtomicBool,
@@ -1643,7 +1644,18 @@ impl Engine {
         session.resources.cycles = session.resources.cycles.saturating_add(max_steps as u32);
         let model = pair.critic.model.clone();
         let message = solver_message.to_vec();
+        #[cfg(test)]
+        let inference_test_gate = self.graph_inference_test_gate.clone();
         let worker = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(gate) = inference_test_gate {
+                if gate.mechanism == cogfabric_jev_model::modular_noesis::NoesisMechanism::Critic
+                    && !gate.used.swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    gate.started.notify_one();
+                    let _ = gate.release.lock().expect("test gate lock").recv();
+                }
+            }
             model.infer_bounded(&attention_mask, &message, &input, state, max_steps, 0.0)
         });
         let mut worker_owner = own_native_graph_inference(worker, slot, resource);
@@ -1966,7 +1978,10 @@ impl Engine {
                 let worker = tokio::task::spawn_blocking(move || {
                     #[cfg(test)]
                     if let Some(gate) = inference_test_gate {
-                        if !gate.used.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        if gate.mechanism
+                            == cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver
+                            && !gate.used.swap(true, std::sync::atomic::Ordering::AcqRel)
+                        {
                             gate.started.notify_one();
                             let _ = gate.release.lock().expect("test gate lock").recv();
                         }
@@ -6727,6 +6742,60 @@ mod tests {
                 revision["payload"]["peer_message_sha256"]
             );
         }
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let critic_gate = Arc::new(NativeGraphInferenceTestGate {
+            mechanism: NoesisMechanism::Critic,
+            started: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(release_rx),
+            used: std::sync::atomic::AtomicBool::new(false),
+        });
+        let cancelled_engine = engine
+            .clone()
+            .with_graph_inference_test_gate(critic_gate.clone());
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let cancelled = tokio::spawn(async move {
+            cancelled_engine
+                .run_until(
+                    r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                    "research",
+                    async move {
+                        let _ = cancel_rx.await;
+                    },
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            critic_gate.started.notified(),
+        )
+        .await
+        .expect("graph Critic worker should enter its active section");
+        assert_eq!(pool.snapshot().unwrap().reservations.len(), 1);
+        cancel_tx.send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(pool.snapshot().unwrap().reservations.len(), 1);
+        release_tx.send(()).unwrap();
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(2), cancelled)
+            .await
+            .expect("Critic cancellation should settle after its worker exits")
+            .unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.calls, 2);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !pool.snapshot().unwrap().reservations.is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("Critic worker completion should release its resource reservation");
+        assert!(pool.snapshot().unwrap().reservations.is_empty());
+        assert!(store.task(&cancelled.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["kind"] != "verification"));
     }
 
     #[tokio::test]
@@ -6858,6 +6927,7 @@ mod tests {
         let original_artifact_sha256 = original.artifact_sha256.clone();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let gate = Arc::new(NativeGraphInferenceTestGate {
+            mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver,
             started: tokio::sync::Notify::new(),
             release: std::sync::Mutex::new(release_rx),
             used: std::sync::atomic::AtomicBool::new(false),

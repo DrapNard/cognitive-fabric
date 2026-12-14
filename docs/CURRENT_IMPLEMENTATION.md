@@ -71,11 +71,13 @@ starts with the current exact graph pair binding under operator approval, then
 executes a two-node graph task through `/v1/tasks` using fixture Solver/Critic
 weights and checks the pair pins in the resulting trace. The Engine unit test
 also verifies message handoff, at most one revision and compiled checker
-authority. The trained-artifact CLI lifecycle regression separately loads its
-selected trained pair into Engine and completes a two-node graph task through
-Solver→Critic (and optional feedback). These trivial graph runs establish
-integration only, not learned reasoning quality. A full HTTP task using trained
-candidates remains outstanding.
+authority. A cancellation regression blocks Critic inference, cancels the
+original task, then verifies its resource reservation remains until the worker
+exits and is released afterward. The trained-artifact CLI lifecycle regression
+separately loads its selected trained pair into Engine and completes a
+two-node graph task through Solver→Critic (and optional feedback). These trivial
+graph runs establish integration only, not learned reasoning quality. A full
+HTTP task using trained candidates remains outstanding.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 

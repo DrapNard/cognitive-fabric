@@ -54,9 +54,10 @@ unit integration test uses fixture weights and confirms message handoff and
 compiled verification. The trained-artifact CLI lifecycle test now executes
 the selected pair on a trivial two-node Engine task after rollback, but does
 not exercise the HTTP server path or learned route quality. Next, run trained
-pair artifacts over the HTTP task path, and cover revision exhaustion, Critic
-cancellation, replacement and rollback pinning during in-flight work. Ordinary
-unpaired graph tasks continue to use the selected Solver and compiled verifier.
+pair artifacts over the HTTP task path, and cover revision exhaustion plus
+replacement and rollback pinning during in-flight work. Critic cancellation now
+has a resource-release regression. Ordinary unpaired graph tasks continue to
+use the selected Solver and compiled verifier.
 
 A durable CPU job trained Praxis v2 from 512/128/128 generated
 train/validation/test examples (5,120 updates); the same-runner held-out

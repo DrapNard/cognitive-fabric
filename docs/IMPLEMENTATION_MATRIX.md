@@ -49,8 +49,10 @@ test starts the server with the exact selected binding and executes a
 two-node graph task over HTTP using fixture weights. The Engine consumes a
 selected graph pair through Solver,
 Critic and at most one feedback Solver retry. Calls, cycles, cancellation and
-resource admission share the original task limits. A unit integration test
-verifies message handoff and that the compiled shortest-path checker remains
+resource admission share the original task limits. A cancellation test holds a
+Critic worker inside inference, cancels its task and verifies resource capacity
+is retained until that worker exits. A unit integration test verifies message
+handoff and that the compiled shortest-path checker remains
 the only acceptance authority using fixture weights. The trained-artifact CLI
 lifecycle integration separately trains and registers both roles, exercises
 pair replacement/rollback, then loads the selected pair in Engine and completes

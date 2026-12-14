@@ -1915,6 +1915,7 @@ mod tests {
         assert_eq!(replacement.version, 2);
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let gate = std::sync::Arc::new(crate::engine::NativeGraphInferenceTestGate {
+            mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver,
             started: tokio::sync::Notify::new(),
             release: std::sync::Mutex::new(release_rx),
             used: std::sync::atomic::AtomicBool::new(false),
