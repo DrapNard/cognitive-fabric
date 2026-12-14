@@ -31,6 +31,13 @@ struct LoadedNoesisMechanism {
     native_selection: Option<NativeSelectionIdentity>,
 }
 
+#[cfg(test)]
+struct NativeGraphInferenceTestGate {
+    started: tokio::sync::Notify,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    used: std::sync::atomic::AtomicBool,
+}
+
 fn native_noesis_candidate_schema_matches(
     capability: &str,
     mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
@@ -344,6 +351,8 @@ pub struct Engine {
     >,
     modular_noesis_pair: Option<Arc<std::sync::RwLock<LoadedNoesisPair>>>,
     experimental_jev_slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    graph_inference_test_gate: Option<Arc<NativeGraphInferenceTestGate>>,
 }
 
 async fn wait_for_native_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
@@ -1562,7 +1571,16 @@ impl Engine {
                 .checked_mul(dimensions.output_width)
                 .ok_or_else(|| anyhow::anyhow!("Graph Solver output row offset overflow"))?;
             let model = loaded.model.clone();
+            #[cfg(test)]
+            let inference_test_gate = self.graph_inference_test_gate.clone();
             let worker = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(gate) = inference_test_gate {
+                    if !gate.used.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        gate.started.notify_one();
+                        let _ = gate.release.lock().expect("test gate lock").recv();
+                    }
+                }
                 model.infer_bounded(
                     &attention_mask,
                     &[0.0; GRAPH_PATH_MESSAGE_WIDTH],
@@ -3289,6 +3307,8 @@ impl Engine {
             modular_noesis_models: None,
             modular_noesis_pair: None,
             experimental_jev_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(test)]
+            graph_inference_test_gate: None,
         }
     }
 
@@ -6105,6 +6125,84 @@ mod tests {
         assert_eq!(pool.snapshot().unwrap().reservations.len(), 1);
         blocker.release().unwrap();
         assert!(pool.snapshot().unwrap().reservations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn graph_solver_cancellation_during_inference_retains_resources_until_worker_exits() {
+        use crate::resource_scheduler::Phase;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let mut engine = graph_engine_with_config(
+            store.clone(),
+            Config {
+                resource_admission: Some(graph_resource_configuration(5_000)),
+                ..Config::default()
+            },
+        );
+        let pool = engine.configured_resource_pool().unwrap().unwrap();
+        let slots = engine.experimental_jev_slots.clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new(NativeGraphInferenceTestGate {
+            started: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(release_rx),
+            used: std::sync::atomic::AtomicBool::new(false),
+        });
+        engine.graph_inference_test_gate = Some(gate.clone());
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let running = tokio::spawn(async move {
+            engine
+                .run_until(
+                    r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                    "research",
+                    async move {
+                        let _ = cancel_rx.await;
+                    },
+                )
+                .await
+                .unwrap()
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), gate.started.notified())
+            .await
+            .expect("native graph inference worker should enter its active section");
+        let reservations = pool.snapshot().unwrap().reservations;
+        assert_eq!(reservations.len(), 1);
+        assert_eq!(reservations[0].phase, Phase::Dispatched);
+        assert_eq!(slots.available_permits(), 0);
+
+        cancel_tx.send(()).unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), running)
+            .await
+            .expect("task cancellation should not wait for detached inference cleanup")
+            .unwrap();
+        assert_eq!(outcome.status, "cancelled");
+        assert_eq!(outcome.calls, 1);
+        let reservations = pool.snapshot().unwrap().reservations;
+        assert_eq!(reservations.len(), 1);
+        assert_eq!(reservations[0].phase, Phase::Dispatched);
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if slots.available_permits() == 1
+                    && pool.snapshot().unwrap().reservations.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("detached inference completion should release its slot and reservation");
+
+        assert!(!store.task(&outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "native_graph_path_step"));
+        assert!(pool.snapshot().unwrap().reservations.is_empty());
+        assert_eq!(slots.available_permits(), 1);
     }
 
     #[tokio::test]

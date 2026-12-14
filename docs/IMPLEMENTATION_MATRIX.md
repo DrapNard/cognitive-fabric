@@ -68,9 +68,12 @@ also cover successful shared resource-pool admission/release, cancellation
 while queued behind an existing native resource lease, and wall-clock exhaustion
 while queued. Those cancellation/deadline cases exercise resource admission;
 they do not independently force the Engine route's cancellation signal during
-active model inference. `detached_graph_inference_worker_retains_slots_until_compute_finishes`
-separately verifies that detached worker cleanup retains both the local slot and
-shared resource lease until the worker exits.
+active model inference. `graph_solver_cancellation_during_inference_retains_resources_until_worker_exits`
+now gates the real worker after dispatch, cancels the task, verifies the
+cancelled outcome returns while the local slot and shared lease remain held,
+then releases the worker and verifies both are reclaimed without recording a
+route step. `detached_graph_inference_worker_retains_slots_until_compute_finishes`
+separately verifies detached cleanup ownership.
 
 A real end-to-end run reused the completed 8/4/4-graph durable job (seed
 94422, 16 updates, 12,731 parameters, same-runner held-out score 1/4),
