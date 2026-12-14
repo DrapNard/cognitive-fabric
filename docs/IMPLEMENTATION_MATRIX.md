@@ -9790,13 +9790,23 @@ count and step remain pinned, the resume event occurs once, and retrying the
 old revision is refused. These do not replace the format-2 orphan lease-owner
 recovery tests or establish automatic restart.
 
+`process_death_after_orphan_recovery_commit_keeps_one_interrupted_event` now
+uses a pinned format-2 Noesis job and a child-held `TrainingRunLease`. The child
+commits orphan recovery, writes the commit marker, and is killed while retaining
+the lease. Reopening confirms one exact orphan-recovery interruption event,
+terminal revision, stale-revision refusal, and OS lease release after child
+death. Existing CLI recovery tests separately refuse a live inherited runner
+lease before changing the job. This covers the no-newer-checkpoint recovery
+branch; adoption of a newer orphan checkpoint still has different state and
+artifact semantics.
+
 Validation on this revision: `cargo fmt --all -- --check`,
 `cargo check --all-targets`, `cargo test --all-targets`,
 `cargo clippy --all-targets -- -D warnings`, and `git diff --check` pass. The
-all-target suite reports 993 library passes, 2 ignored, 16 binary passes and all
+all-target suite reports 994 library passes, 2 ignored, 16 binary passes and all
 executed integration targets passing. Existing artifact-dependent and
-installed-client tests remain ignored. Orphan recovery process-death boundaries
-and automatic supervisor restart remain untested.
+installed-client tests remain ignored. Automatic supervisor restart is not
+implemented.
 
 ## Inactive candidate registration after process death — 2026-12-14
 

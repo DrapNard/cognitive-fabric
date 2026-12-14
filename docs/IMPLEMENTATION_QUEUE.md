@@ -103,12 +103,12 @@ commits can be retried; it returns the same inactive candidate and retains one
 registration event. Both registries reject retries if any pinned job or
 artifact identity differs.
 
-**Next verifiable slice:** cover orphan-recovery commit boundaries while the
-child owns the exact runner lease, then verify the lease is released before
-recovery adoption. Add automatic bounded supervisor restart only if it can
-preserve lease ownership, operator approval, and retry limits. Keep candidates
-inactive until a separate reviewed selection. Other Praxis trainer profiles
-remain unsupported.
+**Next verifiable slice:** inspect whether the CLI's duplicate recovery paths
+can be factored into one lease-safe path without changing bounded checkpoint
+adoption behavior, then test both solver and Praxis families against it. Do not
+add automatic restart unless its ownership and operator gates are enforceable.
+Keep candidates inactive until a separate reviewed selection. Other Praxis
+trainer profiles remain unsupported.
 
 Evidence to advance: `src/training_supervisor.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/`, and the

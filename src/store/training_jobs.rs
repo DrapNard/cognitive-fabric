@@ -2050,6 +2050,154 @@ mod tests {
         );
     }
 
+    #[test]
+    fn process_death_after_orphan_recovery_commit_keeps_one_interrupted_event() {
+        const CHILD_DB: &str = "CGF_TEST_ORPHAN_TRANSITION_CHILD_DB";
+        const CHILD_JOB: &str = "CGF_TEST_ORPHAN_TRANSITION_CHILD_JOB";
+        const CHILD_LEASE: &str = "CGF_TEST_ORPHAN_TRANSITION_CHILD_LEASE";
+        const BARRIER: &str = "CGF_TEST_TRAINING_TRANSITION_COMMIT_BARRIER";
+
+        if let Some(database) = std::env::var_os(CHILD_DB) {
+            let id = std::env::var(CHILD_JOB).unwrap();
+            let lease_path = PathBuf::from(std::env::var_os(CHILD_LEASE).unwrap());
+            let _lease =
+                crate::training_supervisor::TrainingRunLease::acquire(&lease_path, false).unwrap();
+            let store = Store::open(&PathBuf::from(database)).unwrap();
+            let running = store.training_job(&id).unwrap();
+            store
+                .recover_orphaned_training_job(&id, running.revision)
+                .unwrap();
+            panic!("orphan recovery commit barrier did not stop the child");
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "training-orphan-transition-crash-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        let database = root.join("fabric.sqlite3");
+        let runner_root = root.join("training-runners");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        let store = Store::open(&database).unwrap();
+        let runner = store
+            .register_training_runner(
+                NOESIS_ROLE_TRAINER_ID,
+                NOESIS_ROLE_TRAINER_REVISION,
+                b"\x7fELF-orphan-recovery-commit-test",
+                &runner_root,
+            )
+            .unwrap();
+        let job_spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "noesis.solver.orphan_recovery_test".into(),
+            role: "solver".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_config: Some(TrainingJobConfig::NoesisRoles {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+            }),
+            max_epochs: 2,
+            max_updates: 16,
+            max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
+            max_cuda_vram_bytes: 0,
+            ..spec()
+        };
+        let job = store.create_training_job(job_spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+            .unwrap();
+        assert_eq!(running.state, TrainingJobState::Running);
+        let run_directory = root.join("training-runs").join(&job.id);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&run_directory)
+            .unwrap();
+        let lease_path = run_directory.join("runner.lock");
+        drop(crate::training_supervisor::TrainingRunLease::acquire(&lease_path, true).unwrap());
+        drop(store);
+
+        let marker = root.join("orphan-recovery-committed");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "process_death_after_orphan_recovery_commit_keeps_one_interrupted_event",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, &database)
+            .env(CHILD_JOB, &job.id)
+            .env(CHILD_LEASE, &lease_path)
+            .env(BARRIER, &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(None) if marker.exists() => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out waiting for committed orphan recovery");
+                }
+                Ok(Some(status)) => {
+                    panic!("orphan recovery child exited before commit barrier: {status}")
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("failed to inspect orphan recovery child: {error}");
+                }
+            }
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+
+        let store = Store::open(&database).unwrap();
+        let recovered = store.training_job(&job.id).unwrap();
+        assert_eq!(recovered.state, TrainingJobState::Interrupted);
+        assert_eq!(recovered.revision, running.revision + 1);
+        let events = store.training_job_events(&job.id).unwrap();
+        let interrupted = events
+            .iter()
+            .filter(|event| event.kind == "interrupted")
+            .collect::<Vec<_>>();
+        assert_eq!(interrupted.len(), 1);
+        assert_eq!(
+            interrupted[0].payload,
+            serde_json::json!({
+                "orphan_recovered":true,
+                "lease":"released",
+                "recovery_required":true
+            })
+        );
+        assert!(store
+            .recover_orphaned_training_job(&job.id, running.revision)
+            .is_err());
+        assert_eq!(
+            store.training_job_events(&job.id).unwrap().len(),
+            events.len()
+        );
+        let released =
+            crate::training_supervisor::TrainingRunLease::acquire(&lease_path, false).unwrap();
+        drop(released);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn noesis_pair_spec() -> TrainingJobSpec {
         TrainingJobSpec {
             format_version: 2,
