@@ -3480,6 +3480,162 @@ mod tests {
                 .unwrap(),
             evaluation_report
         );
+
+        let moving_map_bytes = b"type octile\nheight 4\nwidth 4\nmap\n....\n....\n....\n....\n";
+        let moving_scenario_bytes = b"version 1\n0 sample.map 4 4 0 0 1 0 1.0\n";
+        let moving_snapshot = serde_json::to_vec_pretty(&json!({
+            "format_version": 1,
+            "generator_id": "jev_lab.movingai_room_dispatch_snapshot",
+            "generator_revision": "1",
+            "split": "external_held_out_inputs",
+            "external_source": {
+                "dataset_id": "movingai.room.sample",
+                "map_file": "sample.map",
+                "scenario_file": "sample.map.scen",
+                "map_sha256": hash(moving_map_bytes),
+                "scenario_sha256": hash(moving_scenario_bytes),
+                "map_url": "https://www.movingai.com/benchmarks/room/sample.map.zip",
+                "scenario_url": "https://www.movingai.com/benchmarks/room/sample.map-scen.zip",
+                "license": "ODbL-1.0 (Moving AI benchmark page attribution)",
+                "attribution": "Nathan Sturtevant / Moving AI Lab, room maps benchmark",
+                "citation": "N. Sturtevant, Benchmarks for Grid-Based Pathfinding, Transactions on Computational Intelligence and AI in Games 4(2), 144-148, 2012.",
+                "transformation": "Bounded local crop and cardinal reachability filter.",
+                "dispatcher_inputs": "Availability and labels are CGF-authored."
+            },
+            "cases": [{
+                "case_id": "movingai:sample:0002",
+                "observation": {
+                    "walls": 0,
+                    "start": 0,
+                    "goal": 1,
+                    "solver_available": true,
+                    "pair_available": false,
+                    "remaining_calls": 1,
+                    "call_limit": 2
+                }
+            }]
+        }))
+        .unwrap();
+        let moving_report =
+            crate::store::praxis_candidate_evaluations::external_report_bytes_for_test(
+                &loaded,
+                &candidate.artifact_sha256,
+                &hash(evaluator_binary),
+                &moving_snapshot,
+            )
+            .unwrap();
+        let mut tampered_moving_report: serde_json::Value =
+            serde_json::from_slice(&moving_report).unwrap();
+        let selected_action = tampered_moving_report["case_scores"][0]["selected_action"]
+            .as_u64()
+            .unwrap();
+        tampered_moving_report["case_scores"][0]["selected_action"] =
+            json!((selected_action + 1) % 3);
+        assert!(store
+            .record_external_praxis_candidate_evaluation(
+                crate::store::praxis_candidate_evaluations::PraxisExternalEvaluationRecord {
+                    candidate_id: &candidate.id,
+                    report_bytes: &serde_json::to_vec(&tampered_moving_report).unwrap(),
+                    snapshot_bytes: &moving_snapshot,
+                    map_bytes: moving_map_bytes,
+                    scenario_bytes: moving_scenario_bytes,
+                    evaluator_binary_bytes: evaluator_binary,
+                    human_approve: true,
+                    artifact_root: &artifact_root,
+                },
+            )
+            .is_err());
+        assert!(store
+            .record_external_praxis_candidate_evaluation(
+                crate::store::praxis_candidate_evaluations::PraxisExternalEvaluationRecord {
+                    candidate_id: &candidate.id,
+                    report_bytes: &moving_report,
+                    snapshot_bytes: &moving_snapshot,
+                    map_bytes: b"different map bytes",
+                    scenario_bytes: moving_scenario_bytes,
+                    evaluator_binary_bytes: evaluator_binary,
+                    human_approve: true,
+                    artifact_root: &artifact_root,
+                },
+            )
+            .is_err());
+        let external = store
+            .record_external_praxis_candidate_evaluation(
+                crate::store::praxis_candidate_evaluations::PraxisExternalEvaluationRecord {
+                    candidate_id: &candidate.id,
+                    report_bytes: &moving_report,
+                    snapshot_bytes: &moving_snapshot,
+                    map_bytes: moving_map_bytes,
+                    scenario_bytes: moving_scenario_bytes,
+                    evaluator_binary_bytes: evaluator_binary,
+                    human_approve: true,
+                    artifact_root: &artifact_root,
+                },
+            )
+            .unwrap();
+        assert_eq!(external.snapshot_sha256, hash(&moving_snapshot));
+        assert_eq!(external.external_source.dataset_id, "movingai.room.sample");
+        assert_eq!(external.cases, 1);
+        assert_eq!(external.snapshot_bytes, moving_snapshot.len() as u64);
+        assert_eq!(external.source_map_bytes, moving_map_bytes.len() as u64);
+        assert_eq!(
+            external.source_scenario_bytes,
+            moving_scenario_bytes.len() as u64
+        );
+        assert!(!external.independent_evaluation);
+        assert_eq!(
+            store
+                .external_praxis_candidate_evaluation_report(&external.id)
+                .unwrap(),
+            moving_report
+        );
+        assert_eq!(
+            store
+                .external_praxis_candidate_evaluation_snapshot(&external.id)
+                .unwrap(),
+            moving_snapshot
+        );
+        assert_eq!(
+            store
+                .external_praxis_candidate_evaluation_sources(&external.id)
+                .unwrap(),
+            (moving_map_bytes.to_vec(), moving_scenario_bytes.to_vec())
+        );
+        assert_eq!(
+            store
+                .external_praxis_candidate_evaluations(&candidate.id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .record_external_praxis_candidate_evaluation(
+                crate::store::praxis_candidate_evaluations::PraxisExternalEvaluationRecord {
+                    candidate_id: &candidate.id,
+                    report_bytes: &moving_report,
+                    snapshot_bytes: &moving_snapshot,
+                    map_bytes: moving_map_bytes,
+                    scenario_bytes: moving_scenario_bytes,
+                    evaluator_binary_bytes: evaluator_binary,
+                    human_approve: true,
+                    artifact_root: &artifact_root,
+                },
+            )
+            .is_err());
+        let db = store.lock().unwrap();
+        assert!(db
+            .execute(
+                "UPDATE praxis_model_candidate_external_evaluations SET cases=2 WHERE id=?1",
+                [&external.id],
+            )
+            .is_err());
+        assert!(db
+            .execute(
+                "DELETE FROM praxis_model_candidate_external_evaluations WHERE id=?1",
+                [&external.id],
+            )
+            .is_err());
+        drop(db);
         let mut receipt_report_value = report_value.clone();
         receipt_report_value["elapsed_millis"] = json!(2);
         let receipt_report = serde_json::to_vec(&receipt_report_value).unwrap();

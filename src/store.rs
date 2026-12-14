@@ -63,7 +63,74 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 28;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 29;
+
+const PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29: &str = r#"
+CREATE TABLE praxis_model_candidate_external_evaluations (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ candidate_id TEXT NOT NULL,
+ candidate_version INTEGER NOT NULL CHECK(candidate_version BETWEEN 1 AND 1000000),
+ artifact_sha256 TEXT NOT NULL CHECK(length(artifact_sha256)=64 AND artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ evaluator_id TEXT NOT NULL CHECK(evaluator_id='jev_lab.praxis_maze_dispatch_evaluator'),
+ evaluator_revision TEXT NOT NULL CHECK(evaluator_revision='0.1.0'),
+ evaluator_sha256 TEXT NOT NULL CHECK(length(evaluator_sha256)=64 AND evaluator_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_sha256 TEXT NOT NULL CHECK(length(snapshot_sha256)=64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_split TEXT NOT NULL CHECK(snapshot_split='external_held_out_inputs'),
+ snapshot_generator_id TEXT NOT NULL CHECK(snapshot_generator_id='jev_lab.movingai_room_dispatch_snapshot'),
+ snapshot_generator_revision TEXT NOT NULL CHECK(snapshot_generator_revision='1'),
+ external_source_json TEXT NOT NULL CHECK(length(CAST(external_source_json AS BLOB)) BETWEEN 2 AND 8192),
+ snapshot_bytes BLOB NOT NULL CHECK(length(snapshot_bytes) BETWEEN 2 AND 2000000),
+ source_map_bytes BLOB NOT NULL CHECK(length(source_map_bytes) BETWEEN 1 AND 16777216),
+ source_scenario_bytes BLOB NOT NULL CHECK(length(source_scenario_bytes) BETWEEN 1 AND 16777216),
+ cases INTEGER NOT NULL CHECK(cases BETWEEN 1 AND 256),
+ teacher_matches INTEGER NOT NULL CHECK(teacher_matches BETWEEN 0 AND cases),
+ feasible_dispatches INTEGER NOT NULL CHECK(feasible_dispatches=cases),
+ resource_device TEXT NOT NULL CHECK(resource_device='cpu'),
+ max_inference_calls INTEGER NOT NULL CHECK(max_inference_calls=256),
+ inference_calls INTEGER NOT NULL CHECK(inference_calls=cases),
+ max_wall_millis INTEGER NOT NULL CHECK(max_wall_millis=30000),
+ elapsed_millis INTEGER NOT NULL CHECK(elapsed_millis BETWEEN 0 AND max_wall_millis),
+ metric_name TEXT NOT NULL CHECK(metric_name='held_out_teacher_agreement'),
+ metric_value REAL NOT NULL CHECK(metric_value BETWEEN 0.0 AND 1.0),
+ feasibility_rate REAL NOT NULL CHECK(feasibility_rate=1.0),
+ independent_evaluation INTEGER NOT NULL CHECK(independent_evaluation=0),
+ report_sha256 TEXT NOT NULL CHECK(length(report_sha256)=64 AND report_sha256 NOT GLOB '*[^0-9a-f]*'),
+ report_bytes BLOB NOT NULL CHECK(length(report_bytes) BETWEEN 2 AND 2000000),
+ created REAL NOT NULL,
+ execution_receipt_json TEXT,
+ execution_receipt_sha256 TEXT,
+ UNIQUE(candidate_id,report_sha256),
+ FOREIGN KEY(candidate_id) REFERENCES native_model_candidates(id) ON DELETE RESTRICT,
+ CHECK(abs(metric_value - (1.0 * teacher_matches / cases)) < 0.000000000001),
+ CHECK((execution_receipt_json IS NULL)=(execution_receipt_sha256 IS NULL)),
+ CHECK(execution_receipt_sha256 IS NULL OR (length(execution_receipt_sha256)=64 AND execution_receipt_sha256 NOT GLOB '*[^0-9a-f]*'))
+);
+CREATE INDEX praxis_model_candidate_external_evaluations_candidate
+ ON praxis_model_candidate_external_evaluations(candidate_id,created DESC,id);
+CREATE TRIGGER praxis_model_candidate_external_evaluations_quota BEFORE INSERT ON praxis_model_candidate_external_evaluations
+WHEN (SELECT count(*) FROM praxis_model_candidate_external_evaluations)>=1024
+ OR (SELECT count(*) FROM praxis_model_candidate_external_evaluations WHERE candidate_id=NEW.candidate_id)>=64
+ OR (SELECT coalesce(sum(length(report_bytes)+length(snapshot_bytes)+length(source_map_bytes)+length(source_scenario_bytes)),0) FROM praxis_model_candidate_external_evaluations)+length(NEW.report_bytes)+length(NEW.snapshot_bytes)+length(NEW.source_map_bytes)+length(NEW.source_scenario_bytes)>64000000
+BEGIN SELECT RAISE(ABORT,'Praxis external evaluation capacity exhausted'); END;
+CREATE TRIGGER praxis_model_candidate_external_evaluations_no_update BEFORE UPDATE ON praxis_model_candidate_external_evaluations BEGIN
+ SELECT RAISE(ABORT,'Praxis external evaluations are immutable'); END;
+CREATE TRIGGER praxis_model_candidate_external_evaluations_no_delete BEFORE DELETE ON praxis_model_candidate_external_evaluations BEGIN
+ SELECT RAISE(ABORT,'Praxis external evaluations are retained'); END;
+CREATE TABLE praxis_model_candidate_external_evaluation_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ evaluation_id TEXT NOT NULL REFERENCES praxis_model_candidate_external_evaluations(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind='praxis_external_evaluation_recorded'),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE INDEX praxis_model_candidate_external_evaluation_events_record
+ ON praxis_model_candidate_external_evaluation_events(evaluation_id,id);
+CREATE TRIGGER praxis_model_candidate_external_evaluation_events_no_update BEFORE UPDATE ON praxis_model_candidate_external_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'Praxis external evaluation events are append-only'); END;
+CREATE TRIGGER praxis_model_candidate_external_evaluation_events_no_delete BEFORE DELETE ON praxis_model_candidate_external_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'Praxis external evaluation events are retained'); END;
+PRAGMA user_version=29;
+"#;
 
 const EXPERT_REQUIREMENTS_SCHEMA_V28: &str = r#"
 CREATE TABLE IF NOT EXISTS expert_requirements (
@@ -1044,7 +1111,16 @@ pub(crate) fn drop_project_memory_proposal_schema_for_migration_fixture(
     db: &Connection,
 ) -> Result<()> {
     db.execute_batch(
-        "DROP TRIGGER IF EXISTS graph_noesis_pair_binding_selections_no_delete;
+        "DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluation_events_no_delete;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluation_events_no_update;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluations_no_delete;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluations_no_update;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluations_quota;
+         DROP INDEX IF EXISTS praxis_model_candidate_external_evaluation_events_record;
+         DROP INDEX IF EXISTS praxis_model_candidate_external_evaluations_candidate;
+         DROP TABLE IF EXISTS praxis_model_candidate_external_evaluation_events;
+         DROP TABLE IF EXISTS praxis_model_candidate_external_evaluations;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_binding_selections_no_delete;
          DROP TRIGGER IF EXISTS graph_noesis_pair_binding_selections_no_update;
          DROP TRIGGER IF EXISTS graph_noesis_pair_binding_selections_quota;
          DROP TABLE IF EXISTS graph_noesis_pair_binding_selections;
@@ -1091,6 +1167,15 @@ pub(crate) fn drop_pair_candidate_schema_for_migration_fixture(db: &Connection) 
          DROP TRIGGER IF EXISTS graph_noesis_pair_bindings_no_update;
          DROP TRIGGER IF EXISTS graph_noesis_pair_bindings_quota;
          DROP TABLE IF EXISTS graph_noesis_pair_bindings;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluation_events_no_update;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluation_events_no_delete;
+         DROP INDEX IF EXISTS praxis_model_candidate_external_evaluation_events_record;
+         DROP TABLE IF EXISTS praxis_model_candidate_external_evaluation_events;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluations_no_update;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluations_no_delete;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_external_evaluations_quota;
+         DROP INDEX IF EXISTS praxis_model_candidate_external_evaluations_candidate;
+         DROP TABLE IF EXISTS praxis_model_candidate_external_evaluations;
          DROP INDEX IF EXISTS native_model_candidates_exact_pin;
          DROP TRIGGER IF EXISTS praxis_model_candidate_evaluation_events_no_delete;
          DROP TRIGGER IF EXISTS praxis_model_candidate_evaluation_events_no_update;
@@ -1481,6 +1566,9 @@ impl Store {
         }
         if version < 28 {
             tx.execute_batch(EXPERT_REQUIREMENTS_SCHEMA_V28)?;
+        }
+        if version < 29 {
+            tx.execute_batch(PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -3236,6 +3324,8 @@ mod tests {
                  DROP TABLE graph_noesis_pair_binding_events;
                  DROP TABLE graph_noesis_pair_bindings;
                  DROP INDEX native_model_candidates_exact_pin;
+                 DROP TABLE praxis_model_candidate_external_evaluation_events;
+                 DROP TABLE praxis_model_candidate_external_evaluations;
                  PRAGMA user_version=26;",
             )
             .unwrap();
@@ -3287,6 +3377,8 @@ mod tests {
                 "DROP TABLE training_job_expert_requirements;
                  DROP TABLE expert_requirement_events;
                  DROP TABLE expert_requirements;
+                 DROP TABLE praxis_model_candidate_external_evaluation_events;
+                 DROP TABLE praxis_model_candidate_external_evaluations;
                  PRAGMA user_version=27;",
             )
             .unwrap();
@@ -3310,6 +3402,43 @@ mod tests {
         assert!(db
             .query_row("SELECT 1 FROM tasks WHERE id=?1", [&task], |_| Ok(()))
             .is_ok());
+        drop(db);
+        drop(migrated);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_twenty_eight_migrates_external_praxis_evaluation_ledger() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        store
+            .create_task("preserve schema 28 state", "standard")
+            .unwrap();
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch(
+                "DROP TABLE praxis_model_candidate_external_evaluation_events;
+                 DROP TABLE praxis_model_candidate_external_evaluations;
+                 PRAGMA user_version=28;",
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let migrated = Store::open(&path).unwrap();
+        let db = migrated.lock().unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        let (table_count, trigger_count): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('praxis_model_candidate_external_evaluations','praxis_model_candidate_external_evaluation_events')), (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('praxis_model_candidate_external_evaluations_no_update','praxis_model_candidate_external_evaluation_events_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((table_count, trigger_count), (2, 2));
         drop(db);
         drop(migrated);
         std::fs::remove_file(path).unwrap();

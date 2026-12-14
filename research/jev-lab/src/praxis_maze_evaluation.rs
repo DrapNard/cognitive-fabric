@@ -91,6 +91,8 @@ pub struct PraxisMazeEvaluationReport {
     pub snapshot_split: String,
     pub snapshot_generator_id: String,
     pub snapshot_generator_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_source: Option<PraxisMazeExternalSource>,
     pub cases: u32,
     pub teacher_matches: u32,
     pub feasible_dispatches: u32,
@@ -544,6 +546,7 @@ pub fn evaluate_files(
         "Praxis evaluation exceeded its wall-time budget"
     );
     let cases = u32::try_from(scores.len())?;
+    let is_external = snapshot.external_source.is_some();
     let report = PraxisMazeEvaluationReport {
         format_version: 1,
         evaluator_id: EVALUATOR_ID.to_owned(),
@@ -561,11 +564,12 @@ pub fn evaluate_files(
         snapshot_split: snapshot.split,
         snapshot_generator_id: snapshot.generator_id,
         snapshot_generator_revision: snapshot.generator_revision,
+        external_source: snapshot.external_source,
         cases,
         teacher_matches,
         feasible_dispatches,
         resource_device: "cpu".to_owned(),
-        max_inference_calls: if snapshot.external_source.is_some() {
+        max_inference_calls: if is_external {
             MAX_MOVINGAI_CASES as u32
         } else {
             FIXED_CASES as u32
@@ -577,7 +581,7 @@ pub fn evaluate_files(
         metric_value: f64::from(teacher_matches) / f64::from(cases),
         feasibility_rate: f64::from(feasible_dispatches) / f64::from(cases),
         independent_evaluation: false,
-        independence_limit: if snapshot.external_source.is_some() {
+        independence_limit: if is_external {
             "Map topology and scenario endpoints come from an external benchmark; dispatcher availability, labels, evaluator implementation and execution remain CGF-authored, with no external review or trusted execution.".to_owned()
         } else {
             "Project-authored synthetic cases and teacher policy; separate execution does not establish independent authorship, external provenance, trusted execution, neural safety, or general competence.".to_owned()

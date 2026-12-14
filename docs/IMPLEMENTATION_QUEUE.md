@@ -116,10 +116,13 @@ SHA-256 `a4bb11d357f47295a07f2f57cd40fca4853fbe87dd476b9a53e3430739e07b99`;
 scenario SHA-256
 `b77e458a339a9edc7077181465fd57a821814b33b2308f2d0ad0246374c4c69f`). The
 room map and scenario endpoints are externally sourced, while executor
-availability and dispatch labels remain CGF-authored. External snapshot
-evaluation writes a report, but the schema-24 Store ledger still accepts only
-the canonical 18-case snapshot. This is external input provenance, not external
-review or independent evaluation.
+availability and dispatch labels remain CGF-authored. Schema 29 now provides a
+separate append-only ledger for externally sourced snapshots. Recording requires
+the exact map and scenario bytes, verifies both declared hashes, replays all
+outputs against the exact inactive artifact, and retains the snapshot, report,
+and source files under bounded quotas. Records can be integrity-read and the
+original source files restored to new private paths. This establishes byte/hash
+consistency only; source origin and evaluator execution are still caller claims.
 
 An independent code/format audit confirmed the format citation, ODbL attribution
 and archive URL patterns. It found that Moving AI `S` cells are traversable,
@@ -129,13 +132,14 @@ documents the simplified `W`-as-blocked mapping, and skips locally unreachable
 cropped cases. This audit is not an independent evaluator or domain review;
 dispatcher labels and availability remain CGF-authored.
 
-**Next verifiable slice:** extend the immutable evaluation ledger to retain
-external source provenance without weakening its replay checks. The
-durable pair selection/reload path, revision exhaustion, active-task pinning,
-replacement and rollback are now covered with fixture artifacts; all calls
-remain under the original task budgets and the compiled checker remains
-authoritative. The held-inference case establishes runtime lifecycle behavior,
-not learned route quality. The
+**Next verifiable slice:** obtain independent review of the external task
+contract and define a genuinely independent source of executor-availability and
+dispatch labels. The external ledger does not supply those labels or establish
+learned evaluation. The durable pair selection/reload path, revision
+exhaustion, active-task pinning, replacement and rollback are now covered with
+fixture artifacts; all calls remain under the original task budgets and the
+compiled checker remains authoritative. The held-inference case establishes
+runtime lifecycle behavior, not learned route quality. The
 [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
 provide map topology and scenario endpoints in the [documented map/scenario
 format](https://movingai.com/benchmarks/formats.html), under ODbL attribution;

@@ -165,10 +165,16 @@ skipped; the benchmark's diagonal optimal-cost field is not used as a
 dispatcher label, and crops may change global connectivity. The published
 `8room_000` inputs produced 10 accepted local scenarios with the default
 count.
-The external snapshot can be evaluated by the standalone evaluator, but its
-report is not accepted by the schema-24 fixed-18-case ledger. An independent
-code/format audit informed the terrain and disconnected-crop handling, but no
-independent evaluation or dispatcher-label review has occurred.
+The fixed-18-case report remains in the schema-24 ledger. Schema 29 adds a
+separate append-only ledger for externally sourced snapshots. Recording requires
+the exact map and scenario file bytes; Rust checks their hashes against the
+snapshot, replays all case outputs from the exact inactive candidate, and stores
+the snapshot, report and source bytes with immutable metadata and quotas. The
+CLI can list/show/export these records and restore the retained source files to
+new private paths. This verifies consistency with caller-provided content, not
+the claimed origin or authorship of that content. An independent code/format
+audit informed terrain and disconnected-crop handling, but no independent
+evaluation or dispatcher-label review has occurred.
 `native-candidate run-praxis-evaluation` copies the supplied executable into a
 private temporary directory and invokes the snapshot and evaluation commands
 without a shell. Each process has 30-second wall and CPU limits, a 1 GiB
@@ -210,6 +216,13 @@ hash do not establish independent authorship, external provenance, trusted
 execution, useful learned competence, neural safety, or general reasoning. The
 ledger does not gate candidate selection or activation, and keeps
 `independent_evaluation=false`.
+
+The external ledger also stores the exact uncompressed map/scenario bytes (up to
+16 MiB per file) and verifies their SHA-256 values against the snapshot before
+insertion and on retrieval. Schema-28 migration and replay tampering are covered
+by focused tests. The external report stays provenance-only: inputs, dispatch
+availability and teacher labels remain caller/CGF-authored, the supplied
+evaluator digest is not execution attestation, and candidates remain inactive.
 
 ## Native candidate options in capability lookup — 2026-12-13
 

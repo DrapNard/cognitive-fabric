@@ -183,13 +183,25 @@ fn run_bounded_evaluator_process(
     })
 }
 
+struct PraxisEvaluationOverrides<'a> {
+    snapshot: Option<&'a Path>,
+    map: Option<&'a Path>,
+    scenarios: Option<&'a Path>,
+}
+
 fn run_and_record_praxis_candidate_evaluation(
     store: &Store,
     cfg: &Config,
     candidate_id: &str,
     evaluator_binary: &Path,
+    overrides: PraxisEvaluationOverrides<'_>,
     approve: bool,
-) -> Result<cogfabric::store::praxis_candidate_evaluations::PraxisCandidateEvaluation> {
+) -> Result<serde_json::Value> {
+    let PraxisEvaluationOverrides {
+        snapshot: snapshot_override,
+        map: map_override,
+        scenarios: scenarios_override,
+    } = overrides;
     security::authorize("human-cli", "candidate.evaluate")?;
     ensure!(
         approve,
@@ -219,21 +231,50 @@ fn run_and_record_praxis_candidate_evaluation(
     let snapshot_path = run_dir.0.join("snapshot.json");
     let report_path = run_dir.0.join("report.json");
 
-    let snapshot_run = run_bounded_evaluator_process(
-        &evaluator_copy,
-        &[
-            "snapshot",
-            "--output",
-            snapshot_path
-                .to_str()
-                .ok_or_else(|| anyhow!("Invalid snapshot path"))?,
-        ],
-        &run_dir.0,
-    )?;
-    ensure!(
-        snapshot_run.status.success(),
-        "Praxis evaluator snapshot command failed"
-    );
+    let source_bytes = if let Some(source_path) = snapshot_override {
+        security::read_regular_bytes(source_path, research_snapshot_limit())?;
+        let map_path = map_override.ok_or_else(|| anyhow!("External snapshot requires --map"))?;
+        let scenario_path =
+            scenarios_override.ok_or_else(|| anyhow!("External snapshot requires --scenarios"))?;
+        Some((
+            security::read_regular_bytes(
+                map_path,
+                cogfabric::store::praxis_candidate_evaluations::MAX_EXTERNAL_SOURCE_FILE_BYTES,
+            )?,
+            security::read_regular_bytes(
+                scenario_path,
+                cogfabric::store::praxis_candidate_evaluations::MAX_EXTERNAL_SOURCE_FILE_BYTES,
+            )?,
+        ))
+    } else {
+        ensure!(
+            map_override.is_none() && scenarios_override.is_none(),
+            "--map and --scenarios require --snapshot"
+        );
+        None
+    };
+    let snapshot_run = if let Some(source_path) = snapshot_override {
+        let bytes = security::read_regular_bytes(source_path, research_snapshot_limit())?;
+        write_new_private_file(&snapshot_path, &bytes, 0o400)?;
+        None
+    } else {
+        let run = run_bounded_evaluator_process(
+            &evaluator_copy,
+            &[
+                "snapshot",
+                "--output",
+                snapshot_path
+                    .to_str()
+                    .ok_or_else(|| anyhow!("Invalid snapshot path"))?,
+            ],
+            &run_dir.0,
+        )?;
+        ensure!(
+            run.status.success(),
+            "Praxis evaluator snapshot command failed"
+        );
+        Some(run)
+    };
     let snapshot_bytes = security::read_regular_bytes(&snapshot_path, research_snapshot_limit())?;
     let snapshot_sha256 = format!("{:x}", Sha256::digest(&snapshot_bytes));
     let artifact_sha256 = format!("{:x}", Sha256::digest(&artifact));
@@ -279,11 +320,16 @@ fn run_and_record_praxis_candidate_evaluation(
         format!("{:x}", Sha256::digest(&after_run)) == evaluator_sha256,
         "Praxis evaluator executable changed during the supervised run"
     );
-    let stdout_bytes = u32::try_from(snapshot_run.stdout.len() + evaluation_run.stdout.len())?;
-    let stderr_bytes = u32::try_from(snapshot_run.stderr.len() + evaluation_run.stderr.len())?;
+    let stdout_bytes = u32::try_from(
+        snapshot_run.as_ref().map_or(0, |run| run.stdout.len()) + evaluation_run.stdout.len(),
+    )?;
+    let stderr_bytes = u32::try_from(
+        snapshot_run.as_ref().map_or(0, |run| run.stderr.len()) + evaluation_run.stderr.len(),
+    )?;
     let observed_wall_millis = u32::try_from(
         snapshot_run
-            .elapsed
+            .as_ref()
+            .map_or_else(|| Duration::ZERO, |run| run.elapsed)
             .saturating_add(evaluation_run.elapsed)
             .as_millis(),
     )?;
@@ -295,10 +341,14 @@ fn run_and_record_praxis_candidate_evaluation(
             artifact_sha256,
             snapshot_sha256,
             report_sha256: format!("{:x}", Sha256::digest(&report_bytes)),
-            process_exit_codes: vec![
-                snapshot_run.status.code().unwrap_or(-1),
-                evaluation_run.status.code().unwrap_or(-1),
-            ],
+            process_exit_codes: if let Some(snapshot_run) = &snapshot_run {
+                vec![
+                    snapshot_run.status.code().unwrap_or(-1),
+                    evaluation_run.status.code().unwrap_or(-1),
+                ]
+            } else {
+                vec![evaluation_run.status.code().unwrap_or(-1)]
+            },
             timed_out: false,
             max_process_wall_millis: 30_000,
             max_cpu_seconds: 30,
@@ -311,14 +361,37 @@ fn run_and_record_praxis_candidate_evaluation(
             stdout_bytes,
             stderr_bytes,
         };
-    store.record_praxis_candidate_evaluation_with_receipt(
-        candidate_id,
-        &report_bytes,
-        &evaluator_bytes,
-        &receipt,
-        approve,
-        &cfg.home.join("training-artifacts"),
-    )
+    if snapshot_override.is_some() {
+        let (map_bytes, scenario_bytes) = source_bytes
+            .as_ref()
+            .ok_or_else(|| anyhow!("External snapshot source bytes are missing"))?;
+        Ok(serde_json::to_value(
+            store.record_external_praxis_candidate_evaluation_with_receipt(
+                cogfabric::store::praxis_candidate_evaluations::PraxisExternalEvaluationRecord {
+                    candidate_id,
+                    report_bytes: &report_bytes,
+                    snapshot_bytes: &snapshot_bytes,
+                    map_bytes,
+                    scenario_bytes,
+                    evaluator_binary_bytes: &evaluator_bytes,
+                    human_approve: approve,
+                    artifact_root: &cfg.home.join("training-artifacts"),
+                },
+                &receipt,
+            )?,
+        )?)
+    } else {
+        Ok(serde_json::to_value(
+            store.record_praxis_candidate_evaluation_with_receipt(
+                candidate_id,
+                &report_bytes,
+                &evaluator_bytes,
+                &receipt,
+                approve,
+                &cfg.home.join("training-artifacts"),
+            )?,
+        )?)
+    }
 }
 
 fn research_snapshot_limit() -> usize {
@@ -1308,6 +1381,15 @@ enum NativeCandidateAction {
     RecordPraxisEvaluation {
         candidate_id: String,
         report: PathBuf,
+        /// Exact external snapshot used by the report; omit for the canonical fixed snapshot.
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        /// Original Moving AI map bytes pinned by the external snapshot.
+        #[arg(long, requires = "snapshot")]
+        map: Option<PathBuf>,
+        /// Original Moving AI scenario bytes pinned by the external snapshot.
+        #[arg(long, requires = "snapshot")]
+        scenarios: Option<PathBuf>,
         /// Evaluator executable whose digest is recorded by the report.
         #[arg(long, required = true)]
         evaluator_binary: PathBuf,
@@ -1317,6 +1399,15 @@ enum NativeCandidateAction {
     /// Run the exact Praxis evaluator in a bounded local subprocess and record its host-observed receipt.
     RunPraxisEvaluation {
         candidate_id: String,
+        /// Evaluate and persist this exact input-only snapshot instead of generating the fixed one.
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        /// Original Moving AI map bytes pinned by the external snapshot.
+        #[arg(long, requires = "snapshot")]
+        map: Option<PathBuf>,
+        /// Original Moving AI scenario bytes pinned by the external snapshot.
+        #[arg(long, requires = "snapshot")]
+        scenarios: Option<PathBuf>,
         /// Evaluator executable copied into a private temporary directory before execution.
         #[arg(long, required = true)]
         evaluator_binary: PathBuf,
@@ -1334,6 +1425,28 @@ enum NativeCandidateAction {
     /// Write exact hash-verified Praxis report bytes to stdout.
     PraxisEvaluationReport {
         evaluation_id: String,
+    },
+    /// List immutable Moving AI input-source evaluation records for one Praxis candidate.
+    PraxisExternalEvaluations {
+        candidate_id: String,
+    },
+    /// Inspect one recorded external Praxis evaluation.
+    PraxisExternalEvaluation {
+        evaluation_id: String,
+    },
+    /// Write exact hash-verified external Praxis report bytes to stdout.
+    PraxisExternalEvaluationReport {
+        evaluation_id: String,
+    },
+    /// Write exact hash-verified input snapshot bytes retained for an external evaluation.
+    PraxisExternalEvaluationSnapshot {
+        evaluation_id: String,
+    },
+    /// Restore hash-pinned Moving AI map and scenario files as new private files.
+    PraxisExternalEvaluationSources {
+        evaluation_id: String,
+        map_output: PathBuf,
+        scenarios_output: PathBuf,
     },
     /// List hash-verified evaluation reports recorded for one candidate.
     Evaluations {
@@ -5593,6 +5706,9 @@ async fn run_cli() -> Result<()> {
             NativeCandidateAction::RecordPraxisEvaluation {
                 candidate_id,
                 report,
+                snapshot,
+                map,
+                scenarios,
                 evaluator_binary,
                 approve,
             } => {
@@ -5607,25 +5723,104 @@ async fn run_cli() -> Result<()> {
                     evaluator_binary,
                     cogfabric::store::praxis_candidate_evaluations::MAX_EVALUATOR_BYTES,
                 )?;
-                serde_json::to_value(store.record_praxis_candidate_evaluation(
-                    candidate_id,
-                    &bytes,
-                    &evaluator_bytes,
-                    *approve,
-                    &cfg.home.join("training-artifacts"),
-                )?)?
+                if let Some(snapshot) = snapshot {
+                    let snapshot_bytes = security::read_regular_bytes(
+                        snapshot,
+                        cogfabric::store::praxis_candidate_evaluations::MAX_EXTERNAL_SNAPSHOT_BYTES,
+                    )?;
+                    let map_path = map
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("External snapshot recording requires --map"))?;
+                    let scenario_path = scenarios.as_ref().ok_or_else(|| {
+                        anyhow!("External snapshot recording requires --scenarios")
+                    })?;
+                    let map_bytes = security::read_regular_bytes(
+                        map_path,
+                        cogfabric::store::praxis_candidate_evaluations::MAX_EXTERNAL_SOURCE_FILE_BYTES,
+                    )?;
+                    let scenario_bytes = security::read_regular_bytes(
+                        scenario_path,
+                        cogfabric::store::praxis_candidate_evaluations::MAX_EXTERNAL_SOURCE_FILE_BYTES,
+                    )?;
+                    serde_json::to_value(store.record_external_praxis_candidate_evaluation(
+                        cogfabric::store::praxis_candidate_evaluations::PraxisExternalEvaluationRecord {
+                            candidate_id,
+                            report_bytes: &bytes,
+                            snapshot_bytes: &snapshot_bytes,
+                            map_bytes: &map_bytes,
+                            scenario_bytes: &scenario_bytes,
+                            evaluator_binary_bytes: &evaluator_bytes,
+                            human_approve: *approve,
+                            artifact_root: &cfg.home.join("training-artifacts"),
+                        },
+                    )?)?
+                } else {
+                    ensure!(
+                        map.is_none() && scenarios.is_none(),
+                        "--map and --scenarios require --snapshot"
+                    );
+                    serde_json::to_value(store.record_praxis_candidate_evaluation(
+                        candidate_id,
+                        &bytes,
+                        &evaluator_bytes,
+                        *approve,
+                        &cfg.home.join("training-artifacts"),
+                    )?)?
+                }
             }
             NativeCandidateAction::RunPraxisEvaluation {
                 candidate_id,
+                snapshot,
+                map,
+                scenarios,
                 evaluator_binary,
                 approve,
-            } => serde_json::to_value(run_and_record_praxis_candidate_evaluation(
+            } => run_and_record_praxis_candidate_evaluation(
                 &store,
                 &cfg,
                 candidate_id,
                 evaluator_binary,
+                PraxisEvaluationOverrides {
+                    snapshot: snapshot.as_deref(),
+                    map: map.as_deref(),
+                    scenarios: scenarios.as_deref(),
+                },
                 *approve,
-            )?)?,
+            )?,
+            NativeCandidateAction::PraxisExternalEvaluation { evaluation_id } => {
+                serde_json::to_value(store.external_praxis_candidate_evaluation(evaluation_id)?)?
+            }
+            NativeCandidateAction::PraxisExternalEvaluations { candidate_id } => {
+                serde_json::to_value(store.external_praxis_candidate_evaluations(candidate_id)?)?
+            }
+            NativeCandidateAction::PraxisExternalEvaluationReport { evaluation_id } => {
+                let bytes = store.external_praxis_candidate_evaluation_report(evaluation_id)?;
+                use std::io::Write;
+                std::io::stdout().write_all(&bytes)?;
+                return Ok(());
+            }
+            NativeCandidateAction::PraxisExternalEvaluationSnapshot { evaluation_id } => {
+                let bytes = store.external_praxis_candidate_evaluation_snapshot(evaluation_id)?;
+                use std::io::Write;
+                std::io::stdout().write_all(&bytes)?;
+                return Ok(());
+            }
+            NativeCandidateAction::PraxisExternalEvaluationSources {
+                evaluation_id,
+                map_output,
+                scenarios_output,
+            } => {
+                let (map_bytes, scenario_bytes) =
+                    store.external_praxis_candidate_evaluation_sources(evaluation_id)?;
+                write_new_private_file(map_output, &map_bytes, 0o400)?;
+                write_new_private_file(scenarios_output, &scenario_bytes, 0o400)?;
+                serde_json::to_value(json!({
+                    "map_output": map_output,
+                    "scenarios_output": scenarios_output,
+                    "map_sha256": format!("{:x}", Sha256::digest(&map_bytes)),
+                    "scenario_sha256": format!("{:x}", Sha256::digest(&scenario_bytes)),
+                }))?
+            }
             NativeCandidateAction::PraxisEvaluation { evaluation_id } => {
                 serde_json::to_value(store.praxis_candidate_evaluation(evaluation_id)?)?
             }
