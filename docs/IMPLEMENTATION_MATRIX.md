@@ -1,5 +1,21 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Praxis graph-path dispatch contract — 2026-12-14
+
+**Status: Partial / Experimental.** `praxis_graph_dispatch_schema.rs` defines
+a distinct 13-feature contract for bounded graph structure, Rust-validated
+Solver/pair availability and remaining call/cycle budgets, plus a three-action
+Solver, Solver/Critic pair or reject output. Its decoder masks unavailable
+routes and retains the raw proposal. Artifact construction and loading pin the
+exact new observation/action schema and dimensions. Tests cover feature
+encoding, malformed budgets, route masking and schema-bound artifacts. No graph
+dispatcher trainer, candidate registration, durable job profile or Engine
+route consumes this contract yet; graph tasks still enter the direct Noesis
+route. The separate Maze4x4 Praxis contract is unchanged.
+
+Relevant files: `crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs`,
+`crates/cogfabric-jev-model/src/graph_path_schema.rs`.
+
 ## Gap-bound Expert Requirements — 2026-12-14
 
 **Status: Partial / Experimental.** Schema 28 stores immutable expert

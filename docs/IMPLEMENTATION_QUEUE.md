@@ -25,6 +25,13 @@ route. Dispatcher and executor admission use the task mode's remaining calls
 and cycles. A STANDARD-mode regression confirms a one-cycle mode cannot spend
 that cycle on dispatch and then execute a Solver or pair over budget.
 
+A separate graph-path Praxis dispatch contract now encodes bounded graph shape,
+Rust-validated Solver/pair availability, and remaining call/cycle budget. Its
+three-action decoder masks unavailable routes; artifact construction and
+loading pin the new schema and dimensions. This contract is tested in the model
+crate, but it has no matching trainer, candidate registration, durable job
+profile or Engine integration. Graph tasks therefore still bypass Praxis.
+
 The graph-path schema now has a distinct Critic proposal input contract, and
 `research/jev-lab/src/bin/noesis_graph_critic.rs` trains/reloads a separate
 CPU artifact on deterministic route corruptions. Its optimizer checkpoint
@@ -132,10 +139,14 @@ documents the simplified `W`-as-blocked mapping, and skips locally unreachable
 cropped cases. This audit is not an independent evaluator or domain review;
 dispatcher labels and availability remain CGF-authored.
 
-**Next verifiable slice:** obtain independent review of the external task
-contract and define a genuinely independent source of executor-availability and
-dispatch labels. The external ledger does not supply those labels or establish
-learned evaluation. The durable pair selection/reload path, revision
+**Next verifiable slice:** implement the distinct graph dispatcher trainer and
+durable candidate lifecycle, then route ordinary graph tasks through it with
+exact candidate pins, budget admission, cancellation and compiled verification.
+Keep that work separate from the Maze4x4 schema. The external ledger does not
+supply independently sourced executor-availability or dispatch labels, and
+same-runner evaluation is not independent evaluation. Obtain independent
+review of the task contract and label source before making quality claims. The
+durable pair selection/reload path, revision
 exhaustion, active-task pinning, replacement and rollback are now covered with
 fixture artifacts; all calls remain under the original task budgets and the
 compiled checker remains authoritative. The held-inference case establishes

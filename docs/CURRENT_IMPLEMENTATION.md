@@ -1,5 +1,17 @@
 # Current Rust implementation
 
+## Praxis graph-path dispatch schema — 2026-12-14
+
+`crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs` now defines a
+task contract separate from the 4×4 maze dispatcher. It encodes bounded graph
+structure, exact booleans for Rust-validated executor availability, and
+remaining call/cycle budget into 13 features. The action decoder preserves the
+model's raw proposal while masking unavailable Solver and Solver/Critic pair
+routes. Artifact construction and loading pin the schema and dimensions; unit
+tests cover encoding, malformed budgets, masking and artifact validation. This
+schema is not yet wired to a trainer, native candidate, durable job or Engine
+graph route; graph tasks still use the existing direct Noesis path.
+
 ## Graph-path Critic proposal schema — 2026-12-14
 
 The graph-path schema accepts a distinct
