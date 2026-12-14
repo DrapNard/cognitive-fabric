@@ -136,6 +136,13 @@ can prepare the gap report; existing model-selection authority and startup
 approval gates remain separate. Artifact and evaluator hashes provide
 integrity/provenance checks, not attestation, safety or competence evidence.
 
+Praxis held-out report ingestion recomputes the canonical snapshot digest and
+all 18 candidate decisions before recording the report, so caller-supplied
+scores cannot be substituted for the exact artifact's outputs. The supplied
+evaluator digest still does not attest that the binary generated the report;
+the synthetic snapshot and route teacher are project-authored, and evaluation
+does not grant authority or establish safety.
+
 ## Native selection and rollback pins
 
 Selection history is append-only, capability/role scoped and revision checked.

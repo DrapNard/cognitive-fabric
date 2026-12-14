@@ -2106,55 +2106,37 @@ mod tests {
             cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID
         );
         let evaluator_binary = b"praxis evaluator test executable";
-        let evaluation_report = serde_json::to_vec(&json!({
-            "format_version":1,
-            "evaluator_id":"jev_lab.praxis_maze_dispatch_evaluator",
-            "evaluator_revision":"0.1.0",
-            "evaluator_execution":"standalone Rust CLI binary",
-            "evaluator_sha256":hash(evaluator_binary),
-            "artifact_sha256":candidate.artifact_sha256,
-            "architecture_id":cogfabric_jev_model::ARTIFACT_ARCHITECTURE_ID,
-            "architecture_revision":"2",
-            "artifact_format_version":loaded.manifest.format_version,
-            "role":"praxis",
-            "observation_schema_id":loaded.manifest.observation_schema_id,
-            "action_schema_id":loaded.manifest.action_schema_id,
-            "snapshot_sha256":hash(b"fixed held-out snapshot"),
-            "snapshot_split":"held_out_test",
-            "snapshot_generator_id":"jev_lab.praxis_maze_dispatch_snapshot",
-            "snapshot_generator_revision":"1",
-            "cases":18,
-            "teacher_matches":10,
-            "feasible_dispatches":18,
-            "resource_device":"cpu",
-            "max_inference_calls":18,
-            "inference_calls":18,
-            "max_wall_millis":30000,
-            "elapsed_millis":3,
-            "metric_name":"held_out_teacher_agreement",
-            "metric_value":10.0/18.0,
-            "feasibility_rate":1.0,
-            "independent_evaluation":false,
-            "independence_limit":"Project-authored cases; separate execution does not establish independent authorship, external provenance, trusted execution, neural safety, or general competence.",
-            "case_scores":(0..18).map(|index| {
-                let expected = if index < 10 { 0_u8 } else { 1_u8 };
-                let selected = if index < 10 { expected } else { 0_u8 };
-                json!({
-                    "case_id":format!("praxis-heldout-{index:03}"),
-                    "raw_action":0,
-                    "selected_action":selected,
-                    "teacher_action":expected,
-                    "selected_action_feasible":true
-                })
-            }).collect::<Vec<_>>()
-        }))
+        let evaluation_report = crate::store::praxis_candidate_evaluations::report_bytes_for_test(
+            &loaded,
+            &candidate.artifact_sha256,
+            &hash(evaluator_binary),
+        )
         .unwrap();
+        let report_value: serde_json::Value = serde_json::from_slice(&evaluation_report).unwrap();
         assert!(store
             .record_praxis_candidate_evaluation(
                 &candidate.id,
                 &evaluation_report,
                 evaluator_binary,
                 false,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .praxis_candidate_evaluations(&candidate.id)
+            .unwrap()
+            .is_empty());
+        let mut altered_report = report_value.clone();
+        let raw_action = altered_report["case_scores"][0]["raw_action"]
+            .as_u64()
+            .unwrap() as u8;
+        altered_report["case_scores"][0]["raw_action"] = json!((raw_action + 1) % 3);
+        assert!(store
+            .record_praxis_candidate_evaluation(
+                &candidate.id,
+                &serde_json::to_vec(&altered_report).unwrap(),
+                evaluator_binary,
+                true,
                 &artifact_root,
             )
             .is_err());
@@ -2175,7 +2157,10 @@ mod tests {
         assert_eq!(recorded.artifact_sha256, candidate.artifact_sha256);
         assert!(!recorded.independent_evaluation);
         assert_eq!(recorded.cases, 18);
-        assert_eq!(recorded.teacher_matches, 10);
+        assert_eq!(
+            recorded.teacher_matches,
+            report_value["teacher_matches"].as_u64().unwrap() as u32
+        );
         assert_eq!(
             store
                 .praxis_candidate_evaluation_report(&recorded.id)

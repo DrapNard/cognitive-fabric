@@ -55,9 +55,13 @@ checks the exact artifact and snapshot hashes, loads the fixed Praxis schema on
 CPU, and writes a new read-only report. It reports learned-policy agreement
 with the project-authored route teacher separately from route-feasibility.
 `src/store/praxis_candidate_evaluations.rs` validates the report against the
-exact inactive Praxis artifact and evaluator digest, then appends the exact
-report bytes/hash and metadata to schema 24. Recording requires explicit
-operator approval; inspection and export verify report integrity.
+exact inactive Praxis artifact and evaluator digest, recomputes all 18 case
+outputs from that exact artifact and canonical snapshot, and rejects any
+report whose snapshot hash or per-case decisions differ. It then appends the
+exact report bytes/hash and metadata to schema 24. Recording requires explicit
+operator approval; inspection and export verify report integrity. This replay
+checks submitted results but does not prove that the supplied evaluator binary
+generated the report.
 
 The standalone evaluator was run on the retained trained Praxis v2 artifact
 (SHA-256 `1b37eb4b…e76f318e`) and fixed snapshot SHA-256
@@ -68,7 +72,8 @@ registry; candidate `4732360f-…-46e3f50e6360` remained inactive. The synthetic
 snapshot and teacher are project-authored. A separate binary and caller-supplied
 hash do not establish independent authorship, external provenance, trusted
 execution, useful learned competence, neural safety, or general reasoning. The
-ledger does not gate candidate selection or activation.
+ledger does not gate candidate selection or activation, and keeps
+`independent_evaluation=false`.
 
 ## Native candidate options in capability lookup — 2026-12-13
 

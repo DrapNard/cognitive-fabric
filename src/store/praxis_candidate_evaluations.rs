@@ -2,6 +2,13 @@
 
 use super::{now, sha256, Store};
 use anyhow::{ensure, Result};
+use cogfabric_jev_model::{
+    praxis_task_schema::{
+        select_feasible_action, MazeExecutorAction, MazeExecutorObservation, ACTION_SCHEMA_ID,
+        OBSERVATION_SCHEMA_ID,
+    },
+    LoadedJevArtifact,
+};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -42,7 +49,7 @@ pub struct PraxisCandidateEvaluation {
     pub created: f64,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PraxisEvaluationReport {
     format_version: u16,
@@ -77,7 +84,7 @@ struct PraxisEvaluationReport {
     case_scores: Vec<PraxisCaseScore>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PraxisCaseScore {
     case_id: String,
@@ -85,6 +92,202 @@ struct PraxisCaseScore {
     selected_action: u8,
     teacher_action: u8,
     selected_action_feasible: bool,
+}
+
+#[derive(Serialize)]
+struct PraxisHeldOutSnapshot {
+    format_version: u16,
+    generator_id: String,
+    generator_revision: String,
+    split: String,
+    cases: Vec<PraxisHeldOutCase>,
+}
+
+#[derive(Serialize)]
+struct PraxisHeldOutCase {
+    case_id: String,
+    observation: MazeExecutorObservation,
+}
+
+fn fixed_held_out_snapshot() -> PraxisHeldOutSnapshot {
+    // Keep this contract aligned with the published evaluator snapshot. Store
+    // recomputes its canonical hash and candidate outputs before accepting a
+    // caller-supplied report.
+    let rows = [
+        (0x0000, 0, 15, false, false, 0, 1),
+        (0x0000, 0, 15, true, false, 1, 1),
+        (0x0000, 0, 15, true, true, 3, 4),
+        (0x0000, 0, 15, true, false, 2, 4),
+        (0x0840, 1, 14, true, true, 4, 8),
+        (0x1248, 2, 13, true, false, 2, 3),
+        (0x2244, 3, 12, false, true, 3, 3),
+        (0x0a50, 4, 11, true, true, 8, 8),
+        (0x4108, 5, 10, true, false, 1, 4),
+        (0x1806, 6, 9, false, false, 4, 4),
+        (0x3081, 7, 8, true, true, 3, 3),
+        (0x050a, 8, 7, true, false, 2, 2),
+        (0x2142, 9, 6, true, true, 4, 4),
+        (0x0844, 10, 5, false, true, 3, 5),
+        (0x1210, 11, 4, true, false, 1, 1),
+        (0x4480, 12, 3, true, true, 3, 8),
+        (0x2008, 13, 2, true, false, 4, 6),
+        (0x0182, 14, 1, false, false, 0, 2),
+    ];
+    PraxisHeldOutSnapshot {
+        format_version: 1,
+        generator_id: "jev_lab.praxis_maze_dispatch_snapshot".into(),
+        generator_revision: "1".into(),
+        split: "held_out_test".into(),
+        cases: rows
+            .into_iter()
+            .enumerate()
+            .map(
+                |(index, (walls, start, goal, solver, pair, remaining, limit))| PraxisHeldOutCase {
+                    case_id: format!("praxis-heldout-{index:03}"),
+                    observation: MazeExecutorObservation {
+                        walls: walls & !(1 << start) & !(1 << goal),
+                        start,
+                        goal,
+                        solver_available: solver,
+                        pair_available: pair,
+                        remaining_calls: remaining,
+                        call_limit: limit,
+                    },
+                },
+            )
+            .collect(),
+    }
+}
+
+fn recompute_report_outputs(model: &LoadedJevArtifact) -> Result<(String, Vec<PraxisCaseScore>)> {
+    ensure!(
+        model.manifest.observation_schema_id == OBSERVATION_SCHEMA_ID
+            && model.manifest.action_schema_id.as_deref() == Some(ACTION_SCHEMA_ID),
+        "Praxis candidate does not implement the fixed held-out evaluator schema"
+    );
+    let snapshot = fixed_held_out_snapshot();
+    let snapshot_bytes = serde_json::to_vec_pretty(&snapshot)?;
+    let mut expected_scores = Vec::with_capacity(snapshot.cases.len());
+    for case in snapshot.cases {
+        let observation = case.observation;
+        let encoded = observation.encode()?;
+        let state = vec![0.0; model.manifest.hidden_width];
+        let peer = vec![0.0; model.manifest.message_width];
+        let output = model.infer_step(&encoded, &state, &peer)?;
+        let (proposed, selected, _) = select_feasible_action(&output.proposal_logits, observation)?;
+        let expected = teacher_action(
+            observation,
+            shortest_distance(observation.walls, observation.start, observation.goal),
+        );
+        expected_scores.push(PraxisCaseScore {
+            case_id: case.case_id,
+            raw_action: proposed as u8,
+            selected_action: selected as u8,
+            teacher_action: expected as u8,
+            selected_action_feasible: observation.validate_action(selected).is_ok(),
+        });
+    }
+    Ok((sha256(&snapshot_bytes), expected_scores))
+}
+
+fn verify_report_outputs(report: &PraxisEvaluationReport, model: &LoadedJevArtifact) -> Result<()> {
+    let (snapshot_sha256, case_scores) = recompute_report_outputs(model)?;
+    ensure!(
+        report.snapshot_sha256 == snapshot_sha256,
+        "Praxis report snapshot digest does not match the fixed held-out inputs"
+    );
+    ensure!(
+        report.case_scores == case_scores,
+        "Praxis report case outputs do not match inference from the exact candidate artifact"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn report_bytes_for_test(
+    model: &LoadedJevArtifact,
+    artifact_sha256: &str,
+    evaluator_sha256: &str,
+) -> Result<Vec<u8>> {
+    let (snapshot_sha256, case_scores) = recompute_report_outputs(model)?;
+    let cases = u32::try_from(case_scores.len())?;
+    let teacher_matches = case_scores
+        .iter()
+        .filter(|score| score.selected_action == score.teacher_action)
+        .count() as u32;
+    let report = PraxisEvaluationReport {
+        format_version: 1,
+        evaluator_id: "jev_lab.praxis_maze_dispatch_evaluator".into(),
+        evaluator_revision: "0.1.0".into(),
+        evaluator_execution: "standalone Rust CLI binary".into(),
+        evaluator_sha256: evaluator_sha256.into(),
+        artifact_sha256: artifact_sha256.into(),
+        architecture_id: model.manifest.architecture_id.clone(),
+        architecture_revision: model.manifest.architecture_revision.clone(),
+        artifact_format_version: model.manifest.format_version,
+        role: "praxis".into(),
+        observation_schema_id: model.manifest.observation_schema_id.clone(),
+        action_schema_id: model
+            .manifest
+            .action_schema_id
+            .clone()
+            .unwrap_or_default(),
+        snapshot_sha256,
+        snapshot_split: "held_out_test".into(),
+        snapshot_generator_id: "jev_lab.praxis_maze_dispatch_snapshot".into(),
+        snapshot_generator_revision: "1".into(),
+        cases,
+        teacher_matches,
+        feasible_dispatches: cases,
+        resource_device: "cpu".into(),
+        max_inference_calls: cases,
+        inference_calls: cases,
+        max_wall_millis: 30_000,
+        elapsed_millis: 1,
+        metric_name: "held_out_teacher_agreement".into(),
+        metric_value: f64::from(teacher_matches) / f64::from(cases),
+        feasibility_rate: 1.0,
+        independent_evaluation: false,
+        independence_limit: "Project-authored synthetic cases; separate execution does not establish independent authorship, external provenance, trusted execution, neural safety, or general competence.".into(),
+        case_scores,
+    };
+    Ok(serde_json::to_vec_pretty(&report)?)
+}
+
+fn teacher_action(observation: MazeExecutorObservation, distance: usize) -> MazeExecutorAction {
+    match (observation.solver_available, observation.pair_available) {
+        (false, false) => MazeExecutorAction::Reject,
+        (false, true) => MazeExecutorAction::SolverCriticPair,
+        (true, false) => MazeExecutorAction::NativeSolver,
+        (true, true) if distance >= 6 => MazeExecutorAction::SolverCriticPair,
+        (true, true) => MazeExecutorAction::NativeSolver,
+    }
+}
+
+fn shortest_distance(walls: u16, start: u8, goal: u8) -> usize {
+    let mut distances = [usize::MAX; 16];
+    let mut queue = std::collections::VecDeque::from([start as usize]);
+    distances[start as usize] = 0;
+    while let Some(cell) = queue.pop_front() {
+        if cell == goal as usize {
+            return distances[cell];
+        }
+        let row = cell / 4;
+        let col = cell % 4;
+        let neighbors = [
+            (row > 0).then_some(cell.wrapping_sub(4)),
+            (row < 3).then_some(cell + 4),
+            (col > 0).then_some(cell.wrapping_sub(1)),
+            (col < 3).then_some(cell + 1),
+        ];
+        for next in neighbors.into_iter().flatten() {
+            if walls & (1 << next) == 0 && distances[next] == usize::MAX {
+                distances[next] = distances[cell] + 1;
+                queue.push_back(next);
+            }
+        }
+    }
+    16
 }
 
 fn valid_sha(value: &str) -> bool {
@@ -219,6 +422,7 @@ impl Store {
                     == Some(report.action_schema_id.as_str()),
             "Praxis report schema does not match the candidate artifact"
         );
+        verify_report_outputs(&report, &loaded)?;
 
         let report_sha256 = sha256(report_bytes);
         let created = now();
@@ -333,6 +537,9 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cogfabric_jev_model::{
+        checkpoint_bytes, cpu_device, ArtifactManifest, CognitiveRole, PraxisModel,
+    };
 
     fn valid_report(evaluator_binary: &[u8]) -> PraxisEvaluationReport {
         PraxisEvaluationReport {
@@ -400,5 +607,52 @@ mod tests {
         assert!(validate_report(&duplicate_case, &sha256(binary)).is_err());
 
         assert!(validate_report(&report, &sha256(b"different binary")).is_err());
+    }
+
+    #[test]
+    fn praxis_report_outputs_are_recomputed_from_the_exact_candidate() {
+        let device = cpu_device();
+        let model = PraxisModel::new(
+            cogfabric_jev_model::praxis_task_schema::OBSERVATION_WIDTH,
+            16,
+            8,
+            cogfabric_jev_model::praxis_task_schema::ACTION_COUNT,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = checkpoint_bytes(&model).unwrap();
+        let manifest = ArtifactManifest::for_praxis_maze_executor_dispatch(
+            "praxis.evaluation-recompute-test",
+            &model,
+            1,
+            &checkpoint,
+        )
+        .unwrap();
+        let loaded = LoadedJevArtifact::load_bytes(
+            &manifest.to_json_bytes().unwrap(),
+            &checkpoint,
+            CognitiveRole::Praxis,
+            device,
+        )
+        .unwrap();
+
+        let (snapshot_sha256, case_scores) = recompute_report_outputs(&loaded).unwrap();
+        assert_eq!(
+            snapshot_sha256,
+            "28f2640c79be62f67d9eae4185f098824c58aecccdfc6867e74902974abf263e"
+        );
+        let mut report = valid_report(b"evaluator");
+        report.snapshot_sha256 = snapshot_sha256;
+        report.teacher_matches = case_scores
+            .iter()
+            .filter(|score| score.selected_action == score.teacher_action)
+            .count() as u32;
+        report.metric_value = f64::from(report.teacher_matches) / f64::from(report.cases);
+        report.case_scores = case_scores;
+        validate_report(&report, &sha256(b"evaluator")).unwrap();
+        verify_report_outputs(&report, &loaded).unwrap();
+
+        report.case_scores[0].raw_action = (report.case_scores[0].raw_action + 1) % 3;
+        assert!(verify_report_outputs(&report, &loaded).is_err());
     }
 }

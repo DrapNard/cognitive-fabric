@@ -40,10 +40,16 @@ its default FAST budget cannot fit a subsequent Noesis call, while RESEARCH
 fits the demonstrated three-role pair. Same-runner dispatch scores are not
 independent evidence.
 
-**Next verifiable slice:** independently evaluate the exact Praxis candidate
-and route-conditioned held-out cases; improve standalone Solver performance
-without weakening the checker; and connect the other Noesis roles and broader
-task families to bounded Praxis orchestration. Keep candidate evaluation and
+Praxis report ingestion now recomputes the canonical 18-case snapshot digest
+and each route decision from the exact inactive candidate artifact before
+recording a caller-supplied report. This rejects fabricated scores but does not
+attest that the supplied evaluator binary produced the report, and the cases
+and teacher remain project-authored.
+
+**Next verifiable slice:** add an externally reviewed route snapshot and
+evaluator execution receipt; improve standalone Solver performance without
+weakening the checker; and connect the other Noesis roles and broader task
+families to bounded Praxis orchestration. Keep candidate evaluation and
 approval provenance distinct from task verification.
 
 Evidence to advance: `crates/cogfabric-jev-model/src/praxis_task_schema.rs`,
@@ -124,12 +130,12 @@ are project-authored synthetic fixtures and do not establish neural safety or
 general competence. Sensitive neural promotion remains gated.
 
 **Next verifiable slice:** bind an evaluator execution receipt to the exact
-binary, candidate, snapshot and resource budget without relying solely on a
-caller-supplied report, then introduce an externally reviewed snapshot source.
-The recorded 15/18 result on one 18-case synthetic snapshot validates the
-evaluator path only. Independent authorship, trusted execution, safety and
-general competence remain open; a separate executable alone does not solve
-them.
+binary, candidate, snapshot and resource budget. Store-side replay now checks
+candidate outputs but does not prove which process generated the report. Then
+introduce an externally reviewed snapshot source. The recorded 15/18 result on
+one 18-case synthetic snapshot validates the evaluator path only. Independent
+authorship, trusted execution, safety and general competence remain open; a
+separate executable alone does not solve them.
 
 Evidence to advance: `research/jev-lab/src/bin/noesis_pair_evaluator.rs`,
 `src/store/noesis_pair_candidates.rs`, `src/evaluation.rs`, and the security and
