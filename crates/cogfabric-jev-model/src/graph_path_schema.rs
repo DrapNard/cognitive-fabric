@@ -15,6 +15,10 @@ pub const GRAPH_PATH_EDGE_LIMIT: usize = 256;
 pub const GRAPH_PATH_OBSERVATION_WIDTH: usize = 4;
 pub const GRAPH_PATH_CANDIDATE_WIDTH: usize = 1;
 pub const GRAPH_PATH_OUTPUT_WIDTH: usize = GRAPH_PATH_NODE_LIMIT;
+/// Fixed recurrent state width for graph-path Solver artifacts. Pinning these
+/// widths in the task schema keeps serialized artifacts and runners compatible.
+pub const GRAPH_PATH_HIDDEN_WIDTH: usize = 24;
+pub const GRAPH_PATH_MESSAGE_WIDTH: usize = 12;
 
 /// A directed, unweighted graph with stable integer action identities. The
 /// external task parser maps declared node names to these canonical indices.

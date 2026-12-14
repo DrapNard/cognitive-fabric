@@ -7,7 +7,10 @@
 directed graph identities, adjacency attention, fixed feature/action widths,
 shortest-successor supervision labels, zero candidate features, and a decoder
 that only follows declared unvisited edges. `ModularNoesisManifest` accepts
-this schema only with the exact observation, candidate and action dimensions.
+this schema only with the exact observation, candidate, hidden-state, message,
+and action dimensions. The schema pins hidden width 24 and message width 12 so
+the future trainer and native runner cannot silently load incompatible graph
+artifacts.
 The existing `path:` criterion compiles into this typed graph representation
 during strict parsing; the existing Rust shortest-path checker remains the
 acceptance authority. All 40 `cogfabric-jev-model` tests and all 6

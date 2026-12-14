@@ -1020,6 +1020,10 @@ impl ModularNoesisManifest {
                                 == super::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH
                             && self.candidate_width
                                 == super::graph_path_schema::GRAPH_PATH_CANDIDATE_WIDTH
+                            && self.hidden_width
+                                == super::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH
+                            && self.message_width
+                                == super::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH
                             && self.output_width
                                 == super::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH)
                 })
@@ -1438,8 +1442,8 @@ mod tests {
             NoesisMechanism::Solver,
             super::super::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
             super::super::graph_path_schema::GRAPH_PATH_CANDIDATE_WIDTH,
-            16,
-            4,
+            super::super::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH,
+            super::super::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH,
             super::super::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
             &device,
         )
@@ -1455,9 +1459,15 @@ mod tests {
         manifest.task_schema_id =
             Some(super::super::graph_path_schema::GRAPH_PATH_SCHEMA_ID.to_owned());
         assert!(manifest.to_json_bytes().is_ok());
-        let mut wrong_width = manifest;
+        let mut wrong_width = manifest.clone();
         wrong_width.output_width = 5;
         assert!(wrong_width.to_json_bytes().is_err());
+        let mut wrong_hidden = manifest.clone();
+        wrong_hidden.hidden_width = 17;
+        assert!(wrong_hidden.to_json_bytes().is_err());
+        let mut wrong_message = manifest;
+        wrong_message.message_width = 8;
+        assert!(wrong_message.to_json_bytes().is_err());
     }
 
     #[test]
