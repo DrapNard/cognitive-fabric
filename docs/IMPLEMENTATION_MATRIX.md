@@ -9806,10 +9806,18 @@ subprocess regression kills the child immediately after report/event commit,
 then verifies the report and single event survive and replay returns the same
 evaluation ID. The test-only commit barrier is not included in production.
 
+Pair selection and rollback are revision-guarded append-only transactions.
+`pair_selection_and_rollback_survive_process_death` kills the selector after
+revision 1 commits, verifies a stale revision-0 retry cannot extend history,
+then creates revision 2 and kills the rollback child after revision 3 commits.
+Reopening shows the exact rollback target and a stale revision-2 retry leaves
+history at three entries. Candidates remain inactive; this records the host
+selection pin and does not prove process loading or Engine activation.
+
 Validation: the focused process-death test passes, along with
 `cargo fmt --all -- --check`, `cargo check --all-targets`,
 `cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, and
-`git diff --check`. The library suite reports 987 passed and 2 ignored. These
+`git diff --check`. The library suite reports 988 passed and 2 ignored. These
 tests cover the Praxis maze-dispatch and Solver/Critic pair registration paths
-and pair evaluation persistence. Selection and rollback crash boundaries
-remain untested.
+and the Solver/Critic pair evaluation, selection and rollback paths. Native
+single-candidate selection/rollback crash boundaries remain untested.

@@ -1272,6 +1272,8 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        #[cfg(test)]
+        noesis_pair_selection_commit_test_barrier()?;
         drop(connection);
         self.noesis_pair_candidate_selection(&selection.id)
     }
@@ -1340,6 +1342,8 @@ impl Store {
         };
         insert_pair_selection(&tx, &selection)?;
         tx.commit()?;
+        #[cfg(test)]
+        noesis_pair_selection_commit_test_barrier()?;
         drop(connection);
         self.noesis_pair_candidate_selection(&selection.id)
     }
@@ -1433,6 +1437,26 @@ fn noesis_pair_evaluation_commit_test_barrier() -> Result<()> {
         .open(marker)?;
     use std::io::Write;
     file.write_all(b"Noesis pair evaluation committed")?;
+    file.sync_all()?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+fn noesis_pair_selection_commit_test_barrier() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(marker) = std::env::var_os("CGF_TEST_NOESIS_PAIR_SELECTION_COMMIT_BARRIER") else {
+        return Ok(());
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)?;
+    use std::io::Write;
+    file.write_all(b"Noesis pair selection committed")?;
     file.sync_all()?;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -2034,6 +2058,200 @@ mod tests {
             )
             .unwrap();
         assert_eq!(registration_events, 1);
+        std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
+    }
+
+    fn kill_after_pair_selection_commit(
+        database: &Path,
+        candidate: &NoesisPairCandidate,
+        artifact_root: &Path,
+        action: &str,
+        rollback_target: Option<&str>,
+        marker: &Path,
+    ) {
+        const CHILD_DB: &str = "CGF_TEST_PAIR_SELECTION_CHILD_DB";
+        const CHILD_ID: &str = "CGF_TEST_PAIR_SELECTION_CHILD_ID";
+        const CHILD_VERSION: &str = "CGF_TEST_PAIR_SELECTION_CHILD_VERSION";
+        const CHILD_ARTIFACT: &str = "CGF_TEST_PAIR_SELECTION_CHILD_ARTIFACT";
+        const CHILD_ROOT: &str = "CGF_TEST_PAIR_SELECTION_CHILD_ROOT";
+        const CHILD_ACTION: &str = "CGF_TEST_PAIR_SELECTION_CHILD_ACTION";
+        const CHILD_TARGET: &str = "CGF_TEST_PAIR_SELECTION_CHILD_TARGET";
+        const BARRIER: &str = "CGF_TEST_NOESIS_PAIR_SELECTION_COMMIT_BARRIER";
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "pair_selection_and_rollback_survive_process_death",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, database)
+            .env(CHILD_ID, &candidate.id)
+            .env(CHILD_VERSION, candidate.version.to_string())
+            .env(CHILD_ARTIFACT, &candidate.artifact_sha256)
+            .env(CHILD_ROOT, artifact_root)
+            .env(CHILD_ACTION, action)
+            .env(BARRIER, marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(target) = rollback_target {
+            command.env(CHILD_TARGET, target);
+        }
+        let mut child = command.spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(None) if marker.exists() => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out waiting for committed pair {action}");
+                }
+                Ok(Some(status)) => {
+                    panic!("pair {action} child exited before commit barrier: {status}")
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("failed to inspect pair {action} child: {error}");
+                }
+            }
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn pair_selection_and_rollback_survive_process_death() {
+        const CHILD_DB: &str = "CGF_TEST_PAIR_SELECTION_CHILD_DB";
+        const CHILD_ID: &str = "CGF_TEST_PAIR_SELECTION_CHILD_ID";
+        const CHILD_VERSION: &str = "CGF_TEST_PAIR_SELECTION_CHILD_VERSION";
+        const CHILD_ARTIFACT: &str = "CGF_TEST_PAIR_SELECTION_CHILD_ARTIFACT";
+        const CHILD_ROOT: &str = "CGF_TEST_PAIR_SELECTION_CHILD_ROOT";
+        const CHILD_ACTION: &str = "CGF_TEST_PAIR_SELECTION_CHILD_ACTION";
+        const CHILD_TARGET: &str = "CGF_TEST_PAIR_SELECTION_CHILD_TARGET";
+
+        if let Some(database) = std::env::var_os(CHILD_DB) {
+            let candidate_id = std::env::var(CHILD_ID).unwrap();
+            let version = std::env::var(CHILD_VERSION).unwrap().parse().unwrap();
+            let artifact_sha256 = std::env::var(CHILD_ARTIFACT).unwrap();
+            let artifact_root = std::path::PathBuf::from(std::env::var_os(CHILD_ROOT).unwrap());
+            let store = Store::open(&std::path::PathBuf::from(database)).unwrap();
+            match std::env::var(CHILD_ACTION).unwrap().as_str() {
+                "select" => {
+                    store
+                        .select_noesis_pair_candidate(
+                            &candidate_id,
+                            version,
+                            &artifact_sha256,
+                            0,
+                            true,
+                            &artifact_root,
+                        )
+                        .unwrap();
+                }
+                "rollback" => {
+                    let target = std::env::var(CHILD_TARGET).unwrap();
+                    store
+                        .rollback_noesis_pair_candidate_selection(&target, 2, true, &artifact_root)
+                        .unwrap();
+                }
+                other => panic!("unknown pair selection child action: {other}"),
+            }
+            panic!("pair selection commit barrier did not stop the child");
+        }
+
+        let (store, job, artifact_root) = completed_pair_job_on_disk(false, false, false);
+        let candidate = store
+            .register_noesis_pair_candidate(&job.id, &artifact_root)
+            .unwrap();
+        let database = artifact_root.parent().unwrap().join("fabric.sqlite3");
+        drop(store);
+
+        let select_marker = artifact_root
+            .parent()
+            .unwrap()
+            .join("pair-selection-committed");
+        kill_after_pair_selection_commit(
+            &database,
+            &candidate,
+            &artifact_root,
+            "select",
+            None,
+            &select_marker,
+        );
+        let store = Store::open(&database).unwrap();
+        let first = store
+            .current_noesis_pair_candidate_selection()
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.action, "select");
+        assert!(store
+            .select_noesis_pair_candidate(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert_eq!(
+            store
+                .noesis_pair_candidate_selection_history()
+                .unwrap()
+                .len(),
+            1
+        );
+        let second = store
+            .select_noesis_pair_candidate(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                1,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(second.revision, 2);
+        drop(store);
+
+        let rollback_marker = artifact_root
+            .parent()
+            .unwrap()
+            .join("pair-rollback-committed");
+        kill_after_pair_selection_commit(
+            &database,
+            &candidate,
+            &artifact_root,
+            "rollback",
+            Some(&first.id),
+            &rollback_marker,
+        );
+        let store = Store::open(&database).unwrap();
+        let history = store.noesis_pair_candidate_selection_history().unwrap();
+        assert_eq!(history.len(), 3);
+        let rollback = history.last().unwrap();
+        assert_eq!(rollback.revision, 3);
+        assert_eq!(rollback.action, "rollback");
+        assert_eq!(
+            rollback.rollback_target_selection_id.as_deref(),
+            Some(first.id.as_str())
+        );
+        assert!(store
+            .rollback_noesis_pair_candidate_selection(&first.id, 2, true, &artifact_root)
+            .is_err());
+        assert_eq!(
+            store
+                .noesis_pair_candidate_selection_history()
+                .unwrap()
+                .len(),
+            3
+        );
+        drop(store);
         std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
     }
 
