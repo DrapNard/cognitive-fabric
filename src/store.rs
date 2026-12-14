@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 30;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 31;
 
 const PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29: &str = r#"
 CREATE TABLE praxis_model_candidate_external_evaluations (
@@ -1646,6 +1646,24 @@ impl Store {
         }
         if version < 30 {
             tx.execute_batch(GRAPH_EXPLORER_EVALUATIONS_SCHEMA_V30)?;
+        }
+        if version < 31 {
+            let receipt_columns: (i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM pragma_table_info('native_model_candidate_evaluations') WHERE name IN ('execution_receipt_json','execution_receipt_sha256')), (SELECT count(*) FROM pragma_table_info('native_graph_explorer_candidate_evaluations') WHERE name IN ('execution_receipt_json','execution_receipt_sha256'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(receipt_columns.0, 0 | 2) && matches!(receipt_columns.1, 0 | 2),
+                "Native evaluation receipt migration is partially applied"
+            );
+            if receipt_columns.0 == 0 {
+                tx.execute_batch("ALTER TABLE native_model_candidate_evaluations ADD COLUMN execution_receipt_json TEXT; ALTER TABLE native_model_candidate_evaluations ADD COLUMN execution_receipt_sha256 TEXT;")?;
+            }
+            if receipt_columns.1 == 0 {
+                tx.execute_batch("ALTER TABLE native_graph_explorer_candidate_evaluations ADD COLUMN execution_receipt_json TEXT; ALTER TABLE native_graph_explorer_candidate_evaluations ADD COLUMN execution_receipt_sha256 TEXT;")?;
+            }
+            tx.pragma_update(None, "user_version", 31)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -3558,6 +3576,45 @@ mod tests {
         assert!(db
             .query_row("SELECT 1 FROM tasks WHERE id=?1", [&task], |_| Ok(()))
             .is_ok());
+        drop(db);
+        drop(migrated);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_thirty_migrates_native_evaluator_execution_receipts() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        store
+            .create_task("preserve schema 30 state", "standard")
+            .unwrap();
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch(
+                "ALTER TABLE native_model_candidate_evaluations DROP COLUMN execution_receipt_sha256;
+                 ALTER TABLE native_model_candidate_evaluations DROP COLUMN execution_receipt_json;
+                 ALTER TABLE native_graph_explorer_candidate_evaluations DROP COLUMN execution_receipt_sha256;
+                 ALTER TABLE native_graph_explorer_candidate_evaluations DROP COLUMN execution_receipt_json;
+                 PRAGMA user_version=30;",
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let migrated = Store::open(&path).unwrap();
+        let db = migrated.lock().unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let receipt_columns: i64 = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM pragma_table_info('native_model_candidate_evaluations') WHERE name IN ('execution_receipt_json','execution_receipt_sha256')) + (SELECT count(*) FROM pragma_table_info('native_graph_explorer_candidate_evaluations') WHERE name IN ('execution_receipt_json','execution_receipt_sha256'))",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(receipt_columns, 4);
         drop(db);
         drop(migrated);
         std::fs::remove_file(path).unwrap();

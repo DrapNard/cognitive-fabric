@@ -13,12 +13,22 @@ distinct from the proposal using a separate BFS implementation. Snapshot and
 artifact hashes are checked at the evaluator API and CLI boundaries, and the
 CLI writes reports as new read-only files.
 
-Schema 30 stores these reports in an append-only, quota bounded Explorer
-evaluation ledger. Recording pins the inactive `path.explore` candidate
+`native-candidate run-explorer-evaluation` now copies the inactive candidate,
+snapshot and operator-supplied evaluator executable into a private temporary
+directory and runs it without a shell under bounded-process limits. The CLI
+checks the supplied evaluator digest before and after the run and stores a
+hash-bound immutable execution receipt beside the report in schema 31. These limits cover process
+lifetime, CPU, address space and output size; they do not sandbox filesystem or
+network access. The receipt is host-local provenance, not an independent
+attestation.
+
+Schema 31 stores these reports and optional execution receipts in an
+append-only, quota-bounded Explorer evaluation ledger. Recording pins the
+inactive `path.explore` candidate
 version, artifact, evaluator contract, snapshot and metric; exact byte retries
 return the original row. This is separate held-out task evidence, not proof of
 external dataset independence, useful learned competence, evaluator
-attestation, or neural safety. Reports retain `independent_evaluation=false`.
+independence, or neural safety. Reports retain `independent_evaluation=false`.
 Store and evaluator smoke tests cover malformed snapshots, exact schema,
 bounded inference, mismatched hashes, role and artifact binding, idempotent
 recording, report integrity and append-only rows. The separate CLI has now
@@ -26,7 +36,10 @@ evaluated the prior durable 12,755-parameter artifact on 16 frozen layered
 graphs from a generator different from the trainer's fixed diamond-chain
 generator. It returned 15 distinct shortest routes (0.9375); the report was
 recorded for the exact inactive candidate in its disposable Store as evaluation
-`f618cab7-5817-4a0d-9247-bf26231df416`. This small, project-authored test
+`f618cab7-5817-4a0d-9247-bf26231df416`. The new supervised CLI path reran the
+same candidate on a fresh 16-case snapshot and persisted execution receipt
+`74999394c1f1b289be9654f57654f3c1999a0612977b02a41dfc0ecf9a12e29b` with the
+report, after 6,015 ms and exit code 0. This small, project-authored test
 remains limited functional evidence, not an independence or competence claim.
 Root `cargo fmt --all -- --check`, `cargo check --all-targets`,
 `cargo test --all-targets` and `cargo clippy --all-targets -- -D warnings` pass.

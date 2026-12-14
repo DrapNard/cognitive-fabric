@@ -70,7 +70,35 @@ pub struct NativeCandidateEvaluation {
     pub independent_evaluation: bool,
     pub report_sha256: String,
     pub report_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt: Option<NativeEvaluationExecutionReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt_sha256: Option<String>,
     pub created: f64,
+}
+
+/// Host-observed limits and hashes for one supervised local evaluator run.
+/// This is provenance, not a sandbox or an independent attestation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeEvaluationExecutionReceipt {
+    pub format_version: u16,
+    pub supervisor_id: String,
+    pub evaluator_sha256: String,
+    pub artifact_sha256: String,
+    pub snapshot_sha256: String,
+    pub report_sha256: String,
+    pub process_exit_codes: Vec<i32>,
+    pub timed_out: bool,
+    pub max_process_wall_millis: u32,
+    pub max_cpu_seconds: u32,
+    pub max_address_space_bytes: u64,
+    pub max_output_bytes_per_stream: u32,
+    pub max_snapshot_bytes: u32,
+    pub max_report_bytes: u32,
+    pub observed_wall_millis: u32,
+    pub stdout_bytes: u32,
+    pub stderr_bytes: u32,
 }
 
 /// Durable operator pin for an inactive native candidate. This is a startup
@@ -267,6 +295,35 @@ fn validate_graph_explorer_evaluation_report(report: &GraphExplorerEvaluationRep
     Ok(())
 }
 
+fn validate_native_evaluation_receipt(
+    receipt: &NativeEvaluationExecutionReceipt,
+    report: &GraphExplorerEvaluationReport,
+    report_bytes: &[u8],
+) -> Result<()> {
+    ensure!(
+        receipt.format_version == 1
+            && receipt.supervisor_id
+                == "cogfabric.native_candidate_cli.graph_explorer_evaluator.v1"
+            && receipt.evaluator_sha256 == report.evaluator_sha256
+            && receipt.artifact_sha256 == report.artifact_sha256
+            && receipt.snapshot_sha256 == report.snapshot_sha256
+            && receipt.report_sha256 == super::sha256(report_bytes)
+            && receipt.process_exit_codes == [0]
+            && !receipt.timed_out
+            && receipt.max_process_wall_millis == 30_000
+            && receipt.max_cpu_seconds == 30
+            && receipt.max_address_space_bytes == 1024 * 1024 * 1024
+            && receipt.max_output_bytes_per_stream == 64 * 1024
+            && receipt.max_snapshot_bytes == 64 * 1024
+            && receipt.max_report_bytes == MAX_NATIVE_EVALUATION_REPORT_BYTES as u32
+            && receipt.observed_wall_millis <= receipt.max_process_wall_millis
+            && receipt.stdout_bytes <= receipt.max_output_bytes_per_stream
+            && receipt.stderr_bytes <= receipt.max_output_bytes_per_stream,
+        "Execution receipt does not match the fixed graph Explorer supervisor contract"
+    );
+    Ok(())
+}
+
 fn validate_selection_key(capability: &str, role: &str) -> Result<()> {
     ensure!(
         crate::registry::identifier(capability)
@@ -352,6 +409,7 @@ impl Store {
                 candidate_id,
                 report_bytes,
                 report,
+                None,
             );
         }
         let report: SolverEvaluationReport = serde_json::from_value(value)?;
@@ -409,11 +467,47 @@ impl Store {
         self.native_candidate_evaluation(&id)
     }
 
+    /// Record a graph Explorer report together with the local supervisor's
+    /// bounded-process receipt. The receipt is provenance only and does not
+    /// establish sandboxing, evaluator independence, or model quality.
+    pub fn record_native_candidate_evaluation_with_receipt(
+        &self,
+        candidate_id: &str,
+        report_bytes: &[u8],
+        receipt: &NativeEvaluationExecutionReceipt,
+    ) -> Result<NativeCandidateEvaluation> {
+        crate::security::authorize("human-cli", "model.register")?;
+        ensure!(
+            !candidate_id.is_empty() && candidate_id.len() <= 64,
+            "Invalid candidate ID"
+        );
+        ensure!(
+            !report_bytes.is_empty() && report_bytes.len() <= MAX_NATIVE_EVALUATION_REPORT_BYTES,
+            "Evaluation report exceeds its byte limit"
+        );
+        let report_value =
+            crate::strict_json::value(report_bytes, MAX_NATIVE_EVALUATION_REPORT_BYTES)?;
+        ensure!(
+            report_value.get("role").and_then(serde_json::Value::as_str) == Some("explorer"),
+            "Execution receipts are supported only for graph Explorer reports"
+        );
+        let report: GraphExplorerEvaluationReport = serde_json::from_value(report_value)?;
+        validate_graph_explorer_evaluation_report(&report)?;
+        validate_native_evaluation_receipt(receipt, &report, report_bytes)?;
+        self.record_graph_explorer_candidate_evaluation(
+            candidate_id,
+            report_bytes,
+            report,
+            Some(receipt),
+        )
+    }
+
     fn record_graph_explorer_candidate_evaluation(
         &self,
         candidate_id: &str,
         report_bytes: &[u8],
         report: GraphExplorerEvaluationReport,
+        receipt: Option<&NativeEvaluationExecutionReceipt>,
     ) -> Result<NativeCandidateEvaluation> {
         let report_sha256 = super::sha256(report_bytes);
         let created = now();
@@ -442,26 +536,37 @@ impl Store {
                 && candidate.4 == "path.explore",
             "Evaluation report does not match the candidate artifact"
         );
-        let existing: Option<(String, Vec<u8>)> = tx
+        let existing: Option<(String, Vec<u8>, Option<String>)> = tx
             .query_row(
-                "SELECT id,report_bytes FROM native_graph_explorer_candidate_evaluations WHERE candidate_id=?1 AND report_sha256=?2",
+                "SELECT id,report_bytes,execution_receipt_json FROM native_graph_explorer_candidate_evaluations WHERE candidate_id=?1 AND report_sha256=?2",
                 params![candidate_id, report_sha256],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        if let Some((id, existing_bytes)) = existing {
+        if let Some((id, existing_bytes, existing_receipt)) = existing {
             ensure!(
                 existing_bytes.as_slice() == report_bytes,
                 "Stored report bytes do not match the retry"
             );
+            if let Some(receipt) = receipt {
+                let expected_receipt = serde_json::to_string(receipt)?;
+                ensure!(
+                    existing_receipt.as_deref() == Some(expected_receipt.as_str()),
+                    "Stored evaluation receipt does not match the retry"
+                );
+            }
             tx.commit()?;
             drop(connection);
             return self.native_candidate_evaluation(&id);
         }
         let id = Uuid::new_v4().to_string();
+        let receipt_json = receipt.map(serde_json::to_string).transpose()?;
+        let receipt_sha256 = receipt_json
+            .as_deref()
+            .map(|value| super::sha256(value.as_bytes()));
         tx.execute(
-            "INSERT INTO native_graph_explorer_candidate_evaluations(id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,report_bytes,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16,?17,?18)",
-            params![id,candidate_id,candidate.0,candidate.1,report.evaluator_id,report.evaluator_revision,report.evaluator_sha256,report.snapshot_sha256,report.snapshot_split,report.snapshot_generator_id,report.snapshot_generator_revision,report.cases,report.successes,report.metric_name,report.metric_value,report_sha256,report_bytes,created],
+            "INSERT INTO native_graph_explorer_candidate_evaluations(id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,report_bytes,created,execution_receipt_json,execution_receipt_sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16,?17,?18,?19,?20)",
+            params![id,candidate_id,candidate.0,candidate.1,report.evaluator_id,report.evaluator_revision,report.evaluator_sha256,report.snapshot_sha256,report.snapshot_split,report.snapshot_generator_id,report.snapshot_generator_revision,report.cases,report.successes,report.metric_name,report.metric_value,report_sha256,report_bytes,created,receipt_json,receipt_sha256],
         )?;
         tx.execute(
             "INSERT INTO native_graph_explorer_candidate_evaluation_events(evaluation_id,kind,payload_json,created) VALUES(?1,'evaluation_recorded',?2,?3)",
@@ -479,10 +584,43 @@ impl Store {
         crate::security::authorize("human-cli", "model.select")?;
         let db = self.lock()?;
         let row: NativeCandidateEvaluation = db.query_row(
-            "SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),created FROM native_model_candidate_evaluations WHERE id=?1 UNION ALL SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),created FROM native_graph_explorer_candidate_evaluations WHERE id=?1 LIMIT 1",
+            "SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),execution_receipt_json,execution_receipt_sha256,created FROM native_model_candidate_evaluations WHERE id=?1 UNION ALL SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),execution_receipt_json,execution_receipt_sha256,created FROM native_graph_explorer_candidate_evaluations WHERE id=?1 LIMIT 1",
             [evaluation_id],
-            |row| Ok(NativeCandidateEvaluation { id:row.get(0)?,candidate_id:row.get(1)?,candidate_version:row.get(2)?,artifact_sha256:row.get(3)?,evaluator_id:row.get(4)?,evaluator_revision:row.get(5)?,evaluator_sha256:row.get(6)?,snapshot_sha256:row.get(7)?,snapshot_split:row.get(8)?,snapshot_generator_id:row.get(9)?,snapshot_generator_revision:row.get(10)?,cases:row.get(11)?,successes:row.get(12)?,metric_name:row.get(13)?,metric_value:row.get(14)?,independent_evaluation:row.get(15)?,report_sha256:row.get(16)?,report_bytes:row.get::<_,i64>(17)? as u64,created:row.get(18)?}),
+            |row| {
+                let receipt_json: Option<String> = row.get(18)?;
+                let execution_receipt = receipt_json
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|error| rusqlite::Error::FromSqlConversionFailure(
+                        18,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    ))?;
+                Ok(NativeCandidateEvaluation {
+                    id: row.get(0)?, candidate_id: row.get(1)?, candidate_version: row.get(2)?,
+                    artifact_sha256: row.get(3)?, evaluator_id: row.get(4)?, evaluator_revision: row.get(5)?,
+                    evaluator_sha256: row.get(6)?, snapshot_sha256: row.get(7)?, snapshot_split: row.get(8)?,
+                    snapshot_generator_id: row.get(9)?, snapshot_generator_revision: row.get(10)?,
+                    cases: row.get(11)?, successes: row.get(12)?, metric_name: row.get(13)?,
+                    metric_value: row.get(14)?, independent_evaluation: row.get(15)?, report_sha256: row.get(16)?,
+                    report_bytes: row.get::<_, i64>(17)? as u64, execution_receipt,
+                    execution_receipt_sha256: row.get(19)?, created: row.get(20)?,
+                })
+            },
         ).optional()?.ok_or_else(|| anyhow!("Unknown candidate evaluation"))?;
+        ensure!(
+            row.execution_receipt.is_some() == row.execution_receipt_sha256.is_some(),
+            "Stored evaluator receipt hash is incomplete"
+        );
+        if let (Some(receipt), Some(receipt_sha256)) =
+            (&row.execution_receipt, &row.execution_receipt_sha256)
+        {
+            ensure!(
+                super::sha256(&serde_json::to_vec(receipt)?) == *receipt_sha256,
+                "Stored evaluator receipt checksum mismatch"
+            );
+        }
         let bytes: Vec<u8> = db.query_row(
             "SELECT report_bytes FROM (SELECT id,report_bytes FROM native_model_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_graph_explorer_candidate_evaluations) WHERE id=?1",
             [evaluation_id],
@@ -1881,8 +2019,27 @@ mod tests {
             ]
         }))
         .unwrap();
+        let receipt = NativeEvaluationExecutionReceipt {
+            format_version: 1,
+            supervisor_id: "cogfabric.native_candidate_cli.graph_explorer_evaluator.v1".into(),
+            evaluator_sha256: hash(b"explorer evaluator"),
+            artifact_sha256: candidate.artifact_sha256.clone(),
+            snapshot_sha256: hash(b"explorer snapshot"),
+            report_sha256: hash(&report_bytes),
+            process_exit_codes: vec![0],
+            timed_out: false,
+            max_process_wall_millis: 30_000,
+            max_cpu_seconds: 30,
+            max_address_space_bytes: 1024 * 1024 * 1024,
+            max_output_bytes_per_stream: 64 * 1024,
+            max_snapshot_bytes: 64 * 1024,
+            max_report_bytes: MAX_NATIVE_EVALUATION_REPORT_BYTES as u32,
+            observed_wall_millis: 10,
+            stdout_bytes: 100,
+            stderr_bytes: 0,
+        };
         let recorded = store
-            .record_native_candidate_evaluation(&candidate.id, &report_bytes)
+            .record_native_candidate_evaluation_with_receipt(&candidate.id, &report_bytes, &receipt)
             .unwrap();
         assert_eq!(
             recorded.evaluator_id,
@@ -1893,6 +2050,11 @@ mod tests {
             "explorer_distinct_shortest_route_rate"
         );
         assert_eq!(recorded.metric_value, 0.5);
+        assert_eq!(recorded.execution_receipt, Some(receipt.clone()));
+        assert_eq!(
+            recorded.execution_receipt_sha256,
+            Some(hash(&serde_json::to_vec(&receipt).unwrap()))
+        );
         assert_eq!(
             store
                 .native_candidate_evaluation_report(&recorded.id)

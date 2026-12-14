@@ -43,7 +43,7 @@ Relevant files: `crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs`
 
 **Status: Partial / Experimental.** Schema 28 stores immutable expert
 requirements with a checksum of the exact Praxis capability-gap event, a
-versioned reviewed graph Solver/Critic, Praxis maze-dispatch, or Praxis
+versioned reviewed graph Solver/Critic/Explorer, Praxis maze-dispatch, or Praxis
 graph-path-dispatch `TrainingJobSpec`, and append-only
 creation evidence. The CLI can create, inspect and list requirements and create
 one durable training job from a requirement after its exact native trainer is
@@ -53,10 +53,10 @@ artifact. Store regressions cover exact-gap rejection, idempotency, runner
 gating, job provenance and reopening the database. The Praxis dispatch profile
 pins the compiled observation schema, trainer and architecture revisions,
 parameter count, update budget and CPU-only execution; CLI coverage confirms
-gap-bound preparation and runner gating. Profiles outside graph Solver/Critic,
-Praxis maze dispatch, and Praxis graph-path dispatch remain unsupported. The
-Expert Factory still needs general profile dispatch, automated evaluation and
-activation policy.
+gap-bound preparation and runner gating. Other Noesis roles and broad
+capability families remain unsupported. The Expert Factory still needs general
+profile dispatch, automated evaluation across profiles and an
+evaluation-informed activation policy.
 `tests/graph_noesis_pair_lifecycle_cli.rs` now trains one Solver through this
 requirement path, registers it as an inactive candidate, and runs it later as
 part of the explicitly selected Solver/Critic pair in Engine and the server.
@@ -10192,8 +10192,8 @@ boundaries plus automatic supervisor restart remain untested.
 | Run Explorer through durable Evolution training and candidate registration | Implemented | The `NoesisGraphPath` profile accepts both Solver and Explorer preparation contracts with exact trainer revision, capability, schema, parameter, CPU and update pins; real job `fcb182b4-b482-4e34-8de6-5bca19b7eb57` completed, then registered inactive candidate `16be30cf-7c0f-4d43-84ea-8429683b1fef` with artifact SHA-256 `082735c2b8a153b7ce6f5b4e2cdcde394c33e03f25d3201847b672d6fccded9d` | Broader Expert Factory profile dispatch and external/semantic independence remain incomplete |
 | Bind Explorer requirements to a recorded capability gap and durable job | Implemented | `path.explore` requirements validate the exact graph Explorer trainer/schema and resource budget; tests reject a missing runner, create the job only after the exact trainer revision is installed, pin the requirement, and confirm retry idempotence | Automated gap discovery and requirement-to-job dispatch across every subsystem remain incomplete |
 | Execute the trained Explorer as a bounded Solver fallback | Experimental | Engine test `graph_path_explorer_artifact_executes_through_engine` passed using the actual artifact; Explorer is called only after Solver verification failure, has a task-scoped `path.explore` grant and pinned trace, and its proposal is rechecked by the compiled shortest-path verifier | Actual test proves wiring only; useful learned behavior is unproven |
-| Prepare and run separate held-out Explorer evaluation | Partial | `research/jev-lab/src/noesis_graph_explorer_snapshot.rs`, `prepare_noesis_graph_explorer_snapshot.rs` and `noesis_graph_explorer_evaluator.rs` define a frozen input-only snapshot, exact Explorer schema load, bounded CPU inference and separate BFS route validation; unit tests exercise artifact inference and snapshot/hash rejection; actual candidate artifact `082735c2…ded9d` produced 15/16 distinct shortest routes (0.9375) on 16 layered held-out graphs | Data is still project-generated and authored; evaluator binary digest is checked by the CLI and recorded, but execution is not sandbox-attested, and reports explicitly set `independent_evaluation=false` |
-| Persist separate Explorer evaluation reports | Implemented | Schema 30 adds an append-only, quota-bounded Explorer report ledger; `record_native_candidate_evaluation` pins inactive `path.explore` candidate/artifact identity, validates the fixed report contract and supports exact-byte retries; `graph_explorer_evaluation_is_role_bound_immutable_and_retryable` covers binding, persistence, retry, report reads and update denial | Report hashes and evaluator digest are provenance, not proof the named binary executed or external independence |
+| Prepare and run separate held-out Explorer evaluation | Partial | `research/jev-lab/src/noesis_graph_explorer_snapshot.rs`, `prepare_noesis_graph_explorer_snapshot.rs` and `noesis_graph_explorer_evaluator.rs` define a frozen input-only snapshot, exact Explorer schema load, bounded CPU inference and separate BFS route validation; the CLI now executes the supplied evaluator under process limits and records its observed exit status and hashes; actual candidate artifact `082735c2…ded9d` previously produced 15/16 distinct shortest routes (0.9375) on 16 layered held-out graphs | Data is still project-generated and authored; process limits do not sandbox filesystem or network access, and reports explicitly set `independent_evaluation=false` |
+| Persist separate Explorer evaluation reports | Implemented | Schema 31 adds an append-only, quota-bounded Explorer report ledger with optional execution receipt; `record_native_candidate_evaluation_with_receipt` pins report, evaluator, snapshot and artifact hashes, validates the fixed receipt contract and supports exact-byte retries; regressions cover receipt integrity, persistence, migration, report reads and update denial | Receipt is host-local provenance, not an independent attestation; external dataset independence and evaluator sandboxing remain unproven |
 
 The operator-approved selection used for this run was recorded only in a
 disposable test home (`d19f0c78-7fc8-445f-bd17-05b08b88ab2f`). It does not
