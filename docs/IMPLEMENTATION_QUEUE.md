@@ -44,8 +44,10 @@ remaining call/cycle budget. The Engine computes availability, masks
 unavailable actions, records exact Praxis/Noesis pins, and leaves compiled
 shortest-path verification authoritative. It skips dispatch if the extra call
 would leave no executor budget. Solver, pair, masked-route, skip and
-low-budget-bypass regressions pass. Independent evaluation and
-graph-dispatch-specific selection rollback remain absent.
+low-budget-bypass regressions pass. A Store/Engine lifecycle integration
+selects the exact graph dispatcher, loads its current selection, reloads a
+replacement, rolls back, and checks pins on subsequent tasks with fixture
+artifacts. Independent evaluation remains absent.
 
 The graph-path schema now has a distinct Critic proposal input contract, and
 `research/jev-lab/src/bin/noesis_graph_critic.rs` trains/reloads a separate
@@ -156,19 +158,19 @@ documents the simplified `W`-as-blocked mapping, and skips locally unreachable
 cropped cases. This audit is not an independent evaluator or domain review;
 dispatcher labels and availability remain CGF-authored.
 
-**Next verifiable slice:** exercise the graph dispatcher through its durable
-candidate lifecycle: operator selection, exact startup selection pins,
-replacement and rollback, then a later Engine task that traces the selected
-dispatcher identity. Keep this work separate from the Maze4x4 schema. The
-external ledger does not supply independently sourced executor-availability or
-dispatch labels, and same-runner evaluation is not independent evaluation.
-Obtain independent review of the task contract and label source before making
-quality claims. Other Noesis roles still do not participate in ordinary Engine
-orchestration. The durable pair selection/reload path, revision exhaustion,
-active-task pinning, replacement and rollback are covered with fixture
-artifacts; all calls remain under the original task budgets and the compiled
-checker remains authoritative. The held-inference case establishes runtime
-lifecycle behavior, not learned route quality. The
+**Next verifiable slice:** add an independent evaluator and externally sourced
+dispatch labels for the graph dispatcher, then validate the selected trained
+artifact on held-out cases without granting promotion authority. Keep this
+work separate from the Maze4x4 schema. The external input ledger does not
+supply executor-availability or dispatch labels, and same-runner evaluation
+is not independent evaluation. Obtain independent review of the task contract
+and label source before making quality claims. Other Noesis roles still do
+not participate in ordinary Engine orchestration. The durable pair
+selection/reload path, revision exhaustion, active-task pinning, replacement
+and rollback are covered with fixture artifacts; all calls remain under the
+original task budgets and the compiled checker remains authoritative. The
+held-inference case establishes runtime lifecycle behavior, not learned route
+quality. The
 [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
 provide map topology and scenario endpoints in the [documented map/scenario
 format](https://movingai.com/benchmarks/formats.html), under ODbL attribution;
@@ -181,8 +183,9 @@ Evidence to advance: `crates/cogfabric-jev-model/src/praxis_task_schema.rs`,
 `crates/cogfabric-jev-model/src/graph_path_schema.rs`,
 `research/jev-lab/src/bin/noesis_graph_critic.rs`, `src/engine.rs`,
 `src/store/training_jobs.rs`, `src/store/native_candidates.rs`,
-`crates/cogfabric-server/tests/registered_pair_startup.rs`, and the Praxis
-training/Engine-integration rows in the matrix.
+`crates/cogfabric-server/tests/registered_pair_startup.rs`,
+`crates/cogfabric-server/tests/graph_praxis_dispatch_lifecycle.rs`, and the
+Praxis training/Engine-integration rows in the matrix.
 
 ## Priority 2 — Reproducible gap-to-expert evolution lifecycle
 

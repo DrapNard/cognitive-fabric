@@ -26,11 +26,18 @@ only the selected graph Solver or pair, and retains compiled path verification.
 When dispatch leaves no executor budget, Engine skips it and preserves the
 direct Solver route. Engine regressions cover Solver routing, pair routing,
 masked pair proposals, no-route skip, one-cycle bypass, policy scope and
-verification. Learned route quality and graph-dispatch selection rollback are
+verification. A Store/Engine lifecycle integration uses fixture artifacts to
+select the exact dispatcher, reload a replacement, roll back to the original
+selection and verify later task traces retain each selection pin. This proves
+the lifecycle path only; learned route quality and independent evaluation are
 not established. The separate Maze4x4 Praxis contract is unchanged.
 
 Relevant files: `crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs`,
-`crates/cogfabric-jev-model/src/graph_path_schema.rs`.
+`crates/cogfabric-jev-model/src/graph_path_schema.rs`, `src/engine.rs`,
+`src/security.rs`, `src/store/training_jobs.rs`,
+`src/store/native_candidates.rs`,
+`research/jev-lab/src/bin/praxis_graph_path_dispatch.rs`, and
+`crates/cogfabric-server/tests/graph_praxis_dispatch_lifecycle.rs`.
 
 ## Gap-bound Expert Requirements — 2026-12-14
 

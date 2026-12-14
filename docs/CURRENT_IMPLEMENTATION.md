@@ -27,8 +27,11 @@ existing compiled shortest-path checker remains authoritative. Dispatch is
 skipped when it would leave no executor budget, preserving direct Solver use
 in one-cycle modes. Engine tests cover a masked pair proposal, Solver and pair
 execution, no-route skip, low-budget bypass, scoped policy denials and
-verification traces. Learned route quality, independent evaluation and
-graph-dispatch-specific selection rollback remain unverified.
+verification traces. A Store/Engine lifecycle integration selects two
+graph-dispatch candidates, loads the exact current selection, reloads the
+replacement, rolls back to the original selection, and checks candidate and
+selection pins on later tasks. That lifecycle test uses fixture weights;
+learned route quality and independent evaluation remain unverified.
 
 ## Graph-path Critic proposal schema — 2026-12-14
 
