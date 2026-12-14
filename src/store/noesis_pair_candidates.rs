@@ -754,14 +754,36 @@ impl Store {
         crate::security::authorize("human-cli", "model.register")?;
         let (job, trainer_sha256, artifact_sha256, pair_contract_sha256, artifact_bytes) =
             pair_job_details(self, job_id, artifact_root)?;
+        let pair_run_sha256 = match job.spec.trainer_config.as_ref().unwrap() {
+            TrainingJobConfig::NoesisSolverCriticPair {
+                pair_run_sha256, ..
+            } => pair_run_sha256.clone(),
+            _ => unreachable!(),
+        };
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let duplicate: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM noesis_pair_candidates WHERE job_id=?1)",
-            [&job.id],
-            |row| row.get(0),
-        )?;
-        ensure!(!duplicate, "This pair job is already registered");
+        let existing = tx
+            .query_row(
+                "SELECT id,version,job_id,spec_sha256,trainer_sha256,artifact_sha256,artifact_bytes,pair_run_sha256,pair_contract_sha256,state,created FROM noesis_pair_candidates WHERE job_id=?1",
+                [&job.id],
+                candidate_from_row,
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            ensure!(
+                existing.job_id == job.id
+                    && existing.spec_sha256 == job.spec_sha256
+                    && existing.trainer_sha256 == trainer_sha256
+                    && existing.artifact_sha256 == artifact_sha256
+                    && existing.artifact_bytes == artifact_bytes
+                    && existing.pair_run_sha256 == pair_run_sha256
+                    && existing.pair_contract_sha256 == pair_contract_sha256
+                    && existing.state == "inactive",
+                "Existing Noesis pair candidate does not match the completed job pins"
+            );
+            tx.commit()?;
+            return Ok(existing);
+        }
         let count: u64 =
             tx.query_row("SELECT count(*) FROM noesis_pair_candidates", [], |row| {
                 row.get(0)
@@ -787,12 +809,7 @@ impl Store {
             trainer_sha256,
             artifact_sha256,
             artifact_bytes,
-            pair_run_sha256: match job.spec.trainer_config.as_ref().unwrap() {
-                TrainingJobConfig::NoesisSolverCriticPair {
-                    pair_run_sha256, ..
-                } => pair_run_sha256.clone(),
-                _ => unreachable!(),
-            },
+            pair_run_sha256,
             pair_contract_sha256,
             state: "inactive".into(),
             created: super::now(),
@@ -806,6 +823,8 @@ impl Store {
             params![candidate.id,serde_json::to_string(&json!({"job_id":candidate.job_id,"state":"inactive","pair_run_sha256":candidate.pair_run_sha256,"pair_contract_sha256":candidate.pair_contract_sha256,"artifact_sha256":candidate.artifact_sha256}))?,candidate.created],
         )?;
         tx.commit()?;
+        #[cfg(test)]
+        noesis_pair_registration_commit_test_barrier()?;
         Ok(candidate)
     }
 
@@ -1375,6 +1394,26 @@ fn insert_pair_selection(
 }
 
 #[cfg(test)]
+fn noesis_pair_registration_commit_test_barrier() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(marker) = std::env::var_os("CGF_TEST_NOESIS_PAIR_COMMIT_BARRIER") else {
+        return Ok(());
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)?;
+    use std::io::Write;
+    file.write_all(b"Noesis pair registration committed")?;
+    file.sync_all()?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::sha256;
@@ -1386,6 +1425,7 @@ mod tests {
         encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel,
     };
     use cogfabric_jev_model::{checkpoint_bytes, cpu_device};
+    use std::process::{Command, Stdio};
 
     fn pair_artifact(
         pair_run_sha256: &str,
@@ -1482,11 +1522,37 @@ mod tests {
         wrong_solver_schema: bool,
         legacy: bool,
     ) -> (Store, TrainingJob, std::path::PathBuf) {
-        let store = Store::in_memory().unwrap();
+        completed_pair_job_with_storage(wrong_critic_role, wrong_solver_schema, legacy, false)
+    }
+
+    fn completed_pair_job_on_disk(
+        wrong_critic_role: bool,
+        wrong_solver_schema: bool,
+        legacy: bool,
+    ) -> (Store, TrainingJob, std::path::PathBuf) {
+        completed_pair_job_with_storage(wrong_critic_role, wrong_solver_schema, legacy, true)
+    }
+
+    fn completed_pair_job_with_storage(
+        wrong_critic_role: bool,
+        wrong_solver_schema: bool,
+        legacy: bool,
+        on_disk: bool,
+    ) -> (Store, TrainingJob, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("cgf-pair-candidate-{}", Uuid::new_v4()));
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        let store = if on_disk {
+            Store::open(&root.join("fabric.sqlite3")).unwrap()
+        } else {
+            Store::in_memory().unwrap()
+        };
         let runner_root = root.join("runners");
         let artifact_root = root.join("artifacts");
-        use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)
@@ -1810,10 +1876,84 @@ mod tests {
 
     #[test]
     fn pair_candidate_registration_is_atomic_inactive_and_pinned_to_one_completed_job() {
-        let (store, job, artifact_root) = completed_pair_job(false, false, false);
+        const CHILD_DB: &str = "CGF_TEST_NOESIS_PAIR_CHILD_DB";
+        const CHILD_JOB: &str = "CGF_TEST_NOESIS_PAIR_CHILD_JOB";
+        const CHILD_ROOT: &str = "CGF_TEST_NOESIS_PAIR_CHILD_ROOT";
+        const BARRIER: &str = "CGF_TEST_NOESIS_PAIR_COMMIT_BARRIER";
+
+        if let Some(database) = std::env::var_os(CHILD_DB) {
+            let job_id = std::env::var(CHILD_JOB).unwrap();
+            let artifact_root = std::path::PathBuf::from(std::env::var_os(CHILD_ROOT).unwrap());
+            let store = Store::open(&std::path::PathBuf::from(database)).unwrap();
+            store
+                .register_noesis_pair_candidate(&job_id, &artifact_root)
+                .unwrap();
+            panic!("Noesis pair registration commit barrier did not stop the child");
+        }
+
+        let (store, job, artifact_root) = completed_pair_job_on_disk(false, false, false);
+        let database = artifact_root.parent().unwrap().join("fabric.sqlite3");
+        drop(store);
+        let marker = artifact_root
+            .parent()
+            .unwrap()
+            .join("pair-registration-committed");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "pair_candidate_registration_is_atomic_inactive_and_pinned_to_one_completed_job",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, &database)
+            .env(CHILD_JOB, &job.id)
+            .env(CHILD_ROOT, &artifact_root)
+            .env(BARRIER, &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(None) if marker.exists() => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out waiting for committed pair registration");
+                }
+                Ok(Some(status)) => {
+                    panic!("pair candidate child exited before commit barrier: {status}")
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("failed to inspect pair candidate child: {error}");
+                }
+            }
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+
+        let store = Store::open(&database).unwrap();
+        let committed = store.noesis_pair_candidates().unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].state, "inactive");
+        let registration_events: u64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM noesis_pair_candidate_events WHERE candidate_id=?1 AND kind='registered_inactive'",
+                [&committed[0].id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(registration_events, 1);
         let candidate = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
             .unwrap();
+        assert_eq!(candidate.id, committed[0].id);
         assert_eq!(candidate.state, "inactive");
         assert_eq!(candidate.version, 1);
         assert_eq!(candidate.job_id, job.id);
@@ -1854,9 +1994,20 @@ mod tests {
                 [&candidate.id],
             )
             .is_err());
-        assert!(store
+        let retried = store
             .register_noesis_pair_candidate(&job.id, &artifact_root)
-            .is_err());
+            .unwrap();
+        assert_eq!(retried, candidate);
+        let registration_events: u64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM noesis_pair_candidate_events WHERE candidate_id=?1 AND kind='registered_inactive'",
+                [&candidate.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(registration_events, 1);
         std::fs::remove_dir_all(artifact_root.parent().unwrap()).unwrap();
     }
 

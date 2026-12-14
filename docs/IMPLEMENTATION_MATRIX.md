@@ -9793,10 +9793,16 @@ after the registration transaction commits. Reopening confirms one inactive
 candidate and one `registered_inactive` event; retry returns the same candidate
 and preserves those counts. The barrier is compiled only under `cfg(test)`.
 
+`register_noesis_pair_candidate` now applies the same exact-pin retry rule to
+Solver/Critic pair candidates. `pair_candidate_registration_is_atomic_inactive_and_pinned_to_one_completed_job`
+uses a file-backed job, kills its child after the transaction commits, and
+verifies reopening and retry return the same inactive pair with one registration
+event. A mismatch in the pair-run or contract digest fails closed.
+
 Validation: the focused process-death test passes, along with
 `cargo fmt --all -- --check`, `cargo check --all-targets`,
 `cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, and
-`git diff --check`. The library suite reports 987 passed and 2 ignored. This
-verifies the exact Praxis maze-dispatch registration path; pair registration,
+`git diff --check`. The library suite reports 987 passed and 2 ignored. These
+tests cover the Praxis maze-dispatch and Solver/Critic pair registration paths;
 evaluation-record persistence and activation/rollback crash boundaries remain
 untested.

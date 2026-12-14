@@ -98,15 +98,16 @@ with exactly one transition event. Store subprocess tests also die just after
 the queued-job start or cancellation transaction commits; reopening shows the
 committed state and one audit event, and a stale retry cannot append a second.
 Native candidate registration is idempotent on the exact completed-job pins. A
-subprocess killed after the inactive-candidate transaction commits can be
-retried; it returns the same candidate and retains one registration event.
+subprocess killed after either native Praxis or Solver/Critic pair registration
+commits can be retried; it returns the same inactive candidate and retains one
+registration event. Both registries reject retries if any pinned job or
+artifact identity differs.
 
-**Next verifiable slice:** extend process-death checks to pair registration,
-evaluation recording, selection and rollback transitions, with idempotent
-audit-event assertions. Add automatic bounded supervisor restart only if it can
-preserve lease ownership, operator approval, and retry limits. Keep candidates
-inactive until a separate reviewed selection. Other Praxis trainer profiles
-remain unsupported.
+**Next verifiable slice:** extend process-death checks to evaluation recording,
+selection and rollback transitions, with idempotent audit-event assertions.
+Add automatic bounded supervisor restart only if it can preserve lease
+ownership, operator approval, and retry limits. Keep candidates inactive until a
+separate reviewed selection. Other Praxis trainer profiles remain unsupported.
 
 Evidence to advance: `src/training_supervisor.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/`, and the
