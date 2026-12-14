@@ -9780,13 +9780,23 @@ commit. Reopening verifies the terminal state and one failure event; retry from
 the pre-failure revision is refused without appending another event. The
 transition still exposes only bounded reason codes, not arbitrary failure text.
 
-Validation: the crash-window and post-commit regressions pass with
-`cargo test --lib process_death_after_ -- --nocapture`. The full
-`cargo fmt --all -- --check`, `cargo check --all-targets`,
-`cargo test --all-targets`, and `cargo clippy --all-targets -- -D warnings`
-checks pass; 987 library tests passed and 2 were ignored. The all-target run
-retains existing ignored artifact-dependent and installed-client tests. No live
-provider, physical-memory behavior or automatic supervisor restart was tested.
+`process_death_after_training_interrupt_commit_keeps_one_interrupted_event`
+and `process_death_after_training_resume_commit_keeps_checkpoint_pin` cover the
+other ordinary recovery transitions. The interruption case reopens an
+`interrupted` job and verifies one event plus stale-revision refusal. The resume
+case starts and checkpoints a fixture job, kills the child after the
+`checkpointed → running` transaction, then confirms checkpoint digest, byte
+count and step remain pinned, the resume event occurs once, and retrying the
+old revision is refused. These do not replace the format-2 orphan lease-owner
+recovery tests or establish automatic restart.
+
+Validation on this revision: `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets`,
+`cargo clippy --all-targets -- -D warnings`, and `git diff --check` pass. The
+all-target suite reports 993 library passes, 2 ignored, 16 binary passes and all
+executed integration targets passing. Existing artifact-dependent and
+installed-client tests remain ignored. Orphan recovery process-death boundaries
+and automatic supervisor restart remain untested.
 
 ## Inactive candidate registration after process death — 2026-12-14
 

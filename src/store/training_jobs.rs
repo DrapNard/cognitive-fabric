@@ -1877,6 +1877,14 @@ mod tests {
                         .fail_training_job(&id, job.revision, "test_failure")
                         .unwrap();
                 }
+                "interrupt" => {
+                    store.interrupt_training_job(&id, job.revision).unwrap();
+                }
+                "resume" => {
+                    store
+                        .start_training_job(&id, job.revision, &checkpoint_root)
+                        .unwrap();
+                }
                 other => panic!("unknown child transition action: {other}"),
             }
             panic!("committed transition barrier did not stop the child");
@@ -1891,11 +1899,26 @@ mod tests {
         let checkpoint_root = root.join("training-checkpoints");
         let store = Store::open(&database).unwrap();
         let mut job = store.create_training_job(spec()).unwrap();
-        if action == "fail" {
+        if matches!(action, "fail" | "interrupt") {
             job = store
                 .start_training_job(&job.id, job.revision, &checkpoint_root)
                 .unwrap();
             assert_eq!(job.state, TrainingJobState::Running);
+        } else if action == "resume" {
+            job = store
+                .start_training_job(&job.id, job.revision, &checkpoint_root)
+                .unwrap();
+            job = store
+                .checkpoint_training_job(
+                    &job.id,
+                    job.revision,
+                    1,
+                    b"checkpoint retained across resume",
+                    &checkpoint_root,
+                )
+                .unwrap();
+            assert_eq!(job.state, TrainingJobState::Checkpointed);
+            assert_eq!(job.checkpoint_step, Some(1));
         }
         drop(store);
 
@@ -1940,6 +1963,9 @@ mod tests {
         let committed = store.training_job(&job.id).unwrap();
         assert_eq!(committed.revision, job.revision + 1);
         assert_eq!(committed.state, expected_state);
+        assert_eq!(committed.checkpoint_sha256, job.checkpoint_sha256);
+        assert_eq!(committed.checkpoint_bytes, job.checkpoint_bytes);
+        assert_eq!(committed.checkpoint_step, job.checkpoint_step);
         let events = store.training_job_events(&job.id).unwrap();
         assert_eq!(
             events
@@ -1953,6 +1979,8 @@ mod tests {
             "start" => store.start_training_job(&job.id, job.revision, &checkpoint_root),
             "cancel" => store.cancel_training_job(&job.id, job.revision),
             "fail" => store.fail_training_job(&job.id, job.revision, "test_failure"),
+            "interrupt" => store.interrupt_training_job(&job.id, job.revision),
+            "resume" => store.start_training_job(&job.id, job.revision, &checkpoint_root),
             _ => unreachable!(),
         };
         assert!(retry.is_err());
@@ -1999,6 +2027,26 @@ mod tests {
             "process_death_after_training_failure_commit_keeps_one_failed_event",
             TrainingJobState::Failed,
             "failed",
+        );
+    }
+
+    #[test]
+    fn process_death_after_training_interrupt_commit_keeps_one_interrupted_event() {
+        assert_committed_transition_survives_child_death(
+            "interrupt",
+            "process_death_after_training_interrupt_commit_keeps_one_interrupted_event",
+            TrainingJobState::Interrupted,
+            "interrupted",
+        );
+    }
+
+    #[test]
+    fn process_death_after_training_resume_commit_keeps_checkpoint_pin() {
+        assert_committed_transition_survives_child_death(
+            "resume",
+            "process_death_after_training_resume_commit_keeps_checkpoint_pin",
+            TrainingJobState::Running,
+            "resumed",
         );
     }
 
