@@ -1,5 +1,25 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Typed non-maze graph-path task contract — 2026-12-14
+
+**Status: Partial / Experimental.** `cogfabric-jev-model` now defines
+`jev.noesis.graph64-shortest-path/v1` as a Solver-only contract with bounded
+directed graph identities, adjacency attention, fixed feature/action widths,
+shortest-successor supervision labels, zero candidate features, and a decoder
+that only follows declared unvisited edges. `ModularNoesisManifest` accepts
+this schema only with the exact observation, candidate and action dimensions.
+The existing `path:` criterion compiles into this typed graph representation
+during strict parsing; the existing Rust shortest-path checker remains the
+acceptance authority. All 40 `cogfabric-jev-model` tests and all 6
+`verification::path::tests` pass, including the schema/manifest and criterion
+bridge regressions. `cargo fmt --all -- --check`, `cargo check --all-targets`,
+and `cargo clippy --all-targets -- -D warnings` also pass.
+
+The graph trainer, durable graph job/checkpoint contract, candidate registry
+binding, capability-gap selection and native Engine route are not implemented.
+This contract does not make the existing Maze4x4-trained candidate valid for
+graph tasks, nor does it demonstrate learned graph-path competence.
+
 ## Shared CLI orphan training recovery path — 2026-12-14
 
 **Status: Implemented for the existing format-2 Praxis and Noesis recovery

@@ -210,7 +210,12 @@ impl Criterion {
             return Ok(Some(Self::FiniteDomain(finite::FiniteDomain::parse(raw)?)));
         }
         if let Some(raw) = query.strip_prefix("path:") {
-            return Ok(Some(Self::ShortestPath(path::ShortestPath::parse(raw)?)));
+            let path = path::ShortestPath::parse(raw)?;
+            // Compile the existing user-facing criterion into the versioned
+            // native graph contract as part of the same strict parse. This
+            // keeps both routes on one accepted input language and bounds.
+            path.graph_path_task()?;
+            return Ok(Some(Self::ShortestPath(path)));
         }
         if let Some(raw) = query.strip_prefix("sort:") {
             return Ok(Some(Self::Sorting(Sorting::parse(raw)?)));

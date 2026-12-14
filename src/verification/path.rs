@@ -84,6 +84,35 @@ impl ShortestPath {
         Ok(())
     }
 
+    pub(crate) fn graph_path_task(
+        &self,
+    ) -> Result<cogfabric_jev_model::graph_path_schema::GraphPathTask> {
+        let node_indices = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.as_str(), index))
+            .collect::<BTreeMap<_, _>>();
+        let index = |node: &str| {
+            node_indices
+                .get(node)
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("Shortest-path node index is missing"))
+        };
+        let task = cogfabric_jev_model::graph_path_schema::GraphPathTask {
+            node_ids: self.nodes.clone(),
+            edges: self
+                .edges
+                .iter()
+                .map(|[from, to]| Ok([index(from)?, index(to)?]))
+                .collect::<Result<Vec<_>>>()?,
+            start: index(&self.start)?,
+            goal: index(&self.goal)?,
+        };
+        task.validate()?;
+        Ok(task)
+    }
+
     pub(super) fn deterministic_answer(&self) -> Result<String> {
         if self.start == self.goal {
             let answer = serde_json::to_string(&[self.start.as_str()])?;
@@ -259,6 +288,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn existing_shortest_path_criterion_compiles_to_the_native_graph_schema() {
+        let criterion = ShortestPath::parse(
+            r#"{"nodes":["s","a","b","g"],"edges":[["s","a"],["s","b"],["a","g"],["b","g"]],"start":"s","goal":"g"}"#,
+        )
+        .unwrap();
+        let task = criterion.graph_path_task().unwrap();
+        let (targets, weights) = task.shortest_successor_targets().unwrap();
+        assert_eq!(task.node_ids, ["s", "a", "b", "g"]);
+        assert_eq!(weights, vec![1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(targets[1], 1.0);
+        assert_eq!(targets[2], 1.0);
+        assert_eq!(targets[64 + 3], 1.0);
+        assert_eq!(targets[128 + 3], 1.0);
+        assert!(criterion.check(r#"["s","a","g"]"#).is_ok());
+        assert!(criterion.check(r#"["s","b","g"]"#).is_ok());
     }
 
     #[test]

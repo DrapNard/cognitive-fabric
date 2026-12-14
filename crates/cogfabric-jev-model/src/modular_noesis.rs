@@ -1009,11 +1009,19 @@ impl ModularNoesisManifest {
                 && self.training_steps > 0
                 && self.parameter_count > 0
                 && self.task_schema_id.as_ref().is_none_or(|schema_id| {
-                    schema_id == MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID
+                    (schema_id == MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID
                         && self.mechanism == NoesisMechanism::Solver
                         && self.observation_width == 6
                         && self.candidate_width == 2
-                        && self.output_width == 5
+                        && self.output_width == 5)
+                        || (schema_id == super::graph_path_schema::GRAPH_PATH_SCHEMA_ID
+                            && self.mechanism == NoesisMechanism::Solver
+                            && self.observation_width
+                                == super::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH
+                            && self.candidate_width
+                                == super::graph_path_schema::GRAPH_PATH_CANDIDATE_WIDTH
+                            && self.output_width
+                                == super::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH)
                 })
                 && self.checkpoint_sha256.len() == 64
                 && self
@@ -1421,6 +1429,35 @@ mod tests {
         assert!(loaded
             .infer_bounded(&[1], &[0.0; 4], &input(0.1), state, 1, 0.0)
             .is_err());
+    }
+
+    #[test]
+    fn graph_path_task_schema_requires_its_exact_solver_dimensions() {
+        let device = Device::flex();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Solver,
+            super::super::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
+            super::super::graph_path_schema::GRAPH_PATH_CANDIDATE_WIDTH,
+            16,
+            4,
+            super::super::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "graph-path-test",
+            NoesisMechanism::Solver,
+            &model,
+            1,
+            &checkpoint,
+        );
+        manifest.task_schema_id =
+            Some(super::super::graph_path_schema::GRAPH_PATH_SCHEMA_ID.to_owned());
+        assert!(manifest.to_json_bytes().is_ok());
+        let mut wrong_width = manifest;
+        wrong_width.output_width = 5;
+        assert!(wrong_width.to_json_bytes().is_err());
     }
 
     #[test]

@@ -109,11 +109,21 @@ reject a symlinked `training-runs` root and per-job run directory before
 acquiring the lease or changing durable job state; a focused regression proves
 the root-symlink denial leaves state and audit events unchanged.
 
-**Next verifiable slice:** connect one non-maze capability gap through reviewed
-data preparation, native training, inactive registration, explicit selection,
-and a subsequent bounded task. Do not add automatic restart unless its
-ownership and operator gates are enforceable. Keep candidates inactive until a
-separate reviewed selection. Other Praxis trainer profiles remain unsupported.
+A distinct directed graph-path Solver contract now shares the existing `path:`
+criterion language and independent shortest-path verifier. It pins a 64-node
+action vocabulary, directed adjacency features, masked legal route decoding,
+and multi-label shortest-successor targets. The Maze4x4 schema remains
+unchanged. This is only task-schema groundwork: no graph-specific training
+runner, durable job contract, candidate registration/selection, or Engine route
+exists yet.
+
+**Next verifiable slice:** add a graph-path dataset preparation and CPU trainer
+that emits this exact task-schema manifest, checkpoint and held-out report;
+then bind it to a durable, resumable job contract before adding candidate
+registration, gap selection and bounded Engine execution. Do not relabel
+Maze4x4 artifacts or let registration imply activation. Do not add automatic
+restart unless its ownership and operator gates are enforceable. Other Praxis
+trainer profiles remain unsupported.
 
 Evidence to advance: `src/training_supervisor.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`, `research/jev-lab/`, and the

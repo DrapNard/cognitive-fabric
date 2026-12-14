@@ -14,6 +14,7 @@ use burn::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod graph_path_schema;
 pub mod modular_noesis;
 pub mod praxis_schema;
 pub mod praxis_task_schema;
