@@ -871,6 +871,11 @@ async fn run_internal(
     if !required.iter().all(|model| desired.contains_key(model)) {
         bail!("Approved native models must include every configured default and role model")
     }
+    validate_resource_admission_targets(
+        cfg.resource_admission.as_ref(),
+        &native_endpoint,
+        &required,
+    )?;
     if request.typed_module_worker {
         if let Some(engine) = template {
             if !engine.modules.discover()?.is_empty() {
@@ -1301,6 +1306,25 @@ async fn run_internal(
         })??;
     interruption.armed = false;
     Ok(report)
+}
+
+fn validate_resource_admission_targets(
+    admission: Option<&crate::resource_scheduler::Configuration>,
+    api_base: &str,
+    models: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let Some(admission) = admission else {
+        return Ok(());
+    };
+    for model in models {
+        admission.require_resident_target(crate::backend::InferenceTarget::LocalHttp(
+            crate::backend::ModelTarget {
+                api_base: api_base.to_owned(),
+                model: model.clone(),
+            },
+        ))?;
+    }
+    Ok(())
 }
 
 /// Acknowledge independently stopped unknown inference without replaying it.
@@ -1854,6 +1878,72 @@ async fn resolve_on_demand_generation(
 #[cfg(test)]
 mod generation_history_tests {
     use super::*;
+
+    #[test]
+    fn managed_lifecycle_checks_declared_residency_before_provider_mutation() {
+        let target = crate::backend::ModelTarget {
+            api_base: "http://127.0.0.1:1234/api/v1".into(),
+            model: "local.language-model".into(),
+        }
+        .canonical()
+        .unwrap();
+        let admission = crate::resource_scheduler::Configuration {
+            settings: crate::resource_scheduler::Settings {
+                label: "lifecycle.resources".into(),
+                capacity: crate::resource_scheduler::Allocation {
+                    compute_slots: 2,
+                    host_memory_bytes: 100,
+                    device_memory_bytes: 100,
+                },
+                max_pending: 4,
+                max_wait_ms: 1000,
+                max_execution_ms: 1000,
+                scheduling: None,
+            },
+            allocation: crate::resource_scheduler::Allocation {
+                compute_slots: 1,
+                host_memory_bytes: 10,
+                device_memory_bytes: 10,
+            },
+            residents: vec![crate::resource_scheduler::ResidentAllocation {
+                id: "language.backbone".into(),
+                version: "1.0.0".into(),
+                weights_sha256: "a".repeat(64),
+                host_memory_bytes: 40,
+                device_memory_bytes: 50,
+                consumers: vec![crate::resource_scheduler::ResidentConsumer {
+                    api_base: target.api_base.clone(),
+                    model: target.model.clone(),
+                }],
+            }],
+            working_profiles: Vec::new(),
+            gpu_observation: None,
+        };
+        let mut models = BTreeSet::from(["local.language-model".to_owned()]);
+        assert!(
+            validate_resource_admission_targets(Some(&admission), &target.api_base, &models)
+                .is_ok()
+        );
+
+        models.insert("unlisted.model".into());
+        assert!(
+            validate_resource_admission_targets(Some(&admission), &target.api_base, &models)
+                .is_err()
+        );
+        models.remove("unlisted.model");
+        assert!(validate_resource_admission_targets(
+            Some(&admission),
+            "http://127.0.0.1:1234/other/v1",
+            &models
+        )
+        .is_err());
+
+        let mut legacy = admission;
+        legacy.residents.clear();
+        assert!(
+            validate_resource_admission_targets(Some(&legacy), &target.api_base, &models).is_ok()
+        );
+    }
 
     #[test]
     fn provider_policy_drafts_only_manage_the_language_model() {

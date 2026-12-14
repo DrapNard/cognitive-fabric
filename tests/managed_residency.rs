@@ -634,6 +634,68 @@ async fn approval_existing_database_and_unowned_inventory_gates_precede_mutation
 }
 
 #[tokio::test]
+async fn configured_resident_catalog_rejects_managed_load_before_provider_contact() {
+    let _serial = serial().await;
+    let home = home();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_base = base(&listener);
+    let target = cogfabric::backend::ModelTarget {
+        api_base: api_base.clone(),
+        model: "beta".into(),
+    }
+    .canonical()
+    .unwrap();
+    let mut cfg = Config {
+        home: home.clone(),
+        ..Config::default()
+    };
+    cfg.resource_admission = Some(cogfabric::resource_scheduler::Configuration {
+        settings: cogfabric::resource_scheduler::Settings {
+            label: "managed.residency".into(),
+            capacity: cogfabric::resource_scheduler::Allocation {
+                compute_slots: 2,
+                host_memory_bytes: 100,
+                device_memory_bytes: 100,
+            },
+            max_pending: 4,
+            max_wait_ms: 1000,
+            max_execution_ms: 1000,
+            scheduling: None,
+        },
+        allocation: cogfabric::resource_scheduler::Allocation {
+            compute_slots: 1,
+            host_memory_bytes: 10,
+            device_memory_bytes: 10,
+        },
+        residents: vec![cogfabric::resource_scheduler::ResidentAllocation {
+            id: "declared.beta".into(),
+            version: "1.0.0".into(),
+            weights_sha256: "b".repeat(64),
+            host_memory_bytes: 20,
+            device_memory_bytes: 30,
+            consumers: vec![cogfabric::resource_scheduler::ResidentConsumer {
+                api_base: target.api_base,
+                model: target.model,
+            }],
+        }],
+        working_profiles: Vec::new(),
+        gpu_observation: None,
+    });
+    cfg.save().unwrap();
+    Store::open(&cfg.db()).unwrap();
+
+    let rejected = cli(&home, managed_command("load", &api_base, "alpha")).await;
+    assert!(!rejected.status.success());
+    no_request(&listener).await;
+    let db = rusqlite::Connection::open(cfg.db()).unwrap();
+    let task_count: i64 = db
+        .query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(task_count, 0, "preflight denial must not create task state");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
 async fn unknown_load_is_retained_unadopted_and_blocks_all_automatic_retries() {
     let _serial = serial().await;
     let home = home();

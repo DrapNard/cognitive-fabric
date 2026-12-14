@@ -9723,3 +9723,27 @@ the reviewed bundle, and `cargo test --test protocol_bundle` passed both tests.
 This verifies the research workspace and bundled compiler/runtime pairing only;
 it does not close the end-to-end, live backend, hardware, migration or broader
 security release gates listed in `docs/IMPLEMENTATION_QUEUE.md`.
+
+## Managed-load resident target preflight — 2026-12-14
+
+`resource_scheduler::Configuration::require_resident_target` validates a
+requested trusted endpoint/model against the canonicalized resident catalog.
+`residency::lifecycle::run_internal` applies it to every configured model before
+any provider mutation, and the `residency-managed-load` CLI applies it to its
+exact target before provider contact or task creation. Empty resident catalogs
+retain the prior behavior. The checks establish operator-declared target
+coverage only; they do not dynamically reserve capacity, verify provider-loaded
+weights or attest physical memory.
+
+Regressions verify listed target acceptance, model/endpoint mismatch rejection,
+empty-catalog compatibility, and CLI denial before provider contact or task
+creation. The Praxis recovery integration test also now compares against the
+final checkpoint after the child is reaped, avoiding a race with a newer
+checkpoint written after an earlier file sample while retaining exactly-once
+event assertions for the adopted and final persisted checkpoints.
+
+Validation on this revision: `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets`,
+`cargo clippy --all-targets -- -D warnings`, and `git diff --check` pass. The
+all-target run retains its existing ignored artifact-dependent and installed
+client tests; no live provider or physical memory behavior was tested.

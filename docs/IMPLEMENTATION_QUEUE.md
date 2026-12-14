@@ -212,8 +212,11 @@ allocations that exceed the remainder, and pins the declaration digest into
 resource intents. Tests cover invalid/stale live catalogs, shared consumers,
 concurrent dispatch pressure, cancellation/quarantine accounting and CPU-only
 operation. This is arithmetic over operator declarations, not measured memory.
-The external managed load/replacement/unload lifecycle is not dynamically bound
-to the resident pool; physical GPU memory enforcement, model-load cost and
+The config-aware native lifecycle and `residency-managed-load` CLI now check
+every requested endpoint/model against the catalog before provider contact.
+This verifies declared target coverage only. The external managed
+load/replacement/unload lifecycle is not dynamically bound to revisioned
+resident reservations; physical GPU memory enforcement, model-load cost and
 process-isolated inference remain unestablished. Durable Noesis/Praxis training
 profiles are currently CPU-only and bounded by host process limits.
 

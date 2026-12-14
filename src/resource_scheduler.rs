@@ -142,6 +142,20 @@ impl Configuration {
         }
         Ok(())
     }
+
+    /// Validate a target against the immutable resident catalog before a
+    /// lifecycle operation can contact or mutate an external model provider.
+    /// This confirms operator-declared coverage only; it does not attest that
+    /// the provider has loaded the declared weights or footprint.
+    pub fn require_resident_target(&self, target: crate::backend::InferenceTarget) -> Result<()> {
+        self.validate()?;
+        if self.residents.is_empty() {
+            return Ok(());
+        }
+        let (residents, _) = resident::canonical(&self.residents, self.settings.capacity)?;
+        resident::coverage(&residents, Some(target))?;
+        Ok(())
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

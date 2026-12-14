@@ -386,9 +386,11 @@ fn cli_recovers_orphaned_praxis_actor_critic_from_its_exact_checkpoint() {
     resumed.signal(libc::SIGINT);
     assert!(!resumed.wait().success());
 
+    let (final_checkpoint, final_step) = checkpoint(&checkpoint_path).unwrap();
+    assert!(final_step >= resumed_step);
     let saved = require_success(run(&home, &["training-job", "show", &id]));
     assert_eq!(saved["state"], "checkpointed");
-    assert_eq!(saved["checkpoint_step"], resumed_step);
+    assert_eq!(saved["checkpoint_step"], final_step);
     let store = Store::open(&home.join("fabric.sqlite3")).unwrap();
     let job = store.training_job(&id).unwrap();
     assert_eq!(
@@ -399,8 +401,8 @@ fn cli_recovers_orphaned_praxis_actor_critic_from_its_exact_checkpoint() {
         .read_training_checkpoint(&job, &home.join("training-checkpoints"))
         .unwrap();
     let decoded = decode_praxis_training_checkpoint(&saved_bytes).unwrap();
-    assert_eq!(decoded.metadata.completed_updates, resumed_step);
-    assert_eq!(saved_bytes, resumed_checkpoint);
+    assert_eq!(decoded.metadata.completed_updates, final_step);
+    assert_eq!(saved_bytes, final_checkpoint);
     assert_eq!(decoded.metadata.job_id, id);
     assert_eq!(decoded.metadata.trainer_id, "jev_lab.praxis_orchestration");
     assert_eq!(decoded.metadata.trainer_revision, "0.1.4");
@@ -412,8 +414,8 @@ fn cli_recovers_orphaned_praxis_actor_critic_from_its_exact_checkpoint() {
         .filter_map(|event| event.payload["step"].as_u64())
         .collect::<Vec<_>>();
     assert!(checkpoint_events.contains(&(orphan_step as u64)));
-    assert!(checkpoint_events.contains(&(resumed_step as u64)));
-    for step in [orphan_step, resumed_step] {
+    assert!(checkpoint_events.contains(&(final_step as u64)));
+    for step in [orphan_step, final_step] {
         assert_eq!(
             checkpoint_events
                 .iter()

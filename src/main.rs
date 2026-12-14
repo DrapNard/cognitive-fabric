@@ -4962,6 +4962,16 @@ async fn run_cli() -> Result<()> {
             offload_kv_cache_to_gpu,
             human_approve,
         } => {
+            if let Some(admission) = &cfg.resource_admission {
+                admission.require_resident_target(
+                    cogfabric::backend::InferenceTarget::LocalHttp(
+                        cogfabric::backend::ModelTarget {
+                            api_base: api_base.clone(),
+                            model: model.clone(),
+                        },
+                    ),
+                )?;
+            }
             let store = Store::open_existing_with_limit(&cfg.db(), cfg.max_database_bytes)?;
             return output(
                 cogfabric::residency::managed::load_with_gpu(
