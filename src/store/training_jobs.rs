@@ -862,6 +862,8 @@ impl Store {
         );
         let digest = sha256(bytes);
         publish_checkpoint(checkpoint_root, id, &digest, bytes)?;
+        #[cfg(test)]
+        checkpoint_publication_test_barrier()?;
         self.transition_with_checkpoint(id, expected_revision, &digest, bytes.len() as u64, step)
     }
 
@@ -1404,6 +1406,24 @@ impl Store {
     }
 }
 
+#[cfg(test)]
+fn checkpoint_publication_test_barrier() -> Result<()> {
+    let Some(marker) = std::env::var_os("CGF_TEST_CHECKPOINT_PUBLICATION_BARRIER") else {
+        return Ok(());
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)?;
+    use std::io::Write;
+    file.write_all(b"checkpoint published")?;
+    file.sync_all()?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
 fn allowed_transition(from: &TrainingJobState, to: &TrainingJobState) -> bool {
     matches!(
         (from, to),
@@ -1755,6 +1775,7 @@ fn check_training_artifact_quota(root: &Path, additional_bytes: u64) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
 
     fn spec() -> TrainingJobSpec {
         TrainingJobSpec {
@@ -2482,6 +2503,124 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved.state, TrainingJobState::Checkpointed);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn process_death_after_checkpoint_blob_publication_is_retryable() {
+        const CHILD_DB: &str = "CGF_TEST_CHECKPOINT_CHILD_DB";
+        const CHILD_JOB: &str = "CGF_TEST_CHECKPOINT_CHILD_JOB";
+        const CHILD_ROOT: &str = "CGF_TEST_CHECKPOINT_CHILD_ROOT";
+        const BARRIER: &str = "CGF_TEST_CHECKPOINT_PUBLICATION_BARRIER";
+
+        if let Some(database) = std::env::var_os(CHILD_DB) {
+            let id = std::env::var(CHILD_JOB).unwrap();
+            let checkpoint_root = PathBuf::from(std::env::var_os(CHILD_ROOT).unwrap());
+            let store = Store::open(&PathBuf::from(database)).unwrap();
+            let job = store.training_job(&id).unwrap();
+            store
+                .checkpoint_training_job(
+                    &id,
+                    job.revision,
+                    1,
+                    b"checkpoint publication crash window",
+                    &checkpoint_root,
+                )
+                .unwrap();
+            panic!("checkpoint publication barrier did not stop the child");
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "training-checkpoint-crash-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        let database = root.join("fabric.sqlite3");
+        let checkpoint_root = root.join("training-checkpoints");
+        let store = Store::open(&database).unwrap();
+        let job = store.create_training_job(spec()).unwrap();
+        let running = store
+            .start_training_job(&job.id, job.revision, &checkpoint_root)
+            .unwrap();
+        drop(store);
+
+        let marker = root.join("checkpoint-published");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "process_death_after_checkpoint_blob_publication_is_retryable",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, &database)
+            .env(CHILD_JOB, &job.id)
+            .env(CHILD_ROOT, &checkpoint_root)
+            .env(BARRIER, &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(None) if marker.exists() => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out waiting for the published checkpoint barrier");
+                }
+                Ok(Some(status)) => {
+                    panic!("checkpoint child exited before reaching publication barrier: {status}")
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("failed to inspect checkpoint child: {error}");
+                }
+            }
+        }
+
+        let bytes = b"checkpoint publication crash window";
+        let digest = sha256(bytes);
+        let blob = checkpoint_root.join(&job.id).join(format!("{digest}.ckpt"));
+        assert_eq!(fs::read(&blob).unwrap(), bytes);
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+
+        let store = Store::open(&database).unwrap();
+        let unchanged = store.training_job(&job.id).unwrap();
+        assert_eq!(unchanged.revision, running.revision);
+        assert_eq!(unchanged.state, TrainingJobState::Running);
+        assert_eq!(unchanged.checkpoint_sha256, None);
+        assert_eq!(
+            store
+                .training_job_events(&job.id)
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind == "checkpointed")
+                .count(),
+            0
+        );
+        assert_eq!(fs::read(&blob).unwrap(), bytes);
+
+        let recovered = store
+            .checkpoint_training_job(&job.id, running.revision, 1, bytes, &checkpoint_root)
+            .unwrap();
+        assert_eq!(recovered.state, TrainingJobState::Checkpointed);
+        assert_eq!(
+            recovered.checkpoint_sha256.as_deref(),
+            Some(digest.as_str())
+        );
+        let events = store
+            .training_job_events(&job.id)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "checkpointed")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["step"], 1);
+        drop(store);
         fs::remove_dir_all(root).unwrap();
     }
 
