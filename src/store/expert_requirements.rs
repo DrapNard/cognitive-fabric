@@ -7,14 +7,15 @@ use crate::store::training_jobs::{
     NOESIS_GRAPH_EXPLORER_SCHEMA_ID, NOESIS_GRAPH_EXPLORER_TRAINER_ID,
     NOESIS_GRAPH_EXPLORER_TRAINER_REVISION, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
     NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID, NOESIS_GRAPH_PATH_TRAINER_REVISION,
-    NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
-    NOESIS_WAYPOINT_PLANNER_SCHEMA_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
-    NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION, NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT,
-    NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID, NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID,
-    NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
-    PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
-    PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
-    PRAXIS_MAZE_DISPATCH_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+    NOESIS_PAIR_PARAMETER_COUNT, NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_TRAINER_ID,
+    NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT, NOESIS_WAYPOINT_PLANNER_SCHEMA_ID,
+    NOESIS_WAYPOINT_PLANNER_TRAINER_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION,
+    NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT, NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID,
+    NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID, NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION,
+    PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT, PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
+    PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION, PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
+    PRAXIS_MAZE_DISPATCH_TRAINER_ID, PRAXIS_MAZE_DISPATCH_TRAINER_REVISION,
+    PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
 };
 use anyhow::{bail, ensure, Result};
 use rusqlite::{params, OptionalExtension};
@@ -107,6 +108,39 @@ fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
                     && spec.max_trainable_parameters == NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT
                     && spec.max_cuda_vram_bytes == 0,
                 "Waypoint Reflector requirement does not match the reviewed training profile"
+            );
+        }
+        (
+            capability,
+            "solver_critic_pair",
+            Some(TrainingJobConfig::NoesisSolverCriticPair {
+                train_instances,
+                validation_instances,
+                test_instances,
+                ..
+            }),
+        ) if capability == crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY => {
+            let expected_updates = train_instances
+                .checked_mul(spec.max_epochs)
+                .and_then(|updates| updates.checked_mul(3))
+                .ok_or_else(|| anyhow::anyhow!("Expert requirement update count overflow"))?;
+            ensure!(
+                spec.trainer_id == NOESIS_ROLE_TRAINER_ID
+                    && crate::store::training_jobs::supports_noesis_pair_revision(
+                        &spec.trainer_revision,
+                    )
+                    && spec.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                    && spec.architecture_revision == "2"
+                    && *train_instances >= 8
+                    && *train_instances <= 10_000
+                    && (4..=10_000).contains(validation_instances)
+                    && (4..=10_000).contains(test_instances)
+                    && (1..=1_000).contains(&spec.max_epochs)
+                    && expected_updates <= 20_000
+                    && spec.max_updates == expected_updates
+                    && spec.max_trainable_parameters == NOESIS_PAIR_PARAMETER_COUNT
+                    && spec.max_cuda_vram_bytes == 0,
+                "Noesis Solver/Critic pair requirement does not match its reviewed trainer and resource profile"
             );
         }
         (
@@ -488,7 +522,8 @@ mod tests {
     use crate::store::training_jobs::{
         TrainingJobConfig, NOESIS_GRAPH_PATH_PARAMETER_COUNT, NOESIS_GRAPH_PATH_SCHEMA_ID,
         NOESIS_GRAPH_PATH_TRAINER_ID, NOESIS_GRAPH_PATH_TRAINER_REVISION,
-        NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
+        NOESIS_PAIR_PARAMETER_COUNT, NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_TRAINER_ID,
+        NOESIS_ROLE_TRAINER_REVISION, NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
         NOESIS_WAYPOINT_PLANNER_SCHEMA_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
         NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
         PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
@@ -523,6 +558,38 @@ mod tests {
             max_epochs: 2,
             max_updates: 16,
             max_trainable_parameters: NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+            max_wall_seconds: 3600,
+            max_cuda_vram_bytes: 0,
+        }
+    }
+
+    fn noesis_pair_spec() -> TrainingJobSpec {
+        TrainingJobSpec {
+            format_version: 2,
+            capability: crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.into(),
+            role: "solver_critic_pair".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+            trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisSolverCriticPair {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+                pair_run_sha256: sha256(b"pair-run-identity"),
+                teacher_model_sha256: sha256(b"solver-teacher-identity"),
+            }),
+            dataset_sha256: sha256(b"Noesis pair requirement dataset"),
+            train_split_sha256: sha256(b"Noesis pair requirement train"),
+            validation_split_sha256: sha256(b"Noesis pair requirement validation"),
+            test_split_sha256: sha256(b"Noesis pair requirement test"),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed: 991,
+            max_epochs: 1,
+            max_updates: 24,
+            max_trainable_parameters: NOESIS_PAIR_PARAMETER_COUNT,
             max_wall_seconds: 3600,
             max_cuda_vram_bytes: 0,
         }
@@ -957,6 +1024,82 @@ mod tests {
         let mut invalid = spec;
         invalid.capability = "path.solve".into();
         assert!(validate_spec(&invalid).is_err());
+    }
+
+    #[test]
+    fn noesis_pair_requirement_binds_exact_gap_and_creates_runner_gated_job() {
+        let store = Store::in_memory().unwrap();
+        let task = store
+            .create_task("Prepare a paired Noesis Solver and Critic", "standard")
+            .unwrap();
+        let capability = crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY;
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                serde_json::json!({"missing":[capability]}),
+            )
+            .unwrap();
+
+        let spec = noesis_pair_spec();
+        validate_spec(&spec).unwrap();
+        let mut wrong_updates = spec.clone();
+        wrong_updates.max_updates = 23;
+        assert!(validate_spec(&wrong_updates).is_err());
+        let mut wrong_revision = spec.clone();
+        wrong_revision.trainer_revision.push_str("-other");
+        assert!(validate_spec(&wrong_revision).is_err());
+
+        let requirement = store
+            .create_expert_requirement_from_gap(&task, spec.clone())
+            .unwrap();
+        let repeated = store
+            .create_expert_requirement_from_gap(&task, spec)
+            .unwrap();
+        assert_eq!(requirement.id, repeated.id);
+        assert_eq!(requirement.capability, capability);
+        assert_eq!(requirement.spec.role, "solver_critic_pair");
+        assert_eq!(requirement.gap_task_id, task);
+        assert!(store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .is_err());
+
+        let runner_root = std::env::temp_dir().join(format!(
+            "noesis-pair-requirement-runner-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        store
+            .register_training_runner(
+                NOESIS_ROLE_TRAINER_ID,
+                NOESIS_ROLE_TRAINER_REVISION,
+                b"\x7fELF-reviewed-Noesis-pair-runner-fixture",
+                &runner_root,
+            )
+            .unwrap();
+        let job = store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .unwrap();
+        let repeated_job = store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .unwrap();
+        assert_eq!(job.id, repeated_job.id);
+        assert_eq!(job.spec.capability, capability);
+        assert_eq!(job.spec.role, "solver_critic_pair");
+        let pin = job.expert_requirement.unwrap();
+        assert_eq!(pin.requirement_id, requirement.id);
+        assert_eq!(pin.gap_task_id, task);
+        assert_eq!(pin.requirement_sha256, requirement.requirement_sha256);
+        assert!(matches!(
+            job.spec.trainer_config,
+            Some(TrainingJobConfig::NoesisSolverCriticPair { .. })
+        ));
+
+        std::fs::remove_dir_all(runner_root).unwrap();
     }
 
     #[test]

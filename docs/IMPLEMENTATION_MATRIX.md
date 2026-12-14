@@ -43,17 +43,20 @@ Relevant files: `crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs`
 
 **Status: Partial / Experimental.** Schema 28 stores immutable expert
 requirements with a checksum of the exact Praxis capability-gap event, a
-versioned reviewed graph Solver/Critic/Explorer, Praxis maze-dispatch, or Praxis
-graph-path-dispatch `TrainingJobSpec`, and append-only
-creation evidence. The CLI can create, inspect and list requirements and create
-one durable training job from a requirement after its exact native trainer is
-installed. Job provenance retains the requirement and original gap pins; the
-path grants no capabilities and does not activate or promote the trained
-artifact. Store regressions cover exact-gap rejection, idempotency, runner
-gating, job provenance and reopening the database. The Praxis dispatch profile
+versioned reviewed graph Solver/Critic/Explorer, Noesis Solver/Critic pair,
+Praxis maze-dispatch, or Praxis graph-path-dispatch `TrainingJobSpec`, and
+append-only creation evidence. The CLI can create, inspect and list requirements
+and create one durable training job from a requirement after its exact native
+trainer is installed. Job provenance retains the requirement and original gap
+pins; the path grants no capabilities and does not activate or promote the
+trained artifact. Store regressions cover exact-gap rejection, idempotency,
+runner gating, job provenance and reopening the database. The Praxis dispatch profile
 pins the compiled observation schema, trainer and architecture revisions,
 parameter count, update budget and CPU-only execution; CLI coverage confirms
-gap-bound preparation and runner gating. Other Noesis roles and broad
+gap-bound preparation and runner gating. The pair profile validates its
+trainer revision, architecture, run/teacher identities, 3× update cap and CPU
+budget; Store and CLI regressions cover prepared-report conversion, exact-gap
+pinning and idempotent runner-gated job creation. Other Noesis roles and broad
 capability families remain unsupported. The Expert Factory still needs general
 profile dispatch, automated evaluation across profiles and an
 evaluation-informed activation policy.
@@ -62,6 +65,12 @@ requirement path, registers it as an inactive candidate, and runs it later as
 part of the explicitly selected Solver/Critic pair in Engine and the server.
 The test uses authored 8/4/4 graph data and validates wiring only; it does not
 measure learned Solver competence.
+
+Verification for the pair-requirement slice: the focused Store regression,
+`tests/training_job_cli.rs` (11 passed), `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets`, and
+`cargo clippy --all-targets -- -D warnings` pass. Tests use authored fixture
+preparation and job records; no new model-quality evidence was generated.
 
 Relevant files: `src/store/expert_requirements.rs`, `src/store.rs`,
 `src/store/training_jobs.rs`, `src/main.rs`.

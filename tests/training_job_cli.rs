@@ -161,6 +161,97 @@ fn cli_persists_gap_bound_expert_requirement_and_requires_its_exact_runner() {
 }
 
 #[test]
+fn cli_creates_a_gap_bound_noesis_pair_requirement_from_preparation() {
+    let home = std::env::temp_dir().join(format!(
+        "cgf-noesis-pair-requirement-cli-{}",
+        Uuid::new_v4()
+    ));
+    fs::create_dir(&home).unwrap();
+    let store = cogfabric::store::Store::open(&home.join("fabric.sqlite3")).unwrap();
+    let task = store
+        .create_task("Find a Solver/Critic pair for a recorded gap", "standard")
+        .unwrap();
+    store
+        .event(
+            &task,
+            "capability_gap",
+            "praxis",
+            serde_json::json!({"missing":[cogfabric::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY]}),
+        )
+        .unwrap();
+    drop(store);
+
+    let report = home.join("noesis-pair-preparation.json");
+    fs::write(
+        &report,
+        serde_json::json!({
+            "format_version":1,
+            "experiment":"jev_modular_noesis_dataset_preparation_v1",
+            "trainer_id":"jev_lab.noesis_roles",
+            "trainer_revision":"0.1.6",
+            "architecture_id":"jev.arche.modular_noesis/v2",
+            "architecture_revision":"2",
+            "selected_role":"solver_critic_pair",
+            "seeds":[991],
+            "train_instances_per_seed":8,
+            "validation_instances_per_seed":4,
+            "test_instances_per_seed":4,
+            "epochs":1,
+            "preparation_optimizer_updates":8,
+            "learning_rate":0.001,
+            "pair_run_sha256":"9".repeat(64),
+            "dataset_identities":[{
+                "seed":991,"role":"solver_critic_pair",
+                "train_split_sha256":"a".repeat(64),
+                "validation_split_sha256":"b".repeat(64),
+                "test_split_sha256":"c".repeat(64),
+                "dataset_sha256":"d".repeat(64),
+                "teacher_model_sha256":"3".repeat(64)
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let requirement = require_success(run(
+        &home,
+        &[
+            "training-job",
+            "create-requirement-from-gap",
+            &task,
+            report.to_str().unwrap(),
+            "--capability",
+            cogfabric::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY,
+            "--source",
+            "authored-fixture",
+            "--license",
+            "CC0",
+        ],
+    ));
+    assert_eq!(
+        requirement["capability"],
+        cogfabric::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY
+    );
+    assert_eq!(requirement["spec"]["role"], "solver_critic_pair");
+    assert_eq!(requirement["spec"]["max_updates"], 24);
+    assert_eq!(
+        requirement["spec"]["trainer_config"]["pair_run_sha256"],
+        "9".repeat(64)
+    );
+    let no_runner = run(
+        &home,
+        &[
+            "training-job",
+            "create-from-gap",
+            requirement["id"].as_str().unwrap(),
+        ],
+    );
+    assert!(!no_runner.status.success());
+    assert!(String::from_utf8_lossy(&no_runner.stderr).contains("trainer is not installed"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn cli_persists_a_praxis_dispatch_requirement_from_its_preparation_report() {
     let home = std::env::temp_dir().join(format!(
         "cgf-praxis-dispatch-requirement-cli-{}",

@@ -6505,6 +6505,27 @@ mapping tests cover both Praxis dispatchers. The graph lifecycle regression
 also confirms selection preserves the inactive candidate state and grants
 neither verification nor permissions.
 
+## Gap-bound Noesis Solver/Critic pair requirements — 2026-12-15
+
+The immutable Expert Requirement path now accepts the reviewed format-2
+Noesis Solver/Critic pair profile when the exact pair capability appears in a
+recorded Praxis gap. It validates the pair trainer revision, architecture,
+teacher and run identities through the training-job contract, enforces the
+three-updates-per-example CPU budget, and stores the original gap and
+requirement hashes on the durable job. Job creation is idempotent and remains
+gated on installing the exact reviewed trainer. Pair registration and
+selection still use the separate inactive pair registry and operator approval;
+this requirement path grants no permission or promotion authority. Store and
+CLI regressions cover invalid profile drift, runner gating, prepared-report
+conversion, gap binding and job idempotency. Pair weight quality and independent
+evaluation remain unestablished.
+
+Validation: the focused Store regression passes, as do all 11
+`tests/training_job_cli.rs` tests, format check, `cargo check --all-targets`, and
+strict all-target Clippy. `cargo test --all-targets` also passes. The new pair
+profile uses fixture preparation and job artifacts in these tests; no new model
+training or competence claim is implied.
+
 ## Native selection and rollback history — 2026-12-12
 
 Schema 17 adds append-only selection pins for exact native candidate ID,
