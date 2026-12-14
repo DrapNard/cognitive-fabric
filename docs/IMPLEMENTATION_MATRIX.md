@@ -52,8 +52,9 @@ Schema 27 now adds an immutable Store registry over exact inactive `path.solve`
 and `path.critic` candidates, persisted contract bytes, registration events,
 and append-only selection/rollback history. Store methods revalidate the two
 candidate artifacts before binding, selection or rollback. The migration and
-artifact-pair validation tests pass. CLI exposure, startup loading and graph
-Engine execution remain unimplemented.
+artifact-pair validation tests pass. CLI commands expose registration, listing,
+selection, rollback and inspection; only the empty-registry CLI smoke is covered.
+Startup loading and graph Engine execution remain unimplemented.
 
 ## Praxis evaluator execution receipt — 2026-12-14
 

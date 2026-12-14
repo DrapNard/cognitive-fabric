@@ -69,12 +69,12 @@ the retained trained Praxis v2 artifact in a disposable registry copy, recorded
 receipt after reopen while the candidate remained inactive. The cases and
 teacher remain project-authored.
 
-**Next verifiable slice:** expose the durable graph-pair registry through the
-CLI and operator-pinned server startup, then add an optional bounded graph
-Engine route. Charge both role calls to the
-original task budget, preserve exact pair/artifact pins through replacement
-and rollback, and keep the compiled checker authoritative. In parallel, obtain
-an externally reviewed route snapshot. The [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
+**Next verifiable slice:** complete an end-to-end CLI bind/select/rollback test
+with two trained role artifacts, load the exact selected graph pair at server
+startup, then add an optional bounded graph Engine route. Charge both role
+calls to the original task budget, preserve exact pair/artifact pins through
+replacement and rollback, and keep the compiled checker authoritative. In
+parallel, obtain an externally reviewed route snapshot. The [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
 provide map topology and scenario endpoints in the [documented map/scenario
 format](https://movingai.com/benchmarks/formats.html), under ODbL attribution;
 they do not independently supply CGF's executor-availability or dispatch

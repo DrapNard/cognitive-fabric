@@ -51,7 +51,10 @@ and `path.critic` candidate versions, persisted contract bytes, registration
 events and append-only selection/rollback history. The `Store` API reloads and
 validates both source candidate artifacts before binding, selection or rollback.
 Migration and role-bundle validation tests pass; CLI exposure, startup loading,
-and graph Engine execution are not implemented.
+CLI commands now expose registration, listing, operator selection, rollback,
+and selection inspection. The empty-registry CLI smoke passes; end-to-end CLI
+registration from two trained candidates, server startup loading, and graph
+Engine execution are not yet verified or implemented.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 

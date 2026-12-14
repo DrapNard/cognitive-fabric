@@ -1228,6 +1228,37 @@ enum NativeCandidateAction {
     RegisterPair {
         job_id: String,
     },
+    /// Bind exact inactive graph-path Solver and Critic candidates under one versioned contract.
+    RegisterGraphPair {
+        solver_candidate_id: String,
+        critic_candidate_id: String,
+    },
+    /// List immutable graph-path Solver/Critic pair bindings.
+    GraphPairs,
+    /// Append an operator-approved current graph pair selection.
+    SelectGraphPair {
+        binding_id: String,
+        #[arg(long)]
+        expected_current_revision: u32,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// Roll back to an earlier graph pair selection.
+    RollbackGraphPair {
+        selection_id: String,
+        #[arg(long)]
+        expected_current_revision: u32,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// Inspect the current graph pair selection.
+    CurrentGraphPairSelection,
+    /// List immutable graph pair selection history.
+    GraphPairSelectionHistory,
+    /// Inspect one immutable graph pair selection.
+    GraphPairSelection {
+        selection_id: String,
+    },
     /// List immutable inactive Solver→Critic pair candidates.
     Pairs,
     /// Append an operator-approved current pin for an exact pair candidate.
@@ -5415,6 +5446,46 @@ async fn run_cli() -> Result<()> {
                 store
                     .register_noesis_pair_candidate(job_id, &cfg.home.join("training-artifacts"))?,
             )?,
+            NativeCandidateAction::RegisterGraphPair {
+                solver_candidate_id,
+                critic_candidate_id,
+            } => serde_json::to_value(store.register_graph_noesis_pair_binding(
+                solver_candidate_id,
+                critic_candidate_id,
+                &cfg.home.join("training-artifacts"),
+            )?)?,
+            NativeCandidateAction::GraphPairs => {
+                serde_json::to_value(store.graph_noesis_pair_bindings()?)?
+            }
+            NativeCandidateAction::SelectGraphPair {
+                binding_id,
+                expected_current_revision,
+                approve,
+            } => serde_json::to_value(store.select_graph_noesis_pair_binding(
+                binding_id,
+                *expected_current_revision,
+                *approve,
+                &cfg.home.join("training-artifacts"),
+            )?)?,
+            NativeCandidateAction::RollbackGraphPair {
+                selection_id,
+                expected_current_revision,
+                approve,
+            } => serde_json::to_value(store.rollback_graph_noesis_pair_binding_selection(
+                selection_id,
+                *expected_current_revision,
+                *approve,
+                &cfg.home.join("training-artifacts"),
+            )?)?,
+            NativeCandidateAction::CurrentGraphPairSelection => {
+                serde_json::to_value(store.current_graph_noesis_pair_binding_selection()?)?
+            }
+            NativeCandidateAction::GraphPairSelectionHistory => {
+                serde_json::to_value(store.graph_noesis_pair_binding_selection_history()?)?
+            }
+            NativeCandidateAction::GraphPairSelection { selection_id } => {
+                serde_json::to_value(store.graph_noesis_pair_binding_selection(selection_id)?)?
+            }
             NativeCandidateAction::Pairs => serde_json::to_value(store.noesis_pair_candidates()?)?,
             NativeCandidateAction::SelectPair {
                 candidate_id,
