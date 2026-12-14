@@ -1010,6 +1010,8 @@ impl Store {
             job.spec.trainer_id == training_jobs::NOESIS_GRAPH_EXPLORER_TRAINER_ID;
         let noesis_graph_critic_candidate =
             job.spec.trainer_id == training_jobs::NOESIS_GRAPH_CRITIC_TRAINER_ID;
+        let noesis_waypoint_planner_candidate =
+            job.spec.trainer_id == training_jobs::NOESIS_WAYPOINT_PLANNER_TRAINER_ID;
         let praxis_candidate = job.spec.trainer_id
             == training_jobs::PRAXIS_ORCHESTRATION_TRAINER_ID
             || praxis_maze_dispatch_candidate
@@ -1099,6 +1101,20 @@ impl Store {
                                     ..
                                 }) if task_schema_id == training_jobs::NOESIS_GRAPH_CRITIC_SCHEMA_ID
                             )
+                    } else if noesis_waypoint_planner_candidate {
+                        job.spec.trainer_revision
+                            == training_jobs::NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION
+                            && job.spec.role == "planner"
+                            && job.spec.capability == "waypoint.plan"
+                            && job.spec.architecture_id
+                                == training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                            && matches!(
+                                job.spec.trainer_config.as_ref(),
+                                Some(training_jobs::TrainingJobConfig::NoesisWaypointPlan {
+                                    task_schema_id,
+                                    ..
+                                }) if task_schema_id == training_jobs::NOESIS_WAYPOINT_PLANNER_SCHEMA_ID
+                            )
                     } else {
                         job.spec.trainer_id == training_jobs::NOESIS_ROLE_TRAINER_ID
                             && training_jobs::supports_noesis_single_role_revision(
@@ -1174,6 +1190,11 @@ impl Store {
                 test_graphs,
                 ..
             }) if noesis_graph_critic_candidate => (*train_graphs * 4, *test_graphs * 4),
+            Some(training_jobs::TrainingJobConfig::NoesisWaypointPlan {
+                train_mazes,
+                test_mazes,
+                ..
+            }) if noesis_waypoint_planner_candidate => (*train_mazes, *test_mazes),
             _ => {
                 return Err(anyhow!(
                     "Native candidate has no supported pinned training configuration"
@@ -1184,6 +1205,7 @@ impl Store {
             || noesis_graph_critic_candidate
             || noesis_graph_path_candidate
             || noesis_graph_explorer_candidate
+            || noesis_waypoint_planner_candidate
             || job.spec.role == "solver"
         {
             1
@@ -1209,6 +1231,11 @@ impl Store {
             (
                 "same_runner_test_success_rate",
                 "noesis_graph_explorer.same_runner_alternative_path.v1",
+            )
+        } else if noesis_waypoint_planner_candidate {
+            (
+                "test_complete_ordered_route_success",
+                "noesis_waypoint_planner.same_runner_route_success.v1",
             )
         } else if praxis_maze_dispatch_candidate {
             (
@@ -1375,6 +1402,18 @@ impl Store {
                             && loaded.manifest.training_steps == expected_updates
                             && loaded.manifest.parameter_count
                                 == training_jobs::NOESIS_GRAPH_CRITIC_PARAMETER_COUNT as usize
+                    } else if noesis_waypoint_planner_candidate {
+                        loaded.manifest.task_schema_id.as_deref()
+                            == Some(training_jobs::NOESIS_WAYPOINT_PLANNER_SCHEMA_ID)
+                            && job.spec.capability == "waypoint.plan"
+                            && cogfabric_jev_model::waypoint6x6_schema::candidate_matches_waypoint_planner(
+                                &job.spec.capability,
+                                loaded.manifest.mechanism,
+                                &loaded.manifest,
+                            )
+                            && loaded.manifest.parameter_count
+                                == training_jobs::NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT as usize
+                            && loaded.manifest.training_steps == expected_updates
                     } else {
                         job.spec.capability != "path.solve"
                             && (job.spec.capability != "maze.solve"
@@ -1690,7 +1729,9 @@ mod tests {
         NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID,
         NOESIS_GRAPH_PATH_TRAINER_REVISION, NOESIS_LEGACY_TRAINER_REVISION,
         NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID,
-        NOESIS_ROLE_TRAINER_REVISION, PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
+        NOESIS_ROLE_TRAINER_REVISION, NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
+        NOESIS_WAYPOINT_PLANNER_SCHEMA_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
+        NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION, PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
         PRAXIS_MAZE_DISPATCH_TRAINER_ID, PRAXIS_MAZE_DISPATCH_TRAINER_REVISION,
         PRAXIS_ORCHESTRATION_ARCHITECTURE_ID, PRAXIS_ORCHESTRATION_PARAMETER_COUNT,
         PRAXIS_ORCHESTRATION_TRAINER_ID, PRAXIS_ORCHESTRATION_TRAINER_REVISION,
@@ -1783,6 +1824,171 @@ mod tests {
         store
             .register_native_candidate(&job.id, artifact_root)
             .unwrap()
+    }
+
+    #[test]
+    fn completed_waypoint_planner_job_registers_as_inactive_schema_pinned_candidate() {
+        use cogfabric_jev_model::waypoint6x6_schema::*;
+
+        let root = std::env::temp_dir().join(format!(
+            "waypoint-planner-candidate-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let artifact_root = root.join("artifacts");
+        let runner_root = root.join("runners");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&artifact_root)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        let store = Store::in_memory().unwrap();
+        let runner = store
+            .register_training_runner(
+                NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
+                NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION,
+                b"\x7fELF-waypoint-planner-fixture-runner-v1",
+                &runner_root,
+            )
+            .unwrap();
+        let spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "waypoint.plan".into(),
+            role: "planner".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_WAYPOINT_PLANNER_TRAINER_ID.into(),
+            trainer_revision: NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisWaypointPlan {
+                train_mazes: 16,
+                validation_mazes: 8,
+                test_mazes: 8,
+                learning_rate_micros: 1_000,
+                task_schema_id: NOESIS_WAYPOINT_PLANNER_SCHEMA_ID.into(),
+            }),
+            dataset_sha256: hash(b"waypoint planner dataset"),
+            train_split_sha256: hash(b"waypoint planner train"),
+            validation_split_sha256: hash(b"waypoint planner validation"),
+            test_split_sha256: hash(b"waypoint planner test"),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed: 17,
+            max_epochs: 1,
+            max_updates: 16,
+            max_trainable_parameters: NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let job = store.create_training_job(spec.clone()).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
+            .unwrap();
+        let device = cogfabric_jev_model::cpu_device();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Planner,
+            WAYPOINT6X6_OBSERVATION_WIDTH,
+            WAYPOINT6X6_CANDIDATE_WIDTH,
+            WAYPOINT6X6_HIDDEN_WIDTH,
+            WAYPOINT6X6_MESSAGE_WIDTH,
+            WAYPOINT6X6_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        assert_eq!(
+            model.parameter_count(),
+            NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT as usize
+        );
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "waypoint-planner-candidate-fixture",
+            NoesisMechanism::Planner,
+            &model,
+            16,
+            &checkpoint,
+        );
+        manifest.task_schema_id = Some(WAYPOINT6X6_PLANNER_SCHEMA_ID.into());
+        let bundle =
+            encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"noesis_waypoint_planner.same_runner_route_success.v1",
+            "evaluator_independent":false,
+            "held_out_examples":8,
+            "metric_name":"test_complete_ordered_route_success",
+            "metric_value":0.0,
+            "trainer_sha256":runner.sha256,
+            "optimizer_updates":16,
+            "dataset_identity":{
+                "role":"planner","seed":17,"dataset_sha256":spec.dataset_sha256,
+                "train_split_sha256":spec.train_split_sha256,
+                "validation_split_sha256":spec.validation_split_sha256,
+                "test_split_sha256":spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                TrainingResult {
+                    artifact_sha256: hash(&bundle),
+                    artifact_bytes: bundle.len() as u64,
+                    evaluation_sha256: hash(&evaluation),
+                    evaluation_bytes: evaluation.len() as u64,
+                    evaluator_id: "noesis_waypoint_planner.same_runner_route_success.v1".into(),
+                    held_out_examples: 8,
+                    metric_name: "test_complete_ordered_route_success".into(),
+                    metric_value: 0.0,
+                },
+                &bundle,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+        let candidate = store
+            .register_native_candidate(&job.id, &artifact_root)
+            .unwrap();
+        assert_eq!(candidate.capability, "waypoint.plan");
+        assert_eq!(candidate.role, "planner");
+        assert_eq!(candidate.state, "inactive");
+        let selection = store
+            .select_native_candidate(
+                &candidate.id,
+                "waypoint.plan",
+                "planner",
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(selection.action, "select");
+        assert_eq!(
+            store
+                .native_candidate_selection_current("waypoint.plan", "planner")
+                .unwrap()
+                .unwrap()
+                .candidate_id,
+            candidate.id
+        );
+        let (_, artifact) = store
+            .native_candidate_bundle(&candidate.id, &artifact_root)
+            .unwrap();
+        let (manifest_bytes, checkpoint_bytes) =
+            cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&artifact).unwrap();
+        let loaded: ModularNoesisManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        assert_eq!(
+            loaded.task_schema_id.as_deref(),
+            Some(WAYPOINT6X6_PLANNER_SCHEMA_ID)
+        );
+        assert_eq!(checkpoint_bytes, checkpoint);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn completed_graph_critic_candidate(

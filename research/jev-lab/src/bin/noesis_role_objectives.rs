@@ -266,7 +266,7 @@ fn main() -> Result<()> {
                 "format_version":1,
                 "trainer_id":"jev_lab.noesis_waypoint_planner",
                 "trainer_revision":"0.1.0",
-                "architecture_id":"jev_shared_recurrent_graph_v2",
+                "architecture_id":MODULAR_NOESIS_ARCHITECTURE_ID,
                 "architecture_revision":"2",
                 "task_schema_id":cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
                 "role":"planner",
@@ -547,7 +547,7 @@ fn prepare_planner_only(args: &Args, seed: u64) -> Result<PlannerPreparationRepo
         experiment: "jev_noesis_waypoint_planner_dataset_preparation_v1",
         trainer_id: "jev_lab.noesis_waypoint_planner",
         trainer_revision: "0.1.0",
-        architecture_id: "jev_shared_recurrent_graph_v2",
+        architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID,
         architecture_revision: "2",
         task_schema_id: cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
         role: "planner",
@@ -579,24 +579,24 @@ fn run_planner_only(args: &Args, seed: u64, device: &Device) -> Result<PlannerOn
     let validation_action_accuracy = planner_action_accuracy(&model, &splits.validation, device)?;
     let test_complete_ordered_route_success =
         planner_rollout_success(&model, &splits.test, device)?;
-    let planner_manifest = manifest(&model, NoesisMechanism::Planner, seed, args.epochs)?;
+    let optimizer_updates = args
+        .epochs
+        .checked_mul(splits.train.len())
+        .ok_or_else(|| anyhow::anyhow!("Planner-only optimizer update count overflow"))?;
+    let mut planner_manifest = manifest(&model, NoesisMechanism::Planner, seed, args.epochs)?;
+    planner_manifest.training_steps = optimizer_updates as u64;
     let artifact = args
         .artifacts_dir
         .as_ref()
         .map(|directory| write_role_artifact(directory, seed, "planner", &model, &planner_manifest))
         .transpose()?;
-    let optimizer_updates = args
-        .epochs
-        .checked_mul(splits.train.len())
-        .ok_or_else(|| anyhow::anyhow!("Planner-only optimizer update count overflow"))?;
-
     Ok(PlannerOnlyReport {
         format_version: 1,
         experiment: "jev_noesis_waypoint_planner_single_role_v1",
         status: "experimental_not_general_reasoning_evidence",
         trainer_id: "jev_lab.noesis_waypoint_planner",
         trainer_revision: "0.1.0",
-        architecture_id: "jev_shared_recurrent_graph_v2",
+        architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID,
         architecture_revision: "2",
         task_schema_id: cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
         role: "planner",
@@ -1853,6 +1853,7 @@ mod tests {
             loaded.manifest.task_schema_id.as_deref(),
             Some(WAYPOINT6X6_PLANNER_SCHEMA_ID)
         );
+        assert_eq!(loaded.manifest.training_steps, 16);
         assert_eq!(report.dataset.train_mazes, 16);
         assert_eq!(report.dataset.validation_mazes, 8);
         assert_eq!(report.dataset.test_mazes, 8);

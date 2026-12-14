@@ -18,18 +18,20 @@ against task call/cycle limits; masks walls, boundaries and revisits; and
 records every proposal before the independent Rust checker accepts or rejects
 the ordered route. Tasks fail closed when no approved matching Planner is
 loaded. A task-scoped policy grants `waypoint.plan` to Noesis and keeps route
-verification separate under Praxis. The current experiment artifacts still
-cannot be registered through the durable training-job lifecycle, so production
-candidate loading remains unconnected to this experiment.
+verification separate under Praxis. The durable training-job lifecycle now
+supports this exact Planner profile: preparation reports, runner identity,
+resource limits, checkpoint identity, completion report, schema-pinned bundle,
+inactive candidate registration and explicit operator selection are checked
+across the existing Store and supervisor boundaries. Ask and Serve load only
+the explicitly selected, exact-matching Planner candidate.
 
-The focused Engine regression with fixture weights passes. A separate ignored
-Engine test loaded the actual seed-17 trained bundle with test-only candidate
-metadata, executed three bounded calls/cycles, and recorded an exhausted,
-verifier-rejected route. The same one-epoch training run scored 0/8 complete
-routes. This verifies model-to-task wiring and rejection behavior, not useful
-learned planning. The objective experiment still has no durable training-job
-profile, so its bundles cannot yet enter the native candidate registry through
-the supervised job lifecycle.
+The focused Engine regression with fixture weights passes. A CPU durable job
+using seed 17 and 16/8/8 train/validation/test mazes completed and registered an
+inactive candidate; explicit selection then made it loadable by the CLI. Its
+same-runner held-out route score was 0/8. A real `ask` call loaded the selected
+artifact and exhausted its one-call/one-cycle budget with a verifier-rejected
+route. This verifies lifecycle and fail-closed task wiring, not useful learned
+planning or generalization.
 
 The research runner now offers `--planner-only` and `--prepare-only` modes.
 Planner-only training emits one schema-pinned Planner bundle and hashes the
@@ -43,18 +45,18 @@ optimizer state. Callers may also pin expected dataset and split hashes. A
 regression compares resumed and uninterrupted validation loss and rejects split
 drift. A seed-17, 16/8/8, one-epoch single-role CPU run produced 0/8 complete
 routes. This removes the paired Reflector compute from a Planner experiment,
-but it does not yet create a supervised training job, register a candidate, or
-activate one through the registry.
+and the durable profile now validates and supervises this Planner-only run.
+Reflector has no corresponding durable profile or Engine route.
 
 Verification on 2026-12-14: root `cargo fmt --all -- --check`,
-`cargo check --all-targets`, `cargo test --all-targets` (1,031 library tests,
-23 CLI tests, and all enabled integrations passed; four library tests and
-artifact/client-dependent integrations remain ignored), and
-`cargo clippy --all-targets -- -D warnings` pass. The 3 schema tests, 8
-`noesis_role_objectives` tests (including checkpoint resume and split pinning), task-scoped policy regression, fail-closed
-Engine regression, fixture-backed Engine route, and opt-in trained-bundle
-Engine smoke also pass. The trained-bundle smoke uses test-only candidate
-metadata and does not validate Store registration or server startup.
+`cargo check --all-targets`, `cargo test --all-targets` (1,034 library tests,
+25 CLI tests, and every enabled integration target passed; four library tests
+and artifact/client-dependent tests remain ignored), and
+`cargo clippy --all-targets -- -D warnings` pass. The research trainer's eight
+`noesis_role_objectives` tests and strict targeted Clippy pass. The real
+supervised job, candidate registration and selection, and CLI `ask` load path
+were exercised in a disposable home. The 0/8 held-out route score and rejected
+CLI proposal are wiring evidence only.
 
 ## Planner and Reflector artifact export — 2026-12-14
 

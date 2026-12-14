@@ -10210,3 +10210,14 @@ was evaluated and its report recorded through the CLI against the candidate in
 a disposable Store. Existing artifact-backed Engine and installed-client
 tests remain environment-gated; the prior Explorer Engine artifact test was
 run explicitly and passed.
+
+## Ordered-waypoint Planner durable lifecycle — Partial, 2026-12-14
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Train and prepare the exact Planner profile with resumable state | Experimental | `research/jev-lab/src/bin/noesis_role_objectives.rs` pins `waypoint.plan`, `jev.noesis.grid36-waypoint-planner/v1`, split hashes, trainer revision and optimizer checkpoint identity; deterministic CPU preparation and resume tests pass | Project-generated data and same-runner evaluation do not establish competence or generalization |
+| Run Planner through the durable training-job supervisor | Implemented | `TrainingJobConfig::NoesisWaypointPlan`, preparation-report validation, runner descriptor checks, bounded CPU/update profile, job/runner/split-pinned checkpoint validation and completion artifact/report checks; CLI end-to-end job `12f82592-1f2f-42d0-9dc5-e7466be7ff7b` completed | The lifecycle supports this one narrow waypoint Planner profile; Reflector and other Noesis roles remain separate or unsupported |
+| Register and explicitly select the completed Planner candidate | Implemented | Candidate `b220c983-52ed-4ea4-a2f4-df4044efb4d8` was registered inactive from the completed job and selected in the disposable Store; Store regression covers inactive registration and explicit selection | Selection records operator intent, not independent competence approval or general production activation |
+| Load the selected Planner in CLI Ask/Serve | Partial | Startup loader resolves only the explicitly selected candidate, validates current artifact/schema pins, and loads it into Engine; real `ask` loaded the candidate and safely exhausted the one-call/one-cycle budget with a verifier-rejected route | The seed-17, 16/8/8 CPU run scored 0/8 complete held-out routes; this proves wiring only, not useful learned planning |
+
+The recorded run used runner SHA-256 `557b9a9f4566afed3cf780ad30957d84db3eb20c3e5e3b0e42bc1381b0737cf8`; the candidate remains explicitly selected only in a disposable local home. No capability is granted by candidate selection: task-scoped policy and independent Rust route verification remain enforced.

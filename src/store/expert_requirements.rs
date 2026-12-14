@@ -7,7 +7,9 @@ use crate::store::training_jobs::{
     NOESIS_GRAPH_EXPLORER_SCHEMA_ID, NOESIS_GRAPH_EXPLORER_TRAINER_ID,
     NOESIS_GRAPH_EXPLORER_TRAINER_REVISION, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
     NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID, NOESIS_GRAPH_PATH_TRAINER_REVISION,
-    NOESIS_ROLE_ARCHITECTURE_ID, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+    NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
+    NOESIS_WAYPOINT_PLANNER_SCHEMA_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
+    NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
     PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
     PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
     PRAXIS_MAZE_DISPATCH_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
@@ -44,6 +46,36 @@ fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
         spec.role.as_str(),
         spec.trainer_config.as_ref(),
     ) {
+        (
+            "waypoint.plan",
+            "planner",
+            Some(TrainingJobConfig::NoesisWaypointPlan {
+                train_mazes,
+                validation_mazes,
+                test_mazes,
+                task_schema_id,
+                ..
+            }),
+        ) => {
+            let expected_updates = train_mazes
+                .checked_mul(spec.max_epochs)
+                .ok_or_else(|| anyhow::anyhow!("Expert requirement update count overflow"))?;
+            ensure!(
+                spec.trainer_id == NOESIS_WAYPOINT_PLANNER_TRAINER_ID
+                    && spec.trainer_revision == NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION
+                    && spec.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                    && spec.architecture_revision == "2"
+                    && task_schema_id == NOESIS_WAYPOINT_PLANNER_SCHEMA_ID
+                    && (16..=512).contains(train_mazes)
+                    && (8..=512).contains(validation_mazes)
+                    && (8..=512).contains(test_mazes)
+                    && (1..=1_000).contains(&spec.max_epochs)
+                    && spec.max_updates == expected_updates
+                    && spec.max_trainable_parameters == NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT
+                    && spec.max_cuda_vram_bytes == 0,
+                "Waypoint Planner requirement does not match its reviewed trainer and resource profile"
+            );
+        }
         (
             "path.solve",
             "solver",
@@ -336,7 +368,8 @@ impl Store {
             .as_ref()
             .and_then(|config| match config {
                 TrainingJobConfig::NoesisGraphPath { task_schema_id, .. }
-                | TrainingJobConfig::NoesisGraphCritic { task_schema_id, .. } => {
+                | TrainingJobConfig::NoesisGraphCritic { task_schema_id, .. }
+                | TrainingJobConfig::NoesisWaypointPlan { task_schema_id, .. } => {
                     Some(task_schema_id.as_str())
                 }
                 TrainingJobConfig::PraxisMazeDispatch { .. } => {
@@ -421,7 +454,9 @@ mod tests {
     use crate::store::training_jobs::{
         TrainingJobConfig, NOESIS_GRAPH_PATH_PARAMETER_COUNT, NOESIS_GRAPH_PATH_SCHEMA_ID,
         NOESIS_GRAPH_PATH_TRAINER_ID, NOESIS_GRAPH_PATH_TRAINER_REVISION,
-        NOESIS_ROLE_ARCHITECTURE_ID, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+        NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
+        NOESIS_WAYPOINT_PLANNER_SCHEMA_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
+        NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
         PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
         PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
         PRAXIS_MAZE_DISPATCH_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
@@ -514,6 +549,37 @@ mod tests {
             max_epochs: 2,
             max_updates: 64,
             max_trainable_parameters: PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+            max_wall_seconds: 3600,
+            max_cuda_vram_bytes: 0,
+        }
+    }
+
+    fn waypoint_planner_spec() -> TrainingJobSpec {
+        TrainingJobSpec {
+            format_version: 2,
+            capability: "waypoint.plan".into(),
+            role: "planner".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_WAYPOINT_PLANNER_TRAINER_ID.into(),
+            trainer_revision: NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisWaypointPlan {
+                train_mazes: 16,
+                validation_mazes: 8,
+                test_mazes: 8,
+                learning_rate_micros: 1_000,
+                task_schema_id: NOESIS_WAYPOINT_PLANNER_SCHEMA_ID.into(),
+            }),
+            dataset_sha256: sha256(b"waypoint Planner requirement dataset"),
+            train_split_sha256: sha256(b"waypoint Planner requirement train"),
+            validation_split_sha256: sha256(b"waypoint Planner requirement validation"),
+            test_split_sha256: sha256(b"waypoint Planner requirement test"),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed: 17,
+            max_epochs: 1,
+            max_updates: 16,
+            max_trainable_parameters: NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
             max_wall_seconds: 3600,
             max_cuda_vram_bytes: 0,
         }
@@ -857,5 +923,58 @@ mod tests {
         let mut invalid = spec;
         invalid.capability = "path.solve".into();
         assert!(validate_spec(&invalid).is_err());
+    }
+
+    #[test]
+    fn waypoint_planner_requirement_requires_its_exact_gap_and_schema() {
+        let store = Store::in_memory().unwrap();
+        let runner_root = std::env::temp_dir().join(format!(
+            "waypoint-planner-requirement-runner-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        store
+            .register_training_runner(
+                NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
+                NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION,
+                b"\x7fELF-waypoint-planner-requirement-fixture",
+                &runner_root,
+            )
+            .unwrap();
+        let task = store
+            .create_task("Plan a route through ordered waypoints", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                serde_json::json!({"missing":["waypoint.plan"]}),
+            )
+            .unwrap();
+        let mut bad = waypoint_planner_spec();
+        bad.max_updates = 15;
+        assert!(store
+            .create_expert_requirement_from_gap(&task, bad)
+            .is_err());
+
+        let spec = waypoint_planner_spec();
+        let requirement = store
+            .create_expert_requirement_from_gap(&task, spec.clone())
+            .unwrap();
+        assert_eq!(requirement.capability, "waypoint.plan");
+        assert_eq!(requirement.spec.role, "planner");
+        let job = store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .unwrap();
+        assert_eq!(job.spec.capability, "waypoint.plan");
+        assert!(matches!(
+            job.spec.trainer_config,
+            Some(TrainingJobConfig::NoesisWaypointPlan { .. })
+        ));
+        std::fs::remove_dir_all(runner_root).unwrap();
     }
 }
