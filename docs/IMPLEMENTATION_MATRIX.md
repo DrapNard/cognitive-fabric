@@ -1,5 +1,18 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Graph-path Critic proposal contract — 2026-12-14
+
+**Status: Partial / Experimental.** `graph_path_schema.rs` now defines a
+separate Critic artifact schema and constructs a typed input that retains the
+exact proposed node sequence, including incomplete paths and non-edges, with
+bounded per-node proposal features. Manifest validation requires the Critic
+role and exact graph-specific dimensions; existing graph Solver and Maze4x4
+artifact contracts remain unchanged. Six focused graph-schema/manifest tests
+pass. This is input-contract groundwork only: no graph Critic trainer,
+candidate lifecycle, Engine dispatch, learned Solver↔Critic communication,
+or quality evaluation exists yet. The compiled shortest-path checker remains
+the only acceptance authority.
+
 ## Praxis evaluator execution receipt — 2026-12-14
 
 **Status: Partial / Experimental.** The operator-approved

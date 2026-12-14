@@ -10,10 +10,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 
 pub const GRAPH_PATH_SCHEMA_ID: &str = "jev.noesis.graph64-shortest-path/v1";
+/// Separate artifact contract for a learned Critic inspecting a graph-path
+/// proposal. It must not be used by Solver artifacts or Maze4x4 candidates.
+pub const GRAPH_PATH_CRITIC_SCHEMA_ID: &str = "jev.noesis.graph64-shortest-path-critic/v1";
 pub const GRAPH_PATH_NODE_LIMIT: usize = 64;
 pub const GRAPH_PATH_EDGE_LIMIT: usize = 256;
 pub const GRAPH_PATH_OBSERVATION_WIDTH: usize = 4;
 pub const GRAPH_PATH_CANDIDATE_WIDTH: usize = 1;
+pub const GRAPH_PATH_CRITIC_CANDIDATE_WIDTH: usize = 2;
 pub const GRAPH_PATH_OUTPUT_WIDTH: usize = GRAPH_PATH_NODE_LIMIT;
 /// Fixed recurrent state width for graph-path Solver artifacts. Pinning these
 /// widths in the task schema keeps serialized artifacts and runners compatible.
@@ -105,6 +109,47 @@ impl GraphPathTask {
                 vec![0.0; self.node_ids.len() * GRAPH_PATH_CANDIDATE_WIDTH],
             ),
             attention,
+        ))
+    }
+
+    /// Encode an exact untrusted route proposal for a separately trained
+    /// graph-path Critic. The proposal is deliberately allowed to be
+    /// incomplete, non-shortest, cyclic, or to contain non-edges so the Critic
+    /// can learn to diagnose those failures. Only node identities outside the
+    /// task vocabulary and oversized sequences are rejected here.
+    pub fn critic_input(&self, proposed_path: &[usize]) -> Result<(ModularNoesisInput, Vec<u8>)> {
+        use super::modular_noesis::{NoesisMechanism, StructuredValue, TypedHypothesis};
+
+        self.validate()?;
+        ensure!(
+            !proposed_path.is_empty()
+                && proposed_path.len() <= GRAPH_PATH_NODE_LIMIT
+                && proposed_path.iter().all(|node| *node < self.node_ids.len()),
+            "Graph-path Critic proposal exceeds its bounded node vocabulary"
+        );
+        let (observation, attention_mask) = self.observation(self.start)?;
+        let mut candidate_features = vec![0.0_f32; self.node_ids.len() * 2];
+        let denominator = proposed_path.len().saturating_sub(1).max(1) as f32;
+        for (position, node) in proposed_path.iter().copied().enumerate() {
+            let offset = node * 2;
+            if candidate_features[offset] == 0.0 {
+                candidate_features[offset] = 1.0;
+                candidate_features[offset + 1] = position as f32 / denominator;
+            }
+        }
+        let candidate = TypedHypothesis {
+            id: "graph-path-proposal".into(),
+            values: vec![StructuredValue::IntegerVector(
+                proposed_path.iter().map(|node| *node as i64).collect(),
+            )],
+            // Zero marks this as an uncalibrated proposal. It is not a
+            // probability or an assertion that the route is correct.
+            confidence: 0.0,
+            origin: NoesisMechanism::Solver,
+        };
+        Ok((
+            ModularNoesisInput::new(observation, candidate_features).with_candidate(candidate),
+            attention_mask,
         ))
     }
 
@@ -265,6 +310,39 @@ mod tests {
         assert_eq!(targets[GRAPH_PATH_OUTPUT_WIDTH + 3], 1.0);
         assert_eq!(targets[2 * GRAPH_PATH_OUTPUT_WIDTH + 3], 1.0);
         assert_eq!(targets[4 * GRAPH_PATH_OUTPUT_WIDTH], 1.0);
+    }
+
+    #[test]
+    fn graph_path_critic_input_binds_the_exact_untrusted_proposal() {
+        use super::super::modular_noesis::{NoesisMechanism, StructuredValue};
+
+        let task = task();
+        // This proposal uses a non-edge and ends before the goal. The schema
+        // preserves it as Critic input instead of silently repairing it.
+        let (input, mask) = task.critic_input(&[0, 3]).unwrap();
+        input.validate(NoesisMechanism::Critic).unwrap();
+        assert_eq!(mask[0 * 5 + 3], 0);
+        assert_eq!(
+            input.observation_features.len(),
+            5 * GRAPH_PATH_OBSERVATION_WIDTH
+        );
+        assert_eq!(
+            input.candidate_features.len(),
+            5 * GRAPH_PATH_CRITIC_CANDIDATE_WIDTH
+        );
+        assert_eq!(
+            input.candidate_hypothesis.as_ref().unwrap().values,
+            vec![StructuredValue::IntegerVector(vec![0, 3])]
+        );
+        assert_eq!(
+            input.candidate_features,
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+        );
+        assert!(task.critic_input(&[]).is_err());
+        assert!(task.critic_input(&[0, 5]).is_err());
+        assert!(task
+            .critic_input(&vec![0; GRAPH_PATH_NODE_LIMIT + 1])
+            .is_err());
     }
 
     #[test]

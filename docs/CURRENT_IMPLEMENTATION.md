@@ -1,5 +1,18 @@
 # Current Rust implementation
 
+## Graph-path Critic proposal schema — 2026-12-14
+
+The graph-path schema now accepts a distinct `jev.noesis.graph64-shortest-path-critic/v1`
+Critic manifest with pinned role dimensions and provides an input adapter that
+retains the exact bounded proposed node sequence, including incomplete routes
+and non-edges. The sequence is carried as a typed Solver-origin hypothesis;
+per-node features expose membership and first position without declaring the
+proposal correct. Invalid node identities and oversized inputs fail closed.
+The original graph Solver and Maze4x4 schemas are unchanged. This is contract
+groundwork only: graph Critic training, durable registration, Engine execution,
+learned pair communication and quality evidence have not been implemented.
+The compiled shortest-path checker remains the only acceptance authority.
+
 ## Episode-backed lesson review and retrieval — 2026-12-14
 
 Schema 25 stores bounded, immutable project-memory proposals separately from

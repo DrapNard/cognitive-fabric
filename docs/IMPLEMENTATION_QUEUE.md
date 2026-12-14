@@ -25,6 +25,14 @@ route. Dispatcher and executor admission use the task mode's remaining calls
 and cycles. A STANDARD-mode regression confirms a one-cycle mode cannot spend
 that cycle on dispatch and then execute a Solver or pair over budget.
 
+The graph-path schema now has a distinct Critic proposal input contract. It
+preserves bounded incomplete or structurally invalid proposed paths as exact
+typed candidates so a future trained Critic can diagnose them; graph Critic
+manifests have an independent schema ID and fixed role dimensions. This is
+schema groundwork only. No graph Critic trainer, pair registry, Engine route,
+or learned message path exists; ordinary graph tasks still use only the
+selected Solver and compiled verifier.
+
 A durable CPU job trained Praxis v2 from 512/128/128 generated
 train/validation/test examples (5,120 updates); the same-runner held-out
 dispatch accuracy was 126/128 (98.44%). The candidate stayed inactive until an
@@ -51,11 +59,15 @@ the retained trained Praxis v2 artifact in a disposable registry copy, recorded
 receipt after reopen while the candidate remained inactive. The cases and
 teacher remain project-authored.
 
-**Next verifiable slice:** add an externally reviewed route snapshot; improve
-standalone Solver performance without
-weakening the checker; and connect the other Noesis roles and broader task
-families to bounded Praxis orchestration. Keep candidate evaluation and
-approval provenance distinct from task verification.
+**Next verifiable slice:** train a separately pinned graph-path Critic on
+candidate route diagnostics, then add a durable inactive Solver/Critic pair
+binding and optional bounded Engine route. Charge both role calls to the
+original task budget, preserve exact pair/artifact pins through replacement
+and rollback, and keep the compiled checker authoritative. In parallel, obtain
+an externally reviewed route snapshot; Moving AI Lab data can supply external
+map topology and endpoints, but not independent dispatch labels. Improve
+standalone Solver performance without weakening the checker. Keep candidate
+evaluation and approval provenance distinct from task verification.
 
 Evidence to advance: `crates/cogfabric-jev-model/src/praxis_task_schema.rs`,
 `src/engine.rs`, `src/store/native_candidates.rs`,
