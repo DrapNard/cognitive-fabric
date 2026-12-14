@@ -31,9 +31,13 @@ pub const NOESIS_ROLE_ARCHITECTURE_ID: &str = "jev.arche.modular_noesis/v2";
 pub const NOESIS_ROLE_PARAMETER_COUNT: u32 = 9_912;
 pub const NOESIS_PAIR_PARAMETER_COUNT: u32 = NOESIS_ROLE_PARAMETER_COUNT * 2;
 pub const NOESIS_GRAPH_PATH_TRAINER_ID: &str = "jev_lab.noesis_graph_path";
-pub const NOESIS_GRAPH_PATH_TRAINER_REVISION: &str = "0.1.1";
+pub const NOESIS_GRAPH_PATH_TRAINER_REVISION: &str = "0.1.2";
 pub const NOESIS_GRAPH_PATH_SCHEMA_ID: &str = "jev.noesis.graph64-shortest-path/v1";
 pub const NOESIS_GRAPH_PATH_PARAMETER_COUNT: u32 = 12_731;
+pub const NOESIS_GRAPH_EXPLORER_TRAINER_ID: &str = "jev_lab.noesis_graph_explorer";
+pub const NOESIS_GRAPH_EXPLORER_TRAINER_REVISION: &str = "0.1.0";
+pub const NOESIS_GRAPH_EXPLORER_SCHEMA_ID: &str = "jev.noesis.graph64-path-explorer/v1";
+pub const NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT: u32 = 12_755;
 pub const NOESIS_GRAPH_CRITIC_TRAINER_ID: &str = "jev_lab.noesis_graph_critic";
 pub const NOESIS_GRAPH_CRITIC_TRAINER_REVISION: &str = "0.1.1";
 pub const NOESIS_GRAPH_CRITIC_SCHEMA_ID: &str = "jev.noesis.graph64-shortest-path-critic/v1";
@@ -313,15 +317,35 @@ impl TrainingJobSpec {
                     task_schema_id,
                 }),
             ) => {
+                let (trainer_id, trainer_revision, role, capability, schema_id, parameters) =
+                    if self.role == "solver" {
+                        (
+                            NOESIS_GRAPH_PATH_TRAINER_ID,
+                            NOESIS_GRAPH_PATH_TRAINER_REVISION,
+                            "solver",
+                            "path.solve",
+                            NOESIS_GRAPH_PATH_SCHEMA_ID,
+                            NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+                        )
+                    } else {
+                        (
+                            NOESIS_GRAPH_EXPLORER_TRAINER_ID,
+                            NOESIS_GRAPH_EXPLORER_TRAINER_REVISION,
+                            "explorer",
+                            "path.explore",
+                            NOESIS_GRAPH_EXPLORER_SCHEMA_ID,
+                            NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT,
+                        )
+                    };
                 ensure!(
-                    self.trainer_id == NOESIS_GRAPH_PATH_TRAINER_ID
-                        && self.trainer_revision == NOESIS_GRAPH_PATH_TRAINER_REVISION
+                    self.trainer_id == trainer_id
+                        && self.trainer_revision == trainer_revision
                         && self.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
                         && self.architecture_revision == "2"
-                        && self.role == "solver"
-                        && self.capability == "path.solve"
-                        && task_schema_id == NOESIS_GRAPH_PATH_SCHEMA_ID,
-                    "Durable graph-path jobs require the reviewed native Solver contract"
+                        && self.role == role
+                        && self.capability == capability
+                        && task_schema_id == schema_id,
+                    "Durable graph-path jobs require a reviewed native Solver or Explorer contract"
                 );
                 ensure!(
                     (8..=2_000).contains(train_graphs)
@@ -338,8 +362,7 @@ impl TrainingJobSpec {
                     "Graph-path training configuration exceeds supported bounds"
                 );
                 ensure!(
-                    self.max_cuda_vram_bytes == 0
-                        && self.max_trainable_parameters >= NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+                    self.max_cuda_vram_bytes == 0 && self.max_trainable_parameters >= parameters,
                     "Graph-path trainer requires CPU mode and sufficient parameter capacity"
                 );
             }
@@ -1335,7 +1358,15 @@ impl Store {
                 train_graphs,
                 test_graphs,
                 ..
-            }) => (*train_graphs, *test_graphs),
+            }) => (
+                *train_graphs,
+                *test_graphs
+                    * if current.spec.role == "explorer" {
+                        2
+                    } else {
+                        1
+                    },
+            ),
             Some(TrainingJobConfig::NoesisGraphCritic {
                 train_graphs,
                 test_graphs,
@@ -1359,6 +1390,7 @@ impl Store {
             None => bail!("Executed job has no supported trainer configuration"),
         };
         let update_multiplier = if current.spec.trainer_id == NOESIS_GRAPH_CRITIC_TRAINER_ID
+            || current.spec.trainer_id == NOESIS_GRAPH_EXPLORER_TRAINER_ID
             || current.spec.role == "solver"
         {
             1
@@ -1917,6 +1949,8 @@ fn validate_runner_identity(trainer_id: &str, trainer_revision: &str) -> Result<
             && supports_noesis_single_role_revision(trainer_revision))
             || (trainer_id == NOESIS_GRAPH_PATH_TRAINER_ID
                 && trainer_revision == NOESIS_GRAPH_PATH_TRAINER_REVISION)
+            || (trainer_id == NOESIS_GRAPH_EXPLORER_TRAINER_ID
+                && trainer_revision == NOESIS_GRAPH_EXPLORER_TRAINER_REVISION)
             || (trainer_id == NOESIS_GRAPH_CRITIC_TRAINER_ID
                 && trainer_revision == NOESIS_GRAPH_CRITIC_TRAINER_REVISION)
             || (trainer_id == PRAXIS_ORCHESTRATION_TRAINER_ID
@@ -2624,7 +2658,7 @@ mod tests {
             NOESIS_GRAPH_PATH_TRAINER_REVISION,
         )
         .unwrap();
-        assert!(validate_runner_identity(NOESIS_GRAPH_PATH_TRAINER_ID, "0.1.0").is_err());
+        assert!(validate_runner_identity(NOESIS_GRAPH_PATH_TRAINER_ID, "0.1.1").is_err());
         let mut bad = graph.clone();
         bad.capability = "maze.solve".into();
         assert!(bad.validate().is_err());
@@ -2640,6 +2674,34 @@ mod tests {
         assert!(bad.validate().is_err());
         let mut bad = graph;
         bad.max_cuda_vram_bytes = 1;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn graph_explorer_job_pins_its_distinct_capability_schema_and_budget() {
+        let mut explorer = noesis_graph_path_spec();
+        explorer.capability = "path.explore".into();
+        explorer.role = "explorer".into();
+        explorer.trainer_id = NOESIS_GRAPH_EXPLORER_TRAINER_ID.into();
+        explorer.trainer_revision = NOESIS_GRAPH_EXPLORER_TRAINER_REVISION.into();
+        explorer.max_trainable_parameters = NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT;
+        if let Some(TrainingJobConfig::NoesisGraphPath { task_schema_id, .. }) =
+            explorer.trainer_config.as_mut()
+        {
+            *task_schema_id = NOESIS_GRAPH_EXPLORER_SCHEMA_ID.into();
+        }
+        explorer.validate().unwrap();
+        validate_runner_identity(
+            NOESIS_GRAPH_EXPLORER_TRAINER_ID,
+            NOESIS_GRAPH_EXPLORER_TRAINER_REVISION,
+        )
+        .unwrap();
+
+        let mut bad = explorer.clone();
+        bad.capability = "path.solve".into();
+        assert!(bad.validate().is_err());
+        let mut bad = explorer;
+        bad.max_updates = 15;
         assert!(bad.validate().is_err());
     }
 

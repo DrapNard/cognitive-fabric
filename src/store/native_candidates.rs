@@ -714,6 +714,8 @@ impl Store {
             job.spec.trainer_id == training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_ID;
         let noesis_graph_path_candidate =
             job.spec.trainer_id == training_jobs::NOESIS_GRAPH_PATH_TRAINER_ID;
+        let noesis_graph_explorer_candidate =
+            job.spec.trainer_id == training_jobs::NOESIS_GRAPH_EXPLORER_TRAINER_ID;
         let noesis_graph_critic_candidate =
             job.spec.trainer_id == training_jobs::NOESIS_GRAPH_CRITIC_TRAINER_ID;
         let praxis_candidate = job.spec.trainer_id
@@ -776,6 +778,20 @@ impl Store {
                                     task_schema_id,
                                     ..
                                 }) if task_schema_id == training_jobs::NOESIS_GRAPH_PATH_SCHEMA_ID
+                            )
+                    } else if noesis_graph_explorer_candidate {
+                        job.spec.trainer_revision
+                            == training_jobs::NOESIS_GRAPH_EXPLORER_TRAINER_REVISION
+                            && job.spec.role == "explorer"
+                            && job.spec.capability == "path.explore"
+                            && job.spec.architecture_id
+                                == training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                            && matches!(
+                                job.spec.trainer_config.as_ref(),
+                                Some(training_jobs::TrainingJobConfig::NoesisGraphPath {
+                                    task_schema_id,
+                                    ..
+                                }) if task_schema_id == training_jobs::NOESIS_GRAPH_EXPLORER_SCHEMA_ID
                             )
                     } else if noesis_graph_critic_candidate {
                         job.spec.trainer_revision
@@ -851,6 +867,11 @@ impl Store {
                 test_graphs,
                 ..
             }) if noesis_graph_path_candidate => (*train_graphs, *test_graphs),
+            Some(training_jobs::TrainingJobConfig::NoesisGraphPath {
+                train_graphs,
+                test_graphs,
+                ..
+            }) if noesis_graph_explorer_candidate => (*train_graphs, *test_graphs * 2),
             Some(training_jobs::TrainingJobConfig::NoesisGraphCritic {
                 train_graphs,
                 test_graphs,
@@ -862,12 +883,16 @@ impl Store {
                 ))
             }
         };
-        let update_multiplier =
-            if praxis_candidate || noesis_graph_critic_candidate || job.spec.role == "solver" {
-                1
-            } else {
-                2
-            };
+        let update_multiplier = if praxis_candidate
+            || noesis_graph_critic_candidate
+            || noesis_graph_path_candidate
+            || noesis_graph_explorer_candidate
+            || job.spec.role == "solver"
+        {
+            1
+        } else {
+            2
+        };
         let expected_updates = u64::from(job.spec.max_epochs)
             .checked_mul(u64::from(train_instances))
             .and_then(|updates| updates.checked_mul(update_multiplier))
@@ -882,6 +907,11 @@ impl Store {
             (
                 "same_runner_test_success_rate",
                 "noesis_graph_path.same_runner_bfs.v1",
+            )
+        } else if noesis_graph_explorer_candidate {
+            (
+                "same_runner_test_success_rate",
+                "noesis_graph_explorer.same_runner_alternative_path.v1",
             )
         } else if praxis_maze_dispatch_candidate {
             (
@@ -1027,6 +1057,18 @@ impl Store {
                         loaded.manifest.task_schema_id.as_deref()
                             == Some(training_jobs::NOESIS_GRAPH_PATH_SCHEMA_ID)
                             && job.spec.capability == "path.solve"
+                            && loaded.manifest.parameter_count
+                                == training_jobs::NOESIS_GRAPH_PATH_PARAMETER_COUNT as usize
+                            && loaded.manifest.training_steps == expected_updates
+                    } else if noesis_graph_explorer_candidate {
+                        loaded.manifest.task_schema_id.as_deref()
+                            == Some(training_jobs::NOESIS_GRAPH_EXPLORER_SCHEMA_ID)
+                            && job.spec.capability == "path.explore"
+                            && loaded.manifest.mechanism
+                                == cogfabric_jev_model::modular_noesis::NoesisMechanism::Explorer
+                            && loaded.manifest.parameter_count
+                                == training_jobs::NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT as usize
+                            && loaded.manifest.training_steps == expected_updates
                     } else if noesis_graph_critic_candidate {
                         loaded.manifest.task_schema_id.as_deref()
                             == Some(training_jobs::NOESIS_GRAPH_CRITIC_SCHEMA_ID)
@@ -1253,6 +1295,8 @@ impl Store {
                             ),
                         "path.solve" => loaded.manifest.task_schema_id.as_deref()
                             == Some(training_jobs::NOESIS_GRAPH_PATH_SCHEMA_ID),
+                        "path.explore" => loaded.manifest.task_schema_id.as_deref()
+                            == Some(training_jobs::NOESIS_GRAPH_EXPLORER_SCHEMA_ID),
                         _ => true,
                     },
                 "Native candidate manifest identity changed"

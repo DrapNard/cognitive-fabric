@@ -71,8 +71,26 @@ impl TaskPolicy {
         Self::scoped(task, &[("noesis", "path.solve")])
     }
 
+    pub(crate) fn native_graph_path_solver_with_explorer(task: &str) -> Result<Self> {
+        Self::scoped(
+            task,
+            &[("noesis", "path.solve"), ("noesis", "path.explore")],
+        )
+    }
+
     pub(crate) fn native_graph_path_pair(task: &str) -> Result<Self> {
         Self::scoped(task, &[("noesis", "path.solve"), ("noesis", "path.critic")])
+    }
+
+    pub(crate) fn native_graph_path_pair_with_explorer(task: &str) -> Result<Self> {
+        Self::scoped(
+            task,
+            &[
+                ("noesis", "path.solve"),
+                ("noesis", "path.critic"),
+                ("noesis", "path.explore"),
+            ],
+        )
     }
 
     /// Task-local authority for one registered Solver→Critic pair inference on
@@ -202,6 +220,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "maze.solve"
                 | "maze.solve.pair"
                 | "path.solve"
+                | "path.explore"
                 | "path.critic"
         ),
         "praxis" => matches!(
@@ -455,6 +474,42 @@ mod tests {
         assert!(policy.authorize(&other, "noesis", "path.critic").is_err());
         assert!(policy.authorize(&task, "praxis", "path.critic").is_err());
         assert!(policy.authorize(&task, "noesis", "path.explore").is_err());
+    }
+
+    #[test]
+    fn native_graph_path_explorer_grants_only_its_selected_execution_roles() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let solver_policy = TaskPolicy::native_graph_path_solver_with_explorer(&task).unwrap();
+        solver_policy
+            .authorize(&task, "noesis", "path.solve")
+            .unwrap();
+        solver_policy
+            .authorize(&task, "noesis", "path.explore")
+            .unwrap();
+        assert!(solver_policy
+            .authorize(&other, "noesis", "path.explore")
+            .is_err());
+        assert!(solver_policy
+            .authorize(&task, "praxis", "path.explore")
+            .is_err());
+        assert!(solver_policy
+            .authorize(&task, "noesis", "path.critic")
+            .is_err());
+
+        let pair_policy = TaskPolicy::native_graph_path_pair_with_explorer(&task).unwrap();
+        pair_policy
+            .authorize(&task, "noesis", "path.solve")
+            .unwrap();
+        pair_policy
+            .authorize(&task, "noesis", "path.critic")
+            .unwrap();
+        pair_policy
+            .authorize(&task, "noesis", "path.explore")
+            .unwrap();
+        assert!(pair_policy
+            .authorize(&task, "praxis", "path.explore")
+            .is_err());
     }
 
     #[test]

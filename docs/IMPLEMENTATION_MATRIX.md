@@ -10183,15 +10183,26 @@ executed integration targets passing. Existing artifact-dependent and
 installed-client tests remain ignored. Interrupted/resumed and orphan-recovery
 boundaries plus automatic supervisor restart remain untested.
 
-## Graph-path Explorer contract boundary — Partial, 2026-12-14
+## Graph-path Explorer training and execution lifecycle — Partial, 2026-12-14
 
 | Requirement | Status | Evidence | Remaining work |
 | --- | --- | --- | --- |
-| Bind a graph-path Explorer candidate to an exact native role and schema | Partial | `GRAPH_PATH_EXPLORER_SCHEMA_ID` identifies the bounded graph-path Explorer artifact contract; `native_noesis_candidate_schema_matches` accepts `path.explore` only for `NoesisMechanism::Explorer` with that schema; schema regression covers the accepted role/schema pairing and rejects mismatches | No graph Explorer trainer, trained candidate, task-scoped inference grant, normal Engine inference/fallback, artifact pin trace, or end-to-end execution exists yet; the tensor shape is shared with graph Solver and does not by itself establish Explorer competence |
+| Bind an Explorer to an exact role, capability, input schema and dimensions | Implemented | `GRAPH_PATH_EXPLORER_SCHEMA_ID`, `GraphPathTask::explorer_input`, manifest validation and `native_noesis_candidate_schema_matches` pin the candidate-conditioned route input; malformed proposal, role, schema and dimension regressions cover rejection | This profile covers graph-path Explorer only, not the general Explorer architecture |
+| Train and prepare reproducible Explorer artifacts | Experimental | `research/jev-lab/src/bin/noesis_graph_path.rs --role explorer` generates two shortest alternatives, trains candidate-conditioned route proposals, and supports split hashes plus optimizer checkpoint/resume; a real CPU run used seed 88119, 8/4/4 graphs and 8 updates, yielding 12,755 parameters and 4/8 held-out alternative proposals (0.5), with `independent_evaluation=false` | Procedural data and same-runner metric do not establish competence or generalization |
+| Run Explorer through durable Evolution training and candidate registration | Implemented | The `NoesisGraphPath` profile accepts both Solver and Explorer preparation contracts with exact trainer revision, capability, schema, parameter, CPU and update pins; real job `fcb182b4-b482-4e34-8de6-5bca19b7eb57` completed, then registered inactive candidate `16be30cf-7c0f-4d43-84ea-8429683b1fef` with artifact SHA-256 `082735c2b8a153b7ce6f5b4e2cdcde394c33e03f25d3201847b672d6fccded9d` | Broader Expert Factory profile dispatch and independent evaluation remain incomplete |
+| Bind Explorer requirements to a recorded capability gap | Implemented | `path.explore` requirements validate the exact graph Explorer trainer/schema and resource budget; unit coverage checks a matching gap and rejects contract drift | Automated gap discovery and end-to-end requirement-to-job invocation across every subsystem remain incomplete |
+| Execute the trained Explorer as a bounded Solver fallback | Experimental | Engine test `graph_path_explorer_artifact_executes_through_engine` passed using the actual artifact; Explorer is called only after Solver verification failure, has a task-scoped `path.explore` grant and pinned trace, and its proposal is rechecked by the compiled shortest-path verifier | Actual test proves wiring only; independent evaluation and useful learned behavior are unproven |
 
-Validation for this slice: `cargo fmt --all -- --check`,
-`cargo check --all-targets`, `cargo test --all-targets` (exit 0; includes the
-1,023 root library tests and executed integration targets),
-`cargo clippy --all-targets -- -D warnings`, and `git diff --check` pass after
-rebuilding from the cleaned Rust build cache. Artifact-dependent and installed
-client tests remain ignored by their existing test configuration.
+The operator-approved selection used for this run was recorded only in a
+disposable test home (`d19f0c78-7fc8-445f-bd17-05b08b88ab2f`). It does not
+activate or authorize the candidate in another runtime. Solver trainer revision
+is now `0.1.2`; Explorer trainer revision is `0.1.0`.
+
+Validation for this slice: `cargo fmt --all -- --check`, the research workspace
+format check, `cargo check --all-targets`, `cargo test --all-targets`, and
+`cargo clippy --all-targets -- -D warnings` passed. The focused Explorer trainer
+test and research-bin Clippy check passed. The ignored artifact-backed Engine
+test was run with the durable test home's selected candidate and passed; this
+test is environment-gated and therefore remains ignored in the default suite.
+`git diff --check` passed. Other tests marked ignored by the repository remain
+outside this run.

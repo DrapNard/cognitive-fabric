@@ -200,13 +200,18 @@ fn prepare_critic(runner: &Path, home: &Path, seed: u64) -> PathBuf {
 }
 
 fn register_runner(home: &Path, trainer_id: &str, runner: &Path) {
+    let revision = if trainer_id == "jev_lab.noesis_graph_path" {
+        "0.1.2"
+    } else {
+        "0.1.1"
+    };
     require_success(run(
         home,
         &[
             "training-job",
             "register-runner",
             trainer_id,
-            "0.1.1",
+            revision,
             runner.to_str().unwrap(),
             "--approve",
         ],

@@ -1,5 +1,32 @@
 # Current Rust implementation
 
+## Graph-path Explorer lifecycle — 2026-12-14
+
+The graph-path Explorer is now candidate-conditioned on the Solver's bounded
+route proposal and carries a distinct `path.explore` capability, artifact
+schema, and two-feature candidate input. Its CPU trainer creates graphs with
+two shortest alternatives and learns to propose the other route. The durable
+`NoesisGraphPath` job profile now accepts Solver or Explorer preparation
+reports, pins the exact role/schema/trainer/parameter budget, validates runner
+identity, checkpoints, report counts and artifact manifest, and supports
+registration as an inactive native candidate. Candidate bundle loading checks
+the Explorer schema; its capability-gap requirement binds to the matching
+`path.explore` event. Explorer execution remains a bounded fallback after a
+compiled Solver proposal fails verification, and the compiled path checker
+remains authoritative.
+
+A real CPU lifecycle used seed 88119, 8/4/4 generated graphs, one epoch and 8
+updates. The 12,755-parameter artifact recorded a 4/8 (0.5) same-runner held-out
+alternative-route score; independent evaluation is false. Durable job
+`fcb182b4-b482-4e34-8de6-5bca19b7eb57` completed with artifact SHA-256
+`082735c2b8a153b7ce6f5b4e2cdcde394c33e03f25d3201847b672d6fccded9d`, then
+registered inactive candidate `16be30cf-7c0f-4d43-84ea-8429683b1fef` and
+operator-approved selection `d19f0c78-7fc8-445f-bd17-05b08b88ab2f` in a
+disposable test home. The exact trained artifact also passed the Engine's
+artifact-backed fallback test. This validates job, registry and inference
+wiring; it does not establish useful learned Explorer competence, independent
+evaluation, or complete CGF readiness.
+
 ## Praxis graph-path dispatch schema — 2026-12-14
 
 `crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs` now defines a

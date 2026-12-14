@@ -83,7 +83,7 @@ fn cli_persists_gap_bound_expert_requirement_and_requires_its_exact_runner() {
             "format_version":1,
             "experiment":"jev_noesis_graph_path_dataset_preparation_v1",
             "trainer_id":"jev_lab.noesis_graph_path",
-            "trainer_revision":"0.1.1",
+            "trainer_revision":"0.1.2",
             "architecture_id":"jev.arche.modular_noesis/v2",
             "architecture_revision":"2",
             "task_schema_id":"jev.noesis.graph64-shortest-path/v1",

@@ -3,7 +3,9 @@ use super::{sha256, Store};
 use crate::store::training_jobs::{
     TrainingJobConfig, TrainingJobSpec, MAX_CUDA_VRAM_BYTES, NOESIS_GRAPH_CRITIC_PARAMETER_COUNT,
     NOESIS_GRAPH_CRITIC_SCHEMA_ID, NOESIS_GRAPH_CRITIC_TRAINER_ID,
-    NOESIS_GRAPH_CRITIC_TRAINER_REVISION, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+    NOESIS_GRAPH_CRITIC_TRAINER_REVISION, NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT,
+    NOESIS_GRAPH_EXPLORER_SCHEMA_ID, NOESIS_GRAPH_EXPLORER_TRAINER_ID,
+    NOESIS_GRAPH_EXPLORER_TRAINER_REVISION, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
     NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID, NOESIS_GRAPH_PATH_TRAINER_REVISION,
     NOESIS_ROLE_ARCHITECTURE_ID, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
     PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
@@ -69,6 +71,35 @@ fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
                     && spec.max_trainable_parameters == NOESIS_GRAPH_PATH_PARAMETER_COUNT
                     && spec.max_cuda_vram_bytes == 0,
                 "Graph Solver requirement does not match its reviewed trainer and resource profile"
+            );
+        }
+        (
+            "path.explore",
+            "explorer",
+            Some(TrainingJobConfig::NoesisGraphPath {
+                train_graphs,
+                validation_graphs,
+                test_graphs,
+                task_schema_id,
+                ..
+            }),
+        ) => {
+            let expected_updates = train_graphs
+                .checked_mul(spec.max_epochs)
+                .ok_or_else(|| anyhow::anyhow!("Expert requirement update count overflow"))?;
+            ensure!(
+                spec.trainer_id == NOESIS_GRAPH_EXPLORER_TRAINER_ID
+                    && spec.trainer_revision == NOESIS_GRAPH_EXPLORER_TRAINER_REVISION
+                    && spec.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                    && spec.architecture_revision == "2"
+                    && task_schema_id == NOESIS_GRAPH_EXPLORER_SCHEMA_ID
+                    && (8..=2_000).contains(train_graphs)
+                    && (4..=2_000).contains(validation_graphs)
+                    && (4..=2_000).contains(test_graphs)
+                    && spec.max_updates == expected_updates
+                    && spec.max_trainable_parameters == NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT
+                    && spec.max_cuda_vram_bytes == 0,
+                "Graph Explorer requirement does not match its reviewed trainer and resource profile"
             );
         }
         (
@@ -761,5 +792,43 @@ mod tests {
         assert_eq!(restored.requirement_sha256, requirement.requirement_sha256);
         drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn graph_explorer_requirement_is_bound_to_its_distinct_gap_and_trainer() {
+        let store = Store::in_memory().unwrap();
+        let task = store
+            .create_task("Find a graph path Explorer", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                serde_json::json!({"missing":["path.explore"]}),
+            )
+            .unwrap();
+        let mut spec = graph_path_spec();
+        spec.capability = "path.explore".into();
+        spec.role = "explorer".into();
+        spec.trainer_id = NOESIS_GRAPH_EXPLORER_TRAINER_ID.into();
+        spec.trainer_revision = NOESIS_GRAPH_EXPLORER_TRAINER_REVISION.into();
+        spec.max_trainable_parameters = NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT;
+        if let Some(TrainingJobConfig::NoesisGraphPath { task_schema_id, .. }) =
+            spec.trainer_config.as_mut()
+        {
+            *task_schema_id = NOESIS_GRAPH_EXPLORER_SCHEMA_ID.into();
+        }
+        let requirement = store
+            .create_expert_requirement_from_gap(&task, spec.clone())
+            .unwrap();
+        assert_eq!(requirement.capability, "path.explore");
+        assert_eq!(requirement.spec.role, "explorer");
+        assert!(store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .is_err());
+        let mut invalid = spec;
+        invalid.capability = "path.solve".into();
+        assert!(validate_spec(&invalid).is_err());
     }
 }

@@ -10,10 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 
 pub const GRAPH_PATH_SCHEMA_ID: &str = "jev.noesis.graph64-shortest-path/v1";
-/// Separate artifact contract for a learned Explorer proposing a graph path.
-/// It shares the bounded graph observation/action tensor shape with Solver,
-/// while keeping role identity and future role-specific training revisions
-/// explicit in the manifest.
+/// Separate artifact contract for a candidate-conditioned graph-path Explorer.
 pub const GRAPH_PATH_EXPLORER_SCHEMA_ID: &str = "jev.noesis.graph64-path-explorer/v1";
 /// Separate artifact contract for a learned Critic inspecting a graph-path
 /// proposal. It must not be used by Solver artifacts or Maze4x4 candidates.
@@ -23,6 +20,9 @@ pub const GRAPH_PATH_EDGE_LIMIT: usize = 256;
 pub const GRAPH_PATH_OBSERVATION_WIDTH: usize = 4;
 pub const GRAPH_PATH_CANDIDATE_WIDTH: usize = 1;
 pub const GRAPH_PATH_CRITIC_CANDIDATE_WIDTH: usize = 2;
+/// Explorer sees the proposed route as membership and normalized position
+/// features for each graph node.
+pub const GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH: usize = 2;
 pub const GRAPH_PATH_OUTPUT_WIDTH: usize = GRAPH_PATH_NODE_LIMIT;
 /// Fixed recurrent state width for graph-path Solver artifacts. Pinning these
 /// widths in the task schema keeps serialized artifacts and runners compatible.
@@ -114,6 +114,45 @@ impl GraphPathTask {
                 vec![0.0; self.node_ids.len() * GRAPH_PATH_CANDIDATE_WIDTH],
             ),
             attention,
+        ))
+    }
+
+    /// Encode a bounded Solver route proposal as untrusted evidence for the
+    /// candidate-conditioned Explorer. The proposal may be incomplete,
+    /// cyclic, non-shortest, or contain non-edges; the compiled criterion
+    /// remains responsible for accepting any Explorer result.
+    pub fn explorer_input(&self, proposed_path: &[usize]) -> Result<(ModularNoesisInput, Vec<u8>)> {
+        use super::modular_noesis::{NoesisMechanism, StructuredValue, TypedHypothesis};
+
+        self.validate()?;
+        ensure!(
+            !proposed_path.is_empty()
+                && proposed_path.len() <= GRAPH_PATH_NODE_LIMIT
+                && proposed_path.iter().all(|node| *node < self.node_ids.len()),
+            "Graph-path Explorer proposal exceeds its bounded node vocabulary"
+        );
+        let (observation, attention_mask) = self.observation(self.start)?;
+        let mut candidate_features =
+            vec![0.0_f32; self.node_ids.len() * GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH];
+        let denominator = proposed_path.len().saturating_sub(1).max(1) as f32;
+        for (position, node) in proposed_path.iter().copied().enumerate() {
+            let offset = node * GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH;
+            if candidate_features[offset] == 0.0 {
+                candidate_features[offset] = 1.0;
+                candidate_features[offset + 1] = position as f32 / denominator;
+            }
+        }
+        let candidate = TypedHypothesis {
+            id: "graph-path-explorer-baseline".into(),
+            values: vec![StructuredValue::IntegerVector(
+                proposed_path.iter().map(|node| *node as i64).collect(),
+            )],
+            confidence: 0.0,
+            origin: NoesisMechanism::Solver,
+        };
+        Ok((
+            ModularNoesisInput::new(observation, candidate_features).with_candidate(candidate),
+            attention_mask,
         ))
     }
 
@@ -347,6 +386,37 @@ mod tests {
         assert!(task.critic_input(&[0, 5]).is_err());
         assert!(task
             .critic_input(&vec![0; GRAPH_PATH_NODE_LIMIT + 1])
+            .is_err());
+    }
+
+    #[test]
+    fn graph_path_explorer_input_is_candidate_conditioned_and_bounded() {
+        use super::super::modular_noesis::{NoesisMechanism, StructuredValue};
+
+        let task = task();
+        // This proposal is incomplete and contains a non-edge. Explorer gets
+        // the exact evidence and must produce a separately checked revision.
+        let (input, mask) = task.explorer_input(&[0, 3]).unwrap();
+        input.validate(NoesisMechanism::Explorer).unwrap();
+        assert_eq!(mask[3], 0);
+        assert_eq!(
+            input.candidate_features.len(),
+            5 * GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH
+        );
+        assert_eq!(
+            input.candidate_features,
+            vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+        );
+        let hypothesis = input.candidate_hypothesis.as_ref().unwrap();
+        assert_eq!(hypothesis.origin, NoesisMechanism::Solver);
+        assert_eq!(
+            hypothesis.values,
+            vec![StructuredValue::IntegerVector(vec![0, 3])]
+        );
+        assert!(task.explorer_input(&[]).is_err());
+        assert!(task.explorer_input(&[0, 5]).is_err());
+        assert!(task
+            .explorer_input(&vec![0; GRAPH_PATH_NODE_LIMIT + 1])
             .is_err());
     }
 

@@ -1091,6 +1091,18 @@ impl ModularNoesisManifest {
                                 == super::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH
                             && self.output_width
                                 == super::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH)
+                        || (schema_id == super::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID
+                            && self.mechanism == NoesisMechanism::Explorer
+                            && self.observation_width
+                                == super::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH
+                            && self.candidate_width
+                                == super::graph_path_schema::GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH
+                            && self.hidden_width
+                                == super::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH
+                            && self.message_width
+                                == super::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH
+                            && self.output_width
+                                == super::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH)
                 })
                 && self.checkpoint_sha256.len() == 64
                 && self
@@ -1636,6 +1648,38 @@ mod tests {
         assert!(manifest.to_json_bytes().is_ok());
         let mut wrong_width = manifest.clone();
         wrong_width.candidate_width = 1;
+        assert!(wrong_width.to_json_bytes().is_err());
+        let mut wrong_role = manifest;
+        wrong_role.mechanism = NoesisMechanism::Solver;
+        assert!(wrong_role.to_json_bytes().is_err());
+    }
+
+    #[test]
+    fn graph_path_explorer_schema_requires_candidate_conditioned_dimensions() {
+        let device = Device::flex();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Explorer,
+            super::super::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
+            super::super::graph_path_schema::GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH,
+            super::super::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH,
+            super::super::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH,
+            super::super::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "graph-path-explorer-test",
+            NoesisMechanism::Explorer,
+            &model,
+            1,
+            &checkpoint,
+        );
+        manifest.task_schema_id =
+            Some(super::super::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID.to_owned());
+        assert!(manifest.to_json_bytes().is_ok());
+        let mut wrong_width = manifest.clone();
+        wrong_width.candidate_width = super::super::graph_path_schema::GRAPH_PATH_CANDIDATE_WIDTH;
         assert!(wrong_width.to_json_bytes().is_err());
         let mut wrong_role = manifest;
         wrong_role.mechanism = NoesisMechanism::Solver;
