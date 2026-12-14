@@ -211,7 +211,7 @@ pub(crate) fn search(
     Ok(hits)
 }
 
-fn tokenize(text: &str) -> BTreeSet<String> {
+pub(crate) fn tokenize(text: &str) -> BTreeSet<String> {
     let mut terms = BTreeSet::new();
     let mut current = String::new();
     for character in text.chars() {
@@ -233,6 +233,6 @@ fn tokenize(text: &str) -> BTreeSet<String> {
     terms
 }
 
-fn matching_terms(query: &BTreeSet<String>, text: &BTreeSet<String>) -> Vec<String> {
+pub(crate) fn matching_terms(query: &BTreeSet<String>, text: &BTreeSet<String>) -> Vec<String> {
     query.intersection(text).cloned().collect()
 }

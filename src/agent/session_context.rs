@@ -331,6 +331,7 @@ pub(super) fn capture_network_context(
                 let memory_limit = occupied + (MAX_REFERENCE_BYTES - occupied) / 2;
                 if let Some((_projection, pin)) = crate::project_memory::context::add(
                     &mut reference,
+                    query,
                     &stored,
                     &revoked_episode_ids,
                     memory_limit,

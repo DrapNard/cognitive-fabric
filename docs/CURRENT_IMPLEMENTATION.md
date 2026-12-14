@@ -310,10 +310,13 @@ retrieval over only the explicitly supplied immutable profile versions. It
 searches only each profile's latest published memory revision and returns
 matching typed claims with the selected evidence IDs/checksums and
 hash-only terminal episode status/mode provenance, omitting claims tied to
-revoked episodes. Results are ranked by distinct token overlap, not a confidence
-estimate, and remain marked untrusted. Search is operator-facing; it does not
-inject results into Engine tasks. No vector or semantic retrieval is claimed.
-The project-authored held-out fixture in
+revoked episodes. Engine tasks and client session context now apply the same
+distinct-token-overlap ranking to the exact explicitly selected profile
+revision, projecting complete claims that fit the byte budget. The projection
+and memory pin record the method, query hash, matched terms and selected claim
+IDs without copying raw query text. Claims remain untrusted. Relevance is
+lexical overlap, not a confidence estimate; no vector or semantic retrieval is
+claimed. The project-authored held-out fixture in
 `tests/fixtures/project_memory_retrieval_v1.json` contains six labeled cases;
 the measured result is precision@3 1.000 and recall@3 0.667, with one expected
 alternate-wording miss. Those labels are not external or independent review.

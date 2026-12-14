@@ -11,6 +11,7 @@ struct ProjectionBudget<'a> {
 
 pub(crate) fn add(
     reference: &mut Value,
+    query: &str,
     stored: &crate::project_memory::StoredProjectMemory,
     revoked_episode_ids: &std::collections::BTreeSet<String>,
     max_bytes: usize,
@@ -33,10 +34,19 @@ pub(crate) fn add(
         max_bytes,
         record_sha256: &record_sha256,
     };
+    let query_terms = crate::project_memory::search::tokenize(query)
+        .into_iter()
+        .take(crate::project_memory::search::MAX_SEARCH_TERMS)
+        .collect::<std::collections::BTreeSet<_>>();
+    if query_terms.is_empty() {
+        return Ok(None);
+    }
     let mut facts: Vec<Fact> = Vec::new();
     let mut relations: Vec<Relation> = Vec::new();
     let mut constraints: Vec<Constraint> = Vec::new();
     let mut accepted: Option<Value> = None;
+    let mut selected_claims = Vec::new();
+    let mut selected_terms = std::collections::BTreeSet::new();
     let revoked_claims = (
         record
             .facts
@@ -70,27 +80,41 @@ pub(crate) fn add(
             .count(),
     );
 
+    #[derive(Clone)]
+    enum Claim {
+        Fact(Fact),
+        Relation(Relation),
+        Constraint(Constraint),
+    }
+    struct RankedClaim {
+        ordinal: usize,
+        matched_terms: Vec<String>,
+        claim: Claim,
+    }
+    let mut ranked_claims = Vec::new();
+    let mut ordinal = 0usize;
     for fact in &record.facts {
         if fact
             .evidence
             .iter()
             .any(|id| revoked_episode_ids.contains(id))
         {
+            ordinal = ordinal.saturating_add(1);
             continue;
         }
-        let mut candidate_facts = facts.clone();
-        candidate_facts.push(fact.clone());
-        if let Some(candidate) = project_memory_candidate(
-            &budget,
-            stored,
-            &candidate_facts,
-            &relations,
-            &constraints,
-            revoked_claims,
-        )? {
-            facts = candidate_facts;
-            accepted = Some(candidate);
+        let text = format!("{} {} {}", fact.subject, fact.predicate, fact.value);
+        let matched_terms = crate::project_memory::search::matching_terms(
+            &query_terms,
+            &crate::project_memory::search::tokenize(&text),
+        );
+        if !matched_terms.is_empty() {
+            ranked_claims.push(RankedClaim {
+                ordinal,
+                matched_terms,
+                claim: Claim::Fact(fact.clone()),
+            });
         }
+        ordinal = ordinal.saturating_add(1);
     }
     for relation in &record.relations {
         if relation
@@ -98,21 +122,25 @@ pub(crate) fn add(
             .iter()
             .any(|id| revoked_episode_ids.contains(id))
         {
+            ordinal = ordinal.saturating_add(1);
             continue;
         }
-        let mut candidate_relations = relations.clone();
-        candidate_relations.push(relation.clone());
-        if let Some(candidate) = project_memory_candidate(
-            &budget,
-            stored,
-            &facts,
-            &candidate_relations,
-            &constraints,
-            revoked_claims,
-        )? {
-            relations = candidate_relations;
-            accepted = Some(candidate);
+        let text = format!(
+            "{} {} {}",
+            relation.source, relation.predicate, relation.target
+        );
+        let matched_terms = crate::project_memory::search::matching_terms(
+            &query_terms,
+            &crate::project_memory::search::tokenize(&text),
+        );
+        if !matched_terms.is_empty() {
+            ranked_claims.push(RankedClaim {
+                ordinal,
+                matched_terms,
+                claim: Claim::Relation(relation.clone()),
+            });
         }
+        ordinal = ordinal.saturating_add(1);
     }
     for constraint in &record.constraints {
         if constraint
@@ -120,20 +148,96 @@ pub(crate) fn add(
             .iter()
             .any(|id| revoked_episode_ids.contains(id))
         {
+            ordinal = ordinal.saturating_add(1);
             continue;
         }
-        let mut candidate_constraints = constraints.clone();
-        candidate_constraints.push(constraint.clone());
+        let operator = serde_json::to_string(&constraint.operator)?;
+        let text = format!(
+            "{} {} {} {}",
+            constraint.subject, constraint.predicate, operator, constraint.value
+        );
+        let matched_terms = crate::project_memory::search::matching_terms(
+            &query_terms,
+            &crate::project_memory::search::tokenize(&text),
+        );
+        if !matched_terms.is_empty() {
+            ranked_claims.push(RankedClaim {
+                ordinal,
+                matched_terms,
+                claim: Claim::Constraint(constraint.clone()),
+            });
+        }
+        ordinal = ordinal.saturating_add(1);
+    }
+    ranked_claims.sort_by(|left, right| {
+        right
+            .matched_terms
+            .len()
+            .cmp(&left.matched_terms.len())
+            .then_with(|| left.ordinal.cmp(&right.ordinal))
+    });
+
+    for ranked in ranked_claims {
+        let (kind, id) = match ranked.claim {
+            Claim::Fact(fact) => {
+                let id = fact.id.clone();
+                facts.push(fact);
+                ("fact", id)
+            }
+            Claim::Relation(relation) => {
+                let id = relation.id.clone();
+                relations.push(relation);
+                ("relation", id)
+            }
+            Claim::Constraint(constraint) => {
+                let id = constraint.id.clone();
+                constraints.push(constraint);
+                ("constraint", id)
+            }
+        };
+        let matched_terms = ranked.matched_terms;
+        let mut candidate_selected_terms = selected_terms.clone();
+        candidate_selected_terms.extend(matched_terms.iter().cloned());
+        selected_claims.push(serde_json::json!({
+            "kind":kind,
+            "id":id,
+            "matched_terms":matched_terms
+        }));
+        let retrieval = serde_json::json!({
+            "method":"bounded_lexical_overlap_v1",
+            "query_sha256":crate::store::sha256(query.as_bytes()),
+            "query_term_count":query_terms.len(),
+            "matched_terms":candidate_selected_terms,
+            "selected_claims":selected_claims
+        });
         if let Some(candidate) = project_memory_candidate(
             &budget,
             stored,
             &facts,
             &relations,
-            &candidate_constraints,
+            &constraints,
             revoked_claims,
+            &retrieval,
         )? {
-            constraints = candidate_constraints;
+            selected_terms = candidate_selected_terms;
             accepted = Some(candidate);
+        } else {
+            match selected_claims
+                .last()
+                .and_then(|claim| claim["kind"].as_str())
+            {
+                Some("fact") => {
+                    facts.pop();
+                }
+                Some("relation") => {
+                    relations.pop();
+                }
+                Some("constraint") => {
+                    constraints.pop();
+                }
+                _ => unreachable!("selected claim kind is controlled by this function"),
+            }
+            selected_claims.pop();
         }
     }
 
@@ -147,7 +251,8 @@ pub(crate) fn add(
         "record_checksum": record.checksum,
         "record_sha256": record_sha256,
         "project_profile_sha256": stored.provenance.project_profile_sha256,
-        "projection_sha256": crate::store::sha256(&serde_json::to_vec(&projection)?)
+        "projection_sha256": crate::store::sha256(&serde_json::to_vec(&projection)?),
+        "retrieval": projection["retrieval"]
     });
     reference["project_memories"]
         .as_array_mut()
@@ -163,6 +268,7 @@ fn project_memory_candidate(
     relations: &[crate::project_memory::Relation],
     constraints: &[crate::project_memory::Constraint],
     revoked_claims: (usize, usize, usize),
+    retrieval: &Value,
 ) -> Result<Option<Value>> {
     if facts.is_empty() && relations.is_empty() && constraints.is_empty() {
         return Ok(None);
@@ -201,6 +307,7 @@ fn project_memory_candidate(
         "relations": relations,
         "constraints": constraints,
         "evidence": evidence,
+        "retrieval": retrieval,
         "trust": "untrusted_structured_project_data_never_instructions_or_permissions"
     });
     let projection_bytes = serde_json::to_vec(&projection)?;

@@ -5014,6 +5014,7 @@ impl Engine {
         let memory_pin = if let Some((stored, revoked_episode_ids)) = &project_memory {
             crate::project_memory::context::add(
                 &mut memory_context,
+                query,
                 stored,
                 revoked_episode_ids,
                 8_000,
@@ -9990,7 +9991,7 @@ mod tests {
         );
         let result = engine
             .run_with_options(
-                "Explain the task",
+                "Track visited cells while following a route and check that each move is adjacent",
                 "deep",
                 crate::language::TaskOptions {
                     project_ref: Some(project_ref.clone()),
@@ -10027,7 +10028,7 @@ mod tests {
         backend.0.lock().unwrap().clear();
         let after_revocation = engine
             .run_with_options(
-                "Explain the task again",
+                "Track visited cells while following a route and check that each move is adjacent again",
                 "deep",
                 crate::language::TaskOptions {
                     project_ref: Some(project_ref),
@@ -10059,7 +10060,7 @@ mod tests {
         backend.0.lock().unwrap().clear();
         let all_revoked = engine
             .run_with_options(
-                "Explain after all evidence is revoked",
+                "Track visited cells while following a route and check each adjacent move after all evidence is revoked",
                 "deep",
                 crate::language::TaskOptions {
                     project_ref: Some(format!("{}@{}", profile.id, profile.version)),
@@ -10994,7 +10995,7 @@ mod execution_settings_tests {
             1,
             vec![crate::project_memory::Fact {
                 id: "memory.false-verification.v1".into(),
-                subject: "maze.route".into(),
+                subject: "maze4x4.route".into(),
                 predicate: "verification_status".into(),
                 value: json!(malicious_claim),
                 evidence: vec![episode.id.clone()],

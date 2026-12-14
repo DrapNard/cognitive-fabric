@@ -825,6 +825,7 @@ mod tests {
                 .unwrap();
         assert!(crate::project_memory::context::add(
             &mut context,
+            "maze navigation route visited cell move adjacent",
             &stored,
             &revoked_episode_ids,
             8_000,
@@ -851,6 +852,7 @@ mod tests {
         let mut partial_context = serde_json::json!({"project_memories":[]});
         let (projection, _) = crate::project_memory::context::add(
             &mut partial_context,
+            "maze navigation route visited cell move adjacent",
             &stored,
             &revoked_episode_ids,
             8_000,
@@ -874,6 +876,7 @@ mod tests {
         let mut empty_context = serde_json::json!({"project_memories":[]});
         assert!(crate::project_memory::context::add(
             &mut empty_context,
+            "maze navigation route visited cell move adjacent",
             &stored,
             &revoked_episode_ids,
             8_000,
@@ -884,6 +887,96 @@ mod tests {
         assert!(store
             .publish_project_memory(&lesson_record(project_ref, &episode))
             .is_err());
+    }
+
+    #[test]
+    fn task_context_ranks_relevant_claims_before_large_unmatched_memory() {
+        let store = Store::in_memory().unwrap();
+        let profile = project(&store, "memory.relevance");
+        let other_profile = project(&store, "memory.other-profile");
+        let unrelated_episode = project_episode(&store, &profile);
+        let relevant_episode = project_episode(&store, &profile);
+        let project_ref = format!("{}@{}", profile.id, profile.version);
+        let mut facts = (0..40)
+            .map(|index| crate::project_memory::Fact {
+                id: format!("memory.unrelated-{index:02}.v1"),
+                subject: format!("release.history-{index:02}"),
+                predicate: "note".into(),
+                value: serde_json::json!("unrelated archive note"),
+                evidence: vec![unrelated_episode.id.clone()],
+            })
+            .collect::<Vec<_>>();
+        facts.push(crate::project_memory::Fact {
+            id: "memory.timeout-retry.v1".into(),
+            subject: "runtime.timeout".into(),
+            predicate: "lesson".into(),
+            value: serde_json::json!("Retry only within a bounded timeout."),
+            evidence: vec![relevant_episode.id.clone()],
+        });
+        let memory = crate::project_memory::ProjectMemoryRecord::new(
+            project_ref.clone(),
+            1,
+            facts,
+            Vec::new(),
+            Vec::new(),
+            vec![
+                crate::project_memory::EvidenceRef {
+                    id: unrelated_episode.id.clone(),
+                    kind: crate::project_memory::EvidenceKind::EpisodicMemory,
+                    sha256: unrelated_episode.record_sha256.clone(),
+                },
+                crate::project_memory::EvidenceRef {
+                    id: relevant_episode.id.clone(),
+                    kind: crate::project_memory::EvidenceKind::EpisodicMemory,
+                    sha256: relevant_episode.record_sha256.clone(),
+                },
+            ],
+        )
+        .unwrap();
+        store.publish_project_memory(&memory).unwrap();
+
+        let (stored, revoked) = store
+            .project_task_context_snapshot(&project_ref)
+            .unwrap()
+            .memory
+            .unwrap();
+        let mut context = serde_json::json!({"project_memories":[]});
+        let (projection, pin) = crate::project_memory::context::add(
+            &mut context,
+            "timeout retry",
+            &stored,
+            &revoked,
+            6_000,
+        )
+        .unwrap()
+        .expect("the matching later claim fits the bounded context");
+
+        assert_eq!(projection["facts"].as_array().unwrap().len(), 1);
+        assert_eq!(projection["facts"][0]["id"], "memory.timeout-retry.v1");
+        assert_eq!(
+            projection["retrieval"]["method"],
+            "bounded_lexical_overlap_v1"
+        );
+        assert_eq!(projection["retrieval"]["query_term_count"], 2);
+        assert_eq!(
+            projection["retrieval"]["query_sha256"],
+            crate::store::sha256(b"timeout retry")
+        );
+        assert_eq!(
+            projection["retrieval"]["selected_claims"][0]["matched_terms"],
+            serde_json::json!(["retry", "timeout"])
+        );
+        assert!(!projection.to_string().contains("unrelated archive"));
+        assert!(!projection.to_string().contains("timeout retry"));
+        assert_eq!(pin["retrieval"], projection["retrieval"]);
+        assert!(store
+            .project_task_context_snapshot(&format!(
+                "{}@{}",
+                other_profile.id, other_profile.version
+            ))
+            .unwrap()
+            .memory
+            .is_none());
     }
 
     #[test]
