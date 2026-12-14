@@ -13,6 +13,7 @@ use uuid::Uuid;
 #[cfg(test)]
 #[path = "store/agent_sessions_migration_tests.rs"]
 mod agent_sessions_migration_tests;
+pub mod graph_noesis_pairs;
 pub mod native_candidates;
 pub mod noesis_pair_candidates;
 pub mod noesis_pair_sessions;
@@ -61,7 +62,78 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 26;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 27;
+
+const GRAPH_NOESIS_PAIR_BINDINGS_SCHEMA_V27: &str = r#"
+CREATE UNIQUE INDEX native_model_candidates_exact_pin
+ ON native_model_candidates(id,version,artifact_sha256);
+CREATE TABLE graph_noesis_pair_bindings (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ version INTEGER NOT NULL UNIQUE CHECK(version BETWEEN 1 AND 1000000),
+ solver_candidate_id TEXT NOT NULL,
+ solver_candidate_version INTEGER NOT NULL CHECK(solver_candidate_version BETWEEN 1 AND 1000000),
+ solver_artifact_sha256 TEXT NOT NULL CHECK(length(solver_artifact_sha256)=64 AND solver_artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ critic_candidate_id TEXT NOT NULL,
+ critic_candidate_version INTEGER NOT NULL CHECK(critic_candidate_version BETWEEN 1 AND 1000000),
+ critic_artifact_sha256 TEXT NOT NULL CHECK(length(critic_artifact_sha256)=64 AND critic_artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ pair_run_sha256 TEXT NOT NULL CHECK(length(pair_run_sha256)=64 AND pair_run_sha256 NOT GLOB '*[^0-9a-f]*'),
+ pair_contract_sha256 TEXT NOT NULL CHECK(length(pair_contract_sha256)=64 AND pair_contract_sha256 NOT GLOB '*[^0-9a-f]*'),
+ pair_contract_json TEXT NOT NULL CHECK(length(CAST(pair_contract_json AS BLOB)) BETWEEN 2 AND 4096),
+ state TEXT NOT NULL CHECK(state='inactive'),
+ created REAL NOT NULL,
+ CHECK(solver_candidate_id<>critic_candidate_id),
+ UNIQUE(solver_candidate_id,solver_candidate_version,solver_artifact_sha256,critic_candidate_id,critic_candidate_version,critic_artifact_sha256),
+ UNIQUE(id,version,pair_run_sha256,pair_contract_sha256),
+ FOREIGN KEY(solver_candidate_id,solver_candidate_version,solver_artifact_sha256)
+   REFERENCES native_model_candidates(id,version,artifact_sha256) ON DELETE RESTRICT,
+ FOREIGN KEY(critic_candidate_id,critic_candidate_version,critic_artifact_sha256)
+   REFERENCES native_model_candidates(id,version,artifact_sha256) ON DELETE RESTRICT
+);
+CREATE TRIGGER graph_noesis_pair_bindings_quota BEFORE INSERT ON graph_noesis_pair_bindings
+WHEN (SELECT count(*) FROM graph_noesis_pair_bindings)>=256
+BEGIN SELECT RAISE(ABORT,'Graph Noesis pair binding capacity exhausted'); END;
+CREATE TRIGGER graph_noesis_pair_bindings_no_update BEFORE UPDATE ON graph_noesis_pair_bindings BEGIN
+ SELECT RAISE(ABORT,'Graph Noesis pair bindings are immutable'); END;
+CREATE TRIGGER graph_noesis_pair_bindings_no_delete BEFORE DELETE ON graph_noesis_pair_bindings BEGIN
+ SELECT RAISE(ABORT,'Graph Noesis pair bindings are retained'); END;
+CREATE TABLE graph_noesis_pair_binding_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ binding_id TEXT NOT NULL REFERENCES graph_noesis_pair_bindings(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind='registered_inactive'),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE INDEX graph_noesis_pair_binding_events_binding
+ ON graph_noesis_pair_binding_events(binding_id,id);
+CREATE TRIGGER graph_noesis_pair_binding_events_no_update BEFORE UPDATE ON graph_noesis_pair_binding_events BEGIN
+ SELECT RAISE(ABORT,'Graph Noesis pair binding events are append-only'); END;
+CREATE TRIGGER graph_noesis_pair_binding_events_no_delete BEFORE DELETE ON graph_noesis_pair_binding_events BEGIN
+ SELECT RAISE(ABORT,'Graph Noesis pair binding events are append-only'); END;
+CREATE TABLE graph_noesis_pair_binding_selections (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ revision INTEGER NOT NULL UNIQUE CHECK(revision BETWEEN 1 AND 1000000),
+ action TEXT NOT NULL CHECK(action IN ('select','rollback')),
+ binding_id TEXT NOT NULL,
+ binding_version INTEGER NOT NULL CHECK(binding_version BETWEEN 1 AND 1000000),
+ pair_run_sha256 TEXT NOT NULL CHECK(length(pair_run_sha256)=64 AND pair_run_sha256 NOT GLOB '*[^0-9a-f]*'),
+ pair_contract_sha256 TEXT NOT NULL CHECK(length(pair_contract_sha256)=64 AND pair_contract_sha256 NOT GLOB '*[^0-9a-f]*'),
+ previous_selection_id TEXT REFERENCES graph_noesis_pair_binding_selections(id) ON DELETE RESTRICT,
+ rollback_target_selection_id TEXT REFERENCES graph_noesis_pair_binding_selections(id) ON DELETE RESTRICT,
+ created REAL NOT NULL,
+ CHECK((action='select' AND rollback_target_selection_id IS NULL)
+    OR (action='rollback' AND rollback_target_selection_id IS NOT NULL)),
+ FOREIGN KEY(binding_id,binding_version,pair_run_sha256,pair_contract_sha256)
+   REFERENCES graph_noesis_pair_bindings(id,version,pair_run_sha256,pair_contract_sha256) ON DELETE RESTRICT
+);
+CREATE TRIGGER graph_noesis_pair_binding_selections_quota BEFORE INSERT ON graph_noesis_pair_binding_selections
+WHEN (SELECT count(*) FROM graph_noesis_pair_binding_selections)>=1024
+BEGIN SELECT RAISE(ABORT,'Graph Noesis pair selection history capacity exhausted'); END;
+CREATE TRIGGER graph_noesis_pair_binding_selections_no_update BEFORE UPDATE ON graph_noesis_pair_binding_selections BEGIN
+ SELECT RAISE(ABORT,'Graph Noesis pair selection history is append-only'); END;
+CREATE TRIGGER graph_noesis_pair_binding_selections_no_delete BEFORE DELETE ON graph_noesis_pair_binding_selections BEGIN
+ SELECT RAISE(ABORT,'Graph Noesis pair selection history is retained'); END;
+PRAGMA user_version=27;
+"#;
 
 const PROJECT_MEMORY_PROPOSALS_SCHEMA_V25: &str = r#"
 CREATE TABLE project_memory_proposals (
@@ -917,7 +989,20 @@ pub(crate) fn drop_project_memory_proposal_schema_for_migration_fixture(
     db: &Connection,
 ) -> Result<()> {
     db.execute_batch(
-        "DROP TRIGGER IF EXISTS project_memory_proposal_events_no_delete;
+        "DROP TRIGGER IF EXISTS graph_noesis_pair_binding_selections_no_delete;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_binding_selections_no_update;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_binding_selections_quota;
+         DROP TABLE IF EXISTS graph_noesis_pair_binding_selections;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_binding_events_no_delete;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_binding_events_no_update;
+         DROP INDEX IF EXISTS graph_noesis_pair_binding_events_binding;
+         DROP TABLE IF EXISTS graph_noesis_pair_binding_events;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_bindings_no_delete;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_bindings_no_update;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_bindings_quota;
+         DROP TABLE IF EXISTS graph_noesis_pair_bindings;
+         DROP INDEX IF EXISTS native_model_candidates_exact_pin;
+         DROP TRIGGER IF EXISTS project_memory_proposal_events_no_delete;
          DROP TRIGGER IF EXISTS project_memory_proposal_events_no_update;
          DROP TRIGGER IF EXISTS project_memory_proposal_events_review_gate;
          DROP TRIGGER IF EXISTS project_memory_proposal_events_quota;
@@ -939,7 +1024,20 @@ pub(crate) fn drop_project_memory_proposal_schema_for_migration_fixture(
 pub(crate) fn drop_pair_candidate_schema_for_migration_fixture(db: &Connection) -> Result<()> {
     drop_project_memory_proposal_schema_for_migration_fixture(db)?;
     db.execute_batch(
-        "DROP TRIGGER IF EXISTS praxis_model_candidate_evaluation_events_no_delete;
+        "DROP TRIGGER IF EXISTS graph_noesis_pair_binding_selections_no_delete;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_binding_selections_no_update;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_binding_selections_quota;
+         DROP TABLE IF EXISTS graph_noesis_pair_binding_selections;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_binding_events_no_delete;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_binding_events_no_update;
+         DROP INDEX IF EXISTS graph_noesis_pair_binding_events_binding;
+         DROP TABLE IF EXISTS graph_noesis_pair_binding_events;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_bindings_no_delete;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_bindings_no_update;
+         DROP TRIGGER IF EXISTS graph_noesis_pair_bindings_quota;
+         DROP TABLE IF EXISTS graph_noesis_pair_bindings;
+         DROP INDEX IF EXISTS native_model_candidates_exact_pin;
+         DROP TRIGGER IF EXISTS praxis_model_candidate_evaluation_events_no_delete;
          DROP TRIGGER IF EXISTS praxis_model_candidate_evaluation_events_no_update;
          DROP TRIGGER IF EXISTS praxis_model_candidate_evaluations_no_delete;
          DROP TRIGGER IF EXISTS praxis_model_candidate_evaluations_no_update;
@@ -1322,6 +1420,9 @@ impl Store {
                  ALTER TABLE praxis_model_candidate_evaluations ADD COLUMN execution_receipt_sha256 TEXT;\n\
                  PRAGMA user_version=26;",
             )?;
+        }
+        if version < 27 {
+            tx.execute_batch(GRAPH_NOESIS_PAIR_BINDINGS_SCHEMA_V27)?;
         }
         tx.commit()?;
         Ok(Self {
@@ -3049,6 +3150,66 @@ mod tests {
             .unwrap();
         drop(store);
         assert!(Store::open(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_twenty_six_migrates_graph_noesis_pair_binding_lifecycle() {
+        let path = database_path();
+        {
+            let store = Store::open(&path).unwrap();
+            let db = store.lock().unwrap();
+            db.execute(
+                "INSERT INTO skills(id,description,tags_json,active_version) VALUES('rust.s1','preserved','[]',0)",
+                [],
+            )
+            .unwrap();
+            let version: i64 = db
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, CURRENT_SCHEMA_VERSION);
+            drop(db);
+            let db = store.lock().unwrap();
+            db.execute_batch(
+                "DROP TABLE graph_noesis_pair_binding_selections;
+                 DROP TABLE graph_noesis_pair_binding_events;
+                 DROP TABLE graph_noesis_pair_bindings;
+                 DROP INDEX native_model_candidates_exact_pin;
+                 PRAGMA user_version=26;",
+            )
+            .unwrap();
+        }
+
+        let migrated = Store::open(&path).unwrap();
+        let db = migrated.lock().unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 27);
+        let tables: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('graph_noesis_pair_bindings','graph_noesis_pair_binding_events','graph_noesis_pair_binding_selections')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 3);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM skills WHERE id='rust.s1'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
+        drop(db);
+        assert!(migrated.graph_noesis_pair_bindings().unwrap().is_empty());
+        assert!(migrated
+            .current_graph_noesis_pair_binding_selection()
+            .unwrap()
+            .is_none());
+        drop(migrated);
         std::fs::remove_file(path).unwrap();
     }
 

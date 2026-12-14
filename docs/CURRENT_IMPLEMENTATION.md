@@ -43,7 +43,15 @@ The model library now defines a versioned graph Solver/Critic message contract
 that pins both role artifact hashes, role-specific graph task schemas, and the
 shared message width. Legacy Maze pair contract serialization omits the new
 optional task-schema field, preserving its existing contract digest. The graph
-pair contract does not yet have a durable candidate registry or Engine consumer.
+pair contract now has a durable Store registry, described below, but no Engine
+consumer.
+
+Schema 27 adds immutable graph pair bindings over the exact inactive `path.solve`
+and `path.critic` candidate versions, persisted contract bytes, registration
+events and append-only selection/rollback history. The `Store` API reloads and
+validates both source candidate artifacts before binding, selection or rollback.
+Migration and role-bundle validation tests pass; CLI exposure, startup loading,
+and graph Engine execution are not implemented.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 

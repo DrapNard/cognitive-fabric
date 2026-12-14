@@ -48,7 +48,12 @@ shortest-path checker remains the only acceptance authority.
 The model library defines a versioned graph Solver/Critic message contract
 pinning both role artifact hashes, role-specific graph task schemas, and the
 shared message width. Existing Maze pair serialization preserves its digest.
-The graph contract has no durable candidate registry or Engine consumer.
+Schema 27 now adds an immutable Store registry over exact inactive `path.solve`
+and `path.critic` candidates, persisted contract bytes, registration events,
+and append-only selection/rollback history. Store methods revalidate the two
+candidate artifacts before binding, selection or rollback. The migration and
+artifact-pair validation tests pass. CLI exposure, startup loading and graph
+Engine execution remain unimplemented.
 
 ## Praxis evaluator execution receipt — 2026-12-14
 
