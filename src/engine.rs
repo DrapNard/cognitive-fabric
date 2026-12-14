@@ -4639,8 +4639,16 @@ impl Engine {
             session.record_verifier_provider_snapshot(query)?;
             if let Some(criterion) = crate::verification::Criterion::from_query(query)? {
                 if let Some(graph) = criterion.graph_path_task()? {
-                    if let Some(loaded) = self.loaded_native_graph_path_solver()? {
-                        let pair = self.loaded_native_graph_path_pair()?;
+                    // Snapshot the pair before consulting the standalone role
+                    // map. A live pair reload updates both registries, so a
+                    // new task must never combine one generation's Solver
+                    // with another generation's Critic and contract.
+                    let pair = self.loaded_native_graph_path_pair()?;
+                    let loaded = match &pair {
+                        Some(pair) => Some(pair.solver.clone()),
+                        None => self.loaded_native_graph_path_solver()?,
+                    };
+                    if let Some(loaded) = loaded {
                         if profile != ExecutionProfile::Full {
                             session.stop_reason = "graph_solver_requires_full_profile".into();
                             return Ok((
@@ -6974,6 +6982,37 @@ mod tests {
         let mut replacement_models = original_models.clone();
         replacement_models.insert(NoesisMechanism::Solver, replacement_pair.solver.clone());
         replacement_models.insert(NoesisMechanism::Critic, replacement_pair.critic.clone());
+
+        // Recreate the mixed-generation window a new request could observe if
+        // it read the standalone Solver map before the pair snapshot.
+        *model_registry.write().unwrap() = replacement_models.clone();
+        let mixed_window = engine
+            .run(
+                r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        let mixed_events = store.task(&mixed_window.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let mixed_pin = mixed_events
+            .iter()
+            .find(|event| event["kind"] == "native_graph_path_task_pin")
+            .expect("task should use one coherent graph-pair snapshot");
+        assert_eq!(
+            mixed_pin["payload"]["pair_binding_id"],
+            original_pair.candidate_id
+        );
+        assert_eq!(mixed_pin["payload"]["candidate_id"], solver_candidate.id);
+        assert!(!mixed_events.iter().any(|event| {
+            event["kind"] == "error"
+                && event["payload"]["message"]
+                    == "Native graph-path pair roles do not match the selected Solver"
+        }));
+        *model_registry.write().unwrap() = original_models.clone();
+
         let (pair_release_tx, pair_release_rx) = std::sync::mpsc::channel();
         let pair_gate = Arc::new(NativeGraphInferenceTestGate {
             mechanism: NoesisMechanism::Solver,

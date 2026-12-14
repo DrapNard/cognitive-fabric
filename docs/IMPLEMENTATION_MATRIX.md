@@ -74,8 +74,11 @@ swaps both live role and pair registries during Solver inference, verifies the
 active task retains its original pair pins, and checks subsequent tasks against
 replacement and restored registries. It uses fixture artifacts and direct
 registry swaps; replacement through the durable SQLite selection path while
-inference is held remains untested. This is runtime lifecycle evidence, not
-learned quality.
+inference is held remains untested. Graph task startup snapshots the pair
+before it reads the standalone role map. A mixed-registry regression confirms
+a task starting during a live map transition uses one coherent pair generation
+instead of combining role artifacts from different selections. This is runtime
+lifecycle evidence, not learned quality.
 
 The model library defines a versioned graph Solver/Critic message contract
 pinning both role artifact hashes, role-specific graph task schemas, and the

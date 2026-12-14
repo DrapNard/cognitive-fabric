@@ -62,7 +62,9 @@ revision-checked SQLite transaction; the trained lifecycle test exercises
 replacement and rollback reloads between tasks. A held-worker regression
 swaps both in-memory registries during Solver inference and proves the active
 task retains the original pair while later tasks use replacement and restored
-registries. It does not exercise SQLite selection reload during held inference.
+registries. Graph task startup snapshots the pair before reading standalone
+roles; a mixed-registry test covers that transition window. It does not exercise
+SQLite selection reload during held inference.
 Next, cover revision exhaustion and the durable selection/reload path while a
 pair task is in flight. Ordinary unpaired graph tasks continue to use the
 selected Solver and compiled verifier.

@@ -86,8 +86,11 @@ between tasks. A held-worker Engine regression separately swaps both live role
 and pair registries during Solver inference, verifies the active task trace
 keeps its original pair pins, then checks subsequent work against replacement
 and restored registries. It does not exercise SQLite selection reload during
-the held inference. These trivial graph runs establish integration only, not
-learned reasoning quality.
+the held inference. Graph task startup snapshots the pair before reading the
+standalone role map, so a task starting during a live registry swap uses one
+coherent pair Solver/Critic/contract generation. A mixed-registry regression
+reproduces that window and confirms the task retains the old pair. These trivial
+graph runs establish integration only, not learned reasoning quality.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 
