@@ -103,6 +103,20 @@ fn native_candidate_evaluation_cli_requires_the_evaluator_binary() {
     );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--evaluator-binary"));
+    let evaluator = home.join("evaluator");
+    fs::write(&evaluator, b"unexecuted evaluator fixture").unwrap();
+    let unapproved_execution = run(
+        &home,
+        &[
+            "native-candidate",
+            "run-praxis-evaluation",
+            "00000000-0000-4000-8000-000000000000",
+            "--evaluator-binary",
+            evaluator.to_str().unwrap(),
+        ],
+    );
+    assert!(!unapproved_execution.status.success());
+    assert!(String::from_utf8_lossy(&unapproved_execution.stderr).contains("--approve"));
     fs::remove_dir_all(home).unwrap();
 }
 

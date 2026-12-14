@@ -42,12 +42,14 @@ independent evidence.
 
 Praxis report ingestion now recomputes the canonical 18-case snapshot digest
 and each route decision from the exact inactive candidate artifact before
-recording a caller-supplied report. This rejects fabricated scores but does not
-attest that the supplied evaluator binary produced the report, and the cases
-and teacher remain project-authored.
+recording a caller-supplied report. The direct report-recording action remains
+metadata-only. A separate operator-approved subprocess path now records
+bounded local host-observed execution evidence for the exact evaluator and
+report, but it does not provide trusted attestation; the cases and teacher
+remain project-authored.
 
-**Next verifiable slice:** add an externally reviewed route snapshot and
-evaluator execution receipt; improve standalone Solver performance without
+**Next verifiable slice:** add an externally reviewed route snapshot; improve
+standalone Solver performance without
 weakening the checker; and connect the other Noesis roles and broader task
 families to bounded Praxis orchestration. Keep candidate evaluation and
 approval provenance distinct from task verification.
@@ -201,13 +203,23 @@ operator-supplied without trusted execution attestation; the cases and teacher
 are project-authored synthetic fixtures and do not establish neural safety or
 general competence. Sensitive neural promotion remains gated.
 
-**Next verifiable slice:** bind an evaluator execution receipt to the exact
-binary, candidate, snapshot and resource budget. Store-side replay now checks
-candidate outputs but does not prove which process generated the report. Then
-introduce an externally reviewed snapshot source. The recorded 15/18 result on
-one 18-case synthetic snapshot validates the evaluator path only. Independent
-authorship, trusted execution, safety and general competence remain open; a
-separate executable alone does not solve them.
+The operator-approved `native-candidate run-praxis-evaluation` path copies the
+supplied evaluator into a private temporary directory, invokes its fixed
+snapshot and evaluation commands without a shell, enforces 30-second per-
+process wall and CPU limits, a 1 GiB address-space cap, bounded output/file
+sizes, kills the evaluator process group on timeout, and stores an immutable
+receipt bound to exact evaluator, candidate artifact, snapshot and report
+hashes. This is local host-observed execution evidence only: the evaluator
+still runs with the operator's OS permissions, no filesystem/network sandbox
+or trusted execution attestation is claimed, and the direct report-recording
+path remains metadata-only. Rust still replays all 18 candidate outputs before
+recording; candidate activation remains separate.
+
+**Next verifiable slice:** introduce an externally reviewed snapshot source.
+The recorded 15/18 result on one 18-case synthetic snapshot validates the
+evaluator path only. Independent authorship, trusted execution, safety and
+general competence remain open; a separate executable alone does not solve
+them.
 
 Evidence to advance: `research/jev-lab/src/bin/noesis_pair_evaluator.rs`,
 `src/store/noesis_pair_candidates.rs`, `src/evaluation.rs`, and the security and

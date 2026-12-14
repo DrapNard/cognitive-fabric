@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 25;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 26;
 
 const PROJECT_MEMORY_PROPOSALS_SCHEMA_V25: &str = r#"
 CREATE TABLE project_memory_proposals (
@@ -1315,6 +1315,13 @@ impl Store {
         }
         if version < 25 {
             tx.execute_batch(PROJECT_MEMORY_PROPOSALS_SCHEMA_V25)?;
+        }
+        if version < 26 {
+            tx.execute_batch(
+                "ALTER TABLE praxis_model_candidate_evaluations ADD COLUMN execution_receipt_json TEXT;\n\
+                 ALTER TABLE praxis_model_candidate_evaluations ADD COLUMN execution_receipt_sha256 TEXT;\n\
+                 PRAGMA user_version=26;",
+            )?;
         }
         tx.commit()?;
         Ok(Self {
@@ -3091,7 +3098,7 @@ mod tests {
                 .unwrap(),
             )
         };
-        assert_eq!(version, 25);
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
         assert!(table_exists);
         drop(migrated);
         std::fs::remove_file(path).unwrap();
@@ -3189,7 +3196,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(version, 25);
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
         assert!(table_exists && no_update_trigger);
         drop(db);
         drop(migrated);
@@ -3203,7 +3210,12 @@ mod tests {
         {
             let db = store.lock().unwrap();
             drop_project_memory_proposal_schema_for_migration_fixture(&db).unwrap();
-            db.pragma_update(None, "user_version", 24).unwrap();
+            db.execute_batch(
+                "ALTER TABLE praxis_model_candidate_evaluations DROP COLUMN execution_receipt_sha256;
+                 ALTER TABLE praxis_model_candidate_evaluations DROP COLUMN execution_receipt_json;
+                 PRAGMA user_version=24;",
+            )
+            .unwrap();
         }
         drop(store);
 
@@ -3212,15 +3224,16 @@ mod tests {
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        let (table_exists, event_guard_exists): (bool, bool) = db
+        let (table_exists, event_guard_exists, receipt_columns): (bool, bool, u32) = db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_memory_proposals'), EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='project_memory_proposal_events_review_gate')",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_memory_proposals'), EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='project_memory_proposal_events_review_gate'), (SELECT count(*) FROM pragma_table_info('praxis_model_candidate_evaluations') WHERE name IN ('execution_receipt_json','execution_receipt_sha256'))",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(version, 25);
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
         assert!(table_exists && event_guard_exists);
+        assert_eq!(receipt_columns, 2);
         drop(db);
         drop(migrated);
         std::fs::remove_file(path).unwrap();

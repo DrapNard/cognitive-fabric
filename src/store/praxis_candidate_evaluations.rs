@@ -17,6 +17,30 @@ use uuid::Uuid;
 
 pub const MAX_REPORT_BYTES: usize = 2_000_000;
 pub const MAX_EVALUATOR_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_EXECUTION_RECEIPT_BYTES: usize = 16 * 1024;
+
+/// Local CLI-observed execution evidence. This is not a trusted attestation.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PraxisEvaluationExecutionReceipt {
+    pub format_version: u16,
+    pub supervisor_id: String,
+    pub evaluator_sha256: String,
+    pub artifact_sha256: String,
+    pub snapshot_sha256: String,
+    pub report_sha256: String,
+    pub process_exit_codes: Vec<i32>,
+    pub timed_out: bool,
+    pub max_process_wall_millis: u32,
+    pub max_cpu_seconds: u32,
+    pub max_address_space_bytes: u64,
+    pub max_output_bytes_per_stream: u32,
+    pub max_snapshot_bytes: u32,
+    pub max_report_bytes: u32,
+    pub observed_wall_millis: u32,
+    pub stdout_bytes: u32,
+    pub stderr_bytes: u32,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +68,8 @@ pub struct PraxisCandidateEvaluation {
     pub metric_value: f64,
     pub feasibility_rate: f64,
     pub independent_evaluation: bool,
+    pub execution_receipt: Option<PraxisEvaluationExecutionReceipt>,
+    pub execution_receipt_sha256: Option<String>,
     pub report_sha256: String,
     pub report_bytes: u64,
     pub created: f64,
@@ -375,6 +401,47 @@ impl Store {
         human_approve: bool,
         artifact_root: &Path,
     ) -> Result<PraxisCandidateEvaluation> {
+        self.record_praxis_candidate_evaluation_inner(
+            candidate_id,
+            report_bytes,
+            evaluator_binary_bytes,
+            None,
+            human_approve,
+            artifact_root,
+        )
+    }
+
+    /// Record a report together with bounded local subprocess execution evidence.
+    /// The receipt describes what this CLI observed; it is not remote or trusted
+    /// execution attestation and does not establish evaluator independence.
+    pub fn record_praxis_candidate_evaluation_with_receipt(
+        &self,
+        candidate_id: &str,
+        report_bytes: &[u8],
+        evaluator_binary_bytes: &[u8],
+        receipt: &PraxisEvaluationExecutionReceipt,
+        human_approve: bool,
+        artifact_root: &Path,
+    ) -> Result<PraxisCandidateEvaluation> {
+        self.record_praxis_candidate_evaluation_inner(
+            candidate_id,
+            report_bytes,
+            evaluator_binary_bytes,
+            Some(receipt),
+            human_approve,
+            artifact_root,
+        )
+    }
+
+    fn record_praxis_candidate_evaluation_inner(
+        &self,
+        candidate_id: &str,
+        report_bytes: &[u8],
+        evaluator_binary_bytes: &[u8],
+        receipt: Option<&PraxisEvaluationExecutionReceipt>,
+        human_approve: bool,
+        artifact_root: &Path,
+    ) -> Result<PraxisCandidateEvaluation> {
         crate::security::authorize("human-cli", "model.register")?;
         ensure!(
             human_approve,
@@ -397,6 +464,36 @@ impl Store {
             serde_json::from_value(crate::strict_json::value(report_bytes, MAX_REPORT_BYTES)?)?;
         let evaluator_sha256 = sha256(evaluator_binary_bytes);
         validate_report(&report, &evaluator_sha256)?;
+        let receipt_json = if let Some(receipt) = receipt {
+            ensure!(
+                receipt.format_version == 1
+                    && receipt.supervisor_id == "cogfabric.native_candidate_cli.praxis_evaluator.v1"
+                    && receipt.evaluator_sha256 == evaluator_sha256
+                    && receipt.artifact_sha256 == report.artifact_sha256
+                    && receipt.snapshot_sha256 == report.snapshot_sha256
+                    && receipt.report_sha256 == sha256(report_bytes)
+                    && receipt.process_exit_codes == [0, 0]
+                    && !receipt.timed_out
+                    && receipt.max_process_wall_millis == 30_000
+                    && receipt.max_cpu_seconds == 30
+                    && receipt.max_address_space_bytes == 1024 * 1024 * 1024
+                    && receipt.max_output_bytes_per_stream == 64 * 1024
+                    && receipt.max_snapshot_bytes == 64 * 1024
+                    && receipt.max_report_bytes as usize == MAX_REPORT_BYTES
+                    && receipt.observed_wall_millis <= 60_000
+                    && receipt.stdout_bytes <= 2 * 64 * 1024
+                    && receipt.stderr_bytes <= 2 * 64 * 1024,
+                "Praxis evaluator execution receipt does not match the report or bounded run contract"
+            );
+            let bytes = serde_json::to_vec(receipt)?;
+            ensure!(
+                bytes.len() <= MAX_EXECUTION_RECEIPT_BYTES,
+                "Praxis evaluator execution receipt exceeds its byte limit"
+            );
+            Some((String::from_utf8(bytes.clone())?, sha256(&bytes)))
+        } else {
+            None
+        };
 
         let (candidate, artifact) = self.native_candidate_bundle(candidate_id, artifact_root)?;
         ensure!(
@@ -447,7 +544,7 @@ impl Store {
         );
         let id = Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO praxis_model_candidate_evaluations(id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,teacher_matches,feasible_dispatches,resource_device,max_inference_calls,inference_calls,max_wall_millis,elapsed_millis,metric_name,metric_value,feasibility_rate,independent_evaluation,report_sha256,report_bytes,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,0,?23,?24,?25)",
+            "INSERT INTO praxis_model_candidate_evaluations(id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,teacher_matches,feasible_dispatches,resource_device,max_inference_calls,inference_calls,max_wall_millis,elapsed_millis,metric_name,metric_value,feasibility_rate,independent_evaluation,report_sha256,report_bytes,created,execution_receipt_json,execution_receipt_sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,0,?23,?24,?25,?26,?27)",
             params![
                 id, candidate.id, candidate.version, candidate.artifact_sha256,
                 report.evaluator_id, report.evaluator_revision, evaluator_sha256,
@@ -457,11 +554,13 @@ impl Store {
                 report.inference_calls, report.max_wall_millis, report.elapsed_millis,
                 report.metric_name, report.metric_value, report.feasibility_rate,
                 report_sha256, report_bytes, created,
+                receipt_json.as_ref().map(|(bytes, _)| bytes.as_str()),
+                receipt_json.as_ref().map(|(_, hash)| hash.as_str()),
             ],
         )?;
         tx.execute(
             "INSERT INTO praxis_model_candidate_evaluation_events(evaluation_id,kind,payload_json,created) VALUES(?1,'praxis_evaluation_recorded',?2,?3)",
-            params![id, serde_json::to_string(&json!({"candidate_id":candidate.id,"candidate_version":candidate.version,"artifact_sha256":candidate.artifact_sha256,"report_sha256":report_sha256,"independent_evaluation":false}))?, created],
+            params![id, serde_json::to_string(&json!({"candidate_id":candidate.id,"candidate_version":candidate.version,"artifact_sha256":candidate.artifact_sha256,"report_sha256":report_sha256,"execution_receipt_sha256":receipt_json.as_ref().map(|(_,hash)| hash),"independent_evaluation":false}))?, created],
         )?;
         tx.commit()?;
         drop(connection);
@@ -472,7 +571,7 @@ impl Store {
         crate::security::authorize("human-cli", "model.select")?;
         let db = self.lock()?;
         let row = db.query_row(
-            "SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,teacher_matches,feasible_dispatches,resource_device,max_inference_calls,inference_calls,max_wall_millis,elapsed_millis,metric_name,metric_value,feasibility_rate,independent_evaluation,report_sha256,length(report_bytes),created FROM praxis_model_candidate_evaluations WHERE id=?1",
+            "SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,teacher_matches,feasible_dispatches,resource_device,max_inference_calls,inference_calls,max_wall_millis,elapsed_millis,metric_name,metric_value,feasibility_rate,independent_evaluation,report_sha256,length(report_bytes),created,execution_receipt_json,execution_receipt_sha256 FROM praxis_model_candidate_evaluations WHERE id=?1",
             [id],
             |row| Ok(PraxisCandidateEvaluation {
                 id: row.get(0)?, candidate_id: row.get(1)?, candidate_version: row.get(2)?,
@@ -485,6 +584,8 @@ impl Store {
                 metric_name: row.get(19)?, metric_value: row.get(20)?, feasibility_rate: row.get(21)?,
                 independent_evaluation: row.get::<_, i64>(22)? != 0, report_sha256: row.get(23)?,
                 report_bytes: row.get::<_, i64>(24)? as u64, created: row.get(25)?,
+                execution_receipt: row.get::<_, Option<String>>(26)?.map(|bytes| serde_json::from_str(&bytes)).transpose().map_err(|error| rusqlite::Error::FromSqlConversionFailure(26, rusqlite::types::Type::Text, Box::new(error)))?,
+                execution_receipt_sha256: row.get(27)?,
             }),
         ).optional()?.ok_or_else(|| anyhow::anyhow!("Unknown Praxis candidate evaluation"))?;
         let bytes: Vec<u8> = db.query_row(
@@ -496,6 +597,22 @@ impl Store {
             bytes.len() as u64 == row.report_bytes && sha256(&bytes) == row.report_sha256,
             "Stored Praxis evaluation report integrity check failed"
         );
+        if let Some(receipt) = &row.execution_receipt {
+            let receipt_bytes = serde_json::to_vec(receipt)?;
+            ensure!(
+                Some(sha256(&receipt_bytes)) == row.execution_receipt_sha256
+                    && receipt.evaluator_sha256 == row.evaluator_sha256
+                    && receipt.artifact_sha256 == row.artifact_sha256
+                    && receipt.snapshot_sha256 == row.snapshot_sha256
+                    && receipt.report_sha256 == row.report_sha256,
+                "Stored Praxis evaluator execution receipt integrity check failed"
+            );
+        } else {
+            ensure!(
+                row.execution_receipt_sha256.is_none(),
+                "Stored Praxis evaluator execution receipt integrity check failed"
+            );
+        }
         Ok(row)
     }
 

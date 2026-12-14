@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use cogfabric::{
     config::Config,
@@ -10,8 +10,320 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    fs, os::unix::fs::DirBuilderExt, path::PathBuf, process::Stdio, sync::Arc, time::Duration,
+    fs,
+    io::Read,
+    os::unix::{
+        fs::{DirBuilderExt, OpenOptionsExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command as ProcessCommand, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
+
+const MAX_PRAXIS_EVALUATOR_STREAM_BYTES: usize = 64 * 1024;
+const PRAXIS_EVALUATOR_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct PraxisEvaluationRunDirectory(PathBuf);
+
+impl Drop for PraxisEvaluationRunDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct BoundedChildOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    elapsed: Duration,
+}
+
+fn write_new_private_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    use std::io::Write;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn run_bounded_evaluator_process(
+    executable: &Path,
+    args: &[&str],
+    cwd: &Path,
+) -> Result<BoundedChildOutput> {
+    let mut command = ProcessCommand::new(executable);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Put the child in its own session so timeout cleanup can reap its process
+    // group. This is process cleanup, not a filesystem or network sandbox.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let cpu = libc::rlimit {
+                rlim_cur: 30,
+                rlim_max: 30,
+            };
+            let address_space = libc::rlimit {
+                rlim_cur: 1024 * 1024 * 1024,
+                rlim_max: 1024 * 1024 * 1024,
+            };
+            let file_size = libc::rlimit {
+                rlim_cur: 3 * 1024 * 1024,
+                rlim_max: 3 * 1024 * 1024,
+            };
+            let core_size = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            for (resource, limit) in [
+                (libc::RLIMIT_CPU, cpu),
+                (libc::RLIMIT_AS, address_space),
+                (libc::RLIMIT_FSIZE, file_size),
+                (libc::RLIMIT_CORE, core_size),
+            ] {
+                if libc::setrlimit(resource, &limit) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let started = Instant::now();
+    let mut child = command.spawn()?;
+    let pid = child.id() as i32;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("Evaluator stdout pipe is missing"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("Evaluator stderr pipe is missing"))?;
+    let overflow = Arc::new(AtomicBool::new(false));
+    let stdout_overflow = overflow.clone();
+    let stderr_overflow = overflow.clone();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout
+            .take((MAX_PRAXIS_EVALUATOR_STREAM_BYTES + 1) as u64)
+            .read_to_end(&mut bytes);
+        if bytes.len() > MAX_PRAXIS_EVALUATOR_STREAM_BYTES {
+            stdout_overflow.store(true, Ordering::SeqCst);
+        }
+        result.map(|_| bytes)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stderr
+            .take((MAX_PRAXIS_EVALUATOR_STREAM_BYTES + 1) as u64)
+            .read_to_end(&mut bytes);
+        if bytes.len() > MAX_PRAXIS_EVALUATOR_STREAM_BYTES {
+            stderr_overflow.store(true, Ordering::SeqCst);
+        }
+        result.map(|_| bytes)
+    });
+
+    let status = loop {
+        if overflow.load(Ordering::SeqCst) || started.elapsed() > PRAXIS_EVALUATOR_PROCESS_TIMEOUT {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            if overflow.load(Ordering::SeqCst) {
+                bail!("Praxis evaluator exceeded its bounded output limit");
+            }
+            bail!("Praxis evaluator exceeded its 30-second process wall limit");
+        }
+        if let Some(status) = child.try_wait()? {
+            // Reap the complete evaluator process group so a child process
+            // cannot keep its output pipes open after the direct child exits.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| anyhow!("Evaluator stdout reader panicked"))??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| anyhow!("Evaluator stderr reader panicked"))??;
+    ensure!(
+        stdout.len() <= MAX_PRAXIS_EVALUATOR_STREAM_BYTES
+            && stderr.len() <= MAX_PRAXIS_EVALUATOR_STREAM_BYTES,
+        "Praxis evaluator exceeded its bounded output limit"
+    );
+    Ok(BoundedChildOutput {
+        status,
+        stdout,
+        stderr,
+        elapsed: started.elapsed(),
+    })
+}
+
+fn run_and_record_praxis_candidate_evaluation(
+    store: &Store,
+    cfg: &Config,
+    candidate_id: &str,
+    evaluator_binary: &Path,
+    approve: bool,
+) -> Result<cogfabric::store::praxis_candidate_evaluations::PraxisCandidateEvaluation> {
+    security::authorize("human-cli", "candidate.evaluate")?;
+    ensure!(
+        approve,
+        "Running and recording Praxis evaluation requires --approve"
+    );
+    let evaluator_bytes = security::read_regular_bytes(
+        evaluator_binary,
+        cogfabric::store::praxis_candidate_evaluations::MAX_EVALUATOR_BYTES,
+    )?;
+    let evaluator_sha256 = format!("{:x}", Sha256::digest(&evaluator_bytes));
+    let (candidate, artifact) =
+        store.native_candidate_bundle(candidate_id, &cfg.home.join("training-artifacts"))?;
+    ensure!(
+        candidate.role == "praxis" && candidate.capability == "maze.executor.dispatch.v1",
+        "Praxis evaluator requires an inactive maze dispatcher candidate"
+    );
+
+    let root = std::env::temp_dir();
+    let run_path = root.join(format!("cogfabric-praxis-eval-{}", uuid::Uuid::new_v4()));
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700).create(&run_path)?;
+    let run_dir = PraxisEvaluationRunDirectory(run_path);
+    let evaluator_copy = run_dir.0.join("evaluator");
+    write_new_private_file(&evaluator_copy, &evaluator_bytes, 0o500)?;
+    let artifact_path = run_dir.0.join("candidate.bundle");
+    write_new_private_file(&artifact_path, &artifact, 0o400)?;
+    let snapshot_path = run_dir.0.join("snapshot.json");
+    let report_path = run_dir.0.join("report.json");
+
+    let snapshot_run = run_bounded_evaluator_process(
+        &evaluator_copy,
+        &[
+            "snapshot",
+            "--output",
+            snapshot_path
+                .to_str()
+                .ok_or_else(|| anyhow!("Invalid snapshot path"))?,
+        ],
+        &run_dir.0,
+    )?;
+    ensure!(
+        snapshot_run.status.success(),
+        "Praxis evaluator snapshot command failed"
+    );
+    let snapshot_bytes = security::read_regular_bytes(&snapshot_path, research_snapshot_limit())?;
+    let snapshot_sha256 = format!("{:x}", Sha256::digest(&snapshot_bytes));
+    let artifact_sha256 = format!("{:x}", Sha256::digest(&artifact));
+    let artifact_arg = artifact_path
+        .to_str()
+        .ok_or_else(|| anyhow!("Invalid artifact path"))?;
+    let snapshot_arg = snapshot_path
+        .to_str()
+        .ok_or_else(|| anyhow!("Invalid snapshot path"))?;
+    let report_arg = report_path
+        .to_str()
+        .ok_or_else(|| anyhow!("Invalid report path"))?;
+    let evaluation_run = run_bounded_evaluator_process(
+        &evaluator_copy,
+        &[
+            "evaluate",
+            "--artifact-bundle",
+            artifact_arg,
+            "--artifact-sha256",
+            &artifact_sha256,
+            "--snapshot",
+            snapshot_arg,
+            "--snapshot-sha256",
+            &snapshot_sha256,
+            "--report",
+            report_arg,
+        ],
+        &run_dir.0,
+    )?;
+    ensure!(
+        evaluation_run.status.success(),
+        "Praxis evaluator process failed"
+    );
+    let report_bytes = security::read_regular_bytes(
+        &report_path,
+        cogfabric::store::praxis_candidate_evaluations::MAX_REPORT_BYTES,
+    )?;
+    let after_run = security::read_regular_bytes(
+        &evaluator_copy,
+        cogfabric::store::praxis_candidate_evaluations::MAX_EVALUATOR_BYTES,
+    )?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&after_run)) == evaluator_sha256,
+        "Praxis evaluator executable changed during the supervised run"
+    );
+    let stdout_bytes = u32::try_from(snapshot_run.stdout.len() + evaluation_run.stdout.len())?;
+    let stderr_bytes = u32::try_from(snapshot_run.stderr.len() + evaluation_run.stderr.len())?;
+    let observed_wall_millis = u32::try_from(
+        snapshot_run
+            .elapsed
+            .saturating_add(evaluation_run.elapsed)
+            .as_millis(),
+    )?;
+    let receipt =
+        cogfabric::store::praxis_candidate_evaluations::PraxisEvaluationExecutionReceipt {
+            format_version: 1,
+            supervisor_id: "cogfabric.native_candidate_cli.praxis_evaluator.v1".into(),
+            evaluator_sha256,
+            artifact_sha256,
+            snapshot_sha256,
+            report_sha256: format!("{:x}", Sha256::digest(&report_bytes)),
+            process_exit_codes: vec![
+                snapshot_run.status.code().unwrap_or(-1),
+                evaluation_run.status.code().unwrap_or(-1),
+            ],
+            timed_out: false,
+            max_process_wall_millis: 30_000,
+            max_cpu_seconds: 30,
+            max_address_space_bytes: 1024 * 1024 * 1024,
+            max_output_bytes_per_stream: MAX_PRAXIS_EVALUATOR_STREAM_BYTES as u32,
+            max_snapshot_bytes: research_snapshot_limit() as u32,
+            max_report_bytes: cogfabric::store::praxis_candidate_evaluations::MAX_REPORT_BYTES
+                as u32,
+            observed_wall_millis,
+            stdout_bytes,
+            stderr_bytes,
+        };
+    store.record_praxis_candidate_evaluation_with_receipt(
+        candidate_id,
+        &report_bytes,
+        &evaluator_bytes,
+        &receipt,
+        approve,
+        &cfg.home.join("training-artifacts"),
+    )
+}
+
+fn research_snapshot_limit() -> usize {
+    64 * 1024
+}
 
 fn validate_evaluator_binary_report_binding(
     report_bytes: &[u8],
@@ -34,8 +346,9 @@ fn validate_evaluator_binary_report_binding(
 
 #[cfg(test)]
 mod evaluator_binary_binding_tests {
-    use super::validate_evaluator_binary_report_binding;
+    use super::{run_bounded_evaluator_process, validate_evaluator_binary_report_binding};
     use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::DirBuilderExt, time::Duration};
 
     #[test]
     fn report_must_bind_the_supplied_evaluator_binary() {
@@ -50,6 +363,23 @@ mod evaluator_binary_binding_tests {
         assert!(
             validate_evaluator_binary_report_binding(b"{\"evaluator_sha256\":", binary).is_err()
         );
+    }
+
+    #[test]
+    fn evaluator_supervisor_runs_a_direct_child_with_bounded_output() {
+        let cwd =
+            std::env::temp_dir().join(format!("evaluator-supervisor-{}", uuid::Uuid::new_v4()));
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700).create(&cwd).unwrap();
+        let output =
+            run_bounded_evaluator_process(&std::env::current_exe().unwrap(), &["--help"], &cwd)
+                .unwrap();
+        assert!(output.status.success());
+        assert!(!output.stdout.is_empty());
+        assert!(output.stdout.len() <= super::MAX_PRAXIS_EVALUATOR_STREAM_BYTES);
+        assert!(output.stderr.len() <= super::MAX_PRAXIS_EVALUATOR_STREAM_BYTES);
+        assert!(output.elapsed <= Duration::from_secs(30));
+        fs::remove_dir_all(cwd).unwrap();
     }
 }
 
@@ -948,6 +1278,15 @@ enum NativeCandidateAction {
         candidate_id: String,
         report: PathBuf,
         /// Evaluator executable whose digest is recorded by the report.
+        #[arg(long, required = true)]
+        evaluator_binary: PathBuf,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// Run the exact Praxis evaluator in a bounded local subprocess and record its host-observed receipt.
+    RunPraxisEvaluation {
+        candidate_id: String,
+        /// Evaluator executable copied into a private temporary directory before execution.
         #[arg(long, required = true)]
         evaluator_binary: PathBuf,
         #[arg(long, required = true)]
@@ -4794,6 +5133,17 @@ async fn run_cli() -> Result<()> {
                     &cfg.home.join("training-artifacts"),
                 )?)?
             }
+            NativeCandidateAction::RunPraxisEvaluation {
+                candidate_id,
+                evaluator_binary,
+                approve,
+            } => serde_json::to_value(run_and_record_praxis_candidate_evaluation(
+                &store,
+                &cfg,
+                candidate_id,
+                evaluator_binary,
+                *approve,
+            )?)?,
             NativeCandidateAction::PraxisEvaluation { evaluation_id } => {
                 serde_json::to_value(store.praxis_candidate_evaluation(evaluation_id)?)?
             }

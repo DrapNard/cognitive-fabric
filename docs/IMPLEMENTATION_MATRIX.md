@@ -1,5 +1,25 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Praxis evaluator execution receipt — 2026-12-14
+
+**Status: Partial / Experimental.** The operator-approved
+`native-candidate run-praxis-evaluation` path copies a caller-supplied
+evaluator executable into a private temporary directory and runs its snapshot
+and evaluation commands without a shell. The supervisor enforces a 30-second
+per-process wall/CPU limit, a 1 GiB address-space cap, bounded output/file
+sizes, process-group cleanup, and records an immutable schema-26 receipt bound
+to exact evaluator, candidate artifact, snapshot, and report hashes with
+observed exit status and elapsed time. The
+Store still replays all 18 candidate decisions and keeps the candidate
+inactive. This is host-observed execution evidence only: the evaluator runs
+with the operator's OS permissions, no filesystem/network sandbox or trusted
+attestation exists, the snapshot and teacher remain project-authored, and the
+legacy direct report-recording action remains metadata-only. It does not
+establish independent evaluation, neural competence or safety. Store tests
+cover receipt binding, approval enforcement, retained inactive state and the
+schema-24/25 migration path; end-to-end execution against an actual trained
+candidate remains to be run.
+
 ## Typed non-maze graph-path task contract — 2026-12-14
 
 **Status: Partial / Experimental.** `cogfabric-jev-model` now defines

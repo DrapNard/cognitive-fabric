@@ -3001,6 +3001,63 @@ mod tests {
                 .unwrap(),
             evaluation_report
         );
+        let mut receipt_report_value = report_value.clone();
+        receipt_report_value["elapsed_millis"] = json!(2);
+        let receipt_report = serde_json::to_vec(&receipt_report_value).unwrap();
+        let receipt =
+            crate::store::praxis_candidate_evaluations::PraxisEvaluationExecutionReceipt {
+                format_version: 1,
+                supervisor_id: "cogfabric.native_candidate_cli.praxis_evaluator.v1".into(),
+                evaluator_sha256: hash(evaluator_binary),
+                artifact_sha256: candidate.artifact_sha256.clone(),
+                snapshot_sha256: receipt_report_value["snapshot_sha256"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                report_sha256: hash(&receipt_report),
+                process_exit_codes: vec![0, 0],
+                timed_out: false,
+                max_process_wall_millis: 30_000,
+                max_cpu_seconds: 30,
+                max_address_space_bytes: 1024 * 1024 * 1024,
+                max_output_bytes_per_stream: 64 * 1024,
+                max_snapshot_bytes: 64 * 1024,
+                max_report_bytes: 2_000_000,
+                observed_wall_millis: 2,
+                stdout_bytes: 64,
+                stderr_bytes: 0,
+            };
+        let mut mismatched_receipt = receipt.clone();
+        mismatched_receipt.artifact_sha256 = hash(b"other artifact");
+        assert!(store
+            .record_praxis_candidate_evaluation_with_receipt(
+                &candidate.id,
+                &receipt_report,
+                evaluator_binary,
+                &mismatched_receipt,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        let recorded_with_receipt = store
+            .record_praxis_candidate_evaluation_with_receipt(
+                &candidate.id,
+                &receipt_report,
+                evaluator_binary,
+                &receipt,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(
+            recorded_with_receipt.execution_receipt.as_ref(),
+            Some(&receipt)
+        );
+        let receipt_sha256 = hash(&serde_json::to_vec(&receipt).unwrap());
+        assert_eq!(
+            recorded_with_receipt.execution_receipt_sha256.as_deref(),
+            Some(receipt_sha256.as_str())
+        );
         assert!(store
             .record_praxis_candidate_evaluation(
                 &candidate.id,

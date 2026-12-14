@@ -59,10 +59,20 @@ with the project-authored route teacher separately from route-feasibility.
 exact inactive Praxis artifact and evaluator digest, recomputes all 18 case
 outputs from that exact artifact and canonical snapshot, and rejects any
 report whose snapshot hash or per-case decisions differ. It then appends the
-exact report bytes/hash and metadata to schema 24. Recording requires explicit
-operator approval; inspection and export verify report integrity. This replay
-checks submitted results but does not prove that the supplied evaluator binary
-generated the report.
+exact report bytes/hash and metadata to schema 24. Schema 26 adds an optional
+immutable execution receipt for operator-supervised runs.
+`native-candidate run-praxis-evaluation` copies the supplied executable into a
+private temporary directory and invokes the snapshot and evaluation commands
+without a shell. Each process has 30-second wall and CPU limits, a 1 GiB
+address-space cap, bounded output/file sizes and process-group cleanup; the
+stored receipt binds the evaluator, inactive candidate artifact, snapshot and
+exact report hashes, plus observed exit codes, resource ceilings and elapsed
+time. The existing direct report-recording action remains
+metadata-only. The subprocess runs under the operator's OS permissions with
+no filesystem/network sandbox; this is local host-observed evidence, not
+trusted execution attestation or independent evaluation. Recording still
+requires explicit approval and Rust replays every case before appending the
+immutable report and optional receipt.
 
 The standalone evaluator was run on the retained trained Praxis v2 artifact
 (SHA-256 `1b37eb4b…e76f318e`) and fixed snapshot SHA-256
