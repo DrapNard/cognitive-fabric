@@ -1788,7 +1788,7 @@ struct PraxisRunnerDescriptor {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PraxisMazeDispatchRunnerDescriptor {
+struct PraxisTaskDispatchRunnerDescriptor {
     format_version: u16,
     trainer_id: String,
     trainer_revision: String,
@@ -1991,7 +1991,7 @@ async fn validate_training_runner_descriptor(binary: &std::path::Path) -> Result
             Ok(())
         }
         Some(cogfabric::store::training_jobs::PRAXIS_MAZE_DISPATCH_TRAINER_ID) => {
-            let descriptor: PraxisMazeDispatchRunnerDescriptor = serde_json::from_value(value)?;
+            let descriptor: PraxisTaskDispatchRunnerDescriptor = serde_json::from_value(value)?;
             anyhow::ensure!(
                 descriptor.format_version == 1
                     && descriptor.trainer_id
@@ -2023,6 +2023,42 @@ async fn validate_training_runner_descriptor(binary: &std::path::Path) -> Result
                     && descriptor.supports_prepare_only
                     && descriptor.supports_checkpoint_resume,
                 "Training runner descriptor does not match the reviewed Praxis maze-dispatch contract"
+            );
+            Ok(())
+        }
+        Some(cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_ID) => {
+            let descriptor: PraxisTaskDispatchRunnerDescriptor = serde_json::from_value(value)?;
+            anyhow::ensure!(
+                descriptor.format_version == 1
+                    && descriptor.trainer_id
+                        == cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_ID
+                    && descriptor.trainer_revision
+                        == cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+                    && descriptor.architecture_id
+                        == cogfabric::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+                    && descriptor.architecture_revision == "2"
+                    && descriptor.role == "praxis"
+                    && descriptor.device == "cpu"
+                    && descriptor.observation_width
+                        == cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_WIDTH
+                    && descriptor.observation_schema_id
+                        == cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID
+                    && descriptor.hidden_width == 32
+                    && descriptor.message_width == 8
+                    && descriptor.action_count
+                        == cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_COUNT
+                    && descriptor.action_schema_id
+                        == cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_SCHEMA_ID
+                    && descriptor.parameter_count
+                        == cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT
+                            as usize
+                    && descriptor.max_train_examples == 10_000
+                    && descriptor.max_evaluation_examples == 10_000
+                    && descriptor.max_epochs == 100
+                    && descriptor.max_optimizer_updates == 20_000
+                    && descriptor.supports_prepare_only
+                    && descriptor.supports_checkpoint_resume,
+                "Training runner descriptor does not match the reviewed Praxis graph-dispatch contract"
             );
             Ok(())
         }
@@ -2228,6 +2264,7 @@ fn validate_praxis_checkpoint_for_job(
     Ok(checkpoint)
 }
 
+#[cfg(test)]
 fn validate_praxis_maze_dispatch_checkpoint_for_job(
     job: &cogfabric::store::training_jobs::TrainingJob,
     runner_sha256: &str,
@@ -2272,6 +2309,80 @@ fn validate_praxis_maze_dispatch_checkpoint_for_job(
                 .is_none_or(|step| metadata.completed_updates >= step)
             && metadata.completed_updates <= job.spec.max_updates,
         "Praxis maze-dispatch checkpoint does not match the durable job and pinned runner"
+    );
+    Ok(checkpoint)
+}
+
+fn validate_praxis_task_dispatch_checkpoint_for_job(
+    job: &cogfabric::store::training_jobs::TrainingJob,
+    runner_sha256: &str,
+    bytes: &[u8],
+    graph_dispatch: bool,
+) -> Result<cogfabric_jev_model::praxis_training_checkpoint::DecodedPraxisTrainingCheckpoint> {
+    use cogfabric::store::training_jobs::{
+        TrainingJobConfig, PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
+        PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
+        PRAXIS_MAZE_DISPATCH_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+    };
+    let (examples, learning_rate_micros, trainer_id, trainer_revision, task_name) =
+        match (job.spec.trainer_config.as_ref(), graph_dispatch) {
+            (
+                Some(TrainingJobConfig::PraxisGraphDispatch {
+                    train_examples,
+                    learning_rate_micros,
+                    ..
+                }),
+                true,
+            ) => (
+                *train_examples,
+                *learning_rate_micros,
+                PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
+                PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
+                "graph-dispatch",
+            ),
+            (
+                Some(TrainingJobConfig::PraxisMazeDispatch {
+                    train_examples,
+                    learning_rate_micros,
+                    ..
+                }),
+                false,
+            ) => (
+                *train_examples,
+                *learning_rate_micros,
+                PRAXIS_MAZE_DISPATCH_TRAINER_ID,
+                PRAXIS_MAZE_DISPATCH_TRAINER_REVISION,
+                "maze-dispatch",
+            ),
+            _ => bail!("Checkpoint does not belong to this Praxis task-dispatch job"),
+        };
+    let checkpoint =
+        cogfabric_jev_model::praxis_training_checkpoint::decode_praxis_training_checkpoint(bytes)?;
+    let metadata = &checkpoint.metadata;
+    let spec_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&job.spec)?));
+    anyhow::ensure!(
+        metadata.job_id == job.id
+            && metadata.job_spec_sha256 == spec_sha256
+            && job.spec_sha256 == spec_sha256
+            && metadata.runner_sha256 == runner_sha256
+            && job.trainer_sha256.as_deref() == Some(runner_sha256)
+            && metadata.trainer_id == trainer_id
+            && metadata.trainer_revision == trainer_revision
+            && metadata.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+            && metadata.architecture_revision == job.spec.architecture_revision
+            && metadata.seed == job.spec.seed
+            && metadata.episodes == examples
+            && metadata.epochs == job.spec.max_epochs
+            && metadata.learning_rate_bits == (learning_rate_micros as f64 / 1_000_000.0).to_bits()
+            && metadata.dataset_sha256 == job.spec.dataset_sha256
+            && metadata.train_split_sha256 == job.spec.train_split_sha256
+            && metadata.validation_split_sha256 == job.spec.validation_split_sha256
+            && metadata.test_split_sha256 == job.spec.test_split_sha256
+            && job
+                .checkpoint_step
+                .is_none_or(|step| metadata.completed_updates >= step)
+            && metadata.completed_updates <= job.spec.max_updates,
+        "Praxis {task_name} checkpoint does not match the durable job and pinned runner"
     );
     Ok(checkpoint)
 }
@@ -2346,6 +2457,7 @@ fn recover_orphaned_praxis_training_job(
             Some(
                 TrainingJobConfig::PraxisOrchestration { .. }
                     | TrainingJobConfig::PraxisMazeDispatch { .. }
+                    | TrainingJobConfig::PraxisGraphDispatch { .. }
             )
         ),
         "Orphan recovery requires a Praxis job"
@@ -2358,13 +2470,22 @@ fn recover_orphaned_praxis_training_job(
     recover_orphaned_training_job_from_checkpoint(store, cfg, job, expected_revision, |bytes| {
         if matches!(
             job.spec.trainer_config,
-            Some(TrainingJobConfig::PraxisMazeDispatch { .. })
-        ) {
-            Ok(
-                validate_praxis_maze_dispatch_checkpoint_for_job(job, &runner.sha256, bytes)?
-                    .metadata
-                    .completed_updates,
+            Some(
+                TrainingJobConfig::PraxisMazeDispatch { .. }
+                    | TrainingJobConfig::PraxisGraphDispatch { .. }
             )
+        ) {
+            Ok(validate_praxis_task_dispatch_checkpoint_for_job(
+                job,
+                &runner.sha256,
+                bytes,
+                matches!(
+                    job.spec.trainer_config,
+                    Some(TrainingJobConfig::PraxisGraphDispatch { .. })
+                ),
+            )?
+            .metadata
+            .completed_updates)
         } else {
             Ok(
                 validate_praxis_checkpoint_for_job(job, &runner.sha256, bytes)?
@@ -3261,10 +3382,24 @@ async fn execute_training_job(
     );
     if matches!(
         job.spec.trainer_config.as_ref(),
-        Some(TrainingJobConfig::PraxisMazeDispatch { .. })
+        Some(
+            TrainingJobConfig::PraxisMazeDispatch { .. }
+                | TrainingJobConfig::PraxisGraphDispatch { .. }
+        )
     ) {
-        return execute_praxis_maze_dispatch_training_job(store, cfg, id, job.revision, run_lease)
-            .await;
+        let graph_dispatch = matches!(
+            job.spec.trainer_config.as_ref(),
+            Some(TrainingJobConfig::PraxisGraphDispatch { .. })
+        );
+        return execute_praxis_task_dispatch_training_job(
+            store,
+            cfg,
+            id,
+            job.revision,
+            run_lease,
+            graph_dispatch,
+        )
+        .await;
     }
     if matches!(
         job.spec.trainer_config.as_ref(),
@@ -3323,7 +3458,8 @@ async fn execute_training_job(
             ),
             Some(
                 TrainingJobConfig::PraxisOrchestration { .. }
-                | TrainingJobConfig::PraxisMazeDispatch { .. },
+                | TrainingJobConfig::PraxisMazeDispatch { .. }
+                | TrainingJobConfig::PraxisGraphDispatch { .. },
             ) => {
                 bail!("Praxis jobs use the dedicated Praxis execution path")
             }
@@ -4165,16 +4301,18 @@ async fn execute_praxis_training_job(
     }
 }
 
-async fn execute_praxis_maze_dispatch_training_job(
+async fn execute_praxis_task_dispatch_training_job(
     store: &Store,
     cfg: &Config,
     id: &str,
     expected_revision: u32,
     mut run_lease: Option<cogfabric::training_supervisor::TrainingRunLease>,
+    graph_dispatch: bool,
 ) -> Result<cogfabric::store::training_jobs::TrainingJob> {
     use cogfabric::store::training_jobs::{
         RegisteredTrainingRunner, TrainingJob, TrainingJobConfig, TrainingJobState, TrainingResult,
-        MAX_CHECKPOINT_BYTES, MAX_JOB_RESULT_BYTES, PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
+        MAX_CHECKPOINT_BYTES, MAX_JOB_RESULT_BYTES, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+        PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
     };
 
     let job = store.training_job(id)?;
@@ -4187,7 +4325,7 @@ async fn execute_praxis_maze_dispatch_training_job(
                     | TrainingJobState::Interrupted
             )
             && job.spec.format_version == 2,
-        "Only the expected queued or recoverable Praxis maze-dispatch job can execute"
+        "Only the expected queued or recoverable Praxis task-dispatch job can execute"
     );
     let (train_examples, validation_examples, test_examples, learning_rate_micros) =
         match job.spec.trainer_config.as_ref() {
@@ -4196,14 +4334,63 @@ async fn execute_praxis_maze_dispatch_training_job(
                 validation_examples,
                 test_examples,
                 learning_rate_micros,
-            }) => (
+            }) if !graph_dispatch => (
                 *train_examples,
                 *validation_examples,
                 *test_examples,
                 *learning_rate_micros,
             ),
-            _ => bail!("The queued job has no Praxis maze-dispatch configuration"),
+            Some(TrainingJobConfig::PraxisGraphDispatch {
+                train_examples,
+                validation_examples,
+                test_examples,
+                learning_rate_micros,
+            }) if graph_dispatch => (
+                *train_examples,
+                *validation_examples,
+                *test_examples,
+                *learning_rate_micros,
+            ),
+            _ => bail!("The queued job has no matching Praxis task-dispatch configuration"),
         };
+    let (
+        experiment_id,
+        trainer_id,
+        trainer_revision,
+        observation_schema_id,
+        observation_width,
+        action_schema_id,
+        action_count,
+        parameter_count,
+        artifact_name,
+        evaluation_id,
+    ) = if graph_dispatch {
+        (
+            "jev_praxis_graph_path_dispatch_training_v1",
+            cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
+            cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
+            cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID,
+            cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_WIDTH,
+            cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_SCHEMA_ID,
+            cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_COUNT,
+            PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+            "praxis-graph-dispatch.bpk",
+            "praxis_graph_path_dispatch.same_runner_test_split.v1",
+        )
+    } else {
+        (
+            "jev_praxis_maze_executor_dispatch_v1",
+            cogfabric::store::training_jobs::PRAXIS_MAZE_DISPATCH_TRAINER_ID,
+            cogfabric::store::training_jobs::PRAXIS_MAZE_DISPATCH_TRAINER_REVISION,
+            cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID,
+            cogfabric_jev_model::praxis_task_schema::OBSERVATION_WIDTH,
+            cogfabric_jev_model::praxis_task_schema::ACTION_SCHEMA_ID,
+            cogfabric_jev_model::praxis_task_schema::ACTION_COUNT,
+            PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
+            "praxis-maze-dispatch.bpk",
+            "praxis_maze_dispatch.same_runner_test_split.v1",
+        )
+    };
     let runner_root = cfg.home.join("training-runners");
     let runner: RegisteredTrainingRunner = store.training_runner(
         &job.spec.trainer_id,
@@ -4217,11 +4404,15 @@ async fn execute_praxis_maze_dispatch_training_job(
         || (job.state == TrainingJobState::Interrupted && job.checkpoint_sha256.is_some())
     {
         let bytes = store.read_training_checkpoint(&job, &checkpoint_root)?;
-        let decoded =
-            validate_praxis_maze_dispatch_checkpoint_for_job(&job, &runner.sha256, &bytes)?;
+        let decoded = validate_praxis_task_dispatch_checkpoint_for_job(
+            &job,
+            &runner.sha256,
+            &bytes,
+            graph_dispatch,
+        )?;
         anyhow::ensure!(
             Some(decoded.metadata.completed_updates) == job.checkpoint_step,
-            "Praxis maze-dispatch checkpoint step does not match the durable job"
+            "Praxis task-dispatch checkpoint step does not match the durable job"
         );
         Some(bytes)
     } else {
@@ -4242,12 +4433,12 @@ async fn execute_praxis_maze_dispatch_training_job(
         let metadata = fs::symlink_metadata(&run_directory)?;
         anyhow::ensure!(
             metadata.is_dir() && !metadata.file_type().is_symlink(),
-            "Praxis maze-dispatch run directory must be a real directory"
+            "Praxis task-dispatch run directory must be a real directory"
         );
     } else {
         anyhow::ensure!(
             resume_checkpoint.is_none(),
-            "Resumable Praxis maze-dispatch run directory is missing"
+            "Resumable Praxis task-dispatch run directory is missing"
         );
         fs::DirBuilder::new().mode(0o700).create(&run_directory)?;
     }
@@ -4260,7 +4451,7 @@ async fn execute_praxis_maze_dispatch_training_job(
     let output_metadata = fs::symlink_metadata(&output_directory)?;
     anyhow::ensure!(
         output_metadata.is_dir() && !output_metadata.file_type().is_symlink(),
-        "Praxis maze-dispatch artifact directory must be a real directory"
+        "Praxis task-dispatch artifact directory must be a real directory"
     );
     let checkpoint_path = run_directory.join("training-state.ckpt");
     if run_lease.is_none() {
@@ -4313,7 +4504,7 @@ async fn execute_praxis_maze_dispatch_training_job(
             "--output-dir",
             output_directory
                 .to_str()
-                .ok_or_else(|| anyhow!("Invalid Praxis maze-dispatch output path"))?,
+                .ok_or_else(|| anyhow!("Invalid Praxis task-dispatch output path"))?,
             "--allow-existing-output",
             "--train-examples",
             &train_examples,
@@ -4363,7 +4554,7 @@ async fn execute_praxis_maze_dispatch_training_job(
         store.start_training_job_with_runner(id, expected_revision, &runner.sha256)?
     };
     let run_lease =
-        run_lease.ok_or_else(|| anyhow!("Praxis maze-dispatch run lease was not acquired"))?;
+        run_lease.ok_or_else(|| anyhow!("Praxis task-dispatch run lease was not acquired"))?;
     run_lease.inherit_by(&mut command);
     let child = match command.spawn() {
         Ok(child) => child,
@@ -4385,7 +4576,7 @@ async fn execute_praxis_maze_dispatch_training_job(
             if status.success() => {}
         cogfabric::training_supervisor::SupervisedRunnerOutcome::Completed(_) => {
             let _ = store.fail_training_job(id, running.revision, "runner_execution_failed");
-            bail!("Praxis maze-dispatch training runner exited unsuccessfully")
+            bail!("Praxis task-dispatch training runner exited unsuccessfully")
         }
         cogfabric::training_supervisor::SupervisedRunnerOutcome::TimedOut(_)
         | cogfabric::training_supervisor::SupervisedRunnerOutcome::Interrupted(_) => {
@@ -4393,10 +4584,11 @@ async fn execute_praxis_maze_dispatch_training_job(
             if current.state == TrainingJobState::Running && current.revision == running.revision {
                 let saved = security::read_regular_bytes(&checkpoint_path, MAX_CHECKPOINT_BYTES)
                     .and_then(|bytes| {
-                        let checkpoint = validate_praxis_maze_dispatch_checkpoint_for_job(
+                        let checkpoint = validate_praxis_task_dispatch_checkpoint_for_job(
                             &current,
                             &runner.sha256,
                             &bytes,
+                            graph_dispatch,
                         )?;
                         Ok((bytes, checkpoint.metadata.completed_updates))
                     });
@@ -4415,7 +4607,7 @@ async fn execute_praxis_maze_dispatch_training_job(
                     }
                 }
             }
-            bail!("Praxis maze-dispatch job stopped and was reaped")
+            bail!("Praxis task-dispatch job stopped and was reaped")
         }
         cogfabric::training_supervisor::SupervisedRunnerOutcome::JobStateChanged {
             state, ..
@@ -4434,21 +4626,18 @@ async fn execute_praxis_maze_dispatch_training_job(
         };
         let expected_updates = u64::from(job.spec.max_epochs) * train_examples.parse::<u64>()?;
         anyhow::ensure!(
-            report.get("experiment").and_then(Value::as_str)
-                == Some("jev_praxis_maze_executor_dispatch_v1")
+            report.get("experiment").and_then(Value::as_str) == Some(experiment_id)
                 && report.get("status").and_then(Value::as_str)
                     == Some("experimental_not_engine_integrated")
-                && report.get("trainer_id").and_then(Value::as_str)
-                    == Some(cogfabric::store::training_jobs::PRAXIS_MAZE_DISPATCH_TRAINER_ID)
-                && report.get("trainer_revision").and_then(Value::as_str)
-                    == Some(cogfabric::store::training_jobs::PRAXIS_MAZE_DISPATCH_TRAINER_REVISION)
+                && report.get("trainer_id").and_then(Value::as_str) == Some(trainer_id)
+                && report.get("trainer_revision").and_then(Value::as_str) == Some(trainer_revision)
                 && report.get("seed").and_then(Value::as_u64) == Some(job.spec.seed)
                 && number("train_examples")? == train_examples.parse::<u64>()?
                 && number("validation_examples")? == validation_examples.parse::<u64>()?
                 && number("test_examples")? == test_examples.parse::<u64>()?
                 && number("epochs")? == u64::from(job.spec.max_epochs)
                 && number("optimizer_updates")? == expected_updates
-                && number("parameter_count")? == u64::from(PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT)
+                && number("parameter_count")? == u64::from(parameter_count)
                 && report.get("evaluator_independent").and_then(Value::as_bool) == Some(false),
             "Praxis maze-dispatch report does not match its durable job"
         );
@@ -4479,7 +4668,7 @@ async fn execute_praxis_maze_dispatch_training_job(
             16 * 1024,
         )?;
         let checkpoint_bytes = security::read_regular_bytes(
-            &output_directory.join("praxis-maze-dispatch.bpk"),
+            &output_directory.join(artifact_name),
             MAX_CHECKPOINT_BYTES,
         )?;
         let loaded = cogfabric_jev_model::LoadedJevArtifact::load_bytes(
@@ -4492,17 +4681,13 @@ async fn execute_praxis_maze_dispatch_training_job(
             loaded.manifest.architecture_id
                 == cogfabric::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
                 && loaded.manifest.architecture_revision == "2"
-                && loaded.manifest.observation_schema_id
-                    == cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID
-                && loaded.manifest.observation_width
-                    == cogfabric_jev_model::praxis_task_schema::OBSERVATION_WIDTH
-                && loaded.manifest.action_schema_id.as_deref()
-                    == Some(cogfabric_jev_model::praxis_task_schema::ACTION_SCHEMA_ID)
-                && loaded.manifest.action_count
-                    == cogfabric_jev_model::praxis_task_schema::ACTION_COUNT
-                && loaded.manifest.parameter_count == PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT as usize
+                && loaded.manifest.observation_schema_id == observation_schema_id
+                && loaded.manifest.observation_width == observation_width
+                && loaded.manifest.action_schema_id.as_deref() == Some(action_schema_id)
+                && loaded.manifest.action_count == action_count
+                && loaded.manifest.parameter_count == parameter_count as usize
                 && loaded.manifest.training_steps as u64 == expected_updates,
-            "Praxis maze-dispatch artifact does not match the pinned task contract"
+            "Praxis task-dispatch artifact does not match the pinned task contract"
         );
         let artifact_bytes =
             cogfabric_jev_model::encode_jev_artifact_bundle(&manifest_bytes, &checkpoint_bytes)?;
@@ -4519,7 +4704,6 @@ async fn execute_praxis_maze_dispatch_training_job(
             "validation_split_sha256":job.spec.validation_split_sha256,
             "test_split_sha256":job.spec.test_split_sha256,
         });
-        let evaluation_id = "praxis_maze_dispatch.same_runner_test_split.v1";
         let evaluation_bytes = serde_json::to_vec(&json!({
             "evaluator_id":evaluation_id,
             "evaluator_independent":false,
@@ -4913,6 +5097,29 @@ struct PraxisMazeDispatchPreparationReport {
     dataset_identities: PraxisDatasetIdentities,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PraxisGraphDispatchPreparationReport {
+    format_version: u16,
+    experiment: String,
+    trainer_id: String,
+    trainer_revision: String,
+    architecture_id: String,
+    architecture_revision: String,
+    observation_schema_id: String,
+    action_schema_id: String,
+    role: String,
+    seed: u64,
+    train_examples: u32,
+    validation_examples: u32,
+    test_examples: u32,
+    epochs: u32,
+    learning_rate_micros: u32,
+    max_optimizer_updates: u32,
+    parameter_count: u32,
+    dataset_identities: PraxisDatasetIdentities,
+}
+
 fn praxis_maze_dispatch_spec_from_preparation(
     report: PraxisMazeDispatchPreparationReport,
     capability: String,
@@ -4978,6 +5185,79 @@ fn praxis_maze_dispatch_spec_from_preparation(
         max_epochs: report.epochs,
         max_updates: expected_updates,
         max_trainable_parameters: PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
+        max_wall_seconds,
+        max_cuda_vram_bytes: 0,
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
+fn praxis_graph_dispatch_spec_from_preparation(
+    report: PraxisGraphDispatchPreparationReport,
+    capability: String,
+    source: String,
+    license: String,
+    max_wall_seconds: u32,
+) -> Result<cogfabric::store::training_jobs::TrainingJobSpec> {
+    use cogfabric::store::training_jobs::{
+        TrainingJobConfig, TrainingJobSpec, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+        PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
+        PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+    };
+
+    let expected_updates = report
+        .epochs
+        .checked_mul(report.train_examples)
+        .ok_or_else(|| anyhow!("Praxis graph-dispatch update count overflow"))?;
+    anyhow::ensure!(
+        capability == "path.executor.dispatch.v1"
+            && report.format_version == 1
+            && report.experiment == "jev_praxis_graph_path_dispatch_dataset_preparation_v1"
+            && report.trainer_id == PRAXIS_GRAPH_DISPATCH_TRAINER_ID
+            && report.trainer_revision == PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+            && report.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+            && report.architecture_revision == "2"
+            && report.observation_schema_id
+                == cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID
+            && report.action_schema_id
+                == cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_SCHEMA_ID
+            && report.role == "praxis"
+            && (8..=10_000).contains(&report.train_examples)
+            && (4..=10_000).contains(&report.validation_examples)
+            && (4..=10_000).contains(&report.test_examples)
+            && (1..=100).contains(&report.epochs)
+            && (10..=50_000).contains(&report.learning_rate_micros)
+            && report.max_optimizer_updates == expected_updates
+            && report.parameter_count == PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT
+            && report.dataset_identities.generator_id == PRAXIS_GRAPH_DISPATCH_TRAINER_ID
+            && report.dataset_identities.generator_revision == "1",
+        "Dataset-preparation report does not match the pinned Praxis graph-dispatch contract"
+    );
+    let identities = report.dataset_identities;
+    let spec = TrainingJobSpec {
+        format_version: 2,
+        capability,
+        role: "praxis".into(),
+        architecture_id: PRAXIS_ORCHESTRATION_ARCHITECTURE_ID.into(),
+        architecture_revision: "2".into(),
+        trainer_id: PRAXIS_GRAPH_DISPATCH_TRAINER_ID.into(),
+        trainer_revision: PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION.into(),
+        trainer_config: Some(TrainingJobConfig::PraxisGraphDispatch {
+            train_examples: report.train_examples,
+            validation_examples: report.validation_examples,
+            test_examples: report.test_examples,
+            learning_rate_micros: report.learning_rate_micros,
+        }),
+        dataset_sha256: identities.dataset_sha256,
+        train_split_sha256: identities.train_split_sha256,
+        validation_split_sha256: identities.validation_split_sha256,
+        test_split_sha256: identities.test_split_sha256,
+        source,
+        license,
+        seed: report.seed,
+        max_epochs: report.epochs,
+        max_updates: expected_updates,
+        max_trainable_parameters: PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
         max_wall_seconds,
         max_cuda_vram_bytes: 0,
     };
@@ -6046,6 +6326,17 @@ async fn run_cli() -> Result<()> {
                         let report: PraxisMazeDispatchPreparationReport =
                             serde_json::from_value(parsed)?;
                         Some(praxis_maze_dispatch_spec_from_preparation(
+                            report,
+                            capability.clone(),
+                            source.clone(),
+                            license.clone(),
+                            *max_wall_seconds,
+                        )?)
+                    }
+                    Some("jev_praxis_graph_path_dispatch_dataset_preparation_v1") => {
+                        let report: PraxisGraphDispatchPreparationReport =
+                            serde_json::from_value(parsed)?;
+                        Some(praxis_graph_dispatch_spec_from_preparation(
                             report,
                             capability.clone(),
                             source.clone(),
@@ -8020,10 +8311,11 @@ mod training_metric_tests {
 mod training_preparation_tests {
     use super::{
         noesis_graph_critic_spec_from_preparation, noesis_graph_path_spec_from_preparation,
-        noesis_training_spec_from_preparation, praxis_maze_dispatch_spec_from_preparation,
-        praxis_training_spec_from_preparation, NoesisDatasetPreparationReport,
-        NoesisGraphCriticPreparationReport, NoesisGraphPathPreparationReport,
-        PraxisDatasetPreparationReport, PraxisMazeDispatchPreparationReport,
+        noesis_training_spec_from_preparation, praxis_graph_dispatch_spec_from_preparation,
+        praxis_maze_dispatch_spec_from_preparation, praxis_training_spec_from_preparation,
+        NoesisDatasetPreparationReport, NoesisGraphCriticPreparationReport,
+        NoesisGraphPathPreparationReport, PraxisDatasetPreparationReport,
+        PraxisGraphDispatchPreparationReport, PraxisMazeDispatchPreparationReport,
     };
     use cogfabric::store::training_jobs::TrainingJobConfig;
     use serde_json::json;
@@ -8265,6 +8557,96 @@ mod training_preparation_tests {
             }
         }))
         .unwrap()
+    }
+
+    fn praxis_graph_dispatch_report() -> PraxisGraphDispatchPreparationReport {
+        serde_json::from_value(json!({
+            "format_version":1,
+            "experiment":"jev_praxis_graph_path_dispatch_dataset_preparation_v1",
+            "trainer_id":"jev_lab.praxis_graph_path_dispatch",
+            "trainer_revision":"0.1.0",
+            "architecture_id":"jev_shared_recurrent_graph_v2",
+            "architecture_revision":"2",
+            "observation_schema_id":"jev.praxis.graph_path_executor_dispatch/v1",
+            "action_schema_id":"jev.praxis.graph_path_executor_dispatch.action/v1",
+            "role":"praxis",
+            "seed":8722,
+            "train_examples":32,
+            "validation_examples":8,
+            "test_examples":8,
+            "epochs":2,
+            "learning_rate_micros":1000,
+            "max_optimizer_updates":64,
+            "parameter_count":5516,
+            "dataset_identities":{
+                "generator_id":"jev_lab.praxis_graph_path_dispatch",
+                "generator_revision":"1",
+                "train_split_sha256":"a".repeat(64),
+                "validation_split_sha256":"b".repeat(64),
+                "test_split_sha256":"c".repeat(64),
+                "dataset_sha256":"d".repeat(64)
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn praxis_graph_dispatch_preparation_builds_exact_bounded_job() {
+        let spec = praxis_graph_dispatch_spec_from_preparation(
+            praxis_graph_dispatch_report(),
+            "path.executor.dispatch.v1".into(),
+            "authored-fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .unwrap();
+        assert_eq!(spec.capability, "path.executor.dispatch.v1");
+        assert_eq!(spec.max_updates, 64);
+        assert_eq!(spec.max_trainable_parameters, 5_516);
+        assert_eq!(spec.max_cuda_vram_bytes, 0);
+        assert!(matches!(
+            spec.trainer_config,
+            Some(TrainingJobConfig::PraxisGraphDispatch {
+                train_examples: 32,
+                validation_examples: 8,
+                test_examples: 8,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn praxis_graph_dispatch_preparation_rejects_contract_or_budget_drift() {
+        assert!(praxis_graph_dispatch_spec_from_preparation(
+            praxis_graph_dispatch_report(),
+            "maze.executor.dispatch.v1".into(),
+            "fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .is_err());
+
+        let mut malformed = praxis_graph_dispatch_report();
+        malformed.observation_schema_id.push_str("-other");
+        assert!(praxis_graph_dispatch_spec_from_preparation(
+            malformed,
+            "path.executor.dispatch.v1".into(),
+            "fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .is_err());
+
+        let mut malformed = praxis_graph_dispatch_report();
+        malformed.max_optimizer_updates -= 1;
+        assert!(praxis_graph_dispatch_spec_from_preparation(
+            malformed,
+            "path.executor.dispatch.v1".into(),
+            "fixture".into(),
+            "CC0".into(),
+            180,
+        )
+        .is_err());
     }
 
     #[test]

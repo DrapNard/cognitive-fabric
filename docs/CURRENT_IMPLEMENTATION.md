@@ -8,9 +8,20 @@ structure, exact booleans for Rust-validated executor availability, and
 remaining call/cycle budget into 13 features. The action decoder preserves the
 model's raw proposal while masking unavailable Solver and Solver/Critic pair
 routes. Artifact construction and loading pin the schema and dimensions; unit
-tests cover encoding, malformed budgets, masking and artifact validation. This
-schema is not yet wired to a trainer, native candidate, durable job or Engine
-graph route; graph tasks still use the existing direct Noesis path.
+tests cover encoding, malformed budgets, masking and artifact validation. The
+Store has a reviewed, gap-bound job profile with exact trainer, architecture,
+parameter and CPU/update pins, covered by profile-drift and persistence tests.
+`research/jev-lab/src/bin/praxis_graph_path_dispatch.rs` generates pinned
+deterministic splits and trains/reloads the graph dispatcher artifact on CPU.
+The compiled Rust supervisor now runs graph dispatch jobs with a 4 GiB address
+space ceiling, job/runner/split-pinned checkpoints, orphan recovery, strict
+report/artifact validation and bounded CPU wall time. A real 8/4/4-example,
+one-epoch job completed and registered its schema-pinned artifact as an
+inactive candidate. Same-runner agreement was 25% on four examples; this only
+validates job wiring, not learned dispatch quality. Candidate activation is
+still operator-controlled, independent evaluation is absent, and Engine graph
+routing remains unimplemented; ordinary graph tasks continue through the
+existing direct Noesis path.
 
 ## Graph-path Critic proposal schema — 2026-12-14
 

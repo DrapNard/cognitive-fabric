@@ -28,9 +28,18 @@ that cycle on dispatch and then execute a Solver or pair over budget.
 A separate graph-path Praxis dispatch contract now encodes bounded graph shape,
 Rust-validated Solver/pair availability, and remaining call/cycle budget. Its
 three-action decoder masks unavailable routes; artifact construction and
-loading pin the new schema and dimensions. This contract is tested in the model
-crate, but it has no matching trainer, candidate registration, durable job
-profile or Engine integration. Graph tasks therefore still bypass Praxis.
+loading pin the new schema and dimensions. A durable training-job and
+gap-bound Expert Requirement profile now pins the graph dispatcher trainer
+identity, architecture, exact parameter count, update budget and CPU-only
+execution, with Store regressions for drift and persistence. The CLI can build
+a job from a strictly pinned report. A deterministic CPU trainer and
+schema-bound artifact report now exist. Rust supervision applies the
+configured memory and wall-time bounds, pins checkpoint recovery to the job,
+runner and dataset, validates final report/artifact bytes, and successfully
+completed an 8/4/4-example job. The result registered as an inactive
+candidate. Its 25% same-runner agreement on four examples is wiring evidence,
+not executor quality. Independent evaluation and Engine integration remain
+absent; graph tasks therefore still bypass Praxis.
 
 The graph-path schema now has a distinct Critic proposal input contract, and
 `research/jev-lab/src/bin/noesis_graph_critic.rs` trains/reloads a separate
@@ -139,10 +148,10 @@ documents the simplified `W`-as-blocked mapping, and skips locally unreachable
 cropped cases. This audit is not an independent evaluator or domain review;
 dispatcher labels and availability remain CGF-authored.
 
-**Next verifiable slice:** implement the distinct graph dispatcher trainer and
-durable candidate lifecycle, then route ordinary graph tasks through it with
-exact candidate pins, budget admission, cancellation and compiled verification.
-Keep that work separate from the Maze4x4 schema. The external ledger does not
+**Next verifiable slice:** route ordinary graph tasks through the distinct
+Praxis dispatcher with exact candidate pins, feasibility masks, budget
+admission, cancellation and compiled verification. Keep that work separate
+from the Maze4x4 schema. The external ledger does not
 supply independently sourced executor-availability or dispatch labels, and
 same-runner evaluation is not independent evaluation. Obtain independent
 review of the task contract and label source before making quality claims. The

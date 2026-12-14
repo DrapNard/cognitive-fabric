@@ -45,6 +45,9 @@ pub const PRAXIS_ORCHESTRATION_PARAMETER_COUNT: u32 = 21_849;
 pub const PRAXIS_MAZE_DISPATCH_TRAINER_ID: &str = "jev_lab.praxis_maze_dispatch";
 pub const PRAXIS_MAZE_DISPATCH_TRAINER_REVISION: &str = "0.1.0";
 pub const PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT: u32 = 6_764;
+pub const PRAXIS_GRAPH_DISPATCH_TRAINER_ID: &str = "jev_lab.praxis_graph_path_dispatch";
+pub const PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION: &str = "0.1.0";
+pub const PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT: u32 = 5_516;
 
 pub fn supports_noesis_single_role_revision(revision: &str) -> bool {
     matches!(
@@ -126,6 +129,12 @@ pub enum TrainingJobConfig {
         learning_rate_micros: u32,
     },
     PraxisMazeDispatch {
+        train_examples: u32,
+        validation_examples: u32,
+        test_examples: u32,
+        learning_rate_micros: u32,
+    },
+    PraxisGraphDispatch {
         train_examples: u32,
         validation_examples: u32,
         test_examples: u32,
@@ -448,6 +457,44 @@ impl TrainingJobSpec {
                     self.max_cuda_vram_bytes == 0
                         && self.max_trainable_parameters >= PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
                     "This Praxis task trainer requires CPU mode and sufficient parameter capacity"
+                );
+            }
+            (
+                2,
+                Some(TrainingJobConfig::PraxisGraphDispatch {
+                    train_examples,
+                    validation_examples,
+                    test_examples,
+                    learning_rate_micros,
+                }),
+            ) => {
+                ensure!(
+                    self.trainer_id == PRAXIS_GRAPH_DISPATCH_TRAINER_ID
+                        && self.trainer_revision == PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+                        && self.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+                        && self.architecture_revision == "2"
+                        && self.role == "praxis"
+                        && self.capability == "path.executor.dispatch.v1",
+                    "Durable Praxis graph-dispatch jobs require the reviewed task contract"
+                );
+                ensure!(
+                    (8..=10_000).contains(train_examples)
+                        && (4..=10_000).contains(validation_examples)
+                        && (4..=10_000).contains(test_examples)
+                        && (10..=50_000).contains(learning_rate_micros)
+                        && (1..=100).contains(&self.max_epochs)
+                        && self
+                            .max_epochs
+                            .checked_mul(*train_examples)
+                            .is_some_and(|updates| {
+                                updates <= 20_000 && updates == self.max_updates
+                            }),
+                    "Praxis graph-dispatch configuration exceeds supported bounds"
+                );
+                ensure!(
+                    self.max_cuda_vram_bytes == 0
+                        && self.max_trainable_parameters == PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+                    "Praxis graph-dispatch trainer requires its exact CPU model profile"
                 );
             }
             _ => bail!("Training job format and trainer configuration do not match"),
@@ -1304,6 +1351,11 @@ impl Store {
                 test_examples,
                 ..
             }) => (*train_examples, *test_examples),
+            Some(TrainingJobConfig::PraxisGraphDispatch {
+                train_examples,
+                test_examples,
+                ..
+            }) => (*train_examples, *test_examples),
             None => bail!("Executed job has no supported trainer configuration"),
         };
         let update_multiplier = if current.spec.trainer_id == NOESIS_GRAPH_CRITIC_TRAINER_ID
@@ -1870,7 +1922,9 @@ fn validate_runner_identity(trainer_id: &str, trainer_revision: &str) -> Result<
             || (trainer_id == PRAXIS_ORCHESTRATION_TRAINER_ID
                 && trainer_revision == PRAXIS_ORCHESTRATION_TRAINER_REVISION)
             || (trainer_id == PRAXIS_MAZE_DISPATCH_TRAINER_ID
-                && trainer_revision == PRAXIS_MAZE_DISPATCH_TRAINER_REVISION),
+                && trainer_revision == PRAXIS_MAZE_DISPATCH_TRAINER_REVISION)
+            || (trainer_id == PRAXIS_GRAPH_DISPATCH_TRAINER_ID
+                && trainer_revision == PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION),
         "Training runner identity is not in the reviewed native trainer set"
     );
     for (name, value, maximum) in [
@@ -2894,6 +2948,65 @@ mod tests {
         .is_err());
         assert!(TrainingJobSpec {
             max_trainable_parameters: PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT - 1,
+            ..valid.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(TrainingJobSpec {
+            max_cuda_vram_bytes: 1,
+            ..valid
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn praxis_graph_dispatch_job_pins_task_schema_model_and_budget() {
+        let valid = TrainingJobSpec {
+            format_version: 2,
+            capability: "path.executor.dispatch.v1".into(),
+            role: "praxis".into(),
+            architecture_id: PRAXIS_ORCHESTRATION_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: PRAXIS_GRAPH_DISPATCH_TRAINER_ID.into(),
+            trainer_revision: PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::PraxisGraphDispatch {
+                train_examples: 32,
+                validation_examples: 8,
+                test_examples: 8,
+                learning_rate_micros: 1_000,
+            }),
+            dataset_sha256: sha256(b"graph-dispatch-dataset"),
+            train_split_sha256: sha256(b"graph-dispatch-train"),
+            validation_split_sha256: sha256(b"graph-dispatch-validation"),
+            test_split_sha256: sha256(b"graph-dispatch-test"),
+            max_epochs: 2,
+            max_updates: 64,
+            max_trainable_parameters: PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+            max_cuda_vram_bytes: 0,
+            ..spec()
+        };
+        valid.validate().unwrap();
+        assert!(TrainingJobSpec {
+            max_updates: 63,
+            ..valid.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(TrainingJobSpec {
+            max_trainable_parameters: PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT - 1,
+            ..valid.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(TrainingJobSpec {
+            capability: "maze.executor.dispatch.v1".into(),
+            ..valid.clone()
+        }
+        .validate()
+        .is_err());
+        assert!(TrainingJobSpec {
+            trainer_revision: "0.1.1".into(),
             ..valid.clone()
         }
         .validate()

@@ -8,10 +8,20 @@ Solver/pair availability and remaining call/cycle budgets, plus a three-action
 Solver, Solver/Critic pair or reject output. Its decoder masks unavailable
 routes and retains the raw proposal. Artifact construction and loading pin the
 exact new observation/action schema and dimensions. Tests cover feature
-encoding, malformed budgets, route masking and schema-bound artifacts. No graph
-dispatcher trainer, candidate registration, durable job profile or Engine
-route consumes this contract yet; graph tasks still enter the direct Noesis
-route. The separate Maze4x4 Praxis contract is unchanged.
+encoding, malformed budgets, route masking and schema-bound artifacts. The
+durable job/Expert Requirement schema now also pins this profile's trainer,
+architecture, exact 5,516 parameter count, update budget and CPU-only limit;
+Store validation tests cover profile drift, gap binding and persistence. The
+CPU trainer prepares deterministic split identities and trains/reloads the
+schema-bound Praxis artifact. The Rust supervisor executes this profile under
+the 4 GiB address-space and wall-time limits, validates job/runner/split-pinned
+checkpoints and output artifacts, and recovers orphaned runs. A real 8/4/4
+example, one-epoch job completed and registered the result as an inactive
+candidate; the 25% same-runner agreement on four examples is wiring evidence,
+not learned quality. Candidate activation remains operator-controlled and
+independent evaluation is absent. Engine routing and rollback coverage for
+this capability remain unimplemented; graph tasks still enter the direct
+Noesis route. The separate Maze4x4 Praxis contract is unchanged.
 
 Relevant files: `crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs`,
 `crates/cogfabric-jev-model/src/graph_path_schema.rs`.
@@ -30,9 +40,10 @@ artifact. Store regressions cover exact-gap rejection, idempotency, runner
 gating, job provenance and reopening the database. The Praxis dispatch profile
 pins the compiled observation schema, trainer and architecture revisions,
 parameter count, update budget and CPU-only execution; CLI coverage confirms
-gap-bound preparation and runner gating. Profiles outside graph Solver/Critic
-and Praxis maze dispatch remain unsupported. The Expert Factory still needs
-general profile dispatch, automated evaluation and activation policy.
+gap-bound preparation and runner gating. Profiles outside graph Solver/Critic,
+Praxis maze dispatch, and Praxis graph-path dispatch remain unsupported. The
+Expert Factory still needs general profile dispatch, automated evaluation and
+activation policy.
 `tests/graph_noesis_pair_lifecycle_cli.rs` now trains one Solver through this
 requirement path, registers it as an inactive candidate, and runs it later as
 part of the explicitly selected Solver/Critic pair in Engine and the server.

@@ -577,6 +577,18 @@ impl Engine {
         {
             bail!("Registered Praxis maze dispatcher does not match its task schema")
         }
+        if candidate.capability == "path.executor.dispatch.v1"
+            && (model.manifest.observation_schema_id
+                != cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID
+                || model.manifest.action_schema_id.as_deref()
+                    != Some(cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_SCHEMA_ID)
+                || model.manifest.observation_width
+                    != cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_WIDTH
+                || model.manifest.action_count
+                    != cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_COUNT)
+        {
+            bail!("Registered Praxis graph dispatcher does not match its task schema")
+        }
         let models = self.experimental_jev_models.get_or_insert_with(|| {
             Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new()))
         });

@@ -5,9 +5,10 @@ use crate::store::training_jobs::{
     NOESIS_GRAPH_CRITIC_SCHEMA_ID, NOESIS_GRAPH_CRITIC_TRAINER_ID,
     NOESIS_GRAPH_CRITIC_TRAINER_REVISION, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
     NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID, NOESIS_GRAPH_PATH_TRAINER_REVISION,
-    NOESIS_ROLE_ARCHITECTURE_ID, PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
-    PRAXIS_MAZE_DISPATCH_TRAINER_ID, PRAXIS_MAZE_DISPATCH_TRAINER_REVISION,
-    PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+    NOESIS_ROLE_ARCHITECTURE_ID, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+    PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
+    PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
+    PRAXIS_MAZE_DISPATCH_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
 };
 use anyhow::{bail, ensure, Result};
 use rusqlite::{params, OptionalExtension};
@@ -128,6 +129,36 @@ fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
                     && spec.max_trainable_parameters == PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT
                     && spec.max_cuda_vram_bytes == 0,
                 "Praxis maze-dispatch requirement does not match its reviewed trainer and resource profile"
+            );
+        }
+        (
+            "path.executor.dispatch.v1",
+            "praxis",
+            Some(TrainingJobConfig::PraxisGraphDispatch {
+                train_examples,
+                validation_examples,
+                test_examples,
+                learning_rate_micros,
+            }),
+        ) => {
+            let expected_updates = train_examples
+                .checked_mul(spec.max_epochs)
+                .ok_or_else(|| anyhow::anyhow!("Expert requirement update count overflow"))?;
+            ensure!(
+                spec.trainer_id == PRAXIS_GRAPH_DISPATCH_TRAINER_ID
+                    && spec.trainer_revision == PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+                    && spec.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+                    && spec.architecture_revision == "2"
+                    && (8..=10_000).contains(train_examples)
+                    && (4..=10_000).contains(validation_examples)
+                    && (4..=10_000).contains(test_examples)
+                    && (10..=50_000).contains(learning_rate_micros)
+                    && (1..=100).contains(&spec.max_epochs)
+                    && expected_updates <= 20_000
+                    && spec.max_updates == expected_updates
+                    && spec.max_trainable_parameters == PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT
+                    && spec.max_cuda_vram_bytes == 0,
+                "Praxis graph-dispatch requirement does not match its reviewed trainer and resource profile"
             );
         }
         _ => bail!("No reviewed expert-requirement profile matches this gap"),
@@ -280,6 +311,9 @@ impl Store {
                 TrainingJobConfig::PraxisMazeDispatch { .. } => {
                     Some(cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID)
                 }
+                TrainingJobConfig::PraxisGraphDispatch { .. } => {
+                    Some(cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID)
+                }
                 _ => None,
             });
         tx.execute(
@@ -356,9 +390,10 @@ mod tests {
     use crate::store::training_jobs::{
         TrainingJobConfig, NOESIS_GRAPH_PATH_PARAMETER_COUNT, NOESIS_GRAPH_PATH_SCHEMA_ID,
         NOESIS_GRAPH_PATH_TRAINER_ID, NOESIS_GRAPH_PATH_TRAINER_REVISION,
-        NOESIS_ROLE_ARCHITECTURE_ID, PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
-        PRAXIS_MAZE_DISPATCH_TRAINER_ID, PRAXIS_MAZE_DISPATCH_TRAINER_REVISION,
-        PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+        NOESIS_ROLE_ARCHITECTURE_ID, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+        PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
+        PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
+        PRAXIS_MAZE_DISPATCH_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
     };
     use std::os::unix::fs::DirBuilderExt;
 
@@ -418,6 +453,36 @@ mod tests {
             max_epochs: 2,
             max_updates: 64,
             max_trainable_parameters: PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
+            max_wall_seconds: 3600,
+            max_cuda_vram_bytes: 0,
+        }
+    }
+
+    fn praxis_graph_dispatch_spec() -> TrainingJobSpec {
+        TrainingJobSpec {
+            format_version: 2,
+            capability: "path.executor.dispatch.v1".into(),
+            role: "praxis".into(),
+            architecture_id: PRAXIS_ORCHESTRATION_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: PRAXIS_GRAPH_DISPATCH_TRAINER_ID.into(),
+            trainer_revision: PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::PraxisGraphDispatch {
+                train_examples: 32,
+                validation_examples: 8,
+                test_examples: 8,
+                learning_rate_micros: 1_000,
+            }),
+            dataset_sha256: sha256(b"praxis graph-dispatch requirement dataset"),
+            train_split_sha256: sha256(b"praxis graph-dispatch requirement train"),
+            validation_split_sha256: sha256(b"praxis graph-dispatch requirement validation"),
+            test_split_sha256: sha256(b"praxis graph-dispatch requirement test"),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed: 8722,
+            max_epochs: 2,
+            max_updates: 64,
+            max_trainable_parameters: PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
             max_wall_seconds: 3600,
             max_cuda_vram_bytes: 0,
         }
@@ -627,6 +692,73 @@ mod tests {
                 .capability,
             "maze.executor.dispatch.v1"
         );
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn praxis_graph_dispatch_requirement_pins_schema_and_rejects_profile_drift() {
+        let root = std::env::temp_dir().join(format!(
+            "praxis-graph-dispatch-requirement-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let database = root.join("fabric.sqlite3");
+        let store = Store::open(&database).unwrap();
+        let task = store
+            .create_task("Find a graph-path executor dispatcher", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                serde_json::json!({"missing":["path.executor.dispatch.v1"]}),
+            )
+            .unwrap();
+
+        let spec = praxis_graph_dispatch_spec();
+        validate_spec(&spec).unwrap();
+        let mut wrong_schema = spec.clone();
+        wrong_schema.trainer_revision.push_str("-other");
+        assert!(validate_spec(&wrong_schema).is_err());
+        let mut wrong_budget = spec.clone();
+        wrong_budget.max_updates -= 1;
+        assert!(validate_spec(&wrong_budget).is_err());
+        let mut wrong_capability = spec.clone();
+        wrong_capability.capability = "maze.executor.dispatch.v1".into();
+        assert!(validate_spec(&wrong_capability).is_err());
+
+        let requirement = store
+            .create_expert_requirement_from_gap(&task, spec.clone())
+            .unwrap();
+        let repeated = store
+            .create_expert_requirement_from_gap(&task, spec)
+            .unwrap();
+        assert_eq!(requirement.id, repeated.id);
+        assert_eq!(requirement.capability, "path.executor.dispatch.v1");
+        assert!(store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .is_err());
+        let events: Vec<String> = store
+            .lock()
+            .unwrap()
+            .prepare("SELECT payload_json FROM expert_requirement_events WHERE requirement_id=?1")
+            .unwrap()
+            .query_map([&requirement.id], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(events[0]
+            .contains(cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID));
+
+        drop(store);
+        let reopened = Store::open(&database).unwrap();
+        let restored = reopened.expert_requirement(&requirement.id).unwrap();
+        assert_eq!(restored.requirement_sha256, requirement.requirement_sha256);
         drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }

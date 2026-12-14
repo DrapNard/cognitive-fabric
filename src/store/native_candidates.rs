@@ -710,17 +710,33 @@ impl Store {
         );
         let praxis_maze_dispatch_candidate =
             job.spec.trainer_id == training_jobs::PRAXIS_MAZE_DISPATCH_TRAINER_ID;
+        let praxis_graph_dispatch_candidate =
+            job.spec.trainer_id == training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_ID;
         let noesis_graph_path_candidate =
             job.spec.trainer_id == training_jobs::NOESIS_GRAPH_PATH_TRAINER_ID;
         let noesis_graph_critic_candidate =
             job.spec.trainer_id == training_jobs::NOESIS_GRAPH_CRITIC_TRAINER_ID;
         let praxis_candidate = job.spec.trainer_id
             == training_jobs::PRAXIS_ORCHESTRATION_TRAINER_ID
-            || praxis_maze_dispatch_candidate;
+            || praxis_maze_dispatch_candidate
+            || praxis_graph_dispatch_candidate;
         ensure!(
             job.spec.format_version == 2
                 && if praxis_candidate {
-                    if praxis_maze_dispatch_candidate {
+                    if praxis_graph_dispatch_candidate {
+                        job.spec.trainer_revision
+                            == training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+                            && job.spec.role == "praxis"
+                            && job.spec.capability == "path.executor.dispatch.v1"
+                            && job.spec.architecture_id
+                                == training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+                            && job.spec.trainer_config.as_ref().is_some_and(|config| {
+                                matches!(
+                                    config,
+                                    training_jobs::TrainingJobConfig::PraxisGraphDispatch { .. }
+                                )
+                            })
+                    } else if praxis_maze_dispatch_candidate {
                         job.spec.trainer_revision
                             == training_jobs::PRAXIS_MAZE_DISPATCH_TRAINER_REVISION
                             && job.spec.role == "praxis"
@@ -825,6 +841,11 @@ impl Store {
                 test_examples,
                 ..
             }) if praxis_maze_dispatch_candidate => (*train_examples, *test_examples),
+            Some(training_jobs::TrainingJobConfig::PraxisGraphDispatch {
+                train_examples,
+                test_examples,
+                ..
+            }) if praxis_graph_dispatch_candidate => (*train_examples, *test_examples),
             Some(training_jobs::TrainingJobConfig::NoesisGraphPath {
                 train_graphs,
                 test_graphs,
@@ -866,6 +887,11 @@ impl Store {
             (
                 "test_dispatch_accuracy",
                 "praxis_maze_dispatch.same_runner_test_split.v1",
+            )
+        } else if praxis_graph_dispatch_candidate {
+            (
+                "test_dispatch_accuracy",
+                "praxis_graph_path_dispatch.same_runner_test_split.v1",
             )
         } else if praxis_candidate {
             (
@@ -951,7 +977,20 @@ impl Store {
                     && loaded.manifest.parameter_count
                         <= job.spec.max_trainable_parameters as usize
                     && loaded.manifest.training_steps == expected_updates
-                    && if praxis_maze_dispatch_candidate {
+                    && if praxis_graph_dispatch_candidate {
+                        loaded.manifest.observation_width
+                            == cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_WIDTH
+                            && loaded.manifest.hidden_width == 32
+                            && loaded.manifest.message_width == 8
+                            && loaded.manifest.action_count
+                                == cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_COUNT
+                            && loaded.manifest.observation_schema_id
+                                == cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID
+                            && loaded.manifest.action_schema_id.as_deref()
+                                == Some(cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_SCHEMA_ID)
+                            && loaded.manifest.parameter_count
+                                == training_jobs::PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT as usize
+                    } else if praxis_maze_dispatch_candidate {
                         loaded.manifest.observation_width
                             == cogfabric_jev_model::praxis_task_schema::OBSERVATION_WIDTH
                             && loaded.manifest.hidden_width == 32

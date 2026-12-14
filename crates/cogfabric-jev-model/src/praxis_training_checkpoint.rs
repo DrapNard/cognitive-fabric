@@ -67,7 +67,9 @@ impl PraxisTrainingCheckpointMetadata {
         ensure!(
             matches!(
                 self.trainer_id.as_str(),
-                "jev_lab.praxis_orchestration" | "jev_lab.praxis_maze_dispatch"
+                "jev_lab.praxis_orchestration"
+                    | "jev_lab.praxis_maze_dispatch"
+                    | "jev_lab.praxis_graph_path_dispatch"
             ) && self.architecture_id == "jev_shared_recurrent_graph_v2"
                 && self.architecture_revision == "2",
             "Unsupported Praxis training checkpoint trainer or architecture"
@@ -357,5 +359,9 @@ mod tests {
 
         metadata.trainer_id = "jev_lab.unreviewed".into();
         assert!(encode_praxis_training_checkpoint(&metadata, model, optimizer).is_err());
+
+        metadata.trainer_id = "jev_lab.praxis_graph_path_dispatch".into();
+        metadata.trainer_revision = "0.1.0".into();
+        assert!(encode_praxis_training_checkpoint(&metadata, model, optimizer).is_ok());
     }
 }
