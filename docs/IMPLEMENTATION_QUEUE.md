@@ -167,12 +167,16 @@ subsequent execution after an explicit pin in the isolated smoke registry. Its
 held-out metric came from the same runner, not an independent evaluator.
 Schema 28 now adds an immutable Expert Requirement ledger bound to an exact
 capability-gap event and reviewed graph Solver/Critic preparation profile;
-`training-job create-from-gap` creates one job only after the pinned runner is
-installed. This is a bounded requirement-to-job path, not a general Expert
+the ledger also accepts the exact Praxis maze-dispatch trainer profile, pinning
+its compiled observation schema, trainer and architecture revisions, parameter
+count and bounded CPU-only update budget. CLI coverage verifies the preparation
+report, gap binding and runner gate. `training-job create-from-gap` creates one
+job only after the pinned runner is installed. This is a bounded
+requirement-to-job path, not a general Expert
 Factory. The graph pair lifecycle integration now executes a real CPU Solver
 job through the requirement path, registers it as an inactive candidate, then
 uses it after explicit pair selection in Engine and the server. General gap
-dispatch, automatic supervisor restart, several Praxis trainer profiles and
+dispatch, automatic supervisor restart, other Praxis trainer profiles and
 independent neural evaluation are still absent. A focused Noesis
 recovery regression now holds an actual child on the inherited OS lease,
 verifies that orphan recovery refuses

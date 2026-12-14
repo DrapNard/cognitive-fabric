@@ -4,15 +4,19 @@
 
 **Status: Partial / Experimental.** Schema 28 stores immutable expert
 requirements with a checksum of the exact Praxis capability-gap event, a
-versioned reviewed graph Solver/Critic `TrainingJobSpec`, and append-only
+versioned reviewed graph Solver/Critic or Praxis maze-dispatch
+`TrainingJobSpec`, and append-only
 creation evidence. The CLI can create, inspect and list requirements and create
 one durable training job from a requirement after its exact native trainer is
 installed. Job provenance retains the requirement and original gap pins; the
 path grants no capabilities and does not activate or promote the trained
 artifact. Store regressions cover exact-gap rejection, idempotency, runner
-gating, job provenance and reopening the database. Profiles outside the
-reviewed graph Solver/Critic pair remain unsupported. The Expert Factory still
-needs general profile dispatch, automated evaluation and activation policy.
+gating, job provenance and reopening the database. The Praxis dispatch profile
+pins the compiled observation schema, trainer and architecture revisions,
+parameter count, update budget and CPU-only execution; CLI coverage confirms
+gap-bound preparation and runner gating. Profiles outside graph Solver/Critic
+and Praxis maze dispatch remain unsupported. The Expert Factory still needs
+general profile dispatch, automated evaluation and activation policy.
 `tests/graph_noesis_pair_lifecycle_cli.rs` now trains one Solver through this
 requirement path, registers it as an inactive candidate, and runs it later as
 part of the explicitly selected Solver/Critic pair in Engine and the server.
