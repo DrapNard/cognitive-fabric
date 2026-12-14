@@ -8,14 +8,19 @@ use burn::{
     module::Module,
     nn::loss::{BinaryCrossEntropyLossConfig, CrossEntropyLossConfig},
     optim::{AdamConfig, GradientsParams},
-    tensor::{Device, Int, Tensor, TensorData},
+    store::ModuleRecord,
+    tensor::{Bytes, Device, Int, Tensor, TensorData},
 };
 use clap::Parser;
 use cogfabric_jev_model::{
     checkpoint_bytes,
     modular_noesis::{
         encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel, ModularNoesisTrainInput,
-        NoesisMechanism,
+        NoesisMechanism, MODULAR_NOESIS_ARCHITECTURE_ID, MODULAR_NOESIS_ARTIFACT_VERSION,
+    },
+    training_checkpoint::{
+        decode_noesis_training_checkpoint, encode_noesis_training_checkpoint,
+        NoesisTrainingCheckpointMetadata, CHECKPOINT_FORMAT_VERSION, MAX_CHECKPOINT_STATE_BYTES,
     },
 };
 use rand_chacha::ChaCha8Rng;
@@ -24,9 +29,14 @@ use serde::Serialize;
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
-    io::Write,
-    path::PathBuf,
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
 };
+
+const PLANNER_TRAINER_ID: &str = "jev_lab.noesis_waypoint_planner";
+const PLANNER_TRAINER_REVISION: &str = "0.1.0";
+const PLANNER_CHECKPOINT_INTERVAL: usize = 8;
 
 const SIDE: usize = 6;
 const CELLS: usize = SIDE * SIDE;
@@ -56,6 +66,18 @@ struct Args {
     epochs: usize,
     #[arg(long, default_value_t = 0.001)]
     learning_rate: f64,
+    #[arg(long)]
+    checkpoint_state: Option<PathBuf>,
+    #[arg(long)]
+    resume_state: Option<PathBuf>,
+    #[arg(long)]
+    expected_dataset_sha256: Option<String>,
+    #[arg(long)]
+    expected_train_split_sha256: Option<String>,
+    #[arg(long)]
+    expected_validation_split_sha256: Option<String>,
+    #[arg(long)]
+    expected_test_split_sha256: Option<String>,
     #[arg(long, default_value = "/tmp/jev-noesis-role-objectives.json")]
     report: PathBuf,
     /// Optional directory for immutable, load-validated Planner/Reflector bundles.
@@ -175,6 +197,13 @@ struct PlannerOnlySplits {
     dataset: PlannerOnlyDatasetIdentity,
 }
 
+struct PlannerCheckpointContext<'a> {
+    args: &'a Args,
+    seed: u64,
+    dataset: &'a PlannerOnlyDatasetIdentity,
+    planned_updates: usize,
+}
+
 #[derive(Serialize)]
 struct PlannerOnlyReport {
     format_version: u16,
@@ -252,7 +281,8 @@ fn main() -> Result<()> {
                 "max_mazes_per_split":512,
                 "max_optimizer_updates":20_000,
                 "supports_prepare_only":true,
-                "supports_checkpoint_resume":false
+                "supports_checkpoint_resume":true,
+                "checkpoint_interval_updates":8
             })
         );
         return Ok(());
@@ -260,6 +290,24 @@ fn main() -> Result<()> {
     ensure!(
         !args.prepare_only || args.planner_only,
         "Planner dataset preparation requires --planner-only"
+    );
+    ensure!(
+        args.resume_state.is_none() || args.checkpoint_state.is_some(),
+        "Resuming requires a checkpoint output path for the next update"
+    );
+    ensure!(
+        args.planner_only
+            || (args.checkpoint_state.is_none()
+                && args.resume_state.is_none()
+                && args.expected_dataset_sha256.is_none()
+                && args.expected_train_split_sha256.is_none()
+                && args.expected_validation_split_sha256.is_none()
+                && args.expected_test_split_sha256.is_none()),
+        "Checkpoint and expected-hash options are supported only in Planner-only mode"
+    );
+    ensure!(
+        !args.prepare_only || (args.checkpoint_state.is_none() && args.resume_state.is_none()),
+        "Preparation mode cannot read or write training checkpoints"
     );
     ensure!(!args.seeds.is_empty(), "at least one seed is required");
     ensure!(
@@ -406,6 +454,23 @@ fn write_report_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn validate_expected_hash(label: &str, expected: Option<&str>, actual: &str) -> Result<()> {
+    if let Some(expected) = expected {
+        ensure!(
+            expected.len() == 64
+                && expected
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            "Expected {label} hash is malformed"
+        );
+        ensure!(
+            expected == actual,
+            "{label} hash does not match the prepared dataset"
+        );
+    }
+    Ok(())
+}
+
 fn planner_only_splits(args: &Args, seed: u64) -> Result<PlannerOnlySplits> {
     use sha2::{Digest, Sha256};
 
@@ -442,6 +507,26 @@ fn planner_only_splits(args: &Args, seed: u64) -> Result<PlannerOnlySplits> {
         test_sha256,
         dataset_sha256,
     };
+    validate_expected_hash(
+        "dataset",
+        args.expected_dataset_sha256.as_deref(),
+        &dataset.dataset_sha256,
+    )?;
+    validate_expected_hash(
+        "train split",
+        args.expected_train_split_sha256.as_deref(),
+        &dataset.train_sha256,
+    )?;
+    validate_expected_hash(
+        "validation split",
+        args.expected_validation_split_sha256.as_deref(),
+        &dataset.validation_sha256,
+    )?;
+    validate_expected_hash(
+        "test split",
+        args.expected_test_split_sha256.as_deref(),
+        &dataset.test_sha256,
+    )?;
     Ok(PlannerOnlySplits {
         train,
         validation,
@@ -483,7 +568,14 @@ fn prepare_planner_only(args: &Args, seed: u64) -> Result<PlannerPreparationRepo
 fn run_planner_only(args: &Args, seed: u64, device: &Device) -> Result<PlannerOnlyReport> {
     let splits = planner_only_splits(args, seed)?;
 
-    let (model, train_loss) = train_planner(args, seed, &splits.train, device)?;
+    let (model, train_loss) = train_planner_with_checkpoint(
+        args,
+        seed,
+        &splits.train,
+        Some(&splits.dataset),
+        device,
+        None,
+    )?;
     let validation_action_accuracy = planner_action_accuracy(&model, &splits.validation, device)?;
     let test_complete_ordered_route_success =
         planner_rollout_success(&model, &splits.test, device)?;
@@ -575,21 +667,214 @@ fn train_planner(
     mazes: &[Maze],
     device: &Device,
 ) -> Result<(ModularNoesisModel, (f64, f64))> {
+    train_planner_with_checkpoint(args, seed, mazes, None, device, None)
+}
+
+fn train_planner_with_checkpoint(
+    args: &Args,
+    seed: u64,
+    mazes: &[Maze],
+    dataset: Option<&PlannerOnlyDatasetIdentity>,
+    device: &Device,
+    stop_after_updates: Option<usize>,
+) -> Result<(ModularNoesisModel, (f64, f64))> {
+    ensure!(!mazes.is_empty(), "Planner training split is empty");
+    let planned_updates = args
+        .epochs
+        .checked_mul(mazes.len())
+        .ok_or_else(|| anyhow::anyhow!("Planner optimizer update count overflow"))?;
+    let target_updates = stop_after_updates.unwrap_or(planned_updates);
+    ensure!(
+        target_updates <= planned_updates && planned_updates <= 20_000,
+        "Planner training update count exceeds its bound"
+    );
     let train_device = device.clone().autodiff();
     train_device.seed(seed ^ 0x0050_4c41_4e4e_4552);
     let mut model = new_model(NoesisMechanism::Planner, &train_device)?;
-    let start = planner_mean_loss(&model, mazes, &train_device)?;
     let ce = CrossEntropyLossConfig::new().init(&train_device);
     let mut optimizer = AdamConfig::new().init();
-    for _ in 0..args.epochs {
-        for maze in mazes {
-            let loss = planner_episode_loss(&model, maze, &ce, &train_device)?;
-            let gradients = GradientsParams::from_grads(loss.backward(), &model);
-            model = optimizer.step(args.learning_rate, model, gradients);
+    let mut completed_updates = 0usize;
+    if let Some(resume_path) = &args.resume_state {
+        let dataset = dataset.ok_or_else(|| {
+            anyhow::anyhow!("resumable Planner training needs a pinned split identity")
+        })?;
+        let checkpoint = read_planner_checkpoint(resume_path)?;
+        validate_planner_checkpoint(&checkpoint.metadata, args, seed, dataset, planned_updates)?;
+        model = model.try_load_record(ModuleRecord::from_bytes(Bytes::from_bytes_vec(
+            checkpoint.model_state,
+        ))?)?;
+        optimizer = optimizer.from_bytes(Bytes::from_bytes_vec(checkpoint.optimizer_state))?;
+        completed_updates = checkpoint.metadata.completed_updates as usize;
+    }
+    ensure!(
+        completed_updates <= target_updates,
+        "Planner checkpoint is past the requested update limit"
+    );
+    let start = planner_mean_loss(&model, mazes, &train_device)?;
+    for update in completed_updates..target_updates {
+        let maze = &mazes[update % mazes.len()];
+        let loss = planner_episode_loss(&model, maze, &ce, &train_device)?;
+        ensure!(
+            loss.clone().into_scalar::<f32>().is_finite(),
+            "non-finite Planner training loss"
+        );
+        let gradients = GradientsParams::from_grads(loss.backward(), &model);
+        model = optimizer.step(args.learning_rate, model, gradients);
+        let completed = update + 1;
+        if args.checkpoint_state.is_some()
+            && (completed.is_multiple_of(PLANNER_CHECKPOINT_INTERVAL)
+                || completed == target_updates)
+        {
+            let dataset = dataset.ok_or_else(|| {
+                anyhow::anyhow!("Planner checkpoint output needs a pinned split identity")
+            })?;
+            write_planner_checkpoint(
+                args.checkpoint_state.as_deref().unwrap(),
+                PlannerCheckpointContext {
+                    args,
+                    seed,
+                    dataset,
+                    planned_updates,
+                },
+                completed,
+                &model,
+                &optimizer,
+            )?;
         }
     }
     let end = planner_mean_loss(&model, mazes, &train_device)?;
     Ok((model.valid(), (start, end)))
+}
+
+fn validate_planner_checkpoint(
+    metadata: &NoesisTrainingCheckpointMetadata,
+    args: &Args,
+    seed: u64,
+    dataset: &PlannerOnlyDatasetIdentity,
+    planned_updates: usize,
+) -> Result<()> {
+    ensure!(
+        metadata.trainer_id == PLANNER_TRAINER_ID
+            && metadata.trainer_revision == PLANNER_TRAINER_REVISION
+            && metadata.architecture_id == MODULAR_NOESIS_ARCHITECTURE_ID
+            && metadata.architecture_revision == MODULAR_NOESIS_ARTIFACT_VERSION.to_string()
+            && metadata.role == "planner"
+            && metadata.seed == seed
+            && metadata.max_epochs == args.epochs as u32
+            && metadata.train_instances == dataset.train_mazes as u32
+            && metadata.learning_rate_bits == args.learning_rate.to_bits()
+            && metadata.dataset_sha256 == dataset.dataset_sha256
+            && metadata.train_split_sha256 == dataset.train_sha256
+            && metadata.validation_split_sha256 == dataset.validation_sha256
+            && metadata.test_split_sha256 == dataset.test_sha256
+            && metadata.planned_updates as usize == planned_updates,
+        "Planner checkpoint does not match the pinned training job"
+    );
+    Ok(())
+}
+
+fn write_planner_checkpoint(
+    path: &Path,
+    context: PlannerCheckpointContext<'_>,
+    completed_updates: usize,
+    model: &ModularNoesisModel,
+    optimizer: &burn::optim::ModuleOptimizer,
+) -> Result<()> {
+    let PlannerCheckpointContext {
+        args,
+        seed,
+        dataset,
+        planned_updates,
+    } = context;
+    let model_state = model.clone().into_record().into_bytes()?.to_vec();
+    let optimizer_state = optimizer.clone().into_bytes()?.to_vec();
+    let metadata = NoesisTrainingCheckpointMetadata {
+        format_version: CHECKPOINT_FORMAT_VERSION,
+        trainer_id: PLANNER_TRAINER_ID.into(),
+        trainer_revision: PLANNER_TRAINER_REVISION.into(),
+        architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID.into(),
+        architecture_revision: MODULAR_NOESIS_ARTIFACT_VERSION.to_string(),
+        role: "planner".into(),
+        seed,
+        max_epochs: args.epochs as u32,
+        train_instances: dataset.train_mazes as u32,
+        learning_rate_bits: args.learning_rate.to_bits(),
+        dataset_sha256: dataset.dataset_sha256.clone(),
+        train_split_sha256: dataset.train_sha256.clone(),
+        validation_split_sha256: dataset.validation_sha256.clone(),
+        test_split_sha256: dataset.test_sha256.clone(),
+        teacher_model_sha256: None,
+        pair_run_sha256: None,
+        completed_updates: completed_updates as u32,
+        planned_updates: planned_updates as u32,
+        model_state_sha256: sha256_hex(&model_state),
+        optimizer_state_sha256: sha256_hex(&optimizer_state),
+    };
+    validate_planner_checkpoint(&metadata, args, seed, dataset, planned_updates)?;
+    let bytes = encode_noesis_training_checkpoint(&metadata, &model_state, &optimizer_state)?;
+    atomic_write_planner_checkpoint(path, &bytes)
+}
+
+fn read_planner_checkpoint(
+    path: &Path,
+) -> Result<cogfabric_jev_model::training_checkpoint::DecodedNoesisTrainingCheckpoint> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && metadata.len() > 0
+            && metadata.len() <= MAX_CHECKPOINT_STATE_BYTES as u64,
+        "Planner checkpoint file is outside its bounds"
+    );
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == metadata.len(),
+        "Planner checkpoint changed while it was read"
+    );
+    decode_noesis_training_checkpoint(&bytes)
+}
+
+fn atomic_write_planner_checkpoint(path: &Path, bytes: &[u8]) -> Result<()> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= MAX_CHECKPOINT_STATE_BYTES,
+        "Planner checkpoint exceeds its byte limit"
+    );
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Planner checkpoint path has no parent"))?;
+    fs::create_dir_all(parent)?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    ensure!(
+        parent_metadata.is_dir() && !parent_metadata.file_type().is_symlink(),
+        "Planner checkpoint parent must be a real directory"
+    );
+    if let Ok(existing) = fs::symlink_metadata(path) {
+        ensure!(
+            existing.is_file() && !existing.file_type().is_symlink(),
+            "Planner checkpoint destination must be a regular file"
+        );
+    }
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&temporary, path)?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn train_reflector(
@@ -1508,9 +1793,13 @@ fn manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static FLEX_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn planner_only_mode_emits_one_schema_pinned_artifact_and_split_hashes() {
+        let _guard = FLEX_TEST_LOCK.lock().unwrap();
         use cogfabric_jev_model::{
             modular_noesis::{decode_artifact_bundle, LoadedModularNoesis},
             waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
@@ -1528,6 +1817,12 @@ mod tests {
             test_mazes: 8,
             epochs: 1,
             learning_rate: 0.001,
+            checkpoint_state: None,
+            resume_state: None,
+            expected_dataset_sha256: None,
+            expected_train_split_sha256: None,
+            expected_validation_split_sha256: None,
+            expected_test_split_sha256: None,
             report: directory.join("report.json"),
             artifacts_dir: Some(artifacts_dir.clone()),
             planner_only: true,
@@ -1576,6 +1871,7 @@ mod tests {
 
     #[test]
     fn planner_preparation_is_deterministic_and_does_not_train_or_write_artifacts() {
+        let _guard = FLEX_TEST_LOCK.lock().unwrap();
         use cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID;
 
         let directory =
@@ -1588,6 +1884,12 @@ mod tests {
             test_mazes: 8,
             epochs: 1,
             learning_rate: 0.001,
+            checkpoint_state: None,
+            resume_state: None,
+            expected_dataset_sha256: None,
+            expected_train_split_sha256: None,
+            expected_validation_split_sha256: None,
+            expected_test_split_sha256: None,
             report: directory.join("prepared.json"),
             artifacts_dir: None,
             planner_only: true,
@@ -1671,6 +1973,7 @@ mod tests {
 
     #[test]
     fn role_objectives_have_independent_parameters_and_different_supervision() {
+        let _guard = FLEX_TEST_LOCK.lock().unwrap();
         let device = Device::flex();
         let planner = new_model(NoesisMechanism::Planner, &device).unwrap();
         let reflector = new_model(NoesisMechanism::Reflector, &device).unwrap();
@@ -1696,6 +1999,7 @@ mod tests {
 
     #[test]
     fn role_artifact_export_is_loadable_hash_pinned_and_never_overwrites() {
+        let _guard = FLEX_TEST_LOCK.lock().unwrap();
         let directory =
             std::env::temp_dir().join(format!("cgf-role-objectives-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&directory).unwrap();
@@ -1725,5 +2029,130 @@ mod tests {
         assert_eq!(loaded.manifest.model_id, manifest.model_id);
         assert!(write_role_artifact(&directory, 17, "planner", &model, &manifest).is_err());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn planner_checkpoint_resume_matches_uninterrupted_updates_and_pins_identity() {
+        let _guard = FLEX_TEST_LOCK.lock().unwrap();
+        use cogfabric_jev_model::training_checkpoint::decode_noesis_training_checkpoint;
+
+        let directory =
+            std::env::temp_dir().join(format!("jev-planner-resume-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let checkpoint_path = directory.join("planner.checkpoint");
+        let mut args = Args {
+            seeds: vec![17],
+            train_mazes: 16,
+            validation_mazes: 8,
+            test_mazes: 8,
+            epochs: 1,
+            learning_rate: 0.001,
+            checkpoint_state: None,
+            resume_state: None,
+            expected_dataset_sha256: None,
+            expected_train_split_sha256: None,
+            expected_validation_split_sha256: None,
+            expected_test_split_sha256: None,
+            report: directory.join("report.json"),
+            artifacts_dir: None,
+            planner_only: true,
+            prepare_only: false,
+            describe: false,
+        };
+        let splits = planner_only_splits(&args, 17).unwrap();
+        let uninterrupted = train_planner_with_checkpoint(
+            &args,
+            17,
+            &splits.train,
+            Some(&splits.dataset),
+            &Device::flex(),
+            None,
+        )
+        .unwrap()
+        .0;
+
+        args.checkpoint_state = Some(checkpoint_path.clone());
+        let (partial, _) = train_planner_with_checkpoint(
+            &args,
+            17,
+            &splits.train,
+            Some(&splits.dataset),
+            &Device::flex(),
+            Some(8),
+        )
+        .unwrap();
+        assert_eq!(partial.parameter_count(), uninterrupted.parameter_count());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&checkpoint_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let decoded =
+            decode_noesis_training_checkpoint(&fs::read(&checkpoint_path).unwrap()).unwrap();
+        assert_eq!(decoded.metadata.completed_updates, 8);
+        assert_eq!(
+            decoded.metadata.dataset_sha256,
+            splits.dataset.dataset_sha256
+        );
+
+        args.resume_state = Some(checkpoint_path.clone());
+        let (resumed, _) = train_planner_with_checkpoint(
+            &args,
+            17,
+            &splits.train,
+            Some(&splits.dataset),
+            &Device::flex(),
+            None,
+        )
+        .unwrap();
+        let uninterrupted_device = Device::flex();
+        let resumed_device = Device::flex();
+        let uninterrupted_loss =
+            planner_mean_loss(&uninterrupted, &splits.validation, &uninterrupted_device).unwrap();
+        let resumed_loss =
+            planner_mean_loss(&resumed, &splits.validation, &resumed_device).unwrap();
+        assert!(
+            (uninterrupted_loss - resumed_loss).abs() < 1.0e-6,
+            "resumed Planner loss {resumed_loss} differs from uninterrupted {uninterrupted_loss}"
+        );
+
+        let mut changed_dataset = splits.dataset;
+        changed_dataset.test_sha256 = "f".repeat(64);
+        assert!(
+            validate_planner_checkpoint(&decoded.metadata, &args, 17, &changed_dataset, 16,)
+                .is_err()
+        );
+        let symlink_path = directory.join("planner-symlink.checkpoint");
+        std::os::unix::fs::symlink(&checkpoint_path, &symlink_path).unwrap();
+        assert!(read_planner_checkpoint(&symlink_path).is_err());
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn planner_expected_dataset_hash_rejects_split_drift() {
+        let _guard = FLEX_TEST_LOCK.lock().unwrap();
+        let mut args = Args {
+            seeds: vec![17],
+            train_mazes: 16,
+            validation_mazes: 8,
+            test_mazes: 8,
+            epochs: 1,
+            learning_rate: 0.001,
+            checkpoint_state: None,
+            resume_state: None,
+            expected_dataset_sha256: Some("0".repeat(64)),
+            expected_train_split_sha256: None,
+            expected_validation_split_sha256: None,
+            expected_test_split_sha256: None,
+            report: std::env::temp_dir().join("unused-planner-hash-report.json"),
+            artifacts_dir: None,
+            planner_only: true,
+            prepare_only: true,
+            describe: false,
+        };
+        assert!(planner_only_splits(&args, 17).is_err());
+        args.expected_dataset_sha256 = None;
+        assert!(planner_only_splits(&args, 17).is_ok());
     }
 }
