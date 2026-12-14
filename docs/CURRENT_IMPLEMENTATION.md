@@ -46,9 +46,15 @@ regression compares resumed and uninterrupted validation loss and rejects split
 drift. A seed-17, 16/8/8, one-epoch single-role CPU run produced 0/8 complete
 routes. This removes the paired Reflector compute from a Planner experiment,
 and the durable profile now validates and supervises this Planner-only run.
-The generic format-2 Noesis lifecycle supports Reflector on the separate 4×4
-role objective; the waypoint-specific Reflector objective has no equivalent
-durable profile or Engine route.
+The waypoint Reflector now shares a canonical
+`jev.noesis.grid36-waypoint-reflector/v1` encoder with its research objective.
+It pins the 10/3/32/8/5 model dimensions and encodes the task observation,
+adjacency mask, and bounded candidate prefix (last visit, saturated visit
+count, and current cell). Repeated, non-adjacent, and blocked-cell prefixes
+remain visible for diagnosis; the separate Rust verifier remains authoritative.
+Reflector artifact manifests are schema-pinned and load-tested. This does not
+yet add a durable Reflector job profile, candidate registration/selection, or
+an Engine task route.
 
 When a valid `waypoint6x6:{...}` task arrives without a matching selected
 Planner, Engine now records the exact `waypoint.plan` capability gap. The

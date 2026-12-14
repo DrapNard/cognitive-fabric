@@ -966,20 +966,20 @@ fn reflector_episode_loss(
     device: &Device,
 ) -> Result<Tensor<1>> {
     let mut state = initial_tensors(device); // candidates never share state
-    let mask = matrix(maze.adjacency.clone(), [CELLS, CELLS], device);
+    let task = waypoint_task(maze);
     let peer = Tensor::zeros([CELLS, MESSAGE], device);
     let mut loss: Option<Tensor<1>> = None;
     for step in &candidate.steps {
-        let observation = matrix(
-            observation(maze, step.position, step.stage),
-            [CELLS, OBS],
-            device,
-        );
-        let features = candidate_features(step);
+        let (input, attention_mask) =
+            task.reflector_input(step.position, step.stage, &step.visible_prefix)?;
         let out = model.forward_training(ModularNoesisTrainInput {
-            observation,
-            candidate_features: matrix(features, [CELLS, CANDIDATE], device),
-            attention_mask: mask.clone(),
+            observation: matrix(input.observation_features, [CELLS, OBS], device),
+            candidate_features: matrix(input.candidate_features, [CELLS, CANDIDATE], device),
+            attention_mask: matrix(
+                attention_mask.into_iter().map(f32::from).collect(),
+                [CELLS, CELLS],
+                device,
+            ),
             peer_message: peer.clone(),
             latent: state.0,
             memory: state.1,
@@ -1186,6 +1186,7 @@ fn evaluate_reflector(
     let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0x4556_414c);
     for (task_index, maze) in mazes.iter().enumerate() {
         let candidates = reflector_candidates(maze);
+        let task = waypoint_task(maze);
         let mut scores = Vec::new();
         for candidate in &candidates {
             *sources.entry(candidate.source.to_string()).or_default() += 1;
@@ -1199,18 +1200,20 @@ fn evaluate_reflector(
             let mut state = initial_tensors(device); // reset for each proposal
             let mut last_control_logits = vec![0.0; CONTROL];
             for (step_index, step) in candidate.steps.iter().enumerate() {
+                let (encoded, attention_mask) =
+                    task.reflector_input(step.position, step.stage, &step.visible_prefix)?;
                 let input = ModularNoesisTrainInput {
-                    observation: matrix(
-                        observation(maze, step.position, step.stage),
-                        [CELLS, OBS],
-                        device,
-                    ),
+                    observation: matrix(encoded.observation_features, [CELLS, OBS], device),
                     candidate_features: matrix(
-                        candidate_features(step),
+                        encoded.candidate_features,
                         [CELLS, CANDIDATE],
                         device,
                     ),
-                    attention_mask: matrix(maze.adjacency.clone(), [CELLS, CELLS], device),
+                    attention_mask: matrix(
+                        attention_mask.into_iter().map(f32::from).collect(),
+                        [CELLS, CELLS],
+                        device,
+                    ),
                     peer_message: Tensor::zeros([CELLS, MESSAGE], device),
                     latent: state.0,
                     memory: state.1,
@@ -1323,23 +1326,26 @@ fn reflector_terminal_accuracy(
     let mut correct = 0;
     let mut count = 0;
     for maze in mazes {
+        let task = waypoint_task(maze);
         for candidate in reflector_candidates(maze) {
             let lossless = candidate.steps.last().unwrap();
             let mut state = initial_tensors(device);
             let mut last_logits = Vec::new();
             for step in &candidate.steps {
+                let (encoded, attention_mask) =
+                    task.reflector_input(step.position, step.stage, &step.visible_prefix)?;
                 let out = model.forward_training(ModularNoesisTrainInput {
-                    observation: matrix(
-                        observation(maze, step.position, step.stage),
-                        [CELLS, OBS],
-                        device,
-                    ),
+                    observation: matrix(encoded.observation_features, [CELLS, OBS], device),
                     candidate_features: matrix(
-                        candidate_features(step),
+                        encoded.candidate_features,
                         [CELLS, CANDIDATE],
                         device,
                     ),
-                    attention_mask: matrix(maze.adjacency.clone(), [CELLS, CELLS], device),
+                    attention_mask: matrix(
+                        attention_mask.into_iter().map(f32::from).collect(),
+                        [CELLS, CELLS],
+                        device,
+                    ),
                     peer_message: Tensor::zeros([CELLS, MESSAGE], device),
                     latent: state.0,
                     memory: state.1,
@@ -1518,18 +1524,14 @@ fn reflect_step(
     }
 }
 
-fn candidate_features(step: &ReflectStep) -> Vec<f32> {
-    let mut features = vec![0.0; CELLS * CANDIDATE];
-    for (time, cell) in step.visible_prefix.iter().copied().enumerate() {
-        if cell < CELLS {
-            features[cell * CANDIDATE] = (time + 1) as f32 / HORIZON as f32;
-            features[cell * CANDIDATE + 1] += 1.0;
-        }
+fn waypoint_task(maze: &Maze) -> cogfabric_jev_model::waypoint6x6_schema::Waypoint6x6Task {
+    cogfabric_jev_model::waypoint6x6_schema::Waypoint6x6Task {
+        walls: maze.walls.clone(),
+        start: maze.start,
+        waypoint_a: maze.waypoint_a,
+        waypoint_b: maze.waypoint_b,
+        goal: maze.goal,
     }
-    if step.position < CELLS {
-        features[step.position * CANDIDATE + 2] = 1.0;
-    }
-    features
 }
 
 fn make_split(count: usize, seed: u64, salt: u64) -> Vec<Maze> {
@@ -1786,6 +1788,9 @@ fn manifest(
     if role == NoesisMechanism::Planner {
         manifest.task_schema_id =
             Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID.into());
+    } else if role == NoesisMechanism::Reflector {
+        manifest.task_schema_id =
+            Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID.into());
     }
     Ok(manifest)
 }
@@ -1964,12 +1969,15 @@ mod tests {
         assert_eq!(terminal.control, 1);
         assert!(terminal.diagnosis);
         assert!(terminal.error_cell.is_some());
-        let features = candidate_features(terminal);
+        let task = waypoint_task(&maze);
+        let (encoded, _) = task
+            .reflector_input(terminal.position, terminal.stage, &terminal.visible_prefix)
+            .unwrap();
         let error_cell = terminal.error_cell.unwrap();
-        assert_eq!(features[error_cell * CANDIDATE + 1], 1.0);
-        let observation = observation(&maze, terminal.position, terminal.stage);
-        assert_eq!(observation[error_cell * OBS + 1], 1.0); // environment says this cell is a wall
-        assert_eq!(features[error_cell * CANDIDATE + 2], 1.0); // current trajectory location
+        assert_eq!(encoded.candidate_features[error_cell * CANDIDATE + 1], 1.0);
+        assert_eq!(encoded.observation_features[error_cell * OBS + 1], 1.0); // environment says this cell is a wall
+        assert_eq!(encoded.candidate_features[error_cell * CANDIDATE + 2], 1.0);
+        // current trajectory location
     }
 
     #[test]
@@ -1987,6 +1995,10 @@ mod tests {
         assert_ne!(
             planner_manifest.checkpoint_sha256,
             reflector_manifest.checkpoint_sha256
+        );
+        assert_eq!(
+            reflector_manifest.task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID)
         );
         let maze = make_maze(47, 0);
         let planner_target = direction(maze.route[0], maze.route[1]).unwrap();
@@ -2006,12 +2018,13 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let device = Device::flex();
         let model = new_model(NoesisMechanism::Planner, &device).unwrap();
-        let manifest = manifest(&model, NoesisMechanism::Planner, 17, 1).unwrap();
+        let planner_manifest = manifest(&model, NoesisMechanism::Planner, 17, 1).unwrap();
         assert_eq!(
-            manifest.task_schema_id.as_deref(),
+            planner_manifest.task_schema_id.as_deref(),
             Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID)
         );
-        let record = write_role_artifact(&directory, 17, "planner", &model, &manifest).unwrap();
+        let record =
+            write_role_artifact(&directory, 17, "planner", &model, &planner_manifest).unwrap();
         let bytes = fs::read(&record.path).unwrap();
         use sha2::{Digest, Sha256};
         assert_eq!(
@@ -2023,12 +2036,41 @@ mod tests {
         let loaded = cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes(
             &manifest_bytes,
             &checkpoint,
-            device,
+            device.clone(),
         )
         .unwrap();
         assert_eq!(loaded.manifest.checkpoint_sha256, record.checkpoint_sha256);
-        assert_eq!(loaded.manifest.model_id, manifest.model_id);
-        assert!(write_role_artifact(&directory, 17, "planner", &model, &manifest).is_err());
+        assert_eq!(loaded.manifest.model_id, planner_manifest.model_id);
+        assert!(write_role_artifact(&directory, 17, "planner", &model, &planner_manifest).is_err());
+
+        let reflector = new_model(NoesisMechanism::Reflector, &device).unwrap();
+        let reflector_manifest = manifest(&reflector, NoesisMechanism::Reflector, 17, 1).unwrap();
+        assert_eq!(
+            reflector_manifest.task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID)
+        );
+        let reflector_record =
+            write_role_artifact(&directory, 17, "reflector", &reflector, &reflector_manifest)
+                .unwrap();
+        let reflector_bytes = fs::read(&reflector_record.path).unwrap();
+        let (reflector_manifest_bytes, reflector_checkpoint) =
+            cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&reflector_bytes).unwrap();
+        let loaded_reflector =
+            cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes(
+                &reflector_manifest_bytes,
+                &reflector_checkpoint,
+                device,
+            )
+            .unwrap();
+        assert_eq!(loaded_reflector.mechanism(), NoesisMechanism::Reflector);
+        assert_eq!(
+            loaded_reflector.manifest.task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID)
+        );
+        assert!(
+            write_role_artifact(&directory, 17, "reflector", &reflector, &reflector_manifest)
+                .is_err()
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 

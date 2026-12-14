@@ -1115,6 +1115,18 @@ impl ModularNoesisManifest {
                                 == super::waypoint6x6_schema::WAYPOINT6X6_MESSAGE_WIDTH
                             && self.output_width
                                 == super::waypoint6x6_schema::WAYPOINT6X6_OUTPUT_WIDTH)
+                        || (schema_id == super::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID
+                            && self.mechanism == NoesisMechanism::Reflector
+                            && self.observation_width
+                                == super::waypoint6x6_schema::WAYPOINT6X6_OBSERVATION_WIDTH
+                            && self.candidate_width
+                                == super::waypoint6x6_schema::WAYPOINT6X6_CANDIDATE_WIDTH
+                            && self.hidden_width
+                                == super::waypoint6x6_schema::WAYPOINT6X6_HIDDEN_WIDTH
+                            && self.message_width
+                                == super::waypoint6x6_schema::WAYPOINT6X6_MESSAGE_WIDTH
+                            && self.output_width
+                                == super::waypoint6x6_schema::WAYPOINT6X6_OUTPUT_WIDTH)
                 })
                 && self.checkpoint_sha256.len() == 64
                 && self

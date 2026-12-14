@@ -5,6 +5,7 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
 pub const WAYPOINT6X6_PLANNER_SCHEMA_ID: &str = "jev.noesis.grid36-waypoint-planner/v1";
+pub const WAYPOINT6X6_REFLECTOR_SCHEMA_ID: &str = "jev.noesis.grid36-waypoint-reflector/v1";
 pub const WAYPOINT6X6_SIDE: usize = 6;
 pub const WAYPOINT6X6_CELLS: usize = WAYPOINT6X6_SIDE * WAYPOINT6X6_SIDE;
 pub const WAYPOINT6X6_OBSERVATION_WIDTH: usize = 10;
@@ -13,6 +14,7 @@ pub const WAYPOINT6X6_HIDDEN_WIDTH: usize = 32;
 pub const WAYPOINT6X6_MESSAGE_WIDTH: usize = 8;
 pub const WAYPOINT6X6_OUTPUT_WIDTH: usize = 5;
 pub const WAYPOINT6X6_MAX_ROUTE_STEPS: usize = 2 * WAYPOINT6X6_CELLS;
+const WAYPOINT6X6_REFLECTOR_MAX_CELL_VISITS: f32 = 32.0;
 
 /// A bounded grid task with two mandatory, ordered intermediate cells.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -95,6 +97,33 @@ impl Waypoint6x6Task {
         ))
     }
 
+    /// Encode one bounded candidate prefix using the waypoint Reflector's
+    /// training contract. Repeated and blocked cells are retained so the role
+    /// can diagnose failures; they remain untrusted input for the host checker.
+    pub fn reflector_input(
+        &self,
+        current: usize,
+        stage: usize,
+        visible_prefix: &[usize],
+    ) -> Result<(ModularNoesisInput, Vec<u8>)> {
+        ensure!(
+            !visible_prefix.is_empty()
+                && visible_prefix.len() <= WAYPOINT6X6_MAX_ROUTE_STEPS
+                && visible_prefix.last() == Some(&current)
+                && visible_prefix.iter().all(|cell| *cell < WAYPOINT6X6_CELLS),
+            "Reflector candidate prefix is empty, oversized, or outside the task contract"
+        );
+        let (mut input, attention_mask) = self.model_input(current, stage)?;
+        for (time, cell) in visible_prefix.iter().copied().enumerate() {
+            let base = cell * WAYPOINT6X6_CANDIDATE_WIDTH;
+            input.candidate_features[base] = (time + 1) as f32 / WAYPOINT6X6_MAX_ROUTE_STEPS as f32;
+            input.candidate_features[base + 1] = (input.candidate_features[base + 1] + 1.0)
+                .min(WAYPOINT6X6_REFLECTOR_MAX_CELL_VISITS);
+        }
+        input.candidate_features[current * WAYPOINT6X6_CANDIDATE_WIDTH + 2] = 1.0;
+        Ok((input, attention_mask))
+    }
+
     /// Decode one of the model's five actions as an untrusted adjacent move.
     pub fn apply_action(&self, current: usize, action: usize) -> Result<usize> {
         self.validate()?;
@@ -170,6 +199,21 @@ pub fn candidate_matches_waypoint_planner(
         && manifest.output_width == WAYPOINT6X6_OUTPUT_WIDTH
 }
 
+pub fn candidate_matches_waypoint_reflector(
+    capability: &str,
+    mechanism: NoesisMechanism,
+    manifest: &super::modular_noesis::ModularNoesisManifest,
+) -> bool {
+    capability == "waypoint.reflect"
+        && mechanism == NoesisMechanism::Reflector
+        && manifest.task_schema_id.as_deref() == Some(WAYPOINT6X6_REFLECTOR_SCHEMA_ID)
+        && manifest.observation_width == WAYPOINT6X6_OBSERVATION_WIDTH
+        && manifest.candidate_width == WAYPOINT6X6_CANDIDATE_WIDTH
+        && manifest.hidden_width == WAYPOINT6X6_HIDDEN_WIDTH
+        && manifest.message_width == WAYPOINT6X6_MESSAGE_WIDTH
+        && manifest.output_width == WAYPOINT6X6_OUTPUT_WIDTH
+}
+
 fn grid_neighbors(cell: usize) -> Vec<usize> {
     let row = cell / WAYPOINT6X6_SIDE;
     let col = cell % WAYPOINT6X6_SIDE;
@@ -238,6 +282,60 @@ mod tests {
     }
 
     #[test]
+    fn reflector_encoder_preserves_repeated_and_wall_cells_for_diagnosis() {
+        let mut task = task();
+        task.walls[13] = true;
+        let prefix = [0, 1, 1, 13];
+        let (input, relation) = task.reflector_input(13, 1, &prefix).unwrap();
+        input
+            .validate(NoesisMechanism::Reflector)
+            .expect("the shared Reflector tensor must match its model input bound");
+
+        assert_eq!(
+            input.observation_features[13 * WAYPOINT6X6_OBSERVATION_WIDTH + 1],
+            1.0
+        );
+        assert_eq!(
+            input.observation_features[13 * WAYPOINT6X6_OBSERVATION_WIDTH + 6],
+            1.0
+        );
+        assert_eq!(
+            input.candidate_features[1 * WAYPOINT6X6_CANDIDATE_WIDTH],
+            3.0 / 72.0
+        );
+        assert_eq!(
+            input.candidate_features[1 * WAYPOINT6X6_CANDIDATE_WIDTH + 1],
+            2.0
+        );
+        assert_eq!(
+            input.candidate_features[13 * WAYPOINT6X6_CANDIDATE_WIDTH],
+            4.0 / 72.0
+        );
+        assert_eq!(
+            input.candidate_features[13 * WAYPOINT6X6_CANDIDATE_WIDTH + 2],
+            1.0
+        );
+        assert_eq!(relation[13 * WAYPOINT6X6_CELLS + 13], 1);
+    }
+
+    #[test]
+    fn reflector_prefix_is_bounded_and_saturates_visit_counts() {
+        let task = task();
+        let long_loop = vec![0; WAYPOINT6X6_REFLECTOR_MAX_CELL_VISITS as usize + 8];
+        let (input, _) = task.reflector_input(0, 0, &long_loop).unwrap();
+        assert_eq!(
+            input.candidate_features[1],
+            WAYPOINT6X6_REFLECTOR_MAX_CELL_VISITS
+        );
+        assert!(task.reflector_input(0, 0, &[]).is_err());
+        assert!(task.reflector_input(1, 0, &[0]).is_err());
+        assert!(task.reflector_input(0, 0, &[WAYPOINT6X6_CELLS]).is_err());
+        assert!(task
+            .reflector_input(0, 0, &vec![0; WAYPOINT6X6_MAX_ROUTE_STEPS + 1])
+            .is_err());
+    }
+
+    #[test]
     fn verifier_rejects_bad_order_loops_walls_and_non_edges() {
         let mut blocked = task();
         blocked.walls[8] = true;
@@ -289,6 +387,37 @@ mod tests {
             "waypoint.plan",
             NoesisMechanism::Reflector,
             &manifest
+        ));
+
+        let reflector = super::super::modular_noesis::ModularNoesisModel::new(
+            NoesisMechanism::Reflector,
+            WAYPOINT6X6_OBSERVATION_WIDTH,
+            WAYPOINT6X6_CANDIDATE_WIDTH,
+            WAYPOINT6X6_HIDDEN_WIDTH,
+            WAYPOINT6X6_MESSAGE_WIDTH,
+            WAYPOINT6X6_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let reflector_checkpoint = super::super::checkpoint_bytes(&reflector).unwrap();
+        let mut reflector_manifest = super::super::modular_noesis::ModularNoesisManifest::for_model(
+            "waypoint-reflector-test",
+            NoesisMechanism::Reflector,
+            &reflector,
+            1,
+            &reflector_checkpoint,
+        );
+        reflector_manifest.task_schema_id = Some(WAYPOINT6X6_REFLECTOR_SCHEMA_ID.into());
+        assert!(candidate_matches_waypoint_reflector(
+            "waypoint.reflect",
+            NoesisMechanism::Reflector,
+            &reflector_manifest
+        ));
+        assert!(reflector_manifest.to_json_bytes().is_ok());
+        assert!(!candidate_matches_waypoint_reflector(
+            "waypoint.reflect",
+            NoesisMechanism::Planner,
+            &reflector_manifest
         ));
     }
 }
