@@ -67,7 +67,10 @@ unreachable graph, and call-budget exhaustion. Dedicated Engine regressions
 also cover successful shared resource-pool admission/release, cancellation
 while queued behind an existing native resource lease, and wall-clock exhaustion
 while queued. Those cancellation/deadline cases exercise resource admission;
-they do not independently force cancellation during active model inference.
+they do not independently force the Engine route's cancellation signal during
+active model inference. `detached_graph_inference_worker_retains_slots_until_compute_finishes`
+separately verifies that detached worker cleanup retains both the local slot and
+shared resource lease until the worker exits.
 
 A real end-to-end run reused the completed 8/4/4-graph durable job (seed
 94422, 16 updates, 12,731 parameters, same-runner held-out score 1/4),

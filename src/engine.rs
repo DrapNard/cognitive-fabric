@@ -357,6 +357,24 @@ async fn wait_for_native_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>)
     }
 }
 
+fn own_native_graph_inference<T: Send + 'static>(
+    worker: tokio::task::JoinHandle<Result<T>>,
+    slot: tokio::sync::OwnedSemaphorePermit,
+    resource: Option<crate::resource_scheduler::NativeLease>,
+) -> tokio::task::JoinHandle<Result<T>> {
+    tokio::spawn(async move {
+        let inference = worker.await;
+        let resource_result = if let Some(resource) = resource {
+            resource.release()
+        } else {
+            Ok(())
+        };
+        drop(slot);
+        resource_result?;
+        inference.context("Native graph Solver worker panicked")?
+    })
+}
+
 impl Engine {
     pub fn new(cfg: Config, store: Arc<Store>) -> Self {
         let process_inference = cfg.inference_process;
@@ -1554,17 +1572,7 @@ impl Engine {
                     0.0,
                 )
             });
-            let mut worker_owner = tokio::spawn(async move {
-                let inference = worker.await;
-                let resource_result = if let Some(resource) = resource {
-                    resource.release()
-                } else {
-                    Ok(())
-                };
-                drop(slot);
-                resource_result?;
-                inference?
-            });
+            let mut worker_owner = own_native_graph_inference(worker, slot, resource);
             let started = Instant::now();
             let inference = tokio::select! {
                 biased;
@@ -5833,6 +5841,80 @@ mod tests {
                 true,
             )
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn detached_graph_inference_worker_retains_slots_until_compute_finishes() {
+        use crate::resource_scheduler::{Allocation, ResourcePool, Settings};
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let blocker_task = store
+            .create_task("native graph worker ownership", "research")
+            .unwrap();
+        let pool = ResourcePool::new(
+            "human-cli",
+            store,
+            Settings {
+                label: "graph.worker.test".into(),
+                capacity: Allocation {
+                    compute_slots: 1,
+                    host_memory_bytes: 4096,
+                    device_memory_bytes: 0,
+                },
+                max_pending: 2,
+                max_wait_ms: 1000,
+                max_execution_ms: 1000,
+                scheduling: None,
+            },
+        )
+        .unwrap();
+        let resource = pool
+            .acquire_native_jev(
+                &blocker_task,
+                Allocation {
+                    compute_slots: 1,
+                    host_memory_bytes: 4096,
+                    device_memory_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+        resource.dispatch().unwrap();
+
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = slots.clone().acquire_owned().await.unwrap();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            finish_rx
+                .await
+                .map_err(|_| anyhow::anyhow!("worker release was dropped"))?;
+            Ok::<_, anyhow::Error>(17usize)
+        });
+        let owner = own_native_graph_inference(worker, slot, Some(resource));
+
+        // Dropping the request-side handle detaches cleanup ownership; the
+        // worker still holds both the local slot and shared pool reservation.
+        drop(owner);
+        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(pool.snapshot().unwrap().reservations.len(), 1);
+        assert_eq!(
+            pool.snapshot().unwrap().reservations[0].phase,
+            crate::resource_scheduler::Phase::Dispatched
+        );
+
+        finish_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if slots.available_permits() == 1
+                    && pool.snapshot().unwrap().reservations.is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("worker exit should release its slot and resource reservation");
     }
 
     #[tokio::test]

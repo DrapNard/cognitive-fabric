@@ -140,8 +140,10 @@ learned graph-path competence. A fixture-based Engine regression additionally
 covers an unreachable graph and call-budget exhaustion without BFS fallback.
 Further Engine regressions cover successful shared resource-pool admission and
 lease release, cancellation while waiting behind an occupied native resource
-lease, and wall-clock exhaustion in that same queued state. Active-inference
-cancellation remains without a graph-route-specific regression.
+lease, and wall-clock exhaustion in that same queued state. A worker-ownership
+regression also proves detached cleanup retains the local slot and resource
+lease until compute exits. Direct Engine cancellation during active graph
+inference remains without a route-specific regression.
 
 **Next verifiable slice:** broaden the selected native expert route beyond the
 graph Solver, with an explicit versioned task schema, exact artifact pins,
