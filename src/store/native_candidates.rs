@@ -1012,6 +1012,8 @@ impl Store {
             job.spec.trainer_id == training_jobs::NOESIS_GRAPH_CRITIC_TRAINER_ID;
         let noesis_waypoint_planner_candidate =
             job.spec.trainer_id == training_jobs::NOESIS_WAYPOINT_PLANNER_TRAINER_ID;
+        let noesis_waypoint_reflector_candidate =
+            job.spec.trainer_id == training_jobs::NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID;
         let praxis_candidate = job.spec.trainer_id
             == training_jobs::PRAXIS_ORCHESTRATION_TRAINER_ID
             || praxis_maze_dispatch_candidate
@@ -1115,6 +1117,20 @@ impl Store {
                                     ..
                                 }) if task_schema_id == training_jobs::NOESIS_WAYPOINT_PLANNER_SCHEMA_ID
                             )
+                    } else if noesis_waypoint_reflector_candidate {
+                        job.spec.trainer_revision
+                            == training_jobs::NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION
+                            && job.spec.role == "reflector"
+                            && job.spec.capability == "waypoint.reflect"
+                            && job.spec.architecture_id
+                                == training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                            && matches!(
+                                job.spec.trainer_config.as_ref(),
+                                Some(training_jobs::TrainingJobConfig::NoesisWaypointReflect {
+                                    task_schema_id,
+                                    ..
+                                }) if task_schema_id == training_jobs::NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID
+                            )
                     } else {
                         job.spec.trainer_id == training_jobs::NOESIS_ROLE_TRAINER_ID
                             && training_jobs::supports_noesis_single_role_revision(
@@ -1139,6 +1155,11 @@ impl Store {
             ensure!(
                 job.spec.role == "planner",
                 "waypoint.plan requires the Planner role"
+            );
+        } else if job.spec.capability == "waypoint.reflect" {
+            ensure!(
+                job.spec.role == "reflector",
+                "waypoint.reflect requires the Reflector role"
             );
         }
         let trainer_sha256 = job
@@ -1195,6 +1216,11 @@ impl Store {
                 test_mazes,
                 ..
             }) if noesis_waypoint_planner_candidate => (*train_mazes, *test_mazes),
+            Some(training_jobs::TrainingJobConfig::NoesisWaypointReflect {
+                train_mazes,
+                test_mazes,
+                ..
+            }) if noesis_waypoint_reflector_candidate => (*train_mazes * 4, *test_mazes * 4),
             _ => {
                 return Err(anyhow!(
                     "Native candidate has no supported pinned training configuration"
@@ -1206,6 +1232,7 @@ impl Store {
             || noesis_graph_path_candidate
             || noesis_graph_explorer_candidate
             || noesis_waypoint_planner_candidate
+            || noesis_waypoint_reflector_candidate
             || job.spec.role == "solver"
         {
             1
@@ -1236,6 +1263,11 @@ impl Store {
             (
                 "test_complete_ordered_route_success",
                 "noesis_waypoint_planner.same_runner_route_success.v1",
+            )
+        } else if noesis_waypoint_reflector_candidate {
+            (
+                "test_candidate_pool_selection_success",
+                "noesis_waypoint_reflector.same_runner_candidate_pool.v1",
             )
         } else if praxis_maze_dispatch_candidate {
             (
@@ -1414,6 +1446,18 @@ impl Store {
                             && loaded.manifest.parameter_count
                                 == training_jobs::NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT as usize
                             && loaded.manifest.training_steps == expected_updates
+                    } else if noesis_waypoint_reflector_candidate {
+                        loaded.manifest.task_schema_id.as_deref()
+                            == Some(training_jobs::NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID)
+                            && job.spec.capability == "waypoint.reflect"
+                            && cogfabric_jev_model::waypoint6x6_schema::candidate_matches_waypoint_reflector(
+                                &job.spec.capability,
+                                loaded.manifest.mechanism,
+                                &loaded.manifest,
+                            )
+                            && loaded.manifest.parameter_count
+                                == training_jobs::NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT as usize
+                            && loaded.manifest.training_steps == expected_updates
                     } else {
                         job.spec.capability != "path.solve"
                             && (job.spec.capability != "maze.solve"
@@ -1424,6 +1468,12 @@ impl Store {
                                     ))
                             && (job.spec.capability != "waypoint.plan"
                                 || cogfabric_jev_model::waypoint6x6_schema::candidate_matches_waypoint_planner(
+                                    &job.spec.capability,
+                                    loaded.manifest.mechanism,
+                                    &loaded.manifest,
+                                ))
+                            && (job.spec.capability != "waypoint.reflect"
+                                || cogfabric_jev_model::waypoint6x6_schema::candidate_matches_waypoint_reflector(
                                     &job.spec.capability,
                                     loaded.manifest.mechanism,
                                     &loaded.manifest,
@@ -1641,6 +1691,13 @@ impl Store {
                             == Some(training_jobs::NOESIS_GRAPH_EXPLORER_SCHEMA_ID),
                         "waypoint.plan" => {
                             cogfabric_jev_model::waypoint6x6_schema::candidate_matches_waypoint_planner(
+                                &candidate.capability,
+                                loaded.manifest.mechanism,
+                                &loaded.manifest,
+                            )
+                        }
+                        "waypoint.reflect" => {
+                            cogfabric_jev_model::waypoint6x6_schema::candidate_matches_waypoint_reflector(
                                 &candidate.capability,
                                 loaded.manifest.mechanism,
                                 &loaded.manifest,

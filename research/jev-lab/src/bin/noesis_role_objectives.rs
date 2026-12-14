@@ -37,6 +37,8 @@ use std::{
 const PLANNER_TRAINER_ID: &str = "jev_lab.noesis_waypoint_planner";
 const PLANNER_TRAINER_REVISION: &str = "0.1.0";
 const PLANNER_CHECKPOINT_INTERVAL: usize = 8;
+const REFLECTOR_TRAINER_ID: &str = "jev_lab.noesis_waypoint_reflector";
+const REFLECTOR_TRAINER_REVISION: &str = "0.1.0";
 
 const SIDE: usize = 6;
 const CELLS: usize = SIDE * SIDE;
@@ -86,12 +88,18 @@ struct Args {
     /// Train and evaluate only the ordered-waypoint Planner role.
     #[arg(long, default_value_t = false)]
     planner_only: bool,
+    /// Train and evaluate only the candidate-conditioned waypoint Reflector role.
+    #[arg(long, default_value_t = false)]
+    reflector_only: bool,
     /// Emit the deterministic Planner split and resource contract without training.
     #[arg(long, default_value_t = false)]
     prepare_only: bool,
     /// Print the pinned durable Planner runner descriptor without initializing a model.
     #[arg(long, default_value_t = false)]
     describe: bool,
+    /// Print the pinned durable Reflector runner descriptor.
+    #[arg(long, default_value_t = false)]
+    describe_reflector: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -204,6 +212,13 @@ struct PlannerCheckpointContext<'a> {
     planned_updates: usize,
 }
 
+struct ReflectorCheckpointContext<'a> {
+    args: &'a Args,
+    seed: u64,
+    dataset: &'a PlannerOnlyDatasetIdentity,
+    planned_updates: usize,
+}
+
 #[derive(Serialize)]
 struct PlannerOnlyReport {
     format_version: u16,
@@ -253,24 +268,74 @@ struct PlannerPreparationReport {
     dataset: PlannerOnlyDatasetIdentity,
 }
 
+#[derive(Serialize)]
+struct ReflectorOnlyReport {
+    format_version: u16,
+    experiment: &'static str,
+    status: &'static str,
+    trainer_id: &'static str,
+    trainer_revision: &'static str,
+    architecture_id: &'static str,
+    architecture_revision: &'static str,
+    task_schema_id: &'static str,
+    role: &'static str,
+    capability: &'static str,
+    seed: u64,
+    epochs: usize,
+    learning_rate: f64,
+    optimizer_updates: usize,
+    parameter_count: usize,
+    train_loss_start: f64,
+    train_loss_end: f64,
+    validation_terminal_action_accuracy: f64,
+    test_candidate_pool_selection_success: f64,
+    evaluator_independent: bool,
+    dataset: PlannerOnlyDatasetIdentity,
+    artifact: Option<ArtifactRecord>,
+}
+
+#[derive(Serialize)]
+struct ReflectorPreparationReport {
+    format_version: u16,
+    experiment: &'static str,
+    trainer_id: &'static str,
+    trainer_revision: &'static str,
+    architecture_id: &'static str,
+    architecture_revision: &'static str,
+    task_schema_id: &'static str,
+    role: &'static str,
+    capability: &'static str,
+    seed: u64,
+    train_mazes: usize,
+    validation_mazes: usize,
+    test_mazes: usize,
+    epochs: usize,
+    learning_rate: f64,
+    optimizer_updates: usize,
+    max_optimizer_updates: usize,
+    parameter_count: usize,
+    dataset: PlannerOnlyDatasetIdentity,
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
-    if args.describe {
+    if args.describe || args.describe_reflector {
         ensure!(
-            !args.planner_only && !args.prepare_only,
+            !args.planner_only && !args.reflector_only && !args.prepare_only,
             "Runner description cannot be combined with training modes"
         );
+        let reflector = args.describe_reflector;
         println!(
             "{}",
             serde_json::json!({
                 "format_version":1,
-                "trainer_id":"jev_lab.noesis_waypoint_planner",
-                "trainer_revision":"0.1.0",
+                "trainer_id":if reflector { REFLECTOR_TRAINER_ID } else { PLANNER_TRAINER_ID },
+                "trainer_revision":if reflector { REFLECTOR_TRAINER_REVISION } else { PLANNER_TRAINER_REVISION },
                 "architecture_id":MODULAR_NOESIS_ARCHITECTURE_ID,
                 "architecture_revision":"2",
-                "task_schema_id":cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
-                "role":"planner",
-                "capability":"waypoint.plan",
+                "task_schema_id":if reflector { cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID } else { cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID },
+                "role":if reflector { "reflector" } else { "planner" },
+                "capability":if reflector { "waypoint.reflect" } else { "waypoint.plan" },
                 "device":"flex-cpu",
                 "observation_width":10,
                 "candidate_width":3,
@@ -282,21 +347,25 @@ fn main() -> Result<()> {
                 "max_optimizer_updates":20_000,
                 "supports_prepare_only":true,
                 "supports_checkpoint_resume":true,
-                "checkpoint_interval_updates":8
+                "checkpoint_interval_updates":PLANNER_CHECKPOINT_INTERVAL
             })
         );
         return Ok(());
     }
     ensure!(
-        !args.prepare_only || args.planner_only,
-        "Planner dataset preparation requires --planner-only"
+        !(args.planner_only && args.reflector_only),
+        "Planner-only and Reflector-only modes are mutually exclusive"
+    );
+    ensure!(
+        !args.prepare_only || args.planner_only || args.reflector_only,
+        "Dataset preparation requires a single-role mode"
     );
     ensure!(
         args.resume_state.is_none() || args.checkpoint_state.is_some(),
         "Resuming requires a checkpoint output path for the next update"
     );
     ensure!(
-        args.planner_only
+        (args.planner_only || args.reflector_only)
             || (args.checkpoint_state.is_none()
                 && args.resume_state.is_none()
                 && args.expected_dataset_sha256.is_none()
@@ -338,6 +407,21 @@ fn main() -> Result<()> {
             write_report_new(&args.report, &serde_json::to_vec_pretty(&report)?)?;
         } else {
             let report = run_planner_only(&args, args.seeds[0], &Device::flex())?;
+            write_report_new(&args.report, &serde_json::to_vec_pretty(&report)?)?;
+        }
+        println!("wrote {}", args.report.display());
+        return Ok(());
+    }
+    if args.reflector_only {
+        ensure!(
+            args.seeds.len() == 1,
+            "Reflector-only mode requires exactly one seed"
+        );
+        if args.prepare_only {
+            let report = prepare_reflector_only(&args, args.seeds[0])?;
+            write_report_new(&args.report, &serde_json::to_vec_pretty(&report)?)?;
+        } else {
+            let report = run_reflector_only(&args, args.seeds[0], &Device::flex())?;
             write_report_new(&args.report, &serde_json::to_vec_pretty(&report)?)?;
         }
         println!("wrote {}", args.report.display());
@@ -472,6 +556,14 @@ fn validate_expected_hash(label: &str, expected: Option<&str>, actual: &str) -> 
 }
 
 fn planner_only_splits(args: &Args, seed: u64) -> Result<PlannerOnlySplits> {
+    role_splits(
+        args,
+        seed,
+        cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
+    )
+}
+
+fn role_splits(args: &Args, seed: u64, schema_id: &str) -> Result<PlannerOnlySplits> {
     use sha2::{Digest, Sha256};
 
     let train = make_split(args.train_mazes, seed, 0x0054_5241_494e);
@@ -490,7 +582,7 @@ fn planner_only_splits(args: &Args, seed: u64) -> Result<PlannerOnlySplits> {
     let dataset_sha256 = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&(
-            "jev.noesis.grid36-waypoint-planner/v1",
+            schema_id,
             seed,
             &train_sha256,
             &validation_sha256,
@@ -562,6 +654,93 @@ fn prepare_planner_only(args: &Args, seed: u64) -> Result<PlannerPreparationRepo
         max_optimizer_updates: optimizer_updates,
         parameter_count,
         dataset: splits.dataset,
+    })
+}
+
+fn reflector_only_splits(args: &Args, seed: u64) -> Result<PlannerOnlySplits> {
+    role_splits(
+        args,
+        seed,
+        cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID,
+    )
+}
+
+fn prepare_reflector_only(args: &Args, seed: u64) -> Result<ReflectorPreparationReport> {
+    let splits = reflector_only_splits(args, seed)?;
+    let parameter_count = new_model(NoesisMechanism::Reflector, &Device::flex())?.parameter_count();
+    let optimizer_updates = args
+        .epochs
+        .checked_mul(splits.train.len())
+        .and_then(|updates| updates.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("Reflector optimizer update count overflow"))?;
+    Ok(ReflectorPreparationReport {
+        format_version: 1,
+        experiment: "jev_noesis_waypoint_reflector_dataset_preparation_v1",
+        trainer_id: REFLECTOR_TRAINER_ID,
+        trainer_revision: REFLECTOR_TRAINER_REVISION,
+        architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID,
+        architecture_revision: "2",
+        task_schema_id: cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID,
+        role: "reflector",
+        capability: "waypoint.reflect",
+        seed,
+        train_mazes: splits.train.len(),
+        validation_mazes: splits.validation.len(),
+        test_mazes: splits.test.len(),
+        epochs: args.epochs,
+        learning_rate: args.learning_rate,
+        optimizer_updates,
+        max_optimizer_updates: optimizer_updates,
+        parameter_count,
+        dataset: splits.dataset,
+    })
+}
+
+fn run_reflector_only(args: &Args, seed: u64, device: &Device) -> Result<ReflectorOnlyReport> {
+    let splits = reflector_only_splits(args, seed)?;
+    let (model, train_loss) =
+        train_reflector_with_checkpoint(args, seed, &splits.train, &splits.dataset, device, None)?;
+    let validation_terminal_action_accuracy =
+        reflector_terminal_accuracy(&model, &splits.validation, device)?;
+    let test_candidate_pool_selection_success =
+        evaluate_reflector(&model, &splits.test, device, seed)?.selection_success;
+    let optimizer_updates = args
+        .epochs
+        .checked_mul(splits.train.len())
+        .and_then(|updates| updates.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("Reflector optimizer update count overflow"))?;
+    let mut reflector_manifest = manifest(&model, NoesisMechanism::Reflector, seed, args.epochs)?;
+    reflector_manifest.training_steps = optimizer_updates as u64;
+    let artifact = args
+        .artifacts_dir
+        .as_ref()
+        .map(|directory| {
+            write_role_artifact(directory, seed, "reflector", &model, &reflector_manifest)
+        })
+        .transpose()?;
+    Ok(ReflectorOnlyReport {
+        format_version: 1,
+        experiment: "jev_noesis_waypoint_reflector_single_role_v1",
+        status: "experimental_not_general_reasoning_evidence",
+        trainer_id: REFLECTOR_TRAINER_ID,
+        trainer_revision: REFLECTOR_TRAINER_REVISION,
+        architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID,
+        architecture_revision: "2",
+        task_schema_id: cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID,
+        role: "reflector",
+        capability: "waypoint.reflect",
+        seed,
+        epochs: args.epochs,
+        learning_rate: args.learning_rate,
+        optimizer_updates,
+        parameter_count: reflector_manifest.parameter_count,
+        train_loss_start: train_loss.0,
+        train_loss_end: train_loss.1,
+        validation_terminal_action_accuracy,
+        test_candidate_pool_selection_success,
+        evaluator_independent: false,
+        dataset: splits.dataset,
+        artifact,
     })
 }
 
@@ -905,6 +1084,153 @@ fn train_reflector(
     let end = reflector_mean_loss(&model, mazes, &train_device)?;
     ensure!(!mazes.is_empty(), "empty Reflector training split");
     Ok((model.valid(), (start, end)))
+}
+
+fn train_reflector_with_checkpoint(
+    args: &Args,
+    seed: u64,
+    mazes: &[Maze],
+    dataset: &PlannerOnlyDatasetIdentity,
+    device: &Device,
+    stop_after_updates: Option<usize>,
+) -> Result<(ModularNoesisModel, (f64, f64))> {
+    ensure!(!mazes.is_empty(), "Reflector training split is empty");
+    let planned_updates = args
+        .epochs
+        .checked_mul(mazes.len())
+        .and_then(|updates| updates.checked_mul(4))
+        .ok_or_else(|| anyhow::anyhow!("Reflector optimizer update count overflow"))?;
+    let target_updates = stop_after_updates.unwrap_or(planned_updates);
+    ensure!(
+        target_updates <= planned_updates && planned_updates <= 20_000,
+        "Reflector training update count exceeds its bound"
+    );
+    let train_device = device.clone().autodiff();
+    train_device.seed(seed ^ 0x0052_4546_4c45_4354);
+    let mut model = new_model(NoesisMechanism::Reflector, &train_device)?;
+    let ce = CrossEntropyLossConfig::new().init(&train_device);
+    let bce = BinaryCrossEntropyLossConfig::new()
+        .with_logits(true)
+        .init(&train_device);
+    let mut optimizer = AdamConfig::new().init();
+    let mut completed_updates = 0usize;
+    if let Some(resume_path) = &args.resume_state {
+        let checkpoint = read_planner_checkpoint(resume_path)?;
+        validate_reflector_checkpoint(&checkpoint.metadata, args, seed, dataset, planned_updates)?;
+        model = model.try_load_record(ModuleRecord::from_bytes(Bytes::from_bytes_vec(
+            checkpoint.model_state,
+        ))?)?;
+        optimizer = optimizer.from_bytes(Bytes::from_bytes_vec(checkpoint.optimizer_state))?;
+        completed_updates = checkpoint.metadata.completed_updates as usize;
+    }
+    ensure!(
+        completed_updates <= target_updates,
+        "Reflector checkpoint is past the requested update limit"
+    );
+    let start = reflector_mean_loss(&model, mazes, &train_device)?;
+    for update in completed_updates..target_updates {
+        let maze = &mazes[(update / 4) % mazes.len()];
+        let candidates = reflector_candidates(maze);
+        let candidate = candidates
+            .get(update % 4)
+            .ok_or_else(|| anyhow::anyhow!("Reflector candidate schedule is incomplete"))?;
+        let loss = reflector_episode_loss(&model, maze, candidate, &ce, &bce, &train_device)?;
+        ensure!(
+            loss.clone().into_scalar::<f32>().is_finite(),
+            "non-finite Reflector training loss"
+        );
+        let gradients = GradientsParams::from_grads(loss.backward(), &model);
+        model = optimizer.step(args.learning_rate, model, gradients);
+        let completed = update + 1;
+        if args.checkpoint_state.is_some()
+            && (completed.is_multiple_of(PLANNER_CHECKPOINT_INTERVAL)
+                || completed == target_updates)
+        {
+            write_reflector_checkpoint(
+                args.checkpoint_state.as_deref().unwrap(),
+                ReflectorCheckpointContext {
+                    args,
+                    seed,
+                    dataset,
+                    planned_updates,
+                },
+                completed,
+                &model,
+                &optimizer,
+            )?;
+        }
+    }
+    let end = reflector_mean_loss(&model, mazes, &train_device)?;
+    Ok((model.valid(), (start, end)))
+}
+
+fn validate_reflector_checkpoint(
+    metadata: &NoesisTrainingCheckpointMetadata,
+    args: &Args,
+    seed: u64,
+    dataset: &PlannerOnlyDatasetIdentity,
+    planned_updates: usize,
+) -> Result<()> {
+    ensure!(
+        metadata.trainer_id == REFLECTOR_TRAINER_ID
+            && metadata.trainer_revision == REFLECTOR_TRAINER_REVISION
+            && metadata.architecture_id == MODULAR_NOESIS_ARCHITECTURE_ID
+            && metadata.architecture_revision == MODULAR_NOESIS_ARTIFACT_VERSION.to_string()
+            && metadata.role == "reflector"
+            && metadata.seed == seed
+            && metadata.max_epochs == args.epochs as u32
+            && metadata.train_instances == (dataset.train_mazes * 4) as u32
+            && metadata.learning_rate_bits == args.learning_rate.to_bits()
+            && metadata.dataset_sha256 == dataset.dataset_sha256
+            && metadata.train_split_sha256 == dataset.train_sha256
+            && metadata.validation_split_sha256 == dataset.validation_sha256
+            && metadata.test_split_sha256 == dataset.test_sha256
+            && metadata.planned_updates as usize == planned_updates,
+        "Reflector checkpoint does not match the pinned training job"
+    );
+    Ok(())
+}
+
+fn write_reflector_checkpoint(
+    path: &Path,
+    context: ReflectorCheckpointContext<'_>,
+    completed_updates: usize,
+    model: &ModularNoesisModel,
+    optimizer: &burn::optim::ModuleOptimizer,
+) -> Result<()> {
+    let ReflectorCheckpointContext {
+        args,
+        seed,
+        dataset,
+        planned_updates,
+    } = context;
+    let model_state = model.clone().into_record().into_bytes()?.to_vec();
+    let optimizer_state = optimizer.clone().into_bytes()?.to_vec();
+    let metadata = NoesisTrainingCheckpointMetadata {
+        format_version: CHECKPOINT_FORMAT_VERSION,
+        trainer_id: REFLECTOR_TRAINER_ID.into(),
+        trainer_revision: REFLECTOR_TRAINER_REVISION.into(),
+        architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID.into(),
+        architecture_revision: MODULAR_NOESIS_ARTIFACT_VERSION.to_string(),
+        role: "reflector".into(),
+        seed,
+        max_epochs: args.epochs as u32,
+        train_instances: (dataset.train_mazes * 4) as u32,
+        learning_rate_bits: args.learning_rate.to_bits(),
+        dataset_sha256: dataset.dataset_sha256.clone(),
+        train_split_sha256: dataset.train_sha256.clone(),
+        validation_split_sha256: dataset.validation_sha256.clone(),
+        test_split_sha256: dataset.test_sha256.clone(),
+        teacher_model_sha256: None,
+        pair_run_sha256: None,
+        completed_updates: completed_updates as u32,
+        planned_updates: planned_updates as u32,
+        model_state_sha256: sha256_hex(&model_state),
+        optimizer_state_sha256: sha256_hex(&optimizer_state),
+    };
+    validate_reflector_checkpoint(&metadata, args, seed, dataset, planned_updates)?;
+    let bytes = encode_noesis_training_checkpoint(&metadata, &model_state, &optimizer_state)?;
+    atomic_write_planner_checkpoint(path, &bytes)
 }
 
 fn planner_episode_loss(
@@ -1831,8 +2157,10 @@ mod tests {
             report: directory.join("report.json"),
             artifacts_dir: Some(artifacts_dir.clone()),
             planner_only: true,
+            reflector_only: false,
             prepare_only: false,
             describe: false,
+            describe_reflector: false,
         };
 
         let report = run_planner_only(&args, 17, &Device::flex()).unwrap();
@@ -1899,8 +2227,10 @@ mod tests {
             report: directory.join("prepared.json"),
             artifacts_dir: None,
             planner_only: true,
+            reflector_only: false,
             prepare_only: true,
             describe: false,
+            describe_reflector: false,
         };
 
         let first = prepare_planner_only(&args, 17).unwrap();
@@ -2099,8 +2429,10 @@ mod tests {
             report: directory.join("report.json"),
             artifacts_dir: None,
             planner_only: true,
+            reflector_only: false,
             prepare_only: false,
             describe: false,
+            describe_reflector: false,
         };
         let splits = planner_only_splits(&args, 17).unwrap();
         let uninterrupted = train_planner_with_checkpoint(
@@ -2173,6 +2505,69 @@ mod tests {
     }
 
     #[test]
+    fn reflector_checkpoint_resume_matches_uninterrupted_candidate_updates() {
+        let _guard = FLEX_TEST_LOCK.lock().unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("jev-reflector-resume-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let checkpoint_path = directory.join("reflector.ckpt");
+        let mut args = Args {
+            seeds: vec![17],
+            train_mazes: 2,
+            validation_mazes: 1,
+            test_mazes: 1,
+            epochs: 1,
+            learning_rate: 0.001,
+            checkpoint_state: Some(checkpoint_path.clone()),
+            resume_state: None,
+            expected_dataset_sha256: None,
+            expected_train_split_sha256: None,
+            expected_validation_split_sha256: None,
+            expected_test_split_sha256: None,
+            report: directory.join("report.json"),
+            artifacts_dir: None,
+            planner_only: false,
+            reflector_only: true,
+            prepare_only: false,
+            describe: false,
+            describe_reflector: false,
+        };
+        let train = make_split(args.train_mazes, 17, 0x0054_5241_494e);
+        let validation = make_split(args.validation_mazes, 17, 0x0056_414c_4944);
+        let test = make_split(args.test_mazes, 17, 0x5445_5354);
+        use sha2::{Digest, Sha256};
+        let hash =
+            |mazes: &[Maze]| format!("{:x}", Sha256::digest(serde_json::to_vec(mazes).unwrap()));
+        let dataset = PlannerOnlyDatasetIdentity {
+            seed: 17,
+            train_mazes: train.len(),
+            validation_mazes: validation.len(),
+            test_mazes: test.len(),
+            train_sha256: hash(&train),
+            validation_sha256: hash(&validation),
+            test_sha256: hash(&test),
+            dataset_sha256: "e".repeat(64),
+        };
+        let (resumed_prefix, _) =
+            train_reflector_with_checkpoint(&args, 17, &train, &dataset, &Device::flex(), Some(4))
+                .unwrap();
+        assert!(resumed_prefix.parameter_count() > 0);
+        args.resume_state = Some(checkpoint_path.clone());
+        let (resumed, _) =
+            train_reflector_with_checkpoint(&args, 17, &train, &dataset, &Device::flex(), None)
+                .unwrap();
+        args.resume_state = None;
+        let (uninterrupted, _) =
+            train_reflector_with_checkpoint(&args, 17, &train, &dataset, &Device::flex(), None)
+                .unwrap();
+        let resumed_loss = reflector_mean_loss(&resumed, &validation, &Device::flex()).unwrap();
+        let uninterrupted_loss =
+            reflector_mean_loss(&uninterrupted, &validation, &Device::flex()).unwrap();
+        assert!((resumed_loss - uninterrupted_loss).abs() < 1e-6);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn planner_expected_dataset_hash_rejects_split_drift() {
         let _guard = FLEX_TEST_LOCK.lock().unwrap();
         let mut args = Args {
@@ -2191,8 +2586,10 @@ mod tests {
             report: std::env::temp_dir().join("unused-planner-hash-report.json"),
             artifacts_dir: None,
             planner_only: true,
+            reflector_only: false,
             prepare_only: true,
             describe: false,
+            describe_reflector: false,
         };
         assert!(planner_only_splits(&args, 17).is_err());
         args.expected_dataset_sha256 = None;

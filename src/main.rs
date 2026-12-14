@@ -1990,12 +1990,47 @@ struct NoesisWaypointPlannerRunnerDescriptor {
     checkpoint_interval_updates: usize,
 }
 
-async fn validate_training_runner_descriptor(binary: &std::path::Path) -> Result<()> {
+type NoesisWaypointReflectorDatasetIdentity = NoesisWaypointPlannerDatasetIdentity;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoesisWaypointReflectorPreparationReport {
+    format_version: u16,
+    experiment: String,
+    trainer_id: String,
+    trainer_revision: String,
+    architecture_id: String,
+    architecture_revision: String,
+    task_schema_id: String,
+    role: String,
+    capability: String,
+    seed: u64,
+    train_mazes: u32,
+    validation_mazes: u32,
+    test_mazes: u32,
+    epochs: u32,
+    learning_rate: f64,
+    optimizer_updates: u32,
+    max_optimizer_updates: u32,
+    parameter_count: u32,
+    dataset: NoesisWaypointReflectorDatasetIdentity,
+}
+
+async fn validate_training_runner_descriptor(
+    binary: &std::path::Path,
+    trainer_id: &str,
+) -> Result<()> {
     use tokio::io::AsyncReadExt;
 
     let mut command = tokio::process::Command::new(binary);
     command
-        .arg("--describe")
+        .arg(
+            if trainer_id == cogfabric::store::training_jobs::NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID {
+                "--describe-reflector"
+            } else {
+                "--describe"
+            },
+        )
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2068,6 +2103,38 @@ async fn validate_training_runner_descriptor(binary: &std::path::Path) -> Result
                     && descriptor.supports_checkpoint_resume
                     && descriptor.checkpoint_interval_updates == 8,
                 "Training runner descriptor does not match the reviewed waypoint Planner contract"
+            );
+            Ok(())
+        }
+        Some(cogfabric::store::training_jobs::NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID) => {
+            let descriptor: NoesisWaypointPlannerRunnerDescriptor = serde_json::from_value(value)?;
+            anyhow::ensure!(
+                descriptor.format_version == 1
+                    && descriptor.trainer_id
+                        == cogfabric::store::training_jobs::NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID
+                    && descriptor.trainer_revision
+                        == cogfabric::store::training_jobs::NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION
+                    && descriptor.architecture_id
+                        == cogfabric::store::training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                    && descriptor.architecture_revision == "2"
+                    && descriptor.task_schema_id
+                        == cogfabric::store::training_jobs::NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID
+                    && descriptor.role == "reflector"
+                    && descriptor.capability == "waypoint.reflect"
+                    && descriptor.device == "flex-cpu"
+                    && descriptor.observation_width == 10
+                    && descriptor.candidate_width == 3
+                    && descriptor.hidden_width == 32
+                    && descriptor.message_width == 8
+                    && descriptor.output_width == 5
+                    && descriptor.parameter_count
+                        == cogfabric::store::training_jobs::NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT as usize
+                    && descriptor.max_mazes_per_split == 512
+                    && descriptor.max_optimizer_updates == 20_000
+                    && descriptor.supports_prepare_only
+                    && descriptor.supports_checkpoint_resume
+                    && descriptor.checkpoint_interval_updates == 8,
+                "Training runner descriptor does not match the reviewed waypoint Reflector contract"
             );
             Ok(())
         }
@@ -2325,18 +2392,23 @@ fn validate_noesis_runner_descriptor(value: Value) -> Result<()> {
 fn load_selected_waypoint_planner(engine: Engine, store: &Store, cfg: &Config) -> Result<Engine> {
     use cogfabric_jev_model::modular_noesis::NoesisMechanism;
 
-    let Some(selection) = store.native_candidate_selection_current("waypoint.plan", "planner")?
-    else {
+    let mut candidates = std::collections::BTreeMap::new();
+    for (capability, role, mechanism) in [
+        ("waypoint.plan", "planner", NoesisMechanism::Planner),
+        ("waypoint.reflect", "reflector", NoesisMechanism::Reflector),
+    ] {
+        let Some(selection) = store.native_candidate_selection_current(capability, role)? else {
+            continue;
+        };
+        let (candidate, bundle) = store.native_candidate_bundle(
+            &selection.candidate_id,
+            &cfg.home.join("training-artifacts"),
+        )?;
+        candidates.insert(mechanism, (candidate, bundle, Some(selection)));
+    }
+    if candidates.is_empty() {
         return Ok(engine);
-    };
-    let (candidate, bundle) = store.native_candidate_bundle(
-        &selection.candidate_id,
-        &cfg.home.join("training-artifacts"),
-    )?;
-    let candidates = std::collections::BTreeMap::from([(
-        NoesisMechanism::Planner,
-        (candidate, bundle, Some(selection)),
-    )]);
+    }
     // The immutable current-selection row was created only after explicit
     // operator approval; the Engine checks the selection and bundle pins.
     engine.with_registered_modular_noesis_candidates_with_selections(candidates, true)
@@ -2380,6 +2452,11 @@ fn validate_noesis_checkpoint_for_job(
             learning_rate_micros,
             ..
         }) => (*train_mazes, *learning_rate_micros),
+        Some(TrainingJobConfig::NoesisWaypointReflect {
+            train_mazes,
+            learning_rate_micros,
+            ..
+        }) => (*train_mazes * 4, *learning_rate_micros),
         _ => bail!("Checkpoint does not belong to a Noesis role job"),
     };
     let checkpoint =
@@ -2447,6 +2524,15 @@ fn validate_noesis_checkpoint_for_job(
                             == cogfabric::store::training_jobs::NOESIS_WAYPOINT_PLANNER_SCHEMA_ID
                         && metadata.trainer_id
                             == cogfabric::store::training_jobs::NOESIS_WAYPOINT_PLANNER_TRAINER_ID
+                }
+                Some(TrainingJobConfig::NoesisWaypointReflect { task_schema_id, .. }) => {
+                    metadata.pair_run_sha256.is_none()
+                        && metadata.teacher_model_sha256.is_none()
+                        && metadata.planned_updates == job.spec.max_updates
+                        && task_schema_id
+                            == cogfabric::store::training_jobs::NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID
+                        && metadata.trainer_id
+                            == cogfabric::store::training_jobs::NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID
                 }
                 _ => false,
             }
@@ -3603,6 +3689,191 @@ fn finish_durable_noesis_waypoint_planner_job(
     )
 }
 
+fn finish_durable_noesis_waypoint_reflector_job(
+    store: &Store,
+    cfg: &Config,
+    job: &cogfabric::store::training_jobs::TrainingJob,
+    running: &cogfabric::store::training_jobs::TrainingJob,
+    runner_sha256: &str,
+    output_directory: &std::path::Path,
+    report: &Value,
+) -> Result<cogfabric::store::training_jobs::TrainingJob> {
+    use cogfabric::store::training_jobs::{
+        TrainingJobConfig, TrainingResult, MAX_CHECKPOINT_BYTES, NOESIS_ROLE_ARCHITECTURE_ID,
+        NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT, NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID,
+        NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID, NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION,
+    };
+
+    let (train_mazes, validation_mazes, test_mazes, learning_rate_micros, task_schema_id) =
+        match job.spec.trainer_config.as_ref() {
+            Some(TrainingJobConfig::NoesisWaypointReflect {
+                train_mazes,
+                validation_mazes,
+                test_mazes,
+                learning_rate_micros,
+                task_schema_id,
+            }) => (
+                *train_mazes,
+                *validation_mazes,
+                *test_mazes,
+                *learning_rate_micros,
+                task_schema_id.as_str(),
+            ),
+            _ => bail!("Waypoint Reflector completion requires a pinned Reflector job"),
+        };
+    let number = |value: &Value, field: &str| -> Result<u64> {
+        value
+            .get(field)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("Waypoint Reflector report is missing integer field {field}"))
+    };
+    let expected_updates = u64::from(job.spec.max_epochs)
+        .checked_mul(u64::from(train_mazes))
+        .and_then(|updates| updates.checked_mul(4))
+        .ok_or_else(|| anyhow!("Waypoint Reflector update count overflow"))?;
+    let expected_learning_rate = f64::from(learning_rate_micros) / 1_000_000.0;
+    let identity = report
+        .get("dataset")
+        .ok_or_else(|| anyhow!("Waypoint Reflector report has no dataset identity"))?;
+    anyhow::ensure!(
+        report.get("format_version").and_then(Value::as_u64) == Some(1)
+            && report.get("experiment").and_then(Value::as_str)
+                == Some("jev_noesis_waypoint_reflector_single_role_v1")
+            && report.get("trainer_id").and_then(Value::as_str)
+                == Some(NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID)
+            && report.get("trainer_revision").and_then(Value::as_str)
+                == Some(NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION)
+            && report.get("architecture_id").and_then(Value::as_str)
+                == Some(NOESIS_ROLE_ARCHITECTURE_ID)
+            && report.get("architecture_revision").and_then(Value::as_str) == Some("2")
+            && report.get("task_schema_id").and_then(Value::as_str) == Some(task_schema_id)
+            && task_schema_id == NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID
+            && report.get("role").and_then(Value::as_str) == Some("reflector")
+            && report.get("capability").and_then(Value::as_str) == Some("waypoint.reflect")
+            && number(report, "seed")? == job.spec.seed
+            && number(report, "epochs")? == u64::from(job.spec.max_epochs)
+            && number(report, "optimizer_updates")? == expected_updates
+            && expected_updates <= u64::from(job.spec.max_updates)
+            && number(report, "parameter_count")?
+                == u64::from(NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT)
+            && number(report, "parameter_count")? <= u64::from(job.spec.max_trainable_parameters)
+            && report
+                .get("learning_rate")
+                .and_then(Value::as_f64)
+                .is_some_and(|rate| rate.to_bits() == expected_learning_rate.to_bits())
+            && report.get("evaluator_independent").and_then(Value::as_bool) == Some(false)
+            && identity.get("seed").and_then(Value::as_u64) == Some(job.spec.seed)
+            && identity.get("dataset_sha256").and_then(Value::as_str)
+                == Some(job.spec.dataset_sha256.as_str())
+            && identity.get("train_sha256").and_then(Value::as_str)
+                == Some(job.spec.train_split_sha256.as_str())
+            && identity.get("validation_sha256").and_then(Value::as_str)
+                == Some(job.spec.validation_split_sha256.as_str())
+            && identity.get("test_sha256").and_then(Value::as_str)
+                == Some(job.spec.test_split_sha256.as_str())
+            && number(identity, "train_mazes")? == u64::from(train_mazes)
+            && number(identity, "validation_mazes")? == u64::from(validation_mazes)
+            && number(identity, "test_mazes")? == u64::from(test_mazes),
+        "Waypoint Reflector report does not match the durable job pins"
+    );
+    let metric = report
+        .get("test_candidate_pool_selection_success")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+        .ok_or_else(|| anyhow!("Waypoint Reflector report has an invalid held-out metric"))?;
+    let artifact_record = report
+        .get("artifact")
+        .ok_or_else(|| anyhow!("Waypoint Reflector report has no native artifact record"))?;
+    anyhow::ensure!(
+        artifact_record.get("seed").and_then(Value::as_u64) == Some(job.spec.seed)
+            && artifact_record.get("role").and_then(Value::as_str) == Some("reflector")
+            && artifact_record
+                .get("task_schema_id")
+                .and_then(Value::as_str)
+                == Some(task_schema_id)
+            && artifact_record
+                .get("parameter_count")
+                .and_then(Value::as_u64)
+                == Some(u64::from(NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT)),
+        "Waypoint Reflector artifact record does not match the durable job"
+    );
+    let bundle_name = format!("noesis-reflector-seed-{}.cgn", job.spec.seed);
+    anyhow::ensure!(
+        artifact_record
+            .get("path")
+            .and_then(Value::as_str)
+            .and_then(|path| std::path::Path::new(path).file_name())
+            .and_then(|name| name.to_str())
+            == Some(bundle_name.as_str()),
+        "Waypoint Reflector artifact path does not match the pinned output name"
+    );
+    let artifact_bytes =
+        security::read_regular_bytes(&output_directory.join(&bundle_name), MAX_CHECKPOINT_BYTES)?;
+    let bundle_sha256 = format!("{:x}", Sha256::digest(&artifact_bytes));
+    anyhow::ensure!(
+        artifact_record.get("bundle_sha256").and_then(Value::as_str)
+            == Some(bundle_sha256.as_str()),
+        "Waypoint Reflector artifact digest does not match the job report"
+    );
+    let (manifest_bytes, checkpoint_bytes) =
+        cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&artifact_bytes)?;
+    let loaded = cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes_flex(
+        &manifest_bytes,
+        &checkpoint_bytes,
+    )?;
+    anyhow::ensure!(
+        loaded.manifest.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+            && loaded.manifest.mechanism
+                == cogfabric_jev_model::modular_noesis::NoesisMechanism::Reflector
+            && loaded.manifest.task_schema_id.as_deref() == Some(task_schema_id)
+            && loaded.manifest.training_steps == expected_updates
+            && loaded.manifest.parameter_count
+                == NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT as usize
+            && loaded.manifest.parameter_count <= job.spec.max_trainable_parameters as usize
+            && artifact_record
+                .get("checkpoint_sha256")
+                .and_then(Value::as_str)
+                == Some(loaded.manifest.checkpoint_sha256.as_str()),
+        "Waypoint Reflector native artifact does not match its role, schema, or report"
+    );
+    let dataset_identity = json!({
+        "role":"reflector",
+        "seed":job.spec.seed,
+        "dataset_sha256":job.spec.dataset_sha256,
+        "train_split_sha256":job.spec.train_split_sha256,
+        "validation_split_sha256":job.spec.validation_split_sha256,
+        "test_split_sha256":job.spec.test_split_sha256,
+    });
+    let evaluation_bytes = serde_json::to_vec(&json!({
+        "evaluator_id":"noesis_waypoint_reflector.same_runner_candidate_pool.v1",
+        "evaluator_independent":false,
+        "held_out_examples":test_mazes * 4,
+        "metric_name":"test_candidate_pool_selection_success",
+        "metric_value":metric,
+        "dataset_identity":dataset_identity,
+        "optimizer_updates":expected_updates,
+        "trainer_sha256":runner_sha256,
+    }))?;
+    let result = TrainingResult {
+        artifact_sha256: bundle_sha256,
+        artifact_bytes: artifact_bytes.len() as u64,
+        evaluation_sha256: format!("{:x}", Sha256::digest(&evaluation_bytes)),
+        evaluation_bytes: evaluation_bytes.len() as u64,
+        evaluator_id: "noesis_waypoint_reflector.same_runner_candidate_pool.v1".into(),
+        held_out_examples: test_mazes * 4,
+        metric_name: "test_candidate_pool_selection_success".into(),
+        metric_value: metric,
+    };
+    store.finish_executed_training_job(
+        &job.id,
+        running.revision,
+        result,
+        &artifact_bytes,
+        &evaluation_bytes,
+        &cfg.home.join("training-artifacts"),
+    )
+}
+
 fn finish_durable_noesis_graph_critic_job(
     store: &Store,
     cfg: &Config,
@@ -3872,6 +4143,18 @@ async fn execute_training_job(
                 *test_instances,
                 *learning_rate_micros,
             ),
+            Some(TrainingJobConfig::NoesisWaypointReflect {
+                train_mazes,
+                validation_mazes,
+                test_mazes,
+                learning_rate_micros,
+                ..
+            }) => (
+                *train_mazes,
+                *validation_mazes,
+                *test_mazes,
+                *learning_rate_micros,
+            ),
             Some(TrainingJobConfig::NoesisGraphCritic {
                 train_graphs,
                 validation_graphs,
@@ -3935,7 +4218,7 @@ async fn execute_training_job(
         &job.spec.trainer_revision,
         &runner_root,
     )?;
-    validate_training_runner_descriptor(&runner.executable).await?;
+    validate_training_runner_descriptor(&runner.executable, &job.spec.trainer_id).await?;
 
     let resume_checkpoint = if job.state == TrainingJobState::Checkpointed
         || (job.state == TrainingJobState::Interrupted && job.checkpoint_sha256.is_some())
@@ -4034,9 +4317,12 @@ async fn execute_training_job(
         job.spec.trainer_config.as_ref(),
         Some(TrainingJobConfig::NoesisWaypointPlan { .. })
     );
-    if planner_job {
+    let reflector_job = matches!(
+        job.spec.trainer_config.as_ref(),
+        Some(TrainingJobConfig::NoesisWaypointReflect { .. })
+    );
+    if planner_job || reflector_job {
         command.args([
-            "--planner-only",
             "--report",
             report_path
                 .to_str()
@@ -4062,7 +4348,12 @@ async fn execute_training_job(
             &learning_rate,
         ]);
     }
-    if planner_job {
+    if planner_job || reflector_job {
+        if reflector_job {
+            command.arg("--reflector-only");
+        } else {
+            command.arg("--planner-only");
+        }
         command.args([
             "--seeds",
             &seed,
@@ -4113,10 +4404,8 @@ async fn execute_training_job(
             &job.spec.role,
         ]);
     }
-    command
-        .args(expected_hashes)
-        .arg("--checkpoint-state")
-        .arg(&checkpoint_path);
+    command.args(expected_hashes);
+    command.arg("--checkpoint-state").arg(&checkpoint_path);
     if let Some(TrainingJobConfig::NoesisSolverCriticPair {
         pair_run_sha256, ..
     }) = job.spec.trainer_config.as_ref()
@@ -4236,6 +4525,20 @@ async fn execute_training_job(
             Some(TrainingJobConfig::NoesisWaypointPlan { .. })
         ) {
             return finish_durable_noesis_waypoint_planner_job(
+                store,
+                cfg,
+                &job,
+                &running,
+                &runner.sha256,
+                &output_directory,
+                &report,
+            );
+        }
+        if matches!(
+            job.spec.trainer_config.as_ref(),
+            Some(TrainingJobConfig::NoesisWaypointReflect { .. })
+        ) {
+            return finish_durable_noesis_waypoint_reflector_job(
                 store,
                 cfg,
                 &job,
@@ -4461,7 +4764,7 @@ async fn execute_praxis_training_job(
         &job.spec.trainer_revision,
         &runner_root,
     )?;
-    validate_training_runner_descriptor(&runner.executable).await?;
+    validate_training_runner_descriptor(&runner.executable, &job.spec.trainer_id).await?;
 
     let checkpoint_root = cfg.home.join("training-checkpoints");
     let resume_checkpoint = if job.state == TrainingJobState::Checkpointed
@@ -4914,7 +5217,7 @@ async fn execute_praxis_task_dispatch_training_job(
         &job.spec.trainer_revision,
         &runner_root,
     )?;
-    validate_training_runner_descriptor(&runner.executable).await?;
+    validate_training_runner_descriptor(&runner.executable, &job.spec.trainer_id).await?;
 
     let checkpoint_root = cfg.home.join("training-checkpoints");
     let resume_checkpoint = if job.state == TrainingJobState::Checkpointed
@@ -5608,6 +5911,82 @@ fn noesis_waypoint_planner_spec_from_preparation(
         max_epochs: report.epochs,
         max_updates: expected_updates,
         max_trainable_parameters: NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
+        max_wall_seconds,
+        max_cuda_vram_bytes: 0,
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
+fn noesis_waypoint_reflector_spec_from_preparation(
+    report: NoesisWaypointReflectorPreparationReport,
+    source: String,
+    license: String,
+    max_wall_seconds: u32,
+) -> Result<cogfabric::store::training_jobs::TrainingJobSpec> {
+    use cogfabric::store::training_jobs::{
+        TrainingJobConfig, TrainingJobSpec, NOESIS_ROLE_ARCHITECTURE_ID,
+        NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT, NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID,
+        NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID, NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION,
+    };
+
+    let expected_updates = report
+        .epochs
+        .checked_mul(report.train_mazes)
+        .and_then(|updates| updates.checked_mul(4))
+        .ok_or_else(|| anyhow!("Waypoint Reflector optimizer update count overflow"))?;
+    anyhow::ensure!(
+        report.format_version == 1
+            && report.experiment == "jev_noesis_waypoint_reflector_dataset_preparation_v1"
+            && report.trainer_id == NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID
+            && report.trainer_revision == NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION
+            && report.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+            && report.architecture_revision == "2"
+            && report.task_schema_id == NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID
+            && report.role == "reflector"
+            && report.capability == "waypoint.reflect"
+            && report.dataset.seed == report.seed
+            && report.dataset.train_mazes == report.train_mazes
+            && report.dataset.validation_mazes == report.validation_mazes
+            && report.dataset.test_mazes == report.test_mazes
+            && report.optimizer_updates == expected_updates
+            && report.max_optimizer_updates == expected_updates
+            && expected_updates <= 20_000
+            && report.parameter_count == NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT,
+        "Dataset-preparation report does not match the pinned waypoint Reflector contract"
+    );
+    let learning_rate_micros = report.learning_rate * 1_000_000.0;
+    anyhow::ensure!(
+        learning_rate_micros.is_finite()
+            && (10.0..=50_000.0).contains(&learning_rate_micros)
+            && (learning_rate_micros - learning_rate_micros.round()).abs() < 0.001,
+        "Waypoint Reflector preparation learning rate cannot be represented by the durable job contract"
+    );
+    let spec = TrainingJobSpec {
+        format_version: 2,
+        capability: "waypoint.reflect".into(),
+        role: "reflector".into(),
+        architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+        architecture_revision: "2".into(),
+        trainer_id: NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID.into(),
+        trainer_revision: NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION.into(),
+        trainer_config: Some(TrainingJobConfig::NoesisWaypointReflect {
+            train_mazes: report.train_mazes,
+            validation_mazes: report.validation_mazes,
+            test_mazes: report.test_mazes,
+            learning_rate_micros: learning_rate_micros.round() as u32,
+            task_schema_id: NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID.into(),
+        }),
+        dataset_sha256: report.dataset.dataset_sha256,
+        train_split_sha256: report.dataset.train_sha256,
+        validation_split_sha256: report.dataset.validation_sha256,
+        test_split_sha256: report.dataset.test_sha256,
+        source,
+        license,
+        seed: report.seed,
+        max_epochs: report.epochs,
+        max_updates: expected_updates,
+        max_trainable_parameters: NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT,
         max_wall_seconds,
         max_cuda_vram_bytes: 0,
     };
@@ -6956,6 +7335,16 @@ async fn run_cli() -> Result<()> {
                             *max_wall_seconds,
                         )?)
                     }
+                    Some("jev_noesis_waypoint_reflector_dataset_preparation_v1") => {
+                        let report: NoesisWaypointReflectorPreparationReport =
+                            serde_json::from_value(parsed)?;
+                        Some(noesis_waypoint_reflector_spec_from_preparation(
+                            report,
+                            source.clone(),
+                            license.clone(),
+                            *max_wall_seconds,
+                        )?)
+                    }
                     Some("jev_noesis_graph_path_dataset_preparation_v1") => {
                         let report: NoesisGraphPathPreparationReport =
                             serde_json::from_value(parsed)?;
@@ -7072,7 +7461,7 @@ async fn run_cli() -> Result<()> {
                     binary,
                     cogfabric::store::training_jobs::MAX_TRAINER_BINARY_BYTES,
                 )?;
-                validate_training_runner_descriptor(binary).await?;
+                validate_training_runner_descriptor(binary, trainer_id).await?;
                 let after_descriptor = security::read_regular_bytes(
                     binary,
                     cogfabric::store::training_jobs::MAX_TRAINER_BINARY_BYTES,
@@ -9004,11 +9393,13 @@ mod training_preparation_tests {
     use super::{
         noesis_graph_critic_spec_from_preparation, noesis_graph_path_spec_from_preparation,
         noesis_training_spec_from_preparation, noesis_waypoint_planner_spec_from_preparation,
+        noesis_waypoint_reflector_spec_from_preparation,
         praxis_graph_dispatch_spec_from_preparation, praxis_maze_dispatch_spec_from_preparation,
         praxis_training_spec_from_preparation, NoesisDatasetPreparationReport,
         NoesisGraphCriticPreparationReport, NoesisGraphPathPreparationReport,
-        NoesisWaypointPlannerPreparationReport, PraxisDatasetPreparationReport,
-        PraxisGraphDispatchPreparationReport, PraxisMazeDispatchPreparationReport,
+        NoesisWaypointPlannerPreparationReport, NoesisWaypointReflectorPreparationReport,
+        PraxisDatasetPreparationReport, PraxisGraphDispatchPreparationReport,
+        PraxisMazeDispatchPreparationReport,
     };
     use cogfabric::store::training_jobs::TrainingJobConfig;
     use serde_json::json;
@@ -9065,6 +9456,40 @@ mod training_preparation_tests {
             "learning_rate":0.001,
             "optimizer_updates":16,
             "max_optimizer_updates":16,
+            "parameter_count":16564,
+            "dataset":{
+                "seed":17,
+                "train_mazes":16,
+                "validation_mazes":8,
+                "test_mazes":8,
+                "train_sha256":"a".repeat(64),
+                "validation_sha256":"b".repeat(64),
+                "test_sha256":"c".repeat(64),
+                "dataset_sha256":"d".repeat(64)
+            }
+        }))
+        .unwrap()
+    }
+
+    fn waypoint_reflector_report() -> NoesisWaypointReflectorPreparationReport {
+        serde_json::from_value(json!({
+            "format_version":1,
+            "experiment":"jev_noesis_waypoint_reflector_dataset_preparation_v1",
+            "trainer_id":"jev_lab.noesis_waypoint_reflector",
+            "trainer_revision":"0.1.0",
+            "architecture_id":"jev.arche.modular_noesis/v2",
+            "architecture_revision":"2",
+            "task_schema_id":"jev.noesis.grid36-waypoint-reflector/v1",
+            "role":"reflector",
+            "capability":"waypoint.reflect",
+            "seed":17,
+            "train_mazes":16,
+            "validation_mazes":8,
+            "test_mazes":8,
+            "epochs":1,
+            "learning_rate":0.001,
+            "optimizer_updates":64,
+            "max_optimizer_updates":64,
             "parameter_count":16564,
             "dataset":{
                 "seed":17,
@@ -9206,6 +9631,38 @@ mod training_preparation_tests {
         let mut malformed = waypoint_planner_report();
         malformed.dataset.test_sha256.push('x');
         assert!(noesis_waypoint_planner_spec_from_preparation(
+            malformed,
+            "authored-fixture".into(),
+            "CC0".into(),
+            3600,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn waypoint_reflector_preparation_pins_candidate_update_multiplier_and_contract() {
+        let report = waypoint_reflector_report();
+        let spec = noesis_waypoint_reflector_spec_from_preparation(
+            report,
+            "authored-fixture".into(),
+            "CC0".into(),
+            3600,
+        )
+        .unwrap();
+        spec.validate().unwrap();
+        assert_eq!(spec.capability, "waypoint.reflect");
+        assert_eq!(spec.max_updates, 64);
+        assert!(matches!(
+            spec.trainer_config,
+            Some(TrainingJobConfig::NoesisWaypointReflect {
+                train_mazes: 16,
+                ..
+            })
+        ));
+
+        let mut malformed = waypoint_reflector_report();
+        malformed.optimizer_updates = 16;
+        assert!(noesis_waypoint_reflector_spec_from_preparation(
             malformed,
             "authored-fixture".into(),
             "CC0".into(),

@@ -51,6 +51,10 @@ fn inactive_native_candidate_options(
                     cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID
                         .to_owned(),
                 ),
+                "waypoint.reflect" => Some(
+                    cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID
+                        .to_owned(),
+                ),
                 _ => None,
             },
             candidate_id: candidate.id,
@@ -309,6 +313,10 @@ fn native_gap_profile(capability: &str) -> Option<(&'static str, &'static str)> 
             "planner",
             cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID,
         )),
+        "waypoint.reflect" => Some((
+            "reflector",
+            cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID,
+        )),
         _ => None,
     }
 }
@@ -489,6 +497,17 @@ mod tests {
             Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID)
         );
 
+        let mut waypoint_reflector =
+            native_candidate("waypoint-reflector", "waypoint.reflect", "inactive");
+        waypoint_reflector.role = "reflector".into();
+        let reflector_options =
+            inactive_native_candidate_options([waypoint_reflector], "waypoint.reflect");
+        assert_eq!(reflector_options[0].role, "reflector");
+        assert_eq!(
+            reflector_options[0].task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID)
+        );
+
         assert_eq!(
             native_gap_profile("path.explore"),
             Some((
@@ -501,6 +520,13 @@ mod tests {
             Some((
                 "planner",
                 cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID
+            ))
+        );
+        assert_eq!(
+            native_gap_profile("waypoint.reflect"),
+            Some((
+                "reflector",
+                cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID
             ))
         );
         assert!(native_gap_profile("path.executor.dispatch.v1").is_none());

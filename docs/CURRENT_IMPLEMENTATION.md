@@ -53,8 +53,41 @@ adjacency mask, and bounded candidate prefix (last visit, saturated visit
 count, and current cell). Repeated, non-adjacent, and blocked-cell prefixes
 remain visible for diagnosis; the separate Rust verifier remains authoritative.
 Reflector artifact manifests are schema-pinned and load-tested. This does not
-yet add a durable Reflector job profile, candidate registration/selection, or
-an Engine task route.
+yet show independent quality or a useful revision behavior. A separate durable
+`waypoint.reflect` profile now prepares and validates its own split identity,
+accounts for four candidate trajectories per maze, supports bounded atomic
+checkpoint/resume, and emits schema-pinned Reflector bundles. Store validation
+accepts only matching Reflector jobs, artifacts, and same-runner pool metrics;
+registration keeps candidates inactive, and exact capability-gap mapping makes
+them explicitly selectable by an operator. Selected Reflectors are loaded with
+their candidate and selection pins. After a loaded Planner emits a route,
+Engine may make one budgeted, task-scoped Reflector call and trace its control
+and diagnosis advice. The advice cannot alter the route; the independent Rust
+route verifier remains authoritative. Reflector inference failure is recorded
+as an advisory skip and does not overturn the Planner result.
+
+A real seed-17, 16/8/8 one-epoch CPU training run completed 64 Reflector updates
+and exported a 16,564-parameter bundle. Same-runner candidate-pool selection
+was 0.5/8; terminal-action accuracy was 0/8. This is training evidence, not
+independent evaluation, useful competence, or proof of cognitive revision.
+The Engine integration fixture passed with this trained bundle via
+`CGF_WAYPOINT6X6_REFLECTOR_BUNDLE`; it also verifies an absent Reflector records
+an optional capability gap without blocking Planner execution. Candidate IDs
+in that fixture are in-memory test metadata. Durable job-to-registration-to-
+operator-selection-to-startup-load was also exercised manually through the CLI
+using a disposable SQLite home and real CPU-trained Planner and Reflector
+bundles. One `cogfabric ask --mode deep` task loaded both selected candidates,
+recorded their artifact and selection pins, invoked Planner and Reflector under
+task-scoped policy, and ran the independent Rust verifier. It ended `exhausted`
+with an invalid incomplete route; this confirms lifecycle wiring, not useful
+learned behavior. An automated regression for the complete durable lifecycle
+is still missing.
+
+Schema version 32 removes the accidental uniqueness constraint on the runner
+binary hash. The same reviewed executable can now be registered under multiple
+trainer profiles while each `(trainer_id, trainer_revision)` remains unique
+and immutable. A migration regression verifies existing runner records survive
+and one binary can serve both waypoint profiles.
 
 When a valid `waypoint6x6:{...}` task arrives without a matching selected
 Planner, Engine now records the exact `waypoint.plan` capability gap. The

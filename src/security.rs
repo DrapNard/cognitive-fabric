@@ -80,6 +80,14 @@ impl TaskPolicy {
         )
     }
 
+    /// Advisory task-local grant for candidate-conditioned waypoint reflection.
+    pub(crate) fn native_waypoint_reflector(task: &str) -> Result<Self> {
+        Self::scoped(
+            task,
+            &[("noesis", "waypoint.reflect"), ("praxis", "path.verify")],
+        )
+    }
+
     pub(crate) fn native_graph_path_solver_with_explorer(task: &str) -> Result<Self> {
         Self::scoped(
             task,
@@ -232,6 +240,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "path.explore"
                 | "path.critic"
                 | "waypoint.plan"
+                | "waypoint.reflect"
         ),
         "praxis" => matches!(
             capability,
@@ -490,6 +499,28 @@ mod tests {
             assert!(policy.authorize(&task, actor, capability).is_err());
         }
         assert!(policy.authorize(&other, "noesis", "waypoint.plan").is_err());
+    }
+
+    #[test]
+    fn waypoint_reflector_grant_is_task_scoped_and_advisory() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let policy = TaskPolicy::native_waypoint_reflector(&task).unwrap();
+        policy
+            .authorize(&task, "noesis", "waypoint.reflect")
+            .unwrap();
+        assert!(policy
+            .authorize(&other, "noesis", "waypoint.reflect")
+            .is_err());
+        for (actor, capability) in [
+            ("praxis", "waypoint.reflect"),
+            ("noesis", "waypoint.plan"),
+            ("noesis", "path.verify"),
+            ("noesis", "shell.execute"),
+        ] {
+            assert!(policy.authorize(&task, actor, capability).is_err());
+        }
+        assert!(policy.authorize(&task, "praxis", "path.verify").is_ok());
     }
 
     #[test]

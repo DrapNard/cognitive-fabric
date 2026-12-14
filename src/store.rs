@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 31;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 32;
 
 const PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29: &str = r#"
 CREATE TABLE praxis_model_candidate_external_evaluations (
@@ -1664,6 +1664,37 @@ impl Store {
                 tx.execute_batch("ALTER TABLE native_graph_explorer_candidate_evaluations ADD COLUMN execution_receipt_json TEXT; ALTER TABLE native_graph_explorer_candidate_evaluations ADD COLUMN execution_receipt_sha256 TEXT;")?;
             }
             tx.pragma_update(None, "user_version", 31)?;
+        }
+        if version < 32 {
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS training_runners_quota;
+                 DROP TRIGGER IF EXISTS training_runners_no_update;
+                 DROP TRIGGER IF EXISTS training_runners_no_delete;
+                 ALTER TABLE training_runners RENAME TO training_runners_v31;
+                 CREATE TABLE training_runners (
+                    trainer_id TEXT NOT NULL CHECK(length(CAST(trainer_id AS BLOB)) BETWEEN 1 AND 96),
+                    trainer_revision TEXT NOT NULL CHECK(length(CAST(trainer_revision AS BLOB)) BETWEEN 1 AND 64),
+                    sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+                    bytes INTEGER NOT NULL CHECK(bytes BETWEEN 1 AND 536870912),
+                    installed REAL NOT NULL,
+                    PRIMARY KEY(trainer_id,trainer_revision)
+                 );
+                 INSERT INTO training_runners(trainer_id,trainer_revision,sha256,bytes,installed)
+                    SELECT trainer_id,trainer_revision,sha256,bytes,installed FROM training_runners_v31;
+                 DROP TABLE training_runners_v31;
+                 CREATE TRIGGER training_runners_quota
+                 BEFORE INSERT ON training_runners
+                 WHEN (SELECT count(*) FROM training_runners)>=64
+                   OR (SELECT coalesce(sum(bytes),0) FROM training_runners)+NEW.bytes>1000000000
+                 BEGIN SELECT RAISE(ABORT,'training runner registry capacity exhausted'); END;
+                 CREATE TRIGGER training_runners_no_update BEFORE UPDATE ON training_runners BEGIN
+                    SELECT RAISE(ABORT,'training runner identities are immutable');
+                 END;
+                 CREATE TRIGGER training_runners_no_delete BEFORE DELETE ON training_runners BEGIN
+                    SELECT RAISE(ABORT,'training runner identities are retained');
+                 END;
+                 PRAGMA user_version=32;",
+            )?;
         }
         tx.commit()?;
         Ok(Self {
@@ -3617,6 +3648,78 @@ mod tests {
         assert_eq!(receipt_columns, 4);
         drop(db);
         drop(migrated);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_thirty_one_runner_hash_aliases_migrate_and_allow_one_binary_for_two_profiles() {
+        use crate::store::training_jobs::{
+            NOESIS_WAYPOINT_PLANNER_TRAINER_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION,
+            NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID, NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION,
+        };
+
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        let runner_root = path.with_extension("runners");
+        let binary = b"\x7fELF-shared-waypoint-trainer-fixture";
+        let first = store
+            .register_training_runner(
+                NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
+                NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION,
+                binary,
+                &runner_root,
+            )
+            .unwrap();
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch(
+                "DROP TRIGGER training_runners_quota;
+                 DROP TRIGGER training_runners_no_update;
+                 DROP TRIGGER training_runners_no_delete;
+                 ALTER TABLE training_runners RENAME TO training_runners_v32;
+                 CREATE TABLE training_runners (
+                    trainer_id TEXT NOT NULL CHECK(length(CAST(trainer_id AS BLOB)) BETWEEN 1 AND 96),
+                    trainer_revision TEXT NOT NULL CHECK(length(CAST(trainer_revision AS BLOB)) BETWEEN 1 AND 64),
+                    sha256 TEXT NOT NULL UNIQUE CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+                    bytes INTEGER NOT NULL CHECK(bytes BETWEEN 1 AND 536870912),
+                    installed REAL NOT NULL,
+                    PRIMARY KEY(trainer_id,trainer_revision)
+                 );
+                 INSERT INTO training_runners SELECT * FROM training_runners_v32;
+                 DROP TABLE training_runners_v32;
+                 PRAGMA user_version=31;",
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let migrated = Store::open(&path).unwrap();
+        let db = migrated.lock().unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let hash_is_unique: i64 = db
+            .query_row(
+                "SELECT count(*) FROM pragma_index_list('training_runners') WHERE \"unique\"=1 AND origin='u'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(hash_is_unique, 0);
+        drop(db);
+        let second = migrated
+            .register_training_runner(
+                NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID,
+                NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION,
+                binary,
+                &runner_root,
+            )
+            .unwrap();
+        assert_eq!(first.sha256, second.sha256);
+        assert_eq!(migrated.training_runners(&runner_root).unwrap().len(), 2);
+        drop(migrated);
+        std::fs::remove_dir_all(runner_root).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 

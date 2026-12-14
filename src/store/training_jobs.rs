@@ -46,6 +46,10 @@ pub const NOESIS_WAYPOINT_PLANNER_TRAINER_ID: &str = "jev_lab.noesis_waypoint_pl
 pub const NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION: &str = "0.1.0";
 pub const NOESIS_WAYPOINT_PLANNER_SCHEMA_ID: &str = "jev.noesis.grid36-waypoint-planner/v1";
 pub const NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT: u32 = 16_564;
+pub const NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID: &str = "jev_lab.noesis_waypoint_reflector";
+pub const NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION: &str = "0.1.0";
+pub const NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID: &str = "jev.noesis.grid36-waypoint-reflector/v1";
+pub const NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT: u32 = 16_564;
 pub const PRAXIS_ORCHESTRATION_TRAINER_ID: &str = "jev_lab.praxis_orchestration";
 pub const PRAXIS_ORCHESTRATION_TRAINER_REVISION: &str = "0.1.4";
 pub const PRAXIS_ORCHESTRATION_ARCHITECTURE_ID: &str = "jev_shared_recurrent_graph_v2";
@@ -131,6 +135,13 @@ pub enum TrainingJobConfig {
         task_schema_id: String,
     },
     NoesisWaypointPlan {
+        train_mazes: u32,
+        validation_mazes: u32,
+        test_mazes: u32,
+        learning_rate_micros: u32,
+        task_schema_id: String,
+    },
+    NoesisWaypointReflect {
         train_mazes: u32,
         validation_mazes: u32,
         test_mazes: u32,
@@ -456,6 +467,43 @@ impl TrainingJobSpec {
                     self.max_cuda_vram_bytes == 0
                         && self.max_trainable_parameters >= NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
                     "Waypoint Planner trainer requires CPU mode and sufficient parameter capacity"
+                );
+            }
+            (
+                2,
+                Some(TrainingJobConfig::NoesisWaypointReflect {
+                    train_mazes,
+                    validation_mazes,
+                    test_mazes,
+                    learning_rate_micros,
+                    task_schema_id,
+                }),
+            ) => {
+                ensure!(
+                    self.trainer_id == NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID
+                        && self.trainer_revision == NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION
+                        && self.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                        && self.architecture_revision == "2"
+                        && self.role == "reflector"
+                        && self.capability == "waypoint.reflect"
+                        && task_schema_id == NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID,
+                    "Durable waypoint Reflector jobs require the reviewed native Reflector contract"
+                );
+                ensure!(
+                    (16..=512).contains(train_mazes)
+                        && (8..=512).contains(validation_mazes)
+                        && (8..=512).contains(test_mazes)
+                        && (1..=50_000).contains(learning_rate_micros)
+                        && (1..=1_000).contains(&self.max_epochs)
+                        && self.max_epochs.checked_mul(*train_mazes)
+                            .and_then(|updates| updates.checked_mul(4))
+                            .is_some_and(|updates| updates <= 20_000 && updates <= self.max_updates),
+                    "Waypoint Reflector training configuration exceeds supported bounds"
+                );
+                ensure!(
+                    self.max_cuda_vram_bytes == 0
+                        && self.max_trainable_parameters >= NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT,
+                    "Waypoint Reflector trainer requires CPU mode and sufficient parameter capacity"
                 );
             }
             (
@@ -1428,6 +1476,11 @@ impl Store {
                 test_mazes,
                 ..
             }) => (*train_mazes, *test_mazes),
+            Some(TrainingJobConfig::NoesisWaypointReflect {
+                train_mazes,
+                test_mazes,
+                ..
+            }) => (*train_mazes * 4, *test_mazes * 4),
             Some(TrainingJobConfig::PraxisOrchestration {
                 train_episodes,
                 test_episodes,
@@ -1448,6 +1501,7 @@ impl Store {
         let update_multiplier = if current.spec.trainer_id == NOESIS_GRAPH_CRITIC_TRAINER_ID
             || current.spec.trainer_id == NOESIS_GRAPH_EXPLORER_TRAINER_ID
             || current.spec.trainer_id == NOESIS_WAYPOINT_PLANNER_TRAINER_ID
+            || current.spec.trainer_id == NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID
             || current.spec.role == "solver"
         {
             1
@@ -2012,6 +2066,8 @@ fn validate_runner_identity(trainer_id: &str, trainer_revision: &str) -> Result<
                 && trainer_revision == NOESIS_GRAPH_CRITIC_TRAINER_REVISION)
             || (trainer_id == NOESIS_WAYPOINT_PLANNER_TRAINER_ID
                 && trainer_revision == NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION)
+            || (trainer_id == NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID
+                && trainer_revision == NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION)
             || (trainer_id == PRAXIS_ORCHESTRATION_TRAINER_ID
                 && trainer_revision == PRAXIS_ORCHESTRATION_TRAINER_REVISION)
             || (trainer_id == PRAXIS_MAZE_DISPATCH_TRAINER_ID
@@ -2716,6 +2772,37 @@ mod tests {
         }
     }
 
+    fn noesis_waypoint_reflector_spec() -> TrainingJobSpec {
+        TrainingJobSpec {
+            format_version: 2,
+            capability: "waypoint.reflect".into(),
+            role: "reflector".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID.into(),
+            trainer_revision: NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisWaypointReflect {
+                train_mazes: 16,
+                validation_mazes: 8,
+                test_mazes: 8,
+                learning_rate_micros: 1_000,
+                task_schema_id: NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID.into(),
+            }),
+            dataset_sha256: sha256(b"waypoint-reflector-dataset"),
+            train_split_sha256: sha256(b"waypoint-reflector-train"),
+            validation_split_sha256: sha256(b"waypoint-reflector-validation"),
+            test_split_sha256: sha256(b"waypoint-reflector-test"),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed: 17,
+            max_epochs: 1,
+            max_updates: 64,
+            max_trainable_parameters: NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT,
+            max_wall_seconds: 3600,
+            max_cuda_vram_bytes: 0,
+        }
+    }
+
     #[test]
     fn paired_noesis_job_pins_lineage_and_requires_combined_cpu_budgets() {
         let pair = noesis_pair_spec();
@@ -2853,6 +2940,36 @@ mod tests {
         bad.max_trainable_parameters -= 1;
         assert!(bad.validate().is_err());
         let mut bad = planner;
+        bad.max_cuda_vram_bytes = 1;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn waypoint_reflector_job_pins_four_candidate_updates_schema_and_cpu_budget() {
+        let reflector = noesis_waypoint_reflector_spec();
+        reflector.validate().unwrap();
+        validate_runner_identity(
+            NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID,
+            NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION,
+        )
+        .unwrap();
+        let mut bad = reflector.clone();
+        bad.max_updates = 63;
+        assert!(bad.validate().is_err());
+        let mut bad = reflector.clone();
+        bad.capability = "waypoint.plan".into();
+        assert!(bad.validate().is_err());
+        let mut bad = reflector.clone();
+        if let Some(TrainingJobConfig::NoesisWaypointReflect { task_schema_id, .. }) =
+            bad.trainer_config.as_mut()
+        {
+            task_schema_id.push_str("-other");
+        }
+        assert!(bad.validate().is_err());
+        let mut bad = reflector.clone();
+        bad.max_trainable_parameters -= 1;
+        assert!(bad.validate().is_err());
+        let mut bad = reflector;
         bad.max_cuda_vram_bytes = 1;
         assert!(bad.validate().is_err());
     }

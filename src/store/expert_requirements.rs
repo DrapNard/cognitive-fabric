@@ -9,7 +9,9 @@ use crate::store::training_jobs::{
     NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID, NOESIS_GRAPH_PATH_TRAINER_REVISION,
     NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
     NOESIS_WAYPOINT_PLANNER_SCHEMA_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
-    NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+    NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION, NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT,
+    NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID, NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID,
+    NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
     PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
     PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
     PRAXIS_MAZE_DISPATCH_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
@@ -74,6 +76,37 @@ fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
                     && spec.max_trainable_parameters == NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT
                     && spec.max_cuda_vram_bytes == 0,
                 "Waypoint Planner requirement does not match its reviewed trainer and resource profile"
+            );
+        }
+        (
+            "waypoint.reflect",
+            "reflector",
+            Some(TrainingJobConfig::NoesisWaypointReflect {
+                train_mazes,
+                validation_mazes,
+                test_mazes,
+                task_schema_id,
+                ..
+            }),
+        ) => {
+            let expected_updates = train_mazes
+                .checked_mul(spec.max_epochs)
+                .and_then(|updates| updates.checked_mul(4))
+                .ok_or_else(|| anyhow::anyhow!("Expert requirement update count overflow"))?;
+            ensure!(
+                spec.trainer_id == NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID
+                    && spec.trainer_revision == NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION
+                    && spec.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                    && spec.architecture_revision == "2"
+                    && task_schema_id == NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID
+                    && (16..=512).contains(train_mazes)
+                    && (8..=512).contains(validation_mazes)
+                    && (8..=512).contains(test_mazes)
+                    && (1..=1_000).contains(&spec.max_epochs)
+                    && spec.max_updates == expected_updates
+                    && spec.max_trainable_parameters == NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT
+                    && spec.max_cuda_vram_bytes == 0,
+                "Waypoint Reflector requirement does not match the reviewed training profile"
             );
         }
         (
@@ -369,7 +402,8 @@ impl Store {
             .and_then(|config| match config {
                 TrainingJobConfig::NoesisGraphPath { task_schema_id, .. }
                 | TrainingJobConfig::NoesisGraphCritic { task_schema_id, .. }
-                | TrainingJobConfig::NoesisWaypointPlan { task_schema_id, .. } => {
+                | TrainingJobConfig::NoesisWaypointPlan { task_schema_id, .. }
+                | TrainingJobConfig::NoesisWaypointReflect { task_schema_id, .. } => {
                     Some(task_schema_id.as_str())
                 }
                 TrainingJobConfig::PraxisMazeDispatch { .. } => {
