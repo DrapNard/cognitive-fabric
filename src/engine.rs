@@ -67,6 +67,11 @@ fn native_noesis_candidate_schema_matches(
                 && manifest.task_schema_id.as_deref()
                     == Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID)
         }
+        "waypoint.plan" => {
+            cogfabric_jev_model::waypoint6x6_schema::candidate_matches_waypoint_planner(
+                capability, mechanism, manifest,
+            )
+        }
         _ => true,
     }
 }
@@ -7087,6 +7092,38 @@ mod tests {
             "path.explore",
             NoesisMechanism::Explorer,
             &explorer_manifest,
+        ));
+
+        let planner_model = ModularNoesisModel::new(
+            NoesisMechanism::Planner,
+            cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_OBSERVATION_WIDTH,
+            cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_CANDIDATE_WIDTH,
+            cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_HIDDEN_WIDTH,
+            cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_MESSAGE_WIDTH,
+            cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_OUTPUT_WIDTH,
+            &device,
+        )
+        .unwrap();
+        let planner_checkpoint = cogfabric_jev_model::checkpoint_bytes(&planner_model).unwrap();
+        let mut planner_manifest = ModularNoesisManifest::for_model(
+            "waypoint-planner-schema-fixture",
+            NoesisMechanism::Planner,
+            &planner_model,
+            1,
+            &planner_checkpoint,
+        );
+        planner_manifest.task_schema_id =
+            Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID.into());
+        planner_manifest.to_json_bytes().unwrap();
+        assert!(native_noesis_candidate_schema_matches(
+            "waypoint.plan",
+            NoesisMechanism::Planner,
+            &planner_manifest,
+        ));
+        assert!(!native_noesis_candidate_schema_matches(
+            "waypoint.plan",
+            NoesisMechanism::Reflector,
+            &planner_manifest,
         ));
     }
 

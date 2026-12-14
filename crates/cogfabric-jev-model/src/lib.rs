@@ -21,6 +21,7 @@ pub mod praxis_schema;
 pub mod praxis_task_schema;
 pub mod praxis_training_checkpoint;
 pub mod training_checkpoint;
+pub mod waypoint6x6_schema;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

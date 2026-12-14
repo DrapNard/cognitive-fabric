@@ -1,5 +1,21 @@
 # Current Rust implementation
 
+## Ordered-waypoint Planner task contract — 2026-12-14
+
+`crates/cogfabric-jev-model/src/waypoint6x6_schema.rs` now defines the exact
+6×6 task features, adjacency mask, Planner dimensions and action decoding used
+by the paired objective experiment. Its deterministic checker rejects invalid
+endpoints, unreachable waypoint segments, blocked or non-adjacent moves,
+repeated cells, and routes that miss the two waypoints in order. Planner
+experiment manifests now pin `jev.noesis.grid36-waypoint-planner/v1`, and
+registered `waypoint.plan` artifacts must match the Planner role and all five
+schema dimensions.
+
+The contract is groundwork only: no durable job profile prepares/registers
+these experiment artifacts, and ordinary Engine tasks do not yet route through
+this Planner. The one-epoch seed-17 Planner scored 0/8 complete routes, so this
+schema work does not establish useful learned planning.
+
 ## Planner and Reflector artifact export — 2026-12-14
 
 `research/jev-lab/src/bin/noesis_role_objectives.rs` can optionally persist the

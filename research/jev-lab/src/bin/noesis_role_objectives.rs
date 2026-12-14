@@ -1230,7 +1230,7 @@ fn manifest(
 ) -> Result<ModularNoesisManifest> {
     ensure!(model.parameter_count() > 0, "empty model");
     let bytes = checkpoint_bytes(model)?;
-    Ok(ModularNoesisManifest::for_model(
+    let mut manifest = ModularNoesisManifest::for_model(
         format!(
             "noesis.role-objectives.{}.seed-{seed}",
             role.canonical_name()
@@ -1239,7 +1239,12 @@ fn manifest(
         model,
         epochs as u64,
         &bytes,
-    ))
+    );
+    if role == NoesisMechanism::Planner {
+        manifest.task_schema_id =
+            Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID.into());
+    }
+    Ok(manifest)
 }
 
 #[cfg(test)]
@@ -1338,6 +1343,10 @@ mod tests {
         let device = Device::flex();
         let model = new_model(NoesisMechanism::Planner, &device).unwrap();
         let manifest = manifest(&model, NoesisMechanism::Planner, 17, 1).unwrap();
+        assert_eq!(
+            manifest.task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID)
+        );
         let record = write_role_artifact(&directory, 17, "planner", &model, &manifest).unwrap();
         let bytes = fs::read(&record.path).unwrap();
         use sha2::{Digest, Sha256};
