@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 
 pub const GRAPH_PATH_SCHEMA_ID: &str = "jev.noesis.graph64-shortest-path/v1";
+/// Separate artifact contract for a learned Explorer proposing a graph path.
+/// It shares the bounded graph observation/action tensor shape with Solver,
+/// while keeping role identity and future role-specific training revisions
+/// explicit in the manifest.
+pub const GRAPH_PATH_EXPLORER_SCHEMA_ID: &str = "jev.noesis.graph64-path-explorer/v1";
 /// Separate artifact contract for a learned Critic inspecting a graph-path
 /// proposal. It must not be used by Solver artifacts or Maze4x4 candidates.
 pub const GRAPH_PATH_CRITIC_SCHEMA_ID: &str = "jev.noesis.graph64-shortest-path-critic/v1";

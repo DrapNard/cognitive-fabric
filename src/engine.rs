@@ -57,6 +57,11 @@ fn native_noesis_candidate_schema_matches(
                 && manifest.task_schema_id.as_deref()
                     == Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID)
         }
+        "path.explore" => {
+            mechanism == NoesisMechanism::Explorer
+                && manifest.task_schema_id.as_deref()
+                    == Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID)
+        }
         "path.critic" => {
             mechanism == NoesisMechanism::Critic
                 && manifest.task_schema_id.as_deref()
@@ -6637,6 +6642,33 @@ mod tests {
             "path.solve",
             NoesisMechanism::Critic,
             &graph_manifest,
+        ));
+
+        let mut explorer_manifest = ModularNoesisManifest::for_model(
+            "graph-explorer-schema-fixture",
+            NoesisMechanism::Explorer,
+            &graph_model,
+            1,
+            &graph_checkpoint,
+        );
+        explorer_manifest.task_schema_id =
+            Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID.into());
+        assert!(native_noesis_candidate_schema_matches(
+            "path.explore",
+            NoesisMechanism::Explorer,
+            &explorer_manifest,
+        ));
+        assert!(!native_noesis_candidate_schema_matches(
+            "path.explore",
+            NoesisMechanism::Solver,
+            &explorer_manifest,
+        ));
+        explorer_manifest.task_schema_id =
+            Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID.into());
+        assert!(!native_noesis_candidate_schema_matches(
+            "path.explore",
+            NoesisMechanism::Explorer,
+            &explorer_manifest,
         ));
     }
 

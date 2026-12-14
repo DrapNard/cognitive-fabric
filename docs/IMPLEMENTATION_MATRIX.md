@@ -10182,3 +10182,16 @@ all-target suite reports 989 library passes, 2 ignored, 16 binary passes and all
 executed integration targets passing. Existing artifact-dependent and
 installed-client tests remain ignored. Interrupted/resumed and orphan-recovery
 boundaries plus automatic supervisor restart remain untested.
+
+## Graph-path Explorer contract boundary — Partial, 2026-12-14
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Bind a graph-path Explorer candidate to an exact native role and schema | Partial | `GRAPH_PATH_EXPLORER_SCHEMA_ID` identifies the bounded graph-path Explorer artifact contract; `native_noesis_candidate_schema_matches` accepts `path.explore` only for `NoesisMechanism::Explorer` with that schema; schema regression covers the accepted role/schema pairing and rejects mismatches | No graph Explorer trainer, trained candidate, task-scoped inference grant, normal Engine inference/fallback, artifact pin trace, or end-to-end execution exists yet; the tensor shape is shared with graph Solver and does not by itself establish Explorer competence |
+
+Validation for this slice: `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo test --all-targets` (exit 0; includes the
+1,023 root library tests and executed integration targets),
+`cargo clippy --all-targets -- -D warnings`, and `git diff --check` pass after
+rebuilding from the cleaned Rust build cache. Artifact-dependent and installed
+client tests remain ignored by their existing test configuration.
