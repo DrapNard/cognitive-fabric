@@ -63,9 +63,11 @@ Rust shortest-path checker decides acceptance. The task trace pins the
 selected artifact and records each source-node inference. The route fails
 closed on exhausted budgets and does not fall back after selecting a native
 candidate. The integration regression covers a reachable one-edge graph, an
-unreachable graph, and call-budget exhaustion. Wall-clock and cancellation
-behavior are bounded in code but do not yet have graph-route specific
-regressions.
+unreachable graph, and call-budget exhaustion. Dedicated Engine regressions
+also cover successful shared resource-pool admission/release, cancellation
+while queued behind an existing native resource lease, and wall-clock exhaustion
+while queued. Those cancellation/deadline cases exercise resource admission;
+they do not independently force cancellation during active model inference.
 
 A real end-to-end run reused the completed 8/4/4-graph durable job (seed
 94422, 16 updates, 12,731 parameters, same-runner held-out score 1/4),

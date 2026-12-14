@@ -5745,13 +5745,14 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn selected_graph_solver_executes_and_uses_the_compiled_path_verifier() {
+    fn graph_solver_candidate_fixture() -> (
+        crate::store::native_candidates::NativeModelCandidate,
+        Vec<u8>,
+    ) {
         use cogfabric_jev_model::modular_noesis::{
             encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
         };
 
-        let store = Arc::new(Store::in_memory().unwrap());
         let device = cogfabric_jev_model::cpu_device();
         let model = ModularNoesisModel::new(
             NoesisMechanism::Solver,
@@ -5792,6 +5793,54 @@ mod tests {
             state: "inactive".into(),
             created: 1.0,
         };
+        (candidate, bundle)
+    }
+
+    fn graph_resource_configuration(max_wait_ms: u64) -> crate::resource_scheduler::Configuration {
+        use crate::resource_scheduler::{Allocation, Configuration, Settings};
+
+        Configuration {
+            settings: Settings {
+                label: "graph.solver.test".into(),
+                capacity: Allocation {
+                    compute_slots: 1,
+                    host_memory_bytes: 2_000_000,
+                    device_memory_bytes: 0,
+                },
+                max_pending: 4,
+                max_wait_ms,
+                max_execution_ms: 5_000,
+                scheduling: None,
+            },
+            allocation: Allocation {
+                compute_slots: 1,
+                host_memory_bytes: 1_000_000,
+                device_memory_bytes: 0,
+            },
+            residents: vec![],
+            working_profiles: vec![],
+            gpu_observation: None,
+        }
+    }
+
+    fn graph_engine_with_config(store: Arc<Store>, config: Config) -> Engine {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let (candidate, bundle) = graph_solver_candidate_fixture();
+        Engine::new(config, store)
+            .with_registered_modular_noesis_candidates(
+                [(NoesisMechanism::Solver, (candidate, bundle))].into(),
+                true,
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn selected_graph_solver_executes_and_uses_the_compiled_path_verifier() {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (candidate, bundle) = graph_solver_candidate_fixture();
         let engine = Engine::new(Config::default(), store.clone())
             .with_registered_modular_noesis_candidates(
                 [(NoesisMechanism::Solver, (candidate.clone(), bundle.clone()))].into(),
@@ -5871,6 +5920,182 @@ mod tests {
             .unwrap()
             .iter()
             .any(|event| event["kind"] == "verification"));
+    }
+
+    #[tokio::test]
+    async fn graph_solver_dispatches_through_and_releases_the_shared_resource_pool() {
+        let store = Arc::new(Store::in_memory().unwrap());
+        let engine = graph_engine_with_config(
+            store.clone(),
+            Config {
+                resource_admission: Some(graph_resource_configuration(1_000)),
+                ..Config::default()
+            },
+        );
+        let pool = engine.configured_resource_pool().unwrap().unwrap();
+
+        let outcome = engine
+            .run(
+                r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.calls, 1);
+        assert!(store.task(&outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "native_graph_path_step"));
+        assert!(pool.snapshot().unwrap().reservations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn graph_solver_cancellation_removes_its_waiting_resource_reservation() {
+        use crate::resource_scheduler::Allocation;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let engine = graph_engine_with_config(
+            store.clone(),
+            Config {
+                resource_admission: Some(graph_resource_configuration(5_000)),
+                ..Config::default()
+            },
+        );
+        let pool = engine.configured_resource_pool().unwrap().unwrap();
+        let blocker_task = store.create_task("resource blocker", "research").unwrap();
+        let blocker = pool
+            .acquire_native_jev(
+                &blocker_task,
+                Allocation {
+                    compute_slots: 1,
+                    host_memory_bytes: 2_000_000,
+                    device_memory_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let task_engine = engine.clone();
+        let running = tokio::spawn(async move {
+            task_engine
+                .run_until(
+                    r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                    "research",
+                    async move {
+                        let _ = cancel_rx.await;
+                    },
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if pool
+                    .snapshot()
+                    .unwrap()
+                    .reservations
+                    .iter()
+                    .any(|reservation| {
+                        reservation.task_id != blocker_task
+                            && reservation.phase == crate::resource_scheduler::Phase::Waiting
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("graph task should wait behind the shared native resource lease");
+        cancel_tx.send(()).unwrap();
+        let outcome = running.await.unwrap();
+
+        assert_eq!(outcome.status, "cancelled");
+        assert_eq!(outcome.calls, 0);
+        assert!(store.task(&outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["kind"] != "native_graph_path_step"));
+        assert_eq!(pool.snapshot().unwrap().reservations.len(), 1);
+        blocker.release().unwrap();
+        assert!(pool.snapshot().unwrap().reservations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn graph_solver_wall_clock_exhaustion_removes_its_waiting_resource_reservation() {
+        use crate::resource_scheduler::Allocation;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let engine = graph_engine_with_config(
+            store.clone(),
+            Config {
+                max_wall_seconds: 1,
+                resource_admission: Some(graph_resource_configuration(5_000)),
+                ..Config::default()
+            },
+        );
+        let pool = engine.configured_resource_pool().unwrap().unwrap();
+        let blocker_task = store.create_task("resource blocker", "research").unwrap();
+        let blocker = pool
+            .acquire_native_jev(
+                &blocker_task,
+                Allocation {
+                    compute_slots: 1,
+                    host_memory_bytes: 2_000_000,
+                    device_memory_bytes: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let (never_cancel_tx, never_cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let running = tokio::spawn(async move {
+            engine
+                .run_until(
+                    r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                    "research",
+                    async move {
+                        let _ = never_cancel_rx.await;
+                    },
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if pool
+                    .snapshot()
+                    .unwrap()
+                    .reservations
+                    .iter()
+                    .any(|reservation| {
+                        reservation.task_id != blocker_task
+                            && reservation.phase == crate::resource_scheduler::Phase::Waiting
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("graph task should wait behind the shared native resource lease");
+        let outcome = running.await.unwrap();
+        drop(never_cancel_tx);
+
+        assert_eq!(outcome.status, "exhausted");
+        assert_eq!(outcome.calls, 0);
+        assert!(store.task(&outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["kind"] != "native_graph_path_step"));
+        assert_eq!(pool.snapshot().unwrap().reservations.len(), 1);
+        blocker.release().unwrap();
+        assert!(pool.snapshot().unwrap().reservations.is_empty());
     }
 
     #[tokio::test]

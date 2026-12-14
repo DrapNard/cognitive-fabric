@@ -138,12 +138,17 @@ one-edge `path:` request in RESEARCH mode (1 call, 1 cycle). The result verifies
 the lifecycle bridge only; the tiny task and 1/4 held-out score do not establish
 learned graph-path competence. A fixture-based Engine regression additionally
 covers an unreachable graph and call-budget exhaustion without BFS fallback.
+Further Engine regressions cover successful shared resource-pool admission and
+lease release, cancellation while waiting behind an occupied native resource
+lease, and wall-clock exhaustion in that same queued state. Active-inference
+cancellation remains without a graph-route-specific regression.
 
-**Next verifiable slice:** add graph-route regressions for cancellation,
-wall-clock exhaustion and shared resource-pool admission, then broaden the
-registered expert route beyond this graph Solver. Do not relabel Maze4x4
-artifacts or let registration imply activation. Do not add automatic restart
-unless its ownership and operator gates are enforceable.
+**Next verifiable slice:** broaden the selected native expert route beyond the
+graph Solver, with an explicit versioned task schema, exact artifact pins,
+resource admission, independent verification, and in-flight replacement and
+rollback coverage. Keep active-inference cancellation as a separate test gap.
+Do not relabel Maze4x4 artifacts or let registration imply activation. Do not
+add automatic restart unless its ownership and operator gates are enforceable.
 Other Praxis trainer profiles remain unsupported.
 
 Evidence to advance: `src/training_supervisor.rs`,
