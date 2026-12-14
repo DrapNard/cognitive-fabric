@@ -17,8 +17,13 @@ attestation exists, the snapshot and teacher remain project-authored, and the
 legacy direct report-recording action remains metadata-only. It does not
 establish independent evaluation, neural competence or safety. Store tests
 cover receipt binding, approval enforcement, retained inactive state and the
-schema-24/25 migration path; end-to-end execution against an actual trained
-candidate remains to be run.
+schema-24→26 migration path. The full CLI workflow ran on the retained trained
+Praxis v2 candidate in a disposable copy: 15/18 project-teacher matches,
+18/18 feasible routes, 18 CPU calls, and a persisted receipt observed on
+reopen; the candidate remained inactive. The evaluator's internal timer was
+3 ms versus 6,128 ms total host-observed process time. The fixture and teacher
+are still project-authored; this run validates wiring and receipt persistence,
+not independent quality or safety.
 
 ## Typed non-maze graph-path task contract — 2026-12-14
 

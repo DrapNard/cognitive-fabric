@@ -74,6 +74,23 @@ trusted execution attestation or independent evaluation. Recording still
 requires explicit approval and Rust replays every case before appending the
 immutable report and optional receipt.
 
+On 2026-12-14, the new command ran the actual evaluator against inactive
+Praxis candidate `4732360f-e90c-4816-850f-46e3f50e6360` v2, artifact SHA-256
+`1b37eb4b1ed95b3f16aa959b4ebaf98b946bc302c5ce452f27c813b7e76f318e`, in a
+disposable copy of the isolated smoke registry. It recorded evaluation
+`059d436a-60cd-46ec-b185-45134a348b96`: 15/18 project-teacher matches,
+18/18 feasible routes, 18 CPU inference calls, and a 6,128 ms host-observed
+total for the two evaluator processes (the evaluator's internal inference
+timer was 3 ms). The persisted receipt binds evaluator SHA-256
+`39807479e785a679ac81b0d27c0e366e83b977478c14df350867199e16624255`, snapshot
+SHA-256 `28f2640c79be62f67d9eae4185f098824c58aecccdfc6867e74902974abf263e`,
+and report SHA-256
+`e0286212a43efb3f7603bd793101b35f95da7daa0c1602363e7d0d47a9f40d63`.
+Reopening the registry verified receipt integrity and showed the candidate
+still inactive. This confirms the local CLI-to-evaluator-to-ledger workflow;
+the 18 synthetic cases and teacher remain project-authored and the score does
+not establish independent competence or safety.
+
 The standalone evaluator was run on the retained trained Praxis v2 artifact
 (SHA-256 `1b37eb4b…e76f318e`) and fixed snapshot SHA-256
 `28f2640c…abf263e`: 15/18 teacher matches and 18/18 feasible selected routes.

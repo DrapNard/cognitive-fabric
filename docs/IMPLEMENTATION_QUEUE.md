@@ -45,8 +45,11 @@ and each route decision from the exact inactive candidate artifact before
 recording a caller-supplied report. The direct report-recording action remains
 metadata-only. A separate operator-approved subprocess path now records
 bounded local host-observed execution evidence for the exact evaluator and
-report, but it does not provide trusted attestation; the cases and teacher
-remain project-authored.
+report, but it does not provide trusted attestation. That path now ran against
+the retained trained Praxis v2 artifact in a disposable registry copy, recorded
+15/18 teacher matches and 18/18 feasible routes, and verified the persisted
+receipt after reopen while the candidate remained inactive. The cases and
+teacher remain project-authored.
 
 **Next verifiable slice:** add an externally reviewed route snapshot; improve
 standalone Solver performance without
