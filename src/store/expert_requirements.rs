@@ -827,6 +827,33 @@ mod tests {
         assert!(store
             .create_training_job_from_expert_requirement(&requirement.id)
             .is_err());
+        let runner_root = std::env::temp_dir().join(format!(
+            "graph-explorer-requirement-runner-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        store
+            .register_training_runner(
+                NOESIS_GRAPH_EXPLORER_TRAINER_ID,
+                NOESIS_GRAPH_EXPLORER_TRAINER_REVISION,
+                b"\x7fELF-reviewed-Explorer-runner-fixture",
+                &runner_root,
+            )
+            .unwrap();
+        let job = store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .unwrap();
+        assert_eq!(job.spec_sha256, requirement.requirement_sha256);
+        assert_eq!(job.spec.capability, "path.explore");
+        assert_eq!(job.spec.role, "explorer");
+        let repeated = store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .unwrap();
+        assert_eq!(repeated.id, job.id);
+        std::fs::remove_dir_all(runner_root).unwrap();
         let mut invalid = spec;
         invalid.capability = "path.solve".into();
         assert!(validate_spec(&invalid).is_err());
