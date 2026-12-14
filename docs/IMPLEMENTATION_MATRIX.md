@@ -9756,17 +9756,24 @@ checkpoint blob is published and synced, before the SQLite state transition.
 as a child test process, waits for that barrier, kills the child, then confirms
 the job remains `running` with no checkpoint reference/event and the exact blob
 survives. Retrying adoption from the parent reuses that blob, checkpoints the
-job, and records one event. The barrier is compiled only under `cfg(test)`.
+job, and records one event. The shared barrier also covers the completion
+transaction: `process_death_after_training_result_publication_is_retryable`
+kills a child after both result/evaluation blobs have been synced, confirms the
+job remains checkpointed without a result or completion event, then retries and
+verifies both blobs and exactly one completion event. The barrier is compiled
+only under `cfg(test)`.
 
 `tests/training_job_recovery_cli.rs` independently verifies the exact orphan
 checkpoint is adopted by the CLI and used to resume the pinned Noesis runner.
-Together, the store crash-window test and CLI recovery test cover file
-publication before transaction commit and subsequent recovery. They do not
-cover process death at every other training transition or automatic restart.
+Together, the store crash-window tests and CLI recovery test cover checkpoint
+adoption and completion file publication before transaction commit, plus
+subsequent retry and orphan recovery. They do not cover process death at every
+other training transition or automatic restart.
 
-Validation: `cargo test --lib
-process_death_after_checkpoint_blob_publication_is_retryable`,
-`cargo test --test training_job_recovery_cli`, `cargo fmt --all -- --check`,
-`cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings`, and
-`cargo test --all-targets` passed. The root suite retains existing ignored
-artifact-dependent and installed-client tests.
+Validation: both crash-window regressions pass with
+`cargo test --lib process_death_after_ -- --nocapture`. The full
+`cargo fmt --all -- --check`, `cargo check --all-targets`,
+`cargo test --all-targets`, and `cargo clippy --all-targets -- -D warnings`
+checks pass; the library suite ran 987 tests. The all-target run retains
+existing ignored artifact-dependent and installed-client tests. No live
+provider, physical-memory behavior or automatic supervisor restart was tested.

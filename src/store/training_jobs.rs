@@ -863,7 +863,7 @@ impl Store {
         let digest = sha256(bytes);
         publish_checkpoint(checkpoint_root, id, &digest, bytes)?;
         #[cfg(test)]
-        checkpoint_publication_test_barrier()?;
+        training_publication_test_barrier()?;
         self.transition_with_checkpoint(id, expected_revision, &digest, bytes.len() as u64, step)
     }
 
@@ -1300,6 +1300,8 @@ impl Store {
         result_json: String,
     ) -> Result<TrainingJob> {
         let result: serde_json::Value = serde_json::from_str(&result_json)?;
+        #[cfg(test)]
+        training_publication_test_barrier()?;
         self.transition_record(JobTransition {
             id,
             expected_revision,
@@ -1407,8 +1409,8 @@ impl Store {
 }
 
 #[cfg(test)]
-fn checkpoint_publication_test_barrier() -> Result<()> {
-    let Some(marker) = std::env::var_os("CGF_TEST_CHECKPOINT_PUBLICATION_BARRIER") else {
+fn training_publication_test_barrier() -> Result<()> {
+    let Some(marker) = std::env::var_os("CGF_TEST_TRAINING_PUBLICATION_BARRIER") else {
         return Ok(());
     };
     let mut file = fs::OpenOptions::new()
@@ -1417,7 +1419,7 @@ fn checkpoint_publication_test_barrier() -> Result<()> {
         .mode(0o600)
         .open(marker)?;
     use std::io::Write;
-    file.write_all(b"checkpoint published")?;
+    file.write_all(b"training artifacts published")?;
     file.sync_all()?;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -1800,6 +1802,28 @@ mod tests {
             max_wall_seconds: 3600,
             max_cuda_vram_bytes: MAX_CUDA_VRAM_BYTES,
         }
+    }
+
+    fn result_fixture() -> (TrainingResult, Vec<u8>, Vec<u8>) {
+        let artifact = b"trained model checkpoint artifact".to_vec();
+        let evaluation = serde_json::to_vec(&serde_json::json!({
+            "evaluator_id": "heldout.fixed.v1",
+            "held_out_examples": 12,
+            "metric_name": "success_rate",
+            "metric_value": 0.5
+        }))
+        .unwrap();
+        let result = TrainingResult {
+            artifact_sha256: sha256(&artifact),
+            artifact_bytes: artifact.len() as u64,
+            evaluation_sha256: sha256(&evaluation),
+            evaluation_bytes: evaluation.len() as u64,
+            evaluator_id: "heldout.fixed.v1".into(),
+            held_out_examples: 12,
+            metric_name: "success_rate".into(),
+            metric_value: 0.5,
+        };
+        (result, artifact, evaluation)
     }
 
     fn noesis_pair_spec() -> TrainingJobSpec {
@@ -2511,7 +2535,7 @@ mod tests {
         const CHILD_DB: &str = "CGF_TEST_CHECKPOINT_CHILD_DB";
         const CHILD_JOB: &str = "CGF_TEST_CHECKPOINT_CHILD_JOB";
         const CHILD_ROOT: &str = "CGF_TEST_CHECKPOINT_CHILD_ROOT";
-        const BARRIER: &str = "CGF_TEST_CHECKPOINT_PUBLICATION_BARRIER";
+        const BARRIER: &str = "CGF_TEST_TRAINING_PUBLICATION_BARRIER";
 
         if let Some(database) = std::env::var_os(CHILD_DB) {
             let id = std::env::var(CHILD_JOB).unwrap();
@@ -2621,6 +2645,150 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].payload["step"], 1);
         drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn process_death_after_training_result_publication_is_retryable() {
+        const CHILD_DB: &str = "CGF_TEST_RESULT_CHILD_DB";
+        const CHILD_JOB: &str = "CGF_TEST_RESULT_CHILD_JOB";
+        const CHILD_ROOT: &str = "CGF_TEST_RESULT_CHILD_ROOT";
+        const BARRIER: &str = "CGF_TEST_TRAINING_PUBLICATION_BARRIER";
+
+        if let Some(database) = std::env::var_os(CHILD_DB) {
+            let id = std::env::var(CHILD_JOB).unwrap();
+            let artifact_root = PathBuf::from(std::env::var_os(CHILD_ROOT).unwrap());
+            let store = Store::open(&PathBuf::from(database)).unwrap();
+            let job = store.training_job(&id).unwrap();
+            let (result, artifact, evaluation) = result_fixture();
+            store
+                .finish_training_job(
+                    &id,
+                    job.revision,
+                    result,
+                    &artifact,
+                    &evaluation,
+                    &artifact_root,
+                )
+                .unwrap();
+            panic!("training result publication barrier did not stop the child");
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("training-result-crash-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let database = root.join("fabric.sqlite3");
+        let artifact_root = root.join("training-checkpoints");
+        let store = Store::open(&database).unwrap();
+        let job = store.create_training_job(spec()).unwrap();
+        let running = store
+            .start_training_job(&job.id, job.revision, &artifact_root)
+            .unwrap();
+        let checkpointed = store
+            .checkpoint_training_job(
+                &job.id,
+                running.revision,
+                5,
+                b"durable pre-completion checkpoint",
+                &artifact_root,
+            )
+            .unwrap();
+        drop(store);
+
+        let (result, artifact, evaluation) = result_fixture();
+        let marker = root.join("training-result-published");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "process_death_after_training_result_publication_is_retryable",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, &database)
+            .env(CHILD_JOB, &job.id)
+            .env(CHILD_ROOT, &artifact_root)
+            .env(BARRIER, &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(None) if marker.exists() => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out waiting for the published result barrier");
+                }
+                Ok(Some(status)) => {
+                    panic!("result child exited before publication barrier: {status}")
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("failed to inspect result child: {error}");
+                }
+            }
+        }
+
+        let artifact_path = artifact_root
+            .join(&job.id)
+            .join(format!("{}.artifact", result.artifact_sha256));
+        let evaluation_path = artifact_root
+            .join(&job.id)
+            .join(format!("{}.evaluation", result.evaluation_sha256));
+        assert_eq!(fs::read(&artifact_path).unwrap(), artifact);
+        assert_eq!(fs::read(&evaluation_path).unwrap(), evaluation);
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+
+        let store = Store::open(&database).unwrap();
+        let unchanged = store.training_job(&job.id).unwrap();
+        assert_eq!(unchanged.revision, checkpointed.revision);
+        assert_eq!(unchanged.state, TrainingJobState::Checkpointed);
+        assert_eq!(unchanged.result_json, None);
+        let events = store.training_job_events(&job.id).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "completed")
+                .count(),
+            0
+        );
+
+        let completed = store
+            .finish_training_job(
+                &job.id,
+                checkpointed.revision,
+                result,
+                &artifact,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(completed.state, TrainingJobState::Completed);
+        assert_eq!(
+            store
+                .read_training_job_blob(&completed, "artifact", &artifact_root)
+                .unwrap(),
+            artifact
+        );
+        assert_eq!(
+            store
+                .read_training_job_blob(&completed, "evaluation", &artifact_root)
+                .unwrap(),
+            evaluation
+        );
+        let events = store.training_job_events(&job.id).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "completed")
+                .count(),
+            1
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
