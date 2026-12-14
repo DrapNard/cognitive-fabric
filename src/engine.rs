@@ -6130,6 +6130,7 @@ mod tests {
     #[tokio::test]
     async fn graph_solver_cancellation_during_inference_retains_resources_until_worker_exits() {
         use crate::resource_scheduler::Phase;
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
 
         let store = Arc::new(Store::in_memory().unwrap());
         let mut engine = graph_engine_with_config(
@@ -6141,6 +6142,15 @@ mod tests {
         );
         let pool = engine.configured_resource_pool().unwrap().unwrap();
         let slots = engine.experimental_jev_slots.clone();
+        let registry = engine.modular_noesis_models.as_ref().unwrap().clone();
+        let original = registry
+            .read()
+            .unwrap()
+            .get(&NoesisMechanism::Solver)
+            .unwrap()
+            .clone();
+        let original_candidate = original.native_candidate.clone().unwrap();
+        let original_artifact_sha256 = original.artifact_sha256.clone();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let gate = Arc::new(NativeGraphInferenceTestGate {
             started: tokio::sync::Notify::new(),
@@ -6171,6 +6181,29 @@ mod tests {
         assert_eq!(reservations[0].phase, Phase::Dispatched);
         assert_eq!(slots.available_permits(), 0);
 
+        let (mut replacement_candidate, replacement_bundle) = graph_solver_candidate_fixture();
+        replacement_candidate.id = uuid::Uuid::new_v4().to_string();
+        replacement_candidate.version = 2;
+        let (manifest_bytes, checkpoint_bytes) =
+            cogfabric_jev_model::modular_noesis::decode_artifact_bundle(&replacement_bundle)
+                .unwrap();
+        let replacement_model =
+            cogfabric_jev_model::modular_noesis::LoadedModularNoesis::load_bytes_flex(
+                &manifest_bytes,
+                &checkpoint_bytes,
+            )
+            .unwrap();
+        registry.write().unwrap().insert(
+            NoesisMechanism::Solver,
+            LoadedNoesisMechanism {
+                model: Arc::new(replacement_model),
+                artifact_sha256: replacement_candidate.artifact_sha256.clone(),
+                native_candidate: Some((replacement_candidate.id.clone(), 2)),
+                native_capability: Some("path.solve".into()),
+                native_selection: None,
+            },
+        );
+
         cancel_tx.send(()).unwrap();
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), running)
             .await
@@ -6178,9 +6211,39 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.status, "cancelled");
         assert_eq!(outcome.calls, 1);
+        let task_pin = store.task(&outcome.task_id).unwrap();
+        let task_pin = task_pin["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["kind"] == "native_graph_path_task_pin")
+            .unwrap();
+        assert_eq!(task_pin["payload"]["candidate_id"], original_candidate.0);
+        assert_eq!(
+            task_pin["payload"]["candidate_version"],
+            original_candidate.1
+        );
+        assert_eq!(
+            task_pin["payload"]["artifact_sha256"],
+            original_artifact_sha256
+        );
         let reservations = pool.snapshot().unwrap().reservations;
         assert_eq!(reservations.len(), 1);
         assert_eq!(reservations[0].phase, Phase::Dispatched);
+
+        registry
+            .write()
+            .unwrap()
+            .insert(NoesisMechanism::Solver, original.clone());
+        assert_eq!(
+            registry
+                .read()
+                .unwrap()
+                .get(&NoesisMechanism::Solver)
+                .unwrap()
+                .native_candidate,
+            Some(original_candidate)
+        );
 
         release_tx.send(()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {

@@ -144,15 +144,17 @@ lease, and wall-clock exhaustion in that same queued state. A worker-ownership
 regression also proves detached cleanup retains the local slot and resource
 lease until compute exits. A route-specific active-inference cancellation test
 now gates the real worker, verifies the task returns cancelled while the local
-slot and dispatched resource lease remain retained, then releases the worker
-and verifies cleanup completes without recording a route step.
+slot and dispatched resource lease remain retained, swaps the loaded map to a
+second candidate and back, and checks the in-flight task's exact original
+candidate/version/artifact pin before releasing the worker. Durable selection
+and reload during that active task remain untested.
 
 **Next verifiable slice:** broaden the selected native expert route beyond the
 graph Solver, with an explicit versioned task schema, exact artifact pins,
 resource admission, independent verification, and in-flight replacement and
-rollback coverage. Active-inference cancellation and detached cleanup are
-covered for the graph Solver, but other expert routes still need lifecycle
-coverage.
+rollback coverage across task families. The graph route now has map-level
+in-flight pin/rollback and cancellation coverage; selection-driven in-flight
+replacement and other expert routes still need lifecycle coverage.
 Do not relabel Maze4x4 artifacts or let registration imply activation. Do not
 add automatic restart unless its ownership and operator gates are enforceable.
 Other Praxis trainer profiles remain unsupported.

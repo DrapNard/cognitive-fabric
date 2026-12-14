@@ -71,8 +71,12 @@ they do not independently force the Engine route's cancellation signal during
 active model inference. `graph_solver_cancellation_during_inference_retains_resources_until_worker_exits`
 now gates the real worker after dispatch, cancels the task, verifies the
 cancelled outcome returns while the local slot and shared lease remain held,
-then releases the worker and verifies both are reclaimed without recording a
-route step. `detached_graph_inference_worker_retains_slots_until_compute_finishes`
+swaps the loaded role map to a second candidate and rolls it back while the
+worker remains active, and verifies the task trace stays pinned to its original
+candidate, version and artifact. It then releases the worker and verifies both
+resources are reclaimed without recording a route step. This map-snapshot test
+does not exercise the durable selection/reload transaction.
+`detached_graph_inference_worker_retains_slots_until_compute_finishes`
 separately verifies detached cleanup ownership.
 
 A real end-to-end run reused the completed 8/4/4-graph durable job (seed
