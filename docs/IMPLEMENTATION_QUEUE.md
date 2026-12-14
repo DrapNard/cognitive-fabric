@@ -27,12 +27,14 @@ that cycle on dispatch and then execute a Solver or pair over budget.
 
 The graph-path schema now has a distinct Critic proposal input contract, and
 `research/jev-lab/src/bin/noesis_graph_critic.rs` trains/reloads a separate
-CPU artifact on deterministic route corruptions. The bounded 32/8/8-graph
-smoke scored 24/32, exactly the always-revise baseline, and rejected every
-valid held-out route. Treat the trainer as pipeline evidence only. It has no
-resume or durable job support; there is still no graph Critic pair registry,
-Engine route, or learned message path. Ordinary graph tasks still use only the
-selected Solver and compiled verifier.
+CPU artifact on deterministic route corruptions. Its optimizer checkpoint
+resume pins trainer, architecture, seed, update count and split hashes; a
+regression compares resumed with uninterrupted training. The bounded
+32/8/8-graph smoke scored 24/32, exactly the always-revise baseline, and
+rejected every valid held-out route. Treat the trainer as pipeline evidence
+only. It has no durable job support; there is still no graph Critic pair
+registry, Engine route, or learned message path. Ordinary graph tasks still
+use only the selected Solver and compiled verifier.
 
 A durable CPU job trained Praxis v2 from 512/128/128 generated
 train/validation/test examples (5,120 updates); the same-runner held-out
@@ -60,8 +62,8 @@ the retained trained Praxis v2 artifact in a disposable registry copy, recorded
 receipt after reopen while the candidate remained inactive. The cases and
 teacher remain project-authored.
 
-**Next verifiable slice:** make graph Critic training resumable and create a
-durable graph Critic job/profile with exact dataset/trainer/checkpoint pins,
+**Next verifiable slice:** create a durable graph Critic job/profile with exact
+dataset/trainer/checkpoint pins,
 then register it as an inactive artifact. Follow with a durable Solver/Critic
 pair binding and optional bounded Engine route. Charge both role calls to the
 original task budget, preserve exact pair/artifact pins through replacement

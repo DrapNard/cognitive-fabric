@@ -10,6 +10,8 @@ use burn::{
     module::Module,
     nn::loss::{BinaryCrossEntropyLossConfig, CrossEntropyLossConfig},
     optim::{AdamConfig, GradientsParams},
+    store::ModuleRecord,
+    tensor::Bytes,
     tensor::{Device, Int, Tensor, TensorData},
 };
 use clap::Parser;
@@ -24,6 +26,10 @@ use cogfabric_jev_model::{
         LoadedModularNoesis, ModularNoesisManifest, ModularNoesisModel, ModularNoesisTrainInput,
         NoesisMechanism, MODULAR_NOESIS_ARCHITECTURE_ID, MODULAR_NOESIS_ARTIFACT_VERSION,
     },
+    training_checkpoint::{
+        decode_noesis_training_checkpoint, encode_noesis_training_checkpoint,
+        NoesisTrainingCheckpointMetadata, CHECKPOINT_FORMAT_VERSION, MAX_CHECKPOINT_STATE_BYTES,
+    },
 };
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
@@ -32,6 +38,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, VecDeque},
     fs,
+    io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::Instant,
@@ -44,8 +51,9 @@ const MAX_UPDATES: usize = 20_000;
 const MAX_EPOCHS: usize = 1_000;
 const REASONING_STEPS: usize = 3;
 const DIAGNOSIS_WEIGHT: f32 = 0.1;
+const CHECKPOINT_INTERVAL_UPDATES: usize = 8;
 
-#[derive(Parser, Debug)]
+#[derive(Clone, Parser, Debug)]
 #[command(about = "Train/evaluate a native Noesis Critic on graph-path proposals")]
 struct Args {
     /// Print the pinned trainer descriptor.
@@ -66,6 +74,12 @@ struct Args {
     epochs: usize,
     #[arg(long, default_value_t = 0.001)]
     learning_rate: f64,
+    /// Atomically persist versioned model and Adam state at bounded intervals.
+    #[arg(long)]
+    checkpoint_state: Option<PathBuf>,
+    /// Resume from an identity-checked optimizer checkpoint.
+    #[arg(long)]
+    resume_state: Option<PathBuf>,
     #[arg(long)]
     expected_dataset_sha256: Option<String>,
     #[arg(long)]
@@ -174,6 +188,13 @@ struct Example {
     diagnosis: Vec<f32>,
 }
 
+#[derive(Clone, Copy)]
+struct UpdateRange {
+    start: usize,
+    end: usize,
+    planned: usize,
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.describe {
@@ -250,20 +271,31 @@ fn main() -> Result<()> {
     train_device.seed(args.seed);
     let mut model = new_model(&train_device)?;
     let mut optimizer = AdamConfig::new().init();
+    let mut completed_updates = 0usize;
+    if let Some(resume_path) = &args.resume_state {
+        let checkpoint = decode_noesis_training_checkpoint(&read_checkpoint_state(resume_path)?)?;
+        validate_checkpoint_identity(&checkpoint.metadata, &args, &dataset, updates, train.len())?;
+        model = model.try_load_record(ModuleRecord::from_bytes(Bytes::from_bytes_vec(
+            checkpoint.model_state,
+        ))?)?;
+        optimizer = optimizer.from_bytes(Bytes::from_bytes_vec(checkpoint.optimizer_state))?;
+        completed_updates = checkpoint.metadata.completed_updates as usize;
+    }
     let train_loss_start = mean_loss(&model, &train, &train_device)?;
     let started = Instant::now();
-    let mut order = (0..train.len()).collect::<Vec<_>>();
-    let mut rng = ChaCha8Rng::seed_from_u64(args.seed ^ 0x4352_4954_4943);
-    for _epoch in 0..args.epochs {
-        deterministic_shuffle(&mut order, &mut rng);
-        for index in &order {
-            let loss = example_loss(&model, &train[*index], &train_device)?;
-            let value = loss.clone().into_scalar::<f32>();
-            ensure!(value.is_finite(), "non-finite graph Critic training loss");
-            let gradients = GradientsParams::from_grads(loss.backward(), &model);
-            model = optimizer.step(args.learning_rate, model, gradients);
-        }
-    }
+    train_updates(
+        &args,
+        &train,
+        &dataset,
+        &train_device,
+        &mut model,
+        &mut optimizer,
+        UpdateRange {
+            start: completed_updates,
+            end: updates,
+            planned: updates,
+        },
+    )?;
     let training_seconds = started.elapsed().as_secs_f64();
     let train_loss_end = mean_loss(&model, &train, &train_device)?;
     let validation_loss = mean_loss(&model, &validation, &train_device)?;
@@ -348,7 +380,7 @@ fn descriptor(parameter_count: usize) -> Descriptor {
         max_graphs_per_split: MAX_GRAPHS_PER_SPLIT,
         max_optimizer_updates: MAX_UPDATES,
         positives_per_graph: 1,
-        supports_resume: false,
+        supports_resume: true,
     }
 }
 
@@ -362,6 +394,199 @@ fn new_model(device: &Device) -> Result<ModularNoesisModel> {
         GRAPH_PATH_OUTPUT_WIDTH,
         device,
     )
+}
+
+fn train_updates(
+    args: &Args,
+    train: &[Example],
+    dataset: &DatasetIdentity,
+    device: &Device,
+    model: &mut ModularNoesisModel,
+    optimizer: &mut burn::optim::ModuleOptimizer,
+    update_range: UpdateRange,
+) -> Result<()> {
+    let UpdateRange {
+        start: start_update,
+        end: end_update,
+        planned: planned_updates,
+    } = update_range;
+    ensure!(
+        !train.is_empty()
+            && start_update <= planned_updates
+            && start_update <= end_update
+            && end_update <= planned_updates
+            && planned_updates <= MAX_UPDATES
+            && planned_updates == args.epochs.saturating_mul(train.len()),
+        "invalid graph Critic training update cursor"
+    );
+    let mut order = (0..train.len()).collect::<Vec<_>>();
+    let mut rng = ChaCha8Rng::seed_from_u64(args.seed ^ 0x4352_4954_4943);
+    let mut cursor = 0usize;
+    'training: for _epoch in 0..args.epochs {
+        deterministic_shuffle(&mut order, &mut rng);
+        for index in &order {
+            cursor += 1;
+            if cursor <= start_update {
+                continue;
+            }
+            if cursor > end_update {
+                break 'training;
+            }
+            let loss = example_loss(model, &train[*index], device)?;
+            ensure!(
+                loss.clone().into_scalar::<f32>().is_finite(),
+                "non-finite graph Critic training loss"
+            );
+            let gradients = GradientsParams::from_grads(loss.backward(), model);
+            *model = optimizer.step(args.learning_rate, model.clone(), gradients);
+            if args.checkpoint_state.is_some()
+                && (cursor.is_multiple_of(CHECKPOINT_INTERVAL_UPDATES)
+                    || cursor == end_update
+                    || cursor == planned_updates)
+            {
+                write_checkpoint(
+                    args.checkpoint_state
+                        .as_deref()
+                        .expect("checked checkpoint path"),
+                    args,
+                    dataset,
+                    cursor,
+                    planned_updates,
+                    train.len(),
+                    model,
+                    optimizer,
+                )?;
+            }
+            if cursor == end_update {
+                break 'training;
+            }
+        }
+    }
+    ensure!(
+        cursor >= end_update,
+        "training did not reach its requested update cursor"
+    );
+    Ok(())
+}
+
+fn validate_checkpoint_identity(
+    metadata: &NoesisTrainingCheckpointMetadata,
+    args: &Args,
+    dataset: &DatasetIdentity,
+    planned_updates: usize,
+    train_examples: usize,
+) -> Result<()> {
+    ensure!(
+        metadata.trainer_id == TRAINER_ID
+            && metadata.trainer_revision == TRAINER_REVISION
+            && metadata.architecture_id == MODULAR_NOESIS_ARCHITECTURE_ID
+            && metadata.architecture_revision == MODULAR_NOESIS_ARTIFACT_VERSION.to_string()
+            && metadata.role == "critic"
+            && metadata.seed == dataset.seed
+            && metadata.max_epochs == args.epochs as u32
+            && metadata.train_instances == train_examples as u32
+            && metadata.learning_rate_bits == args.learning_rate.to_bits()
+            && metadata.dataset_sha256 == dataset.dataset_sha256
+            && metadata.train_split_sha256 == dataset.train_sha256
+            && metadata.validation_split_sha256 == dataset.validation_sha256
+            && metadata.test_split_sha256 == dataset.test_sha256
+            && metadata.planned_updates as usize == planned_updates,
+        "Graph Critic checkpoint does not match the pinned training identity"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_checkpoint(
+    path: &Path,
+    args: &Args,
+    dataset: &DatasetIdentity,
+    completed_updates: usize,
+    planned_updates: usize,
+    train_examples: usize,
+    model: &ModularNoesisModel,
+    optimizer: &burn::optim::ModuleOptimizer,
+) -> Result<()> {
+    let model_state = model.clone().into_record().into_bytes()?.to_vec();
+    let optimizer_state = optimizer.clone().into_bytes()?.to_vec();
+    let metadata = NoesisTrainingCheckpointMetadata {
+        format_version: CHECKPOINT_FORMAT_VERSION,
+        trainer_id: TRAINER_ID.into(),
+        trainer_revision: TRAINER_REVISION.into(),
+        architecture_id: MODULAR_NOESIS_ARCHITECTURE_ID.into(),
+        architecture_revision: MODULAR_NOESIS_ARTIFACT_VERSION.to_string(),
+        role: "critic".into(),
+        seed: dataset.seed,
+        max_epochs: args.epochs as u32,
+        train_instances: train_examples as u32,
+        learning_rate_bits: args.learning_rate.to_bits(),
+        dataset_sha256: dataset.dataset_sha256.clone(),
+        train_split_sha256: dataset.train_sha256.clone(),
+        validation_split_sha256: dataset.validation_sha256.clone(),
+        test_split_sha256: dataset.test_sha256.clone(),
+        teacher_model_sha256: None,
+        pair_run_sha256: None,
+        completed_updates: completed_updates as u32,
+        planned_updates: planned_updates as u32,
+        model_state_sha256: sha256(&model_state),
+        optimizer_state_sha256: sha256(&optimizer_state),
+    };
+    validate_checkpoint_identity(&metadata, args, dataset, planned_updates, train_examples)?;
+    let bytes = encode_noesis_training_checkpoint(&metadata, &model_state, &optimizer_state)?;
+    atomic_write_checkpoint(path, &bytes)
+}
+
+fn read_checkpoint_state(path: &Path) -> Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_file()
+            && !metadata.file_type().is_symlink()
+            && metadata.len() > 0
+            && metadata.len() <= MAX_CHECKPOINT_STATE_BYTES as u64,
+        "Graph Critic checkpoint file is outside its bounds"
+    );
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == metadata.len(),
+        "Graph Critic checkpoint changed while it was read"
+    );
+    Ok(bytes)
+}
+
+fn atomic_write_checkpoint(path: &Path, bytes: &[u8]) -> Result<()> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= MAX_CHECKPOINT_STATE_BYTES,
+        "Graph Critic checkpoint exceeds its byte limit"
+    );
+    let parent = path.parent().context("checkpoint path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    ensure!(
+        parent_metadata.is_dir() && !parent_metadata.file_type().is_symlink(),
+        "Graph Critic checkpoint parent must be a real directory"
+    );
+    if let Ok(existing) = fs::symlink_metadata(path) {
+        ensure!(
+            existing.is_file() && !existing.file_type().is_symlink(),
+            "Graph Critic checkpoint destination must be a regular file"
+        );
+    }
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&temporary, path)?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 fn validate_args(args: &Args) -> Result<()> {
@@ -382,6 +607,14 @@ fn validate_args(args: &Args) -> Result<()> {
         !args.report.as_os_str().is_empty(),
         "report path must be nonempty"
     );
+    ensure!(
+        args.resume_state.is_none() || args.checkpoint_state.is_some(),
+        "resuming requires a checkpoint output path for the next update"
+    );
+    ensure!(
+        !args.prepare_only || (args.checkpoint_state.is_none() && args.resume_state.is_none()),
+        "dataset preparation cannot read or write optimizer checkpoints"
+    );
     let pins = [
         &args.expected_dataset_sha256,
         &args.expected_train_split_sha256,
@@ -391,6 +624,11 @@ fn validate_args(args: &Args) -> Result<()> {
     ensure!(
         pins.iter().all(|pin| pin.is_some()) || pins.iter().all(|pin| pin.is_none()),
         "dataset hash pins must be supplied together"
+    );
+    ensure!(
+        (args.checkpoint_state.is_none() && args.resume_state.is_none())
+            || pins.iter().all(|pin| pin.is_some()),
+        "checkpointing requires all exact dataset and split hashes"
     );
     for pin in pins.iter().filter_map(|pin| pin.as_ref()) {
         ensure!(
@@ -947,5 +1185,134 @@ mod tests {
         let expected = Some("a".repeat(64));
         assert!(validate_expected_hash("test split", &expected, &"b".repeat(64)).is_err());
         assert!(validate_expected_hash("test split", &expected, &"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn optimizer_checkpoint_resume_matches_uninterrupted_training() {
+        let seed = 77124;
+        let mut seen = BTreeSet::new();
+        let train_graphs = make_split(8, seed ^ 0x0054_5241_494e, &mut seen).unwrap();
+        let validation_graphs = make_split(4, seed ^ 0x0056_414c_4944, &mut seen).unwrap();
+        let test_graphs = make_split(4, seed ^ 0x5445_5354, &mut seen).unwrap();
+        let dataset =
+            dataset_identity(seed, &train_graphs, &validation_graphs, &test_graphs).unwrap();
+        let train = examples(&train_graphs).unwrap();
+        let updates = 1 * train.len();
+        let checkpoint_path =
+            std::env::temp_dir().join(format!("cgf-graph-critic-{}.ckpt", uuid::Uuid::new_v4()));
+        let base_args = Args {
+            describe: false,
+            prepare_only: false,
+            seed,
+            train_graphs: 8,
+            validation_graphs: 4,
+            test_graphs: 4,
+            epochs: 1,
+            learning_rate: 0.001,
+            checkpoint_state: None,
+            resume_state: None,
+            expected_dataset_sha256: Some(dataset.dataset_sha256.clone()),
+            expected_train_split_sha256: Some(dataset.train_sha256.clone()),
+            expected_validation_split_sha256: Some(dataset.validation_sha256.clone()),
+            expected_test_split_sha256: Some(dataset.test_sha256.clone()),
+            output_dir: std::env::temp_dir().join("unused-graph-critic-artifacts"),
+            report: std::env::temp_dir().join("unused-graph-critic-report.json"),
+        };
+        let checkpoint_args = Args {
+            checkpoint_state: Some(checkpoint_path.clone()),
+            ..base_args.clone()
+        };
+        let resume_args = Args {
+            resume_state: Some(checkpoint_path.clone()),
+            ..checkpoint_args.clone()
+        };
+        validate_args(&checkpoint_args).unwrap();
+        validate_args(&resume_args).unwrap();
+
+        let train_device = Device::flex().autodiff();
+        train_device.seed(seed);
+        let initial_model = new_model(&train_device).unwrap();
+        let mut uninterrupted = initial_model.clone();
+        let mut uninterrupted_optimizer = AdamConfig::new().init();
+        train_updates(
+            &base_args,
+            &train,
+            &dataset,
+            &train_device,
+            &mut uninterrupted,
+            &mut uninterrupted_optimizer,
+            UpdateRange {
+                start: 0,
+                end: updates,
+                planned: updates,
+            },
+        )
+        .unwrap();
+
+        let mut interrupted = initial_model;
+        let mut interrupted_optimizer = AdamConfig::new().init();
+        train_updates(
+            &checkpoint_args,
+            &train,
+            &dataset,
+            &train_device,
+            &mut interrupted,
+            &mut interrupted_optimizer,
+            UpdateRange {
+                start: 0,
+                end: 8,
+                planned: updates,
+            },
+        )
+        .unwrap();
+        let state =
+            decode_noesis_training_checkpoint(&read_checkpoint_state(&checkpoint_path).unwrap())
+                .unwrap();
+        assert_eq!(state.metadata.completed_updates, 8);
+        validate_checkpoint_identity(
+            &state.metadata,
+            &resume_args,
+            &dataset,
+            updates,
+            train.len(),
+        )
+        .unwrap();
+        let mut mismatched_dataset = state.metadata.clone();
+        mismatched_dataset.train_split_sha256 = "0".repeat(64);
+        assert!(validate_checkpoint_identity(
+            &mismatched_dataset,
+            &resume_args,
+            &dataset,
+            updates,
+            train.len(),
+        )
+        .is_err());
+        interrupted = interrupted
+            .try_load_record(
+                ModuleRecord::from_bytes(Bytes::from_bytes_vec(state.model_state)).unwrap(),
+            )
+            .unwrap();
+        interrupted_optimizer = interrupted_optimizer
+            .from_bytes(Bytes::from_bytes_vec(state.optimizer_state))
+            .unwrap();
+        train_updates(
+            &resume_args,
+            &train,
+            &dataset,
+            &train_device,
+            &mut interrupted,
+            &mut interrupted_optimizer,
+            UpdateRange {
+                start: 8,
+                end: updates,
+                planned: updates,
+            },
+        )
+        .unwrap();
+
+        let uninterrupted_loss = mean_loss(&uninterrupted, &train, &train_device).unwrap();
+        let resumed_loss = mean_loss(&interrupted, &train, &train_device).unwrap();
+        assert!((uninterrupted_loss - resumed_loss).abs() < 1.0e-6);
+        fs::remove_file(checkpoint_path).unwrap();
     }
 }

@@ -18,8 +18,11 @@ matching the always-revise baseline, and it rejected all 8 valid routes. Node
 diagnosis accuracy was 380/404 (0.941), exactly matching the always-clear
 baseline, with zero recall on 24 positive diagnosis labels. This is a
 functional training/artifact smoke, not useful learned Critic quality. The
-trainer is not wired into durable jobs or Engine execution and does not support
-resume. The original graph Solver and Maze4x4 schemas are unchanged; the
+trainer supports deterministic optimizer checkpoint/resume with exact trainer,
+architecture, seed, update-count and split-hash pins; a regression confirms
+resumed training matches an uninterrupted run and rejects a changed split pin.
+It is not wired into durable jobs or Engine execution. The original graph
+Solver and Maze4x4 schemas are unchanged; the
 compiled shortest-path checker remains the only acceptance authority.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
