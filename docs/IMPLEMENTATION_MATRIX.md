@@ -56,10 +56,12 @@ handoff and that the compiled shortest-path checker remains
 the only acceptance authority using fixture weights. The trained-artifact CLI
 lifecycle integration separately trains and registers both roles, exercises
 pair replacement/rollback, then loads the selected pair in Engine and completes
-a two-node graph task. This checks integration on a trivial graph, not learned
-reasoning quality. A separate server task run with trained pair candidates is
-still unverified. Same-runner Critic quality remains poor and is not an
-approval signal.
+a two-node graph task. That same test now starts the server using the exact
+rollback-selected trained pair and completes an authenticated `/v1/tasks`
+request. It checks the HTTP trace against the exact trained role candidates
+and pair hashes, Critic execution and compiled verification. These trivial
+graph tasks test integration only, not learned reasoning quality. Same-runner
+Critic quality remains poor and is not an approval signal.
 
 The model library defines a versioned graph Solver/Critic message contract
 pinning both role artifact hashes, role-specific graph task schemas, and the
@@ -75,9 +77,9 @@ exercises genuine small CPU training, registration
 of two pair bindings, selection, replacement and rollback to the exact earlier
 pin. An Engine unit integration test executes Solver→Critic→Solver against
 fixture model artifacts, checks message digests, bounds revision to one retry,
-and confirms the independent compiled verifier decides completion. This does
-not demonstrate useful learned graph reasoning or the trained-artifact-to-HTTP
-path.
+and confirms the independent compiled verifier decides completion. The
+trained-artifact CLI integration also exercises this selected pair through
+the HTTP server. This does not demonstrate useful learned graph reasoning.
 
 ## Praxis evaluator execution receipt — 2026-12-14
 

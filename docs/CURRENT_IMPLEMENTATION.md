@@ -75,9 +75,12 @@ authority. A cancellation regression blocks Critic inference, cancels the
 original task, then verifies its resource reservation remains until the worker
 exits and is released afterward. The trained-artifact CLI lifecycle regression
 separately loads its selected trained pair into Engine and completes a
-two-node graph task through Solver→Critic (and optional feedback). These trivial
-graph runs establish integration only, not learned reasoning quality. A full
-HTTP task using trained candidates remains outstanding.
+two-node graph task through Solver→Critic (and optional feedback), then starts
+the server with the exact rollback-selected trained pair and completes an
+authenticated `/v1/tasks` request. The HTTP trace is checked against the exact
+trained role candidates and pair hashes and includes Critic execution plus
+compiled verification. These trivial graph runs establish integration only,
+not learned reasoning quality.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 

@@ -4,10 +4,12 @@ use cogfabric::{config::Config, engine::Engine, store::Store};
 use serde_json::Value;
 use std::{
     fs,
+    net::TcpListener,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -64,6 +66,42 @@ fn build_runner(repository: &Path, binary: &str) -> PathBuf {
     PathBuf::from(metadata["target_directory"].as_str().unwrap())
         .join("debug")
         .join(binary)
+}
+
+fn build_server(repository: &Path) -> PathBuf {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = Command::new(&cargo)
+        .args(["build", "-p", "cogfabric-server"])
+        .current_dir(repository)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "server build failed:\n{}\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let metadata = Command::new(cargo)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(repository)
+        .output()
+        .unwrap();
+    assert!(metadata.status.success());
+    let metadata: Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    PathBuf::from(metadata["target_directory"].as_str().unwrap())
+        .join("debug")
+        .join("cogfabric-server")
+}
+
+struct ServerChild(std::process::Child);
+
+impl Drop for ServerChild {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 }
 
 fn run(home: &Path, args: &[&str]) -> std::process::Output {
@@ -207,6 +245,7 @@ fn train_and_register_candidate(home: &Path, preparation: &Path, capability: &st
 async fn graph_pair_binding_selects_rolls_back_and_executes_exact_trained_artifacts() {
     let home = TemporaryHome::new();
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let server_binary = build_server(&repository);
     let solver_runner = build_runner(&repository, "noesis_graph_path");
     let critic_runner = build_runner(&repository, "noesis_graph_critic");
     register_runner(home.path(), "jev_lab.noesis_graph_path", &solver_runner);
@@ -423,4 +462,87 @@ async fn graph_pair_binding_selects_rolls_back_and_executes_exact_trained_artifa
             revision["payload"]["peer_message_sha256"]
         );
     }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    const API_KEY: &str = "0123456789abcdef0123456789abcdef";
+    let mut server = ServerChild(
+        Command::new(server_binary)
+            .env("COGFABRIC_SERVER_API_KEY", API_KEY)
+            .arg("--home")
+            .arg(home.path())
+            .arg("--bind")
+            .arg(address.to_string())
+            .arg("--native-graph-noesis-pair-current-selection")
+            .arg("--approve-native-noesis-candidates")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let base = format!("http://{address}");
+    let client = reqwest::Client::new();
+    let mut ready = false;
+    for _ in 0..120 {
+        if server.0.try_wait().unwrap().is_some() {
+            break;
+        }
+        if client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(API_KEY)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "server did not start with the selected trained pair");
+
+    let response = client
+        .post(format!("{base}/v1/tasks"))
+        .bearer_auth(API_KEY)
+        .json(&serde_json::json!({
+            "schema_version":1,
+            "goal":"path:{\"nodes\":[\"a\",\"b\"],\"edges\":[[\"a\",\"b\"]],\"start\":\"a\",\"goal\":\"b\"}",
+            "mode":"research"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let http_outcome: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(http_outcome["status"], "completed");
+    let http_trace = Store::open(&home.path().join("fabric.sqlite3"))
+        .unwrap()
+        .task(http_outcome["task_id"].as_str().unwrap())
+        .unwrap();
+    let http_events = http_trace["events"].as_array().unwrap();
+    let http_pin = http_events
+        .iter()
+        .find(|event| event["kind"] == "native_graph_path_task_pin")
+        .unwrap();
+    assert_eq!(http_pin["payload"]["candidate_id"], solver_one);
+    assert_eq!(http_pin["payload"]["critic_candidate_id"], critic);
+    assert_eq!(
+        http_pin["payload"]["pair_run_sha256"],
+        first_binding["pair_run_sha256"]
+    );
+    assert_eq!(
+        http_pin["payload"]["pair_contract_sha256"],
+        first_binding["pair_contract_sha256"]
+    );
+    assert!(http_events
+        .iter()
+        .any(|event| event["kind"] == "native_graph_path_critic"));
+    assert!(http_events.iter().any(|event| {
+        event["kind"] == "verification"
+            && event["payload"]["criterion"] == "shortest_path/v1"
+            && event["payload"]["verified"] == true
+    }));
 }

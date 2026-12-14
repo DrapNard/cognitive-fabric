@@ -52,12 +52,14 @@ Solver→Critic and permits one feedback Solver retry
 under the original task's budgets, cancellation and resource admission. Its
 unit integration test uses fixture weights and confirms message handoff and
 compiled verification. The trained-artifact CLI lifecycle test now executes
-the selected pair on a trivial two-node Engine task after rollback, but does
-not exercise the HTTP server path or learned route quality. Next, run trained
-pair artifacts over the HTTP task path, and cover revision exhaustion plus
-replacement and rollback pinning during in-flight work. Critic cancellation now
-has a resource-release regression. Ordinary unpaired graph tasks continue to
-use the selected Solver and compiled verifier.
+the selected pair on a trivial two-node Engine task after rollback, then starts
+the server with that exact trained selection and completes an authenticated
+HTTP task. The trace confirms exact Solver/Critic and pair pins, Critic
+execution, and compiled verification. This is integration evidence, not
+learned route quality. Critic cancellation has a resource-release regression.
+Next, cover revision exhaustion and replacement/rollback while pair inference
+is in flight. Ordinary unpaired graph tasks continue to use the selected
+Solver and compiled verifier.
 
 A durable CPU job trained Praxis v2 from 512/128/128 generated
 train/validation/test examples (5,120 updates); the same-runner held-out
@@ -85,12 +87,11 @@ the retained trained Praxis v2 artifact in a disposable registry copy, recorded
 receipt after reopen while the candidate remained inactive. The cases and
 teacher remain project-authored.
 
-**Next verifiable slice:** complete an end-to-end CLI bind/select/rollback test
-with two trained role artifacts, load the exact selected graph pair at server
-startup, then add an optional bounded graph Engine route. Charge both role
-calls to the original task budget, preserve exact pair/artifact pins through
-replacement and rollback, and keep the compiled checker authoritative. In
-parallel, obtain an externally reviewed route snapshot. The [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
+**Next verifiable slice:** cover revision exhaustion and in-flight replacement
+and rollback pinning for the graph Solver/Critic route. Both calls already
+share the original task's budgets and the compiled checker remains
+authoritative. In parallel, obtain an externally reviewed route snapshot. The
+[Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
 provide map topology and scenario endpoints in the [documented map/scenario
 format](https://movingai.com/benchmarks/formats.html), under ODbL attribution;
 they do not independently supply CGF's executor-availability or dispatch
