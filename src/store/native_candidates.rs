@@ -245,7 +245,9 @@ fn insert_native_model_selection(
 
 impl Store {
     /// Record a separate evaluator report as immutable operator-reviewed
-    /// provenance. This does not attest evaluator identity or approve a model.
+    /// provenance. An exact report retry returns its original record after an
+    /// unknown commit result. This does not attest evaluator identity or
+    /// approve a model.
     pub fn record_native_candidate_evaluation(
         &self,
         candidate_id: &str,
@@ -281,14 +283,22 @@ impl Store {
                 && report.architecture_revision == candidate.3,
             "Evaluation report does not match the candidate artifact"
         );
-        ensure!(
-            !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM native_model_candidate_evaluations WHERE candidate_id=?1 AND report_sha256=?2)",
+        let existing: Option<(String, Vec<u8>)> = tx
+            .query_row(
+                "SELECT id,report_bytes FROM native_model_candidate_evaluations WHERE candidate_id=?1 AND report_sha256=?2",
                 params![candidate_id, report_sha256],
-                |row| row.get::<_, bool>(0),
-            )?,
-            "This report is already recorded for the candidate"
-        );
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((id, existing_bytes)) = existing {
+            ensure!(
+                existing_bytes.as_slice() == report_bytes,
+                "Stored report bytes do not match the retry"
+            );
+            tx.commit()?;
+            drop(connection);
+            return self.native_candidate_evaluation(&id);
+        }
         let id = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO native_model_candidate_evaluations(id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,report_bytes,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16,?17,?18)",
@@ -299,6 +309,11 @@ impl Store {
             params![id,serde_json::to_string(&json!({"candidate_id":candidate_id,"candidate_version":candidate.0,"report_sha256":report_sha256,"independent_evaluation":false}))?,created],
         )?;
         tx.commit()?;
+        #[cfg(test)]
+        drop(connection);
+        #[cfg(test)]
+        native_candidate_evaluation_commit_test_barrier()?;
+        #[cfg(not(test))]
         drop(connection);
         self.native_candidate_evaluation(&id)
     }
@@ -1161,6 +1176,27 @@ fn native_candidate_selection_commit_test_barrier() -> Result<()> {
         .open(marker)?;
     use std::io::Write;
     file.write_all(b"native candidate selection committed")?;
+    file.sync_all()?;
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+fn native_candidate_evaluation_commit_test_barrier() -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let Some(marker) = std::env::var_os("CGF_TEST_NATIVE_CANDIDATE_EVALUATION_COMMIT_BARRIER")
+    else {
+        return Ok(());
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(marker)?;
+    use std::io::Write;
+    file.write_all(b"native candidate evaluation committed")?;
     file.sync_all()?;
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -2139,6 +2175,56 @@ mod tests {
         assert!(!child.wait().unwrap().success());
     }
 
+    fn kill_after_native_candidate_evaluation_commit(
+        database: &Path,
+        candidate_id: &str,
+        report_path: &Path,
+        marker: &Path,
+    ) {
+        const CHILD_DB: &str = "CGF_TEST_NATIVE_EVAL_CHILD_DB";
+        const CHILD_ID: &str = "CGF_TEST_NATIVE_EVAL_CHILD_ID";
+        const CHILD_REPORT: &str = "CGF_TEST_NATIVE_EVAL_CHILD_REPORT";
+        const BARRIER: &str = "CGF_TEST_NATIVE_CANDIDATE_EVALUATION_COMMIT_BARRIER";
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "completed_bundle_registers_inactive_and_runs_through_engine_by_explicit_approval",
+                "--nocapture",
+            ])
+            .env(CHILD_DB, database)
+            .env(CHILD_ID, candidate_id)
+            .env(CHILD_REPORT, report_path)
+            .env(BARRIER, marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(None) if marker.exists() => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out waiting for committed native evaluation");
+                }
+                Ok(Some(status)) => {
+                    panic!("native evaluation child exited before commit barrier: {status}")
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("failed to inspect native evaluation child: {error}");
+                }
+            }
+        }
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+    }
+
     #[test]
     fn completed_praxis_maze_dispatch_job_registers_as_exact_inactive_candidate() {
         const CHILD_DB: &str = "CGF_TEST_NATIVE_CANDIDATE_CHILD_DB";
@@ -2589,8 +2675,26 @@ mod tests {
 
     #[tokio::test]
     async fn completed_bundle_registers_inactive_and_runs_through_engine_by_explicit_approval() {
-        let store = std::sync::Arc::new(Store::in_memory().unwrap());
+        const CHILD_DB: &str = "CGF_TEST_NATIVE_EVAL_CHILD_DB";
+        const CHILD_ID: &str = "CGF_TEST_NATIVE_EVAL_CHILD_ID";
+        const CHILD_REPORT: &str = "CGF_TEST_NATIVE_EVAL_CHILD_REPORT";
+        if let Some(database) = std::env::var_os(CHILD_DB) {
+            let candidate_id = std::env::var(CHILD_ID).unwrap();
+            let report_bytes = std::fs::read(std::env::var_os(CHILD_REPORT).unwrap()).unwrap();
+            Store::open(&std::path::PathBuf::from(database))
+                .unwrap()
+                .record_native_candidate_evaluation(&candidate_id, &report_bytes)
+                .unwrap();
+            panic!("native candidate evaluation commit barrier did not stop the child");
+        }
         let root = std::env::temp_dir().join(format!("native-candidate-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        let database = root.join("fabric.sqlite3");
+        let store = std::sync::Arc::new(Store::open(&database).unwrap());
         let runner_root = root.join("runners");
         let artifact_root = root.join("artifacts");
         std::fs::DirBuilder::new()
@@ -2745,9 +2849,20 @@ mod tests {
                 {"case_id":"maze-2","reached_goal_with_legal_simple_route":false}
             ]
         })).unwrap();
-        let recorded = store
-            .record_native_candidate_evaluation(&candidate.id, &report_bytes)
-            .unwrap();
+        let report_path = root.join("native-candidate-evaluation.json");
+        std::fs::write(&report_path, &report_bytes).unwrap();
+        let evaluation_marker = root.join("native-candidate-evaluation-committed");
+        drop(store);
+        kill_after_native_candidate_evaluation_commit(
+            &database,
+            &candidate.id,
+            &report_path,
+            &evaluation_marker,
+        );
+        let store = std::sync::Arc::new(Store::open(&database).unwrap());
+        let evaluations = store.native_candidate_evaluations(&candidate.id).unwrap();
+        assert_eq!(evaluations.len(), 1);
+        let recorded = evaluations[0].clone();
         assert_eq!(recorded.candidate_version, candidate.version);
         assert_eq!(recorded.artifact_sha256, candidate.artifact_sha256);
         assert_eq!(recorded.report_sha256, hash(&report_bytes));
@@ -2758,9 +2873,20 @@ mod tests {
                 .unwrap(),
             report_bytes
         );
-        assert!(store
+        let retried = store
             .record_native_candidate_evaluation(&candidate.id, &report_bytes)
-            .is_err());
+            .unwrap();
+        assert_eq!(retried, recorded);
+        let evaluation_events: u64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM native_model_candidate_evaluation_events WHERE evaluation_id=?1 AND kind='evaluation_recorded'",
+                [&recorded.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(evaluation_events, 1);
         let mut mismatched = serde_json::from_slice::<serde_json::Value>(&report_bytes).unwrap();
         mismatched["artifact_sha256"] = json!(hash(b"another artifact"));
         let mismatched = serde_json::to_vec(&mismatched).unwrap();

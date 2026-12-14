@@ -9824,13 +9824,18 @@ and unchanged inactive candidate state. The test-only commit barrier is absent
 from production builds; selection remains an operator startup pin, not model
 activation or a safety approval.
 
+Single-candidate Solver evaluation recording now treats an exact candidate and
+report-byte retry as the same immutable ledger row. A child-process regression
+records a report and its event, dies immediately after commit, and verifies the
+reopened report hash/bytes, one evaluation event, and same-ID retry. Changed or
+invalid reports still fail validation, and report recording remains provenance
+only; the evaluator binary digest is not trusted execution attestation and the
+report does not approve model selection.
+
 Validation on this revision: `cargo fmt --all -- --check`,
-`cargo check --all-targets`, `cargo test --all-targets`, and
-`cargo clippy --all-targets -- -D warnings` pass, as does `git diff --check`.
-The all-target test run reports 988 library tests passed and 2
-ignored, 16 binary tests passed, and all executed integration targets passed.
-Existing artifact-dependent and installed-client tests remain ignored. These
-tests cover the Praxis maze-dispatch and Solver/Critic pair registration paths
-and the native candidate and Solver/Critic pair evaluation, selection and
-rollback paths. Remaining durable transitions and automatic supervisor restart
-are still untested.
+`cargo check --all-targets`, `cargo test --all-targets`,
+`cargo clippy --all-targets -- -D warnings`, and `git diff --check` pass. The
+all-target suite reports 988 library passes, 2 ignored, 16 binary passes and all
+executed integration targets passing. Existing artifact-dependent and
+installed-client tests remain ignored. Remaining durable transitions and
+automatic supervisor restart are still untested.
