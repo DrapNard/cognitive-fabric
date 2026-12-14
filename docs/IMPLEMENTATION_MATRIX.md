@@ -1,17 +1,33 @@
 # Implementation matrix — 1.1.0-alpha.1
 
-## Graph-path Critic proposal contract — 2026-12-14
+## Graph-path Critic schema and CPU trainer — 2026-12-14
 
 **Status: Partial / Experimental.** `graph_path_schema.rs` now defines a
 separate Critic artifact schema and constructs a typed input that retains the
 exact proposed node sequence, including incomplete paths and non-edges, with
 bounded per-node proposal features. Manifest validation requires the Critic
 role and exact graph-specific dimensions; existing graph Solver and Maze4x4
-artifact contracts remain unchanged. Six focused graph-schema/manifest tests
-pass. This is input-contract groundwork only: no graph Critic trainer,
-candidate lifecycle, Engine dispatch, learned Solver↔Critic communication,
-or quality evaluation exists yet. The compiled shortest-path checker remains
-the only acceptance authority.
+artifact contracts remain unchanged. `research/jev-lab/src/bin/noesis_graph_critic.rs`
+trains a CPU Critic on one valid route and three deterministic corruptions per
+procedurally generated graph, pins exact disjoint split hashes, saves a
+schema-bound artifact, reloads the stored bytes and reports held-out control
+and diagnosis metrics. Five trainer tests and six graph-schema/manifest tests
+pass. A real 32/8/8-graph, 10-epoch run (1,280 updates) produced a 12,755-
+parameter artifact and reduced training loss from 1.7630 to 0.5864, but scored
+24/32 (0.75) on its held-out set, exactly the always-revise baseline; it
+rejected all eight valid routes. Node diagnosis was 380/404 (0.941), exactly
+the always-clear baseline, with zero recall on 24 positive labels. Dataset
+SHA-256
+`7ac943e17d02a0c664ea30afb431acb72385b685029438d3c4a746784a5eeb42`,
+manifest SHA-256
+`93862c763cb62f15f6e01d76b775fe6713a01ce931008afda56cac1bee5a02c2`,
+and checkpoint SHA-256
+`dd37fe7120fa72a83178997aec628702d0e79ec23192522e61b9896a3f50be35` pin
+this run. The dataset and corruptions are project-authored. This is pipeline
+evidence, not useful or independent Critic quality. The trainer does not yet
+support resume or durable jobs; candidate lifecycle, Engine dispatch and
+learned Solver↔Critic communication remain unimplemented. The compiled
+shortest-path checker remains the only acceptance authority.
 
 ## Praxis evaluator execution receipt — 2026-12-14
 

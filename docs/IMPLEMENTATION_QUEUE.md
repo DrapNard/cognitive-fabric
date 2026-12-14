@@ -25,12 +25,13 @@ route. Dispatcher and executor admission use the task mode's remaining calls
 and cycles. A STANDARD-mode regression confirms a one-cycle mode cannot spend
 that cycle on dispatch and then execute a Solver or pair over budget.
 
-The graph-path schema now has a distinct Critic proposal input contract. It
-preserves bounded incomplete or structurally invalid proposed paths as exact
-typed candidates so a future trained Critic can diagnose them; graph Critic
-manifests have an independent schema ID and fixed role dimensions. This is
-schema groundwork only. No graph Critic trainer, pair registry, Engine route,
-or learned message path exists; ordinary graph tasks still use only the
+The graph-path schema now has a distinct Critic proposal input contract, and
+`research/jev-lab/src/bin/noesis_graph_critic.rs` trains/reloads a separate
+CPU artifact on deterministic route corruptions. The bounded 32/8/8-graph
+smoke scored 24/32, exactly the always-revise baseline, and rejected every
+valid held-out route. Treat the trainer as pipeline evidence only. It has no
+resume or durable job support; there is still no graph Critic pair registry,
+Engine route, or learned message path. Ordinary graph tasks still use only the
 selected Solver and compiled verifier.
 
 A durable CPU job trained Praxis v2 from 512/128/128 generated
@@ -59,9 +60,10 @@ the retained trained Praxis v2 artifact in a disposable registry copy, recorded
 receipt after reopen while the candidate remained inactive. The cases and
 teacher remain project-authored.
 
-**Next verifiable slice:** train a separately pinned graph-path Critic on
-candidate route diagnostics, then add a durable inactive Solver/Critic pair
-binding and optional bounded Engine route. Charge both role calls to the
+**Next verifiable slice:** make graph Critic training resumable and create a
+durable graph Critic job/profile with exact dataset/trainer/checkpoint pins,
+then register it as an inactive artifact. Follow with a durable Solver/Critic
+pair binding and optional bounded Engine route. Charge both role calls to the
 original task budget, preserve exact pair/artifact pins through replacement
 and rollback, and keep the compiled checker authoritative. In parallel, obtain
 an externally reviewed route snapshot. The [Moving AI Lab grid benchmarks](https://www.movingai.com/benchmarks/grids.html)
@@ -73,7 +75,9 @@ Keep candidate evaluation and approval provenance distinct from task
 verification.
 
 Evidence to advance: `crates/cogfabric-jev-model/src/praxis_task_schema.rs`,
-`src/engine.rs`, `src/store/native_candidates.rs`,
+`crates/cogfabric-jev-model/src/graph_path_schema.rs`,
+`research/jev-lab/src/bin/noesis_graph_critic.rs`, `src/engine.rs`,
+`src/store/training_jobs.rs`, `src/store/native_candidates.rs`,
 `crates/cogfabric-server/tests/registered_pair_startup.rs`, and the Praxis
 training/Engine-integration rows in the matrix.
 

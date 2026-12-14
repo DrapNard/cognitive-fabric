@@ -2,16 +2,25 @@
 
 ## Graph-path Critic proposal schema — 2026-12-14
 
-The graph-path schema now accepts a distinct `jev.noesis.graph64-shortest-path-critic/v1`
-Critic manifest with pinned role dimensions and provides an input adapter that
-retains the exact bounded proposed node sequence, including incomplete routes
-and non-edges. The sequence is carried as a typed Solver-origin hypothesis;
-per-node features expose membership and first position without declaring the
-proposal correct. Invalid node identities and oversized inputs fail closed.
-The original graph Solver and Maze4x4 schemas are unchanged. This is contract
-groundwork only: graph Critic training, durable registration, Engine execution,
-learned pair communication and quality evidence have not been implemented.
-The compiled shortest-path checker remains the only acceptance authority.
+The graph-path schema accepts a distinct
+`jev.noesis.graph64-shortest-path-critic/v1` Critic manifest with pinned role
+dimensions and provides an input adapter that retains the exact bounded
+proposed node sequence, including incomplete routes and non-edges. The
+sequence is carried as a typed Solver-origin hypothesis; per-node features
+expose membership and first position without declaring the proposal correct.
+The new CPU trainer in `research/jev-lab/src/bin/noesis_graph_critic.rs`
+builds reproducible disjoint graph splits, creates a valid shortest route and
+three deterministic corruption examples per graph, trains control and
+node-diagnosis heads, and reloads the serialized artifact before evaluation.
+A bounded run on 32/8/8 graphs for 10 epochs (1,280 updates) produced a
+12,755-parameter artifact; held-out control accuracy was 24/32 (0.75), exactly
+matching the always-revise baseline, and it rejected all 8 valid routes. Node
+diagnosis accuracy was 380/404 (0.941), exactly matching the always-clear
+baseline, with zero recall on 24 positive diagnosis labels. This is a
+functional training/artifact smoke, not useful learned Critic quality. The
+trainer is not wired into durable jobs or Engine execution and does not support
+resume. The original graph Solver and Maze4x4 schemas are unchanged; the
+compiled shortest-path checker remains the only acceptance authority.
 
 ## Episode-backed lesson review and retrieval — 2026-12-14
 
