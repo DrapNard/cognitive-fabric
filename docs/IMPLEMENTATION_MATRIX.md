@@ -1,5 +1,17 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Native developer-agent training pipeline — 2026-12-15
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Repository-disjoint developer episodes with source and tool provenance | Implemented experimentally | `research/jev-lab/src/developer_episode.rs` validates license/commit/source hashes, objectives, ordered text/code/patch/tool-call targets, correlated tool results, verifier outcomes and cognitive labels; `developer_episode_prepare` emits deterministic repo-grouped train/validation/test splits and a hash manifest | Repository aliases/forks must be grouped correctly by curator-supplied `repository_id`; dataset license review remains operator-owned |
+| Shared encoder→Praxis↔Noesis→decoder objective and gradient flow | Implemented experimentally | `joint_developer_training.rs` trains action, candidate/control, generated-byte and verification losses over multi-turn episodes with recurrent peer messages; it supports frozen modules and encoder-decoder, cognitive, and joint stages | Objectives rely on curated action/candidate labels; tiny integration fixtures demonstrate plumbing, not useful developer competence |
+| Unified stage runner, accumulation and complete optimizer resume | Implemented experimentally | `developer_agent_train.rs` provides stage transitions via `--init-from`, exact same-stage model+Adam resume via `--resume`, repository-disjoint evaluation, checkpoint hashes and atomic update-boundary writes; the tiny fixture trained and resumed the full joint episode | No mid-update resume; update order is deterministic cycling rather than shuffled epoch sampling |
+| Activation checkpointing, mixed dtype and physical CUDA memory admission | Partial | Burn balanced activation checkpointing is selectable; `f16-mixed` runs F16 model tensors with F32 loss accumulation and fixed loss scaling; `training_resources.rs` performs startup admission and polls `nvidia-smi` between episode/optimizer boundaries | No allocator-enforced GPU cap, F32 master weights, dynamic loss scaler, physical RTX 3060 validation, or peak-memory telemetry; the monitor can only abort at a safe boundary |
+| Reproducible RTX 3060 stage commands | Implemented | `research/jev-lab/NATIVE_DEVELOPER_AGENT_TRAINING.md` gives exact prepare, encoder-decoder, cognitive and joint CUDA commands, memory settings and resume/init semantics | Real campaign sizes and semantic evaluation criteria remain research/operator choices |
+
+Focused validation: repository preparation/loader tests, joint multi-turn gradient-flow/frozen-stage/model-record tests, and `tests/developer_agent_training.rs` train 1 tiny joint update, check independent repository splits, then resume model and Adam state to update 2. CPU fixtures only; no campaign or CUDA run.
+
 ## RTX 3060 native developer-agent training readiness — 2026-12-15
 
 | Requirement | Status | Evidence | Remaining work |

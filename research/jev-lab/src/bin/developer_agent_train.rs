@@ -1,0 +1,692 @@
+//! Unified resumable training runner for repository-attributed developer episodes.
+use anyhow::{ensure, Context, Result};
+use burn::{
+    module::Module,
+    optim::{AdamConfig, GradientsAccumulator, GradientsParams, ModuleOptimizer},
+    tensor::{Bytes, Device, FloatDType},
+};
+use clap::{Parser, ValueEnum};
+#[cfg(feature = "cuda")]
+use cogfabric_jev_lab::training_resources::CudaAdmission;
+#[cfg(feature = "cuda")]
+use cogfabric_jev_lab::training_resources::CudaVramMonitor;
+use cogfabric_jev_lab::{
+    developer_episode::load_training_episodes,
+    joint_developer_training::{JointDeveloperModel, JointModelConfig, ModuleTrainability},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+#[cfg(feature = "cuda")]
+use std::time::Duration;
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+const MAGIC: &[u8; 8] = b"CGFJNT01";
+const MAX_DATASET_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
+const TRAINER_REVISION: &str = "0.1.0";
+
+#[derive(Debug, Parser)]
+#[command(
+    about = "Jointly train native encoders, Praxis, Noesis, and decoder on repository episodes"
+)]
+struct Args {
+    #[arg(long)]
+    train: PathBuf,
+    #[arg(long)]
+    validation: PathBuf,
+    #[arg(long)]
+    test: PathBuf,
+    #[arg(long)]
+    output: PathBuf,
+    #[arg(long, value_enum, default_value_t = Stage::Joint)]
+    stage: Stage,
+    #[arg(long, value_enum, default_value_t = Compute::Cpu)]
+    device: Compute,
+    #[arg(long, default_value_t = 0)]
+    gpu_index: u32,
+    /// Total physical GPU memory use ceiling including other processes.
+    #[arg(long, default_value_t = 8192)]
+    max_vram_mib: u64,
+    #[arg(long, default_value_t = 2048)]
+    startup_reserve_mib: u64,
+    #[arg(long, default_value_t = 1)]
+    monitor_interval_seconds: u64,
+    #[arg(long, value_enum, default_value_t = Precision::F32)]
+    precision: Precision,
+    #[arg(long, default_value_t = false)]
+    activation_checkpointing: bool,
+    #[arg(long, default_value_t = 1)]
+    gradient_accumulation: usize,
+    #[arg(long, default_value_t = 1)]
+    micro_batch_size: usize,
+    #[arg(long, default_value_t = 1)]
+    steps: usize,
+    #[arg(long, default_value_t = 0.0003)]
+    learning_rate: f64,
+    #[arg(long, default_value_t = 128.0)]
+    loss_scale: f32,
+    #[arg(long, default_value_t = 20261215)]
+    seed: u64,
+    #[arg(long, default_value_t = 16)]
+    encoder_width: usize,
+    #[arg(long, default_value_t = 16)]
+    encoder_embedding_width: usize,
+    #[arg(long, default_value_t = 32)]
+    encoder_hidden_width: usize,
+    #[arg(long, default_value_t = 64)]
+    encoder_window: usize,
+    #[arg(long, default_value_t = 32)]
+    praxis_hidden_width: usize,
+    #[arg(long, default_value_t = 16)]
+    praxis_message_width: usize,
+    #[arg(long, default_value_t = 8)]
+    praxis_actions: usize,
+    #[arg(long, default_value_t = 2)]
+    noesis_candidate_width: usize,
+    #[arg(long, default_value_t = 32)]
+    noesis_hidden_width: usize,
+    #[arg(long, default_value_t = 16)]
+    noesis_message_width: usize,
+    #[arg(long, default_value_t = 8)]
+    noesis_candidates: usize,
+    #[arg(long, default_value_t = 64)]
+    decoder_conditioning_width: usize,
+    #[arg(long, default_value_t = 32)]
+    decoder_hidden_width: usize,
+    #[arg(long, default_value_t = 16)]
+    decoder_embedding_width: usize,
+    #[arg(long)]
+    resume: bool,
+    /// Initialize model weights from a prior stage checkpoint; optimizer is reset.
+    #[arg(long)]
+    init_from: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    EncoderDecoder,
+    Cognitive,
+    #[default]
+    Joint,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Compute {
+    #[default]
+    Cpu,
+    Cuda,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Precision {
+    #[default]
+    F32,
+    F16Mixed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+struct CheckpointHeader {
+    format_version: u16,
+    trainer_revision: String,
+    train_sha256: String,
+    validation_sha256: String,
+    test_sha256: String,
+    config: JointModelConfigWire,
+    stage: Stage,
+    device: Compute,
+    precision: Precision,
+    activation_checkpointing: bool,
+    gpu_index: u32,
+    max_vram_mib: u64,
+    startup_reserve_mib: u64,
+    monitor_interval_seconds: u64,
+    seed: u64,
+    learning_rate_bits: u64,
+    loss_scale_bits: u32,
+    gradient_accumulation: usize,
+    micro_batch_size: usize,
+    completed_updates: usize,
+    model_sha256: String,
+    optimizer_sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+struct JointModelConfigWire {
+    encoder_width: usize,
+    encoder_embedding_width: usize,
+    encoder_hidden_width: usize,
+    encoder_window: usize,
+    praxis_hidden_width: usize,
+    praxis_message_width: usize,
+    praxis_actions: usize,
+    noesis_candidate_width: usize,
+    noesis_hidden_width: usize,
+    noesis_message_width: usize,
+    noesis_candidates: usize,
+    decoder_conditioning_width: usize,
+    decoder_hidden_width: usize,
+    decoder_embedding_width: usize,
+}
+impl From<&Args> for JointModelConfigWire {
+    fn from(a: &Args) -> Self {
+        Self {
+            encoder_width: a.encoder_width,
+            encoder_embedding_width: a.encoder_embedding_width,
+            encoder_hidden_width: a.encoder_hidden_width,
+            encoder_window: a.encoder_window,
+            praxis_hidden_width: a.praxis_hidden_width,
+            praxis_message_width: a.praxis_message_width,
+            praxis_actions: a.praxis_actions,
+            noesis_candidate_width: a.noesis_candidate_width,
+            noesis_hidden_width: a.noesis_hidden_width,
+            noesis_message_width: a.noesis_message_width,
+            noesis_candidates: a.noesis_candidates,
+            decoder_conditioning_width: a.decoder_conditioning_width,
+            decoder_hidden_width: a.decoder_hidden_width,
+            decoder_embedding_width: a.decoder_embedding_width,
+        }
+    }
+}
+impl From<JointModelConfigWire> for JointModelConfig {
+    fn from(c: JointModelConfigWire) -> Self {
+        Self {
+            encoder_width: c.encoder_width,
+            encoder_embedding_width: c.encoder_embedding_width,
+            encoder_hidden_width: c.encoder_hidden_width,
+            encoder_window: c.encoder_window,
+            praxis_hidden_width: c.praxis_hidden_width,
+            praxis_message_width: c.praxis_message_width,
+            praxis_actions: c.praxis_actions,
+            noesis_candidate_width: c.noesis_candidate_width,
+            noesis_hidden_width: c.noesis_hidden_width,
+            noesis_message_width: c.noesis_message_width,
+            noesis_candidates: c.noesis_candidates,
+            decoder_conditioning_width: c.decoder_conditioning_width,
+            decoder_hidden_width: c.decoder_hidden_width,
+            decoder_embedding_width: c.decoder_embedding_width,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Report {
+    trainer_revision: &'static str,
+    completed_updates: usize,
+    stage: Stage,
+    device: Compute,
+    precision: Precision,
+    train_episodes: usize,
+    validation_episodes: usize,
+    test_episodes: usize,
+    train_dataset_sha256: String,
+    validation_dataset_sha256: String,
+    test_dataset_sha256: String,
+    validation_loss: f64,
+    test_loss: f64,
+    learned_competence_claimed: bool,
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    ensure!(
+        (1..=64).contains(&args.gradient_accumulation) && (1..=16).contains(&args.micro_batch_size),
+        "gradient-accumulation must be 1..=64 and micro-batch-size 1..=16"
+    );
+    ensure!(
+        args.steps > 0 && args.steps <= 1_000_000,
+        "steps must be in 1..=1000000"
+    );
+    ensure!(
+        args.learning_rate.is_finite() && args.learning_rate > 0.0,
+        "learning-rate must be positive and finite"
+    );
+    ensure!(
+        args.loss_scale.is_finite() && (1.0..=65536.0).contains(&args.loss_scale),
+        "loss-scale must be finite and in 1..=65536"
+    );
+    ensure!(
+        args.monitor_interval_seconds > 0 && args.monitor_interval_seconds <= 60,
+        "monitor interval must be 1..=60 seconds"
+    );
+    ensure!(
+        !(args.device == Compute::Cpu && args.precision == Precision::F16Mixed),
+        "f16-mixed requires CUDA; no silent precision fallback is permitted"
+    );
+    ensure!(
+        !(args.resume && args.init_from.is_some()),
+        "--resume and --init-from are mutually exclusive"
+    );
+
+    let train_raw = read_bounded(&args.train, MAX_DATASET_BYTES)?;
+    let validation_raw = read_bounded(&args.validation, MAX_DATASET_BYTES)?;
+    let test_raw = read_bounded(&args.test, MAX_DATASET_BYTES)?;
+    let train = load_training_episodes(&args.train)?;
+    let validation = load_training_episodes(&args.validation)?;
+    let test = load_training_episodes(&args.test)?;
+    ensure!(
+        !train.is_empty() && !validation.is_empty() && !test.is_empty(),
+        "train, validation and test splits must all be nonempty"
+    );
+    validate_repository_disjoint(&train, &validation, &test)?;
+    let hashes = (
+        sha256(&train_raw),
+        sha256(&validation_raw),
+        sha256(&test_raw),
+    );
+    let config = JointModelConfigWire::from(&args);
+
+    let mut device = match args.device {
+        Compute::Cpu => Device::flex(),
+        Compute::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                let admission = CudaAdmission {
+                    gpu_index: args.gpu_index,
+                    max_used_mib: args.max_vram_mib,
+                    startup_reserve_mib: args.startup_reserve_mib,
+                };
+                admission.admit()?;
+                Device::cuda(args.gpu_index as usize)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                anyhow::bail!("CUDA requested but this binary was built without --features cuda")
+            }
+        }
+    };
+    #[cfg(feature = "cuda")]
+    let monitor = if args.device == Compute::Cuda {
+        Some(CudaVramMonitor::start(
+            CudaAdmission {
+                gpu_index: args.gpu_index,
+                max_used_mib: args.max_vram_mib,
+                startup_reserve_mib: args.startup_reserve_mib,
+            },
+            Duration::from_secs(args.monitor_interval_seconds),
+        )?)
+    } else {
+        None
+    };
+    if args.precision == Precision::F16Mixed {
+        device
+            .configure(FloatDType::F16)
+            .context("Configure F16 CUDA tensors")?;
+    }
+    device = device.autodiff();
+    if args.activation_checkpointing {
+        device = device.gradient_checkpointing();
+    }
+    device.seed(args.seed);
+
+    let model_config = JointModelConfig::from(config);
+    let mut model = JointDeveloperModel::new(model_config, &device)?;
+    if let Some(path) = &args.init_from {
+        let source = read_checkpoint(path)?;
+        ensure!(
+            source.header.config == config,
+            "stage initialization checkpoint model dimensions do not match"
+        );
+        model.restore_checkpoint(source.model)?;
+    }
+    model = match args.stage {
+        Stage::EncoderDecoder => model.set_trainability(ModuleTrainability {
+            encoder: true,
+            praxis: false,
+            noesis: false,
+            decoder: true,
+        }),
+        Stage::Cognitive => model.set_trainability(ModuleTrainability {
+            encoder: false,
+            praxis: true,
+            noesis: true,
+            decoder: false,
+        }),
+        Stage::Joint => model.set_trainability(ModuleTrainability::ALL),
+    };
+    let mut optimizer = AdamConfig::new().init();
+    let mut completed = 0usize;
+    let checkpoint_path = args.output.join("joint-training.checkpoint");
+    if args.resume {
+        let checkpoint = read_checkpoint(&checkpoint_path)?;
+        let expected = CheckpointHeader {
+            format_version: 1,
+            trainer_revision: TRAINER_REVISION.into(),
+            train_sha256: hashes.0.clone(),
+            validation_sha256: hashes.1.clone(),
+            test_sha256: hashes.2.clone(),
+            config,
+            stage: args.stage,
+            device: args.device,
+            precision: args.precision,
+            activation_checkpointing: args.activation_checkpointing,
+            gpu_index: args.gpu_index,
+            max_vram_mib: args.max_vram_mib,
+            startup_reserve_mib: args.startup_reserve_mib,
+            monitor_interval_seconds: args.monitor_interval_seconds,
+            seed: args.seed,
+            learning_rate_bits: args.learning_rate.to_bits(),
+            loss_scale_bits: args.loss_scale.to_bits(),
+            gradient_accumulation: args.gradient_accumulation,
+            micro_batch_size: args.micro_batch_size,
+            completed_updates: checkpoint.header.completed_updates,
+            model_sha256: checkpoint.header.model_sha256.clone(),
+            optimizer_sha256: checkpoint.header.optimizer_sha256.clone(),
+        };
+        ensure!(
+            checkpoint.header == expected,
+            "joint checkpoint identity does not match the dataset/model/training settings"
+        );
+        ensure!(
+            checkpoint.header.completed_updates <= args.steps,
+            "resume checkpoint is beyond requested total steps"
+        );
+        model.restore_checkpoint(checkpoint.model)?;
+        model = match args.stage {
+            Stage::EncoderDecoder => model.set_trainability(ModuleTrainability {
+                encoder: true,
+                praxis: false,
+                noesis: false,
+                decoder: true,
+            }),
+            Stage::Cognitive => model.set_trainability(ModuleTrainability {
+                encoder: false,
+                praxis: true,
+                noesis: true,
+                decoder: false,
+            }),
+            Stage::Joint => model.set_trainability(ModuleTrainability::ALL),
+        };
+        optimizer = optimizer.from_bytes(Bytes::from_bytes_vec(checkpoint.optimizer))?;
+        completed = checkpoint.header.completed_updates;
+    }
+    fs::create_dir_all(&args.output)?;
+
+    for update in completed..args.steps {
+        let mut accumulator = GradientsAccumulator::new();
+        let batch_size = args.gradient_accumulation * args.micro_batch_size;
+        let start = update.saturating_mul(batch_size) % train.len();
+        let mut loss_total = 0.0f64;
+        for micro in 0..args.gradient_accumulation {
+            let mut micro_loss = None;
+            for row in 0..args.micro_batch_size {
+                #[cfg(feature = "cuda")]
+                if let Some(monitor) = &monitor {
+                    monitor.check()?;
+                }
+                let episode = &train[(start + micro * args.micro_batch_size + row) % train.len()];
+                let losses = model.forward_episode(episode, &device)?;
+                loss_total += losses.total.clone().into_scalar::<f32>() as f64;
+                let normalized = losses.total / batch_size as f32;
+                let scaled = if args.precision == Precision::F16Mixed {
+                    normalized * args.loss_scale
+                } else {
+                    normalized
+                };
+                micro_loss = Some(match micro_loss {
+                    Some(sum) => sum + scaled,
+                    None => scaled,
+                });
+            }
+            let loss = micro_loss.expect("micro-batch size is validated");
+            let raw_gradients = loss.backward();
+            #[cfg(feature = "cuda")]
+            if let Some(monitor) = &monitor {
+                monitor.check()?;
+            }
+            let gradients = GradientsParams::from_grads(raw_gradients, &model);
+            accumulator.accumulate(&model, gradients);
+        }
+        let gradients = accumulator.grads();
+        model = optimizer.step(args.learning_rate, model, gradients);
+        save_checkpoint(
+            &checkpoint_path,
+            &model,
+            &optimizer,
+            CheckpointHeader {
+                format_version: 1,
+                trainer_revision: TRAINER_REVISION.into(),
+                train_sha256: hashes.0.clone(),
+                validation_sha256: hashes.1.clone(),
+                test_sha256: hashes.2.clone(),
+                config,
+                stage: args.stage,
+                device: args.device,
+                precision: args.precision,
+                activation_checkpointing: args.activation_checkpointing,
+                gpu_index: args.gpu_index,
+                max_vram_mib: args.max_vram_mib,
+                startup_reserve_mib: args.startup_reserve_mib,
+                monitor_interval_seconds: args.monitor_interval_seconds,
+                seed: args.seed,
+                learning_rate_bits: args.learning_rate.to_bits(),
+                loss_scale_bits: args.loss_scale.to_bits(),
+                gradient_accumulation: args.gradient_accumulation,
+                micro_batch_size: args.micro_batch_size,
+                completed_updates: update + 1,
+                model_sha256: String::new(),
+                optimizer_sha256: String::new(),
+            },
+        )?;
+        #[cfg(feature = "cuda")]
+        if let Some(monitor) = &monitor {
+            monitor.check()?;
+        }
+        if update == completed || (update + 1) % 10 == 0 {
+            eprintln!(
+                "update {}/{} mean_loss={:.6}",
+                update + 1,
+                args.steps,
+                loss_total / batch_size as f64
+            );
+        }
+    }
+
+    let validation_loss = evaluate(&model, &validation, &device)?;
+    let test_loss = evaluate(&model, &test, &device)?;
+    let report = Report {
+        trainer_revision: TRAINER_REVISION,
+        completed_updates: args.steps,
+        stage: args.stage,
+        device: args.device,
+        precision: args.precision,
+        train_episodes: train.len(),
+        validation_episodes: validation.len(),
+        test_episodes: test.len(),
+        train_dataset_sha256: hashes.0,
+        validation_dataset_sha256: hashes.1,
+        test_dataset_sha256: hashes.2,
+        validation_loss,
+        test_loss,
+        learned_competence_claimed: false,
+    };
+    write_atomic(
+        &args.output.join("evaluation-report.json"),
+        &serde_json::to_vec_pretty(&report)?,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn evaluate(
+    model: &JointDeveloperModel,
+    episodes: &[cogfabric_jev_lab::joint_developer_training::DeveloperEpisode],
+    device: &Device,
+) -> Result<f64> {
+    let model = model.clone().valid();
+    let mut sum = 0.0;
+    for episode in episodes {
+        sum += model
+            .forward_episode(episode, device)?
+            .total
+            .into_scalar::<f32>() as f64;
+    }
+    Ok(sum / episodes.len() as f64)
+}
+
+fn validate_repository_disjoint(
+    train: &[cogfabric_jev_lab::joint_developer_training::DeveloperEpisode],
+    validation: &[cogfabric_jev_lab::joint_developer_training::DeveloperEpisode],
+    test: &[cogfabric_jev_lab::joint_developer_training::DeveloperEpisode],
+) -> Result<()> {
+    use std::collections::BTreeSet;
+    let repos = |episodes: &[cogfabric_jev_lab::joint_developer_training::DeveloperEpisode]| {
+        episodes
+            .iter()
+            .map(|episode| episode.repository_id.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let train_repos = repos(train);
+    let validation_repos = repos(validation);
+    let test_repos = repos(test);
+    ensure!(
+        train_repos.is_disjoint(&validation_repos),
+        "repository identities overlap between train and validation"
+    );
+    ensure!(
+        train_repos.is_disjoint(&test_repos),
+        "repository identities overlap between train and test"
+    );
+    ensure!(
+        validation_repos.is_disjoint(&test_repos),
+        "repository identities overlap between validation and test"
+    );
+    Ok(())
+}
+
+struct Checkpoint {
+    header: CheckpointHeader,
+    model: Vec<u8>,
+    optimizer: Vec<u8>,
+}
+fn save_checkpoint(
+    path: &Path,
+    model: &JointDeveloperModel,
+    optimizer: &ModuleOptimizer,
+    mut header: CheckpointHeader,
+) -> Result<()> {
+    header.model_sha256 = sha256(&model.checkpoint_bytes()?);
+    header.optimizer_sha256 = sha256(&optimizer.clone().into_bytes()?.to_vec());
+    let model_bytes = model.checkpoint_bytes()?;
+    let optimizer_bytes = optimizer.clone().into_bytes()?.to_vec();
+    let header_bytes = serde_json::to_vec(&header)?;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&u32::try_from(header_bytes.len())?.to_be_bytes());
+    bytes.extend_from_slice(&header_bytes);
+    bytes.extend_from_slice(&u64::try_from(model_bytes.len())?.to_be_bytes());
+    bytes.extend_from_slice(&model_bytes);
+    bytes.extend_from_slice(&u64::try_from(optimizer_bytes.len())?.to_be_bytes());
+    bytes.extend_from_slice(&optimizer_bytes);
+    ensure!(
+        bytes.len() <= MAX_CHECKPOINT_BYTES,
+        "joint checkpoint exceeds 256 MiB"
+    );
+    let temp = path.with_extension(format!("checkpoint.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    fs::rename(&temp, path)?;
+    if let Some(parent) = path.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+fn read_checkpoint(path: &Path) -> Result<Checkpoint> {
+    let bytes = read_bounded(path, MAX_CHECKPOINT_BYTES)?;
+    ensure!(bytes.starts_with(MAGIC), "invalid joint checkpoint magic");
+    let mut cursor = 8usize;
+    let header_len = take_u32(&bytes, &mut cursor)?;
+    ensure!(
+        header_len <= 32 * 1024,
+        "joint checkpoint header exceeds limit"
+    );
+    let header_end = cursor
+        .checked_add(header_len)
+        .context("checkpoint header overflow")?;
+    ensure!(header_end <= bytes.len(), "truncated checkpoint header");
+    let header: CheckpointHeader = serde_json::from_slice(&bytes[cursor..header_end])?;
+    cursor = header_end;
+    let model_len = take_u64(&bytes, &mut cursor)?;
+    let model_end = cursor
+        .checked_add(model_len)
+        .context("checkpoint model overflow")?;
+    ensure!(model_end <= bytes.len(), "truncated checkpoint model");
+    let model = bytes[cursor..model_end].to_vec();
+    cursor = model_end;
+    let optimizer_len = take_u64(&bytes, &mut cursor)?;
+    let optimizer_end = cursor
+        .checked_add(optimizer_len)
+        .context("checkpoint optimizer overflow")?;
+    ensure!(
+        optimizer_end == bytes.len(),
+        "truncated or trailing checkpoint data"
+    );
+    let optimizer = bytes[cursor..optimizer_end].to_vec();
+    ensure!(
+        sha256(&model) == header.model_sha256 && sha256(&optimizer) == header.optimizer_sha256,
+        "joint checkpoint component hash mismatch"
+    );
+    Ok(Checkpoint {
+        header,
+        model,
+        optimizer,
+    })
+}
+fn take_u32(bytes: &[u8], cursor: &mut usize) -> Result<usize> {
+    let end = cursor
+        .checked_add(4)
+        .context("checkpoint offset overflow")?;
+    ensure!(end <= bytes.len(), "truncated checkpoint length");
+    let v = u32::from_be_bytes(bytes[*cursor..end].try_into()?);
+    *cursor = end;
+    Ok(v as usize)
+}
+fn take_u64(bytes: &[u8], cursor: &mut usize) -> Result<usize> {
+    let end = cursor
+        .checked_add(8)
+        .context("checkpoint offset overflow")?;
+    ensure!(end <= bytes.len(), "truncated checkpoint length");
+    let v = u64::from_be_bytes(bytes[*cursor..end].try_into()?);
+    *cursor = end;
+    usize::try_from(v).context("checkpoint component exceeds address space")
+}
+fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>> {
+    let mut b = Vec::new();
+    fs::File::open(path)?
+        .take(u64::try_from(max)?.saturating_add(1))
+        .read_to_end(&mut b)?;
+    ensure!(
+        b.len() <= max,
+        "{} exceeds configured byte limit",
+        path.display()
+    );
+    Ok(b)
+}
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let temp = path.with_extension(format!("report.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(temp, path)?;
+    if let Some(parent) = path.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}

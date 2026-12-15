@@ -25,7 +25,9 @@ use std::{
     time::Duration,
 };
 
+pub mod developer_episode;
 pub mod experiment;
+pub mod joint_developer_training;
 pub mod noesis_graph_explorer_snapshot;
 pub mod noesis_graph_outcome_evaluation;
 pub mod noesis_graph_outcome_snapshot;
@@ -34,6 +36,7 @@ pub mod noesis_maze_snapshot;
 pub mod noesis_pair_evaluation;
 pub mod noesis_waypoint_planner_snapshot;
 pub mod praxis_maze_evaluation;
+pub mod training_resources;
 pub use cogfabric_jev_model as jev_model;
 
 const INPUT_WIDTH: usize = 8;

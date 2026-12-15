@@ -1,0 +1,776 @@
+//! Validate developer-agent episodes and split by repository identity.
+//!
+//! This preparation utility preserves evidence and supervision in a bounded,
+//! versioned format. Splitting by repository prevents episodes from the same
+//! repository identity appearing in more than one evaluation partition.
+
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
+    path::Path,
+};
+
+const MAX_DATASET_BYTES: usize = 256 * 1024 * 1024;
+const MAX_EPISODES: usize = 100_000;
+const MAX_EPISODE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONTEXT_FILES: usize = 512;
+const MAX_VERIFICATIONS: usize = 128;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dataset {
+    pub schema_version: u16,
+    pub episodes: Vec<Episode>,
+}
+
+/// Stable public names for trainer and external dataset tooling.
+pub type DeveloperEpisodeDataset = Dataset;
+pub type DeveloperEpisodeRecord = Episode;
+pub type EpisodeTurn = EpisodeStep;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Episode {
+    pub episode_id: String,
+    pub repository: RepositoryProvenance,
+    pub objective: String,
+    pub source_context: Vec<SourceFile>,
+    pub steps: Vec<EpisodeStep>,
+    pub verification_outcomes: Vec<VerificationOutcome>,
+    pub outcome: EpisodeOutcome,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpisodeStep {
+    pub step_id: String,
+    /// Current human instruction or the native summary of the latest tool event.
+    pub input_text: String,
+    /// Tool results arrive as structured native data on the next step.
+    pub tool_results: Vec<ToolResult>,
+    pub target_text: Option<String>,
+    pub target_code: Option<String>,
+    pub target_patch: Option<CodePatch>,
+    pub target_tool_call: Option<ToolCall>,
+    pub praxis_action: usize,
+    pub noesis_candidate_features: Vec<f32>,
+    pub noesis_candidate_label: usize,
+    pub noesis_control_label: usize,
+    pub verification_succeeded: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryProvenance {
+    /// Stable repository or repository-family identifier used for grouping.
+    pub repository_id: String,
+    pub url: String,
+    pub commit: String,
+    pub license: String,
+    pub source_sha256: String,
+    pub dataset_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceFile {
+    pub path: String,
+    pub language: String,
+    pub content: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodePatch {
+    pub path: String,
+    pub unified_diff: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolResult {
+    pub call_id: String,
+    pub content: Value,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationOutcome {
+    pub call_id: String,
+    pub checker: String,
+    pub passed: bool,
+    pub details: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpisodeOutcome {
+    Success,
+    Partial,
+    Failure,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SplitManifest {
+    pub format_version: u16,
+    pub seed: u64,
+    pub train_fraction: f64,
+    pub validation_fraction: f64,
+    pub test_fraction: f64,
+    pub source_sha256: String,
+    pub train_sha256: String,
+    pub validation_sha256: String,
+    pub test_sha256: String,
+    pub episode_counts: BTreeMap<String, usize>,
+    pub repository_counts: BTreeMap<String, usize>,
+    pub repository_assignments: BTreeMap<String, String>,
+}
+
+pub fn prepare(
+    source: &[u8],
+    seed: u64,
+    train_fraction: f64,
+    validation_fraction: f64,
+) -> Result<(
+    BTreeMap<String, Dataset>,
+    (
+        BTreeMap<String, usize>,
+        BTreeMap<String, usize>,
+        BTreeMap<String, String>,
+        BTreeMap<String, String>,
+    ),
+)> {
+    ensure!(source.len() <= MAX_DATASET_BYTES, "dataset exceeds 256 MiB");
+    validate_fractions(train_fraction, validation_fraction)?;
+    let dataset: Dataset = serde_json::from_slice(source).context("Parse episode dataset")?;
+    ensure!(
+        dataset.schema_version == 1,
+        "unsupported episode schema version"
+    );
+    ensure!(
+        (3..=MAX_EPISODES).contains(&dataset.episodes.len()),
+        "episode dataset must contain 3..=100000 episodes"
+    );
+
+    let mut ids = BTreeSet::new();
+    let mut canonical_rows = BTreeSet::new();
+    let mut repo_rows: BTreeMap<String, Vec<Episode>> = BTreeMap::new();
+    for episode in dataset.episodes {
+        validate_episode(&episode)?;
+        ensure!(
+            ids.insert(episode.episode_id.clone()),
+            "duplicate episode_id"
+        );
+        let canonical = serde_json::to_vec(&episode)?;
+        ensure!(
+            canonical_rows.insert(sha256(&canonical)),
+            "duplicate episode row"
+        );
+        repo_rows
+            .entry(episode.repository.repository_id.clone())
+            .or_default()
+            .push(episode);
+    }
+    ensure!(
+        repo_rows.len() >= 3,
+        "at least three distinct repository_id values are required for train/validation/test"
+    );
+
+    let mut ranked = repo_rows
+        .keys()
+        .map(|repository_id| {
+            let mut hasher = Sha256::new();
+            hasher.update(b"cgf-developer-repository-split-v1\0");
+            hasher.update(seed.to_be_bytes());
+            hasher.update(repository_id.as_bytes());
+            (format!("{:x}", hasher.finalize()), repository_id.clone())
+        })
+        .collect::<Vec<_>>();
+    ranked.sort();
+    let (train_repo_count, validation_repo_count, test_repo_count) =
+        split_counts(ranked.len(), train_fraction, validation_fraction);
+    let mut assignments = BTreeMap::new();
+    for (_, repository_id) in ranked.iter().take(train_repo_count) {
+        assignments.insert(repository_id.clone(), "train".to_string());
+    }
+    for (_, repository_id) in ranked
+        .iter()
+        .skip(train_repo_count)
+        .take(validation_repo_count)
+    {
+        assignments.insert(repository_id.clone(), "validation".to_string());
+    }
+    for (_, repository_id) in ranked
+        .iter()
+        .skip(train_repo_count + validation_repo_count)
+        .take(test_repo_count)
+    {
+        assignments.insert(repository_id.clone(), "test".to_string());
+    }
+    ensure!(
+        assignments.len() == repo_rows.len(),
+        "repository partition is incomplete"
+    );
+
+    let mut buckets: BTreeMap<String, Vec<Episode>> = [
+        ("train".to_string(), Vec::new()),
+        ("validation".to_string(), Vec::new()),
+        ("test".to_string(), Vec::new()),
+    ]
+    .into_iter()
+    .collect();
+    let mut repository_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (repository_id, episodes) in repo_rows {
+        let split = assignments
+            .get(&repository_id)
+            .context("missing repository assignment")?;
+        *repository_counts.entry(split.clone()).or_default() += 1;
+        buckets
+            .get_mut(split)
+            .context("invalid split name")?
+            .extend(episodes);
+    }
+
+    let mut splits = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    let mut hashes = BTreeMap::new();
+    for (name, mut episodes) in buckets {
+        episodes.sort_by(|left, right| left.episode_id.cmp(&right.episode_id));
+        let output = Dataset {
+            schema_version: 1,
+            episodes,
+        };
+        let bytes = serde_json::to_vec(&output)?;
+        counts.insert(name.clone(), output.episodes.len());
+        hashes.insert(name.clone(), sha256(&bytes));
+        splits.insert(name, output);
+    }
+    Ok((splits, (counts, repository_counts, assignments, hashes)))
+}
+
+/// Load a prepared split, validate all evidence and convert it to the shared
+/// differentiable trainer's in-memory episode format.
+pub fn load_training_episodes(
+    path: &Path,
+) -> Result<Vec<crate::joint_developer_training::DeveloperEpisode>> {
+    let bytes = read_bounded(path, MAX_DATASET_BYTES).context("Read developer episode split")?;
+    let dataset: Dataset =
+        serde_json::from_slice(&bytes).context("Parse developer episode split")?;
+    ensure!(
+        dataset.schema_version == 1,
+        "unsupported episode schema version"
+    );
+    ensure!(
+        !dataset.episodes.is_empty() && dataset.episodes.len() <= MAX_EPISODES,
+        "episode split must contain 1..=100000 episodes"
+    );
+    let mut ids = BTreeSet::new();
+    let mut converted = Vec::with_capacity(dataset.episodes.len());
+    for episode in &dataset.episodes {
+        validate_episode(episode)?;
+        ensure!(
+            ids.insert(episode.episode_id.as_str()),
+            "duplicate episode_id in split"
+        );
+        let source_context = serde_json::to_vec(&episode.source_context)?;
+        let turns = episode
+            .steps
+            .iter()
+            .map(|step| {
+                let tool_result_context = serde_json::to_vec(&serde_json::json!({
+                    "input_text": step.input_text,
+                    "tool_results": step.tool_results,
+                }))?;
+                let output_target = if let Some(text) = &step.target_text {
+                    text.as_bytes().to_vec()
+                } else if let Some(code) = &step.target_code {
+                    code.as_bytes().to_vec()
+                } else if let Some(patch) = &step.target_patch {
+                    serde_json::to_vec(patch)?
+                } else if let Some(call) = &step.target_tool_call {
+                    serde_json::to_vec(&serde_json::json!({
+                        "tool_call": {
+                            "call_id": call.call_id,
+                            "name": call.name,
+                            "arguments": call.arguments,
+                        }
+                    }))?
+                } else {
+                    anyhow::bail!("step target missing after validation")
+                };
+                ensure!(
+                    source_context.len() <= 512 * 1024
+                        && tool_result_context.len() <= 512 * 1024
+                        && output_target.len() <= 16 * 1024,
+                    "converted training turn exceeds trainer input bounds"
+                );
+                Ok(crate::joint_developer_training::DeveloperTurn {
+                    source_context: source_context.clone(),
+                    objective: episode.objective.clone(),
+                    tool_result_context,
+                    output_target,
+                    praxis_action: step.praxis_action,
+                    noesis_candidate_features: step.noesis_candidate_features.clone(),
+                    noesis_candidate_label: step.noesis_candidate_label,
+                    noesis_control_label: step.noesis_control_label,
+                    verification_succeeded: step.verification_succeeded,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        converted.push(crate::joint_developer_training::DeveloperEpisode {
+            repository_id: episode.repository.repository_id.clone(),
+            turns,
+        });
+    }
+    Ok(converted)
+}
+
+/// Compatibility-friendly loader name for callers consuming prepared splits.
+pub fn load_dataset(path: &Path) -> Result<Vec<crate::joint_developer_training::DeveloperEpisode>> {
+    load_training_episodes(path)
+}
+
+fn validate_episode(episode: &Episode) -> Result<()> {
+    ensure!(valid_token(&episode.episode_id, 128), "invalid episode_id");
+    let repository = &episode.repository;
+    ensure!(
+        valid_token(&repository.repository_id, 256)
+            && valid_text(&repository.url, 2048)
+            && valid_token(&repository.commit, 128)
+            && valid_token(&repository.license, 128)
+            && valid_token(&repository.dataset_id, 128)
+            && is_sha256(&repository.source_sha256),
+        "invalid repository provenance"
+    );
+    ensure!(
+        valid_text(&episode.objective, 64 * 1024),
+        "invalid episode objective"
+    );
+    ensure!(
+        !episode.source_context.is_empty() && episode.source_context.len() <= MAX_CONTEXT_FILES,
+        "source_context must contain 1..=512 files"
+    );
+    ensure!(
+        !episode.steps.is_empty() && episode.steps.len() <= 64,
+        "episode must contain 1..=64 steps"
+    );
+    ensure!(
+        !episode.verification_outcomes.is_empty()
+            && episode.verification_outcomes.len() <= MAX_VERIFICATIONS,
+        "verification_outcomes must contain 1..=128 results"
+    );
+
+    let mut context_paths = BTreeSet::new();
+    for source in &episode.source_context {
+        ensure!(
+            safe_relative_path(&source.path)
+                && valid_token(&source.language, 64)
+                && !source.content.is_empty()
+                && source.content.len() <= 512 * 1024
+                && is_sha256(&source.sha256)
+                && source.sha256 == sha256(source.content.as_bytes()),
+            "invalid source context or source hash"
+        );
+        ensure!(
+            context_paths.insert(source.path.as_str()),
+            "duplicate source context path"
+        );
+    }
+    ensure!(
+        serde_json::to_vec(&episode.source_context)?.len() <= 64 * 1024,
+        "serialized source context exceeds joint trainer's 64 KiB turn limit"
+    );
+    let mut call_ids = BTreeSet::new();
+    let mut result_ids = BTreeSet::new();
+    for step in &episode.steps {
+        ensure!(
+            valid_token(&step.step_id, 128)
+                && valid_text(&step.input_text, 256 * 1024)
+                && step.tool_results.len() <= 64,
+            "invalid episode step"
+        );
+        let target_count = usize::from(step.target_text.is_some())
+            + usize::from(step.target_code.is_some())
+            + usize::from(step.target_patch.is_some())
+            + usize::from(step.target_tool_call.is_some());
+        ensure!(
+            target_count == 1,
+            "each step must have exactly one output target"
+        );
+        ensure!(
+            step.praxis_action <= 255
+                && step.noesis_candidate_features.len() <= 4096
+                && step
+                    .noesis_candidate_features
+                    .iter()
+                    .all(|feature| feature.is_finite())
+                && step.noesis_candidate_label <= 4095
+                && step.noesis_control_label < 5,
+            "invalid cognitive training labels"
+        );
+        if let Some(text) = &step.target_text {
+            ensure!(
+                !text.is_empty() && text.len() <= 16 * 1024,
+                "invalid text target"
+            );
+        }
+        if let Some(code) = &step.target_code {
+            ensure!(
+                !code.is_empty() && code.len() <= 16 * 1024,
+                "invalid code target"
+            );
+        }
+        if let Some(patch) = &step.target_patch {
+            validate_patch(patch)?;
+            ensure!(
+                serde_json::to_vec(patch)?.len() <= 16 * 1024,
+                "patch target exceeds joint trainer's 16 KiB limit"
+            );
+        }
+        if let Some(call) = &step.target_tool_call {
+            ensure!(
+                valid_token(&call.call_id, 128) && valid_token(&call.name, 128),
+                "invalid tool call identity"
+            );
+            ensure!(
+                call_ids.insert(call.call_id.as_str()),
+                "duplicate tool call id"
+            );
+            validate_json_value(&call.arguments)?;
+            ensure!(
+                serde_json::to_vec(call)?.len() <= 16 * 1024,
+                "tool-call target exceeds joint trainer's 16 KiB limit"
+            );
+        }
+        for result in &step.tool_results {
+            ensure!(
+                call_ids.contains(result.call_id.as_str()),
+                "tool result does not correlate to a prior episode tool call"
+            );
+            ensure!(
+                result_ids.insert(result.call_id.as_str()),
+                "duplicate tool result call_id"
+            );
+            validate_json_value(&result.content)?;
+        }
+        ensure!(
+            serde_json::to_vec(&serde_json::json!({
+                "input_text": step.input_text,
+                "tool_results": step.tool_results,
+            }))?
+            .len()
+                <= 64 * 1024,
+            "tool feedback exceeds joint trainer's 64 KiB limit"
+        );
+    }
+    for verification in &episode.verification_outcomes {
+        ensure!(
+            call_ids.contains(verification.call_id.as_str())
+                && result_ids.contains(verification.call_id.as_str())
+                && valid_token(&verification.checker, 128)
+                && verification.details.len() <= 64 * 1024,
+            "verification outcome must reference a completed tool call"
+        );
+    }
+    let verification_by_call = episode
+        .verification_outcomes
+        .iter()
+        .map(|outcome| (outcome.call_id.as_str(), outcome.passed))
+        .collect::<BTreeMap<_, _>>();
+    for step in &episode.steps {
+        let expected = step.tool_results.iter().any(|result| {
+            verification_by_call
+                .get(result.call_id.as_str())
+                .is_some_and(|passed| *passed)
+        });
+        ensure!(
+            step.verification_succeeded == expected,
+            "verification label must match correlated verification tool result"
+        );
+    }
+    let encoded = serde_json::to_vec(episode)?;
+    ensure!(encoded.len() <= MAX_EPISODE_BYTES, "episode exceeds 2 MiB");
+    Ok(())
+}
+
+fn validate_patch(patch: &CodePatch) -> Result<()> {
+    ensure!(
+        safe_relative_path(&patch.path)
+            && !patch.unified_diff.is_empty()
+            && patch.unified_diff.len() <= 512 * 1024,
+        "invalid patch"
+    );
+    Ok(())
+}
+
+fn validate_json_value(value: &Value) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    ensure!(bytes.len() <= 512 * 1024, "tool payload exceeds 512 KiB");
+    Ok(())
+}
+
+fn validate_fractions(train: f64, validation: f64) -> Result<()> {
+    ensure!(
+        train.is_finite()
+            && validation.is_finite()
+            && train > 0.0
+            && validation > 0.0
+            && train + validation < 1.0,
+        "fractions must be finite, positive, and leave a positive test fraction"
+    );
+    Ok(())
+}
+
+fn split_counts(
+    repositories: usize,
+    train_fraction: f64,
+    validation_fraction: f64,
+) -> (usize, usize, usize) {
+    let mut train = (repositories as f64 * train_fraction).round() as usize;
+    let mut validation = (repositories as f64 * validation_fraction).round() as usize;
+    train = train.clamp(1, repositories - 2);
+    validation = validation.clamp(1, repositories - train - 1);
+    let test = repositories - train - validation;
+    (train, validation, test)
+}
+
+fn valid_text(value: &str, max_bytes: usize) -> bool {
+    !value.trim().is_empty() && value.len() <= max_bytes && !value.contains('\0')
+}
+
+fn valid_token(value: &str, max_bytes: usize) -> bool {
+    valid_text(value, max_bytes)
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "._:/@+-".contains(character))
+}
+
+fn safe_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 1024
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(u64::try_from(max_bytes)?.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= max_bytes,
+        "{} exceeds byte limit",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn episode(id: &str, repository_id: &str) -> Episode {
+        let source = "fn main() {}";
+        Episode {
+            episode_id: id.into(),
+            repository: RepositoryProvenance {
+                repository_id: repository_id.into(),
+                url: format!("https://example.test/{repository_id}"),
+                commit: "deadbeef".into(),
+                license: "MIT".into(),
+                source_sha256: "a".repeat(64),
+                dataset_id: "fixture-v1".into(),
+            },
+            objective: "Add a small function".into(),
+            source_context: vec![SourceFile {
+                path: "src/main.rs".into(),
+                language: "rust".into(),
+                content: source.into(),
+                sha256: sha256(source.as_bytes()),
+            }],
+            steps: vec![
+                EpisodeStep {
+                    step_id: "step-1".into(),
+                    input_text: "Add a function".into(),
+                    tool_results: vec![],
+                    target_text: None,
+                    target_code: None,
+                    target_patch: Some(CodePatch {
+                        path: "src/main.rs".into(),
+                        unified_diff: "--- a/src/main.rs\n+++ b/src/main.rs\n".into(),
+                    }),
+                    target_tool_call: None,
+                    praxis_action: 0,
+                    noesis_candidate_features: vec![0.0, 1.0],
+                    noesis_candidate_label: 0,
+                    noesis_control_label: 0,
+                    verification_succeeded: false,
+                },
+                EpisodeStep {
+                    step_id: "step-2".into(),
+                    input_text: "Run the tests".into(),
+                    tool_results: vec![],
+                    target_text: None,
+                    target_code: None,
+                    target_patch: None,
+                    target_tool_call: Some(ToolCall {
+                        call_id: "call-1".into(),
+                        name: "cargo_test".into(),
+                        arguments: serde_json::json!({"package":"demo"}),
+                    }),
+                    praxis_action: 1,
+                    noesis_candidate_features: vec![0.5, 0.2],
+                    noesis_candidate_label: 1,
+                    noesis_control_label: 0,
+                    verification_succeeded: false,
+                },
+                EpisodeStep {
+                    step_id: "step-3".into(),
+                    input_text: "Continue with test result".into(),
+                    tool_results: vec![ToolResult {
+                        call_id: "call-1".into(),
+                        content: serde_json::json!({"exit_code":0}),
+                        is_error: false,
+                    }],
+                    target_text: Some("Tests passed; implementation is complete.".into()),
+                    target_code: None,
+                    target_patch: None,
+                    target_tool_call: None,
+                    praxis_action: 2,
+                    noesis_candidate_features: vec![0.5, 0.2],
+                    noesis_candidate_label: 1,
+                    noesis_control_label: 4,
+                    verification_succeeded: true,
+                },
+            ],
+            verification_outcomes: vec![VerificationOutcome {
+                call_id: "call-1".into(),
+                checker: "cargo_test".into(),
+                passed: true,
+                details: "one test passed".into(),
+            }],
+            outcome: EpisodeOutcome::Success,
+        }
+    }
+
+    fn dataset() -> Vec<u8> {
+        serde_json::to_vec(&Dataset {
+            schema_version: 1,
+            episodes: vec![
+                episode("ep-1", "repo-a"),
+                episode("ep-2", "repo-a"),
+                episode("ep-3", "repo-b"),
+                episode("ep-4", "repo-c"),
+                episode("ep-5", "repo-d"),
+            ],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn split_is_deterministic_repository_disjoint_and_keeps_episode_evidence() {
+        let source = dataset();
+        let (first, _) = prepare(&source, 42, 0.6, 0.2).unwrap();
+        let (second, _) = prepare(&source, 42, 0.6, 0.2).unwrap();
+        assert_eq!(
+            first.keys().collect::<Vec<_>>(),
+            second.keys().collect::<Vec<_>>()
+        );
+        for key in first.keys() {
+            assert_eq!(
+                serde_json::to_value(&first[key]).unwrap(),
+                serde_json::to_value(&second[key]).unwrap()
+            );
+        }
+        let repo_splits = first
+            .iter()
+            .flat_map(|(split, data)| {
+                data.episodes
+                    .iter()
+                    .map(move |episode| (episode.repository.repository_id.as_str(), split.as_str()))
+            })
+            .fold(
+                BTreeMap::<&str, BTreeSet<&str>>::new(),
+                |mut acc, (repo, split)| {
+                    acc.entry(repo).or_default().insert(split);
+                    acc
+                },
+            );
+        assert!(repo_splits.values().all(|splits| splits.len() == 1));
+        let combined = first
+            .values()
+            .flat_map(|dataset| dataset.episodes.iter())
+            .find(|episode| episode.episode_id == "ep-1")
+            .unwrap();
+        assert_eq!(combined.source_context[0].content, "fn main() {}");
+        assert_eq!(
+            combined.steps[0].target_patch.as_ref().unwrap().path,
+            "src/main.rs"
+        );
+        assert_eq!(
+            combined.steps[1].target_tool_call.as_ref().unwrap().call_id,
+            combined.steps[2].tool_results[0].call_id
+        );
+        assert!(combined.verification_outcomes[0].passed);
+    }
+
+    #[test]
+    fn rejects_tool_feedback_without_correlated_call() {
+        let mut data: Dataset = serde_json::from_slice(&dataset()).unwrap();
+        data.episodes[0].steps[2].tool_results[0].call_id = "unknown-call".into();
+        let bytes = serde_json::to_vec(&data).unwrap();
+        assert!(prepare(&bytes, 42, 0.6, 0.2).is_err());
+    }
+
+    #[test]
+    fn loader_maps_episode_steps_into_joint_trainer_turns() {
+        let bytes = dataset();
+        let path = std::env::temp_dir().join(format!("cgf-episodes-{}.json", sha256(&bytes)));
+        fs::write(&path, &bytes).unwrap();
+        let loaded = load_training_episodes(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let repo_a = loaded
+            .iter()
+            .find(|episode| episode.repository_id == "repo-a")
+            .unwrap();
+        assert_eq!(repo_a.turns.len(), 3);
+        assert!(!repo_a.turns[1].output_target.is_empty());
+        assert!(!repo_a.turns[2].tool_result_context.is_empty());
+        assert!(repo_a.turns[2].verification_succeeded);
+    }
+
+    #[test]
+    fn rejects_source_hash_mismatch_and_unknown_fields() {
+        let mut data: Dataset = serde_json::from_slice(&dataset()).unwrap();
+        data.episodes[0].source_context[0].sha256 = "b".repeat(64);
+        assert!(validate_episode(&data.episodes[0]).is_err());
+        let unknown = br#"{"schema_version":1,"episodes":[],"training_label":"trusted"}"#;
+        assert!(serde_json::from_slice::<Dataset>(unknown).is_err());
+    }
+}
