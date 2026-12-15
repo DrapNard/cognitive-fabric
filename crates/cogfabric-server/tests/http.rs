@@ -302,6 +302,7 @@ async fn setup_modular_jev_pair_with_store(
     use cogfabric::jev_model::modular_noesis::{
         ModularNoesisManifest, ModularNoesisModel, ModularNoesisPairContract, NoesisMechanism,
     };
+    static NEXT_FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
     let cfg = Config {
         max_cycles: 16,
         ..Config::default()
@@ -314,10 +315,7 @@ async fn setup_modular_jev_pair_with_store(
         exited: AtomicUsize::new(0),
     });
     let runtime = AgentRuntime::with_backend(cfg.clone(), store.clone(), fixture).unwrap();
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
+    let nonce = NEXT_FIXTURE_ID.fetch_add(1, Ordering::SeqCst);
     let root = std::env::temp_dir().join(format!(
         "fabric-http-modular-jev-pair-{}-{nonce}",
         std::process::id()

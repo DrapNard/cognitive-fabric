@@ -80,7 +80,44 @@ pub struct GraphOutcomeEvaluation {
     pub execution_receipt: Option<NativeEvaluationExecutionReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_receipt_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_pins: Option<GraphOutcomeCandidatePins>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_pins_sha256: Option<String>,
     pub created: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphOutcomeCandidatePin {
+    pub candidate_id: String,
+    pub candidate_version: u32,
+    pub role: String,
+    pub capability: String,
+    pub artifact_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphOutcomeCandidatePins {
+    pub standalone_solver: Option<GraphOutcomeCandidatePin>,
+    pub pair_solver: Option<GraphOutcomeCandidatePin>,
+    pub critic: Option<GraphOutcomeCandidatePin>,
+    pub praxis: Option<GraphOutcomeCandidatePin>,
+}
+
+impl GraphOutcomeCandidatePins {
+    fn count(&self) -> u8 {
+        [
+            &self.standalone_solver,
+            &self.pair_solver,
+            &self.critic,
+            &self.praxis,
+        ]
+        .into_iter()
+        .filter(|pin| pin.is_some())
+        .count() as u8
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -100,6 +137,7 @@ pub struct GraphOutcomeEvaluationSummary {
     pub independent_evaluation: bool,
     pub report_sha256: String,
     pub supervised_execution: bool,
+    pub candidate_pins: Option<GraphOutcomeCandidatePins>,
     pub created: f64,
 }
 
@@ -117,7 +155,14 @@ pub struct GraphOutcomeEvaluationRecord<'a> {
     pub execution_receipt: Option<&'a NativeEvaluationExecutionReceipt>,
 }
 
-type ExistingEvaluation = (String, Vec<u8>, Option<String>, Option<String>);
+type ExistingEvaluation = (
+    String,
+    Vec<u8>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,15 +278,30 @@ impl Store {
         let id = Uuid::new_v4().to_string();
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let candidate_pins = resolve_candidate_pins(&tx, &report)?;
+        let candidate_pins_json = candidate_pins
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let candidate_pins_sha256 = candidate_pins
+            .as_ref()
+            .map(|pins| serde_json::to_vec(pins).map(|bytes| sha256(&bytes)))
+            .transpose()?;
         let existing: Option<ExistingEvaluation> = tx
             .query_row(
-                "SELECT id,report_bytes,execution_receipt_json,execution_receipt_sha256 FROM noesis_graph_outcome_evaluations WHERE report_sha256=?1",
+                "SELECT id,report_bytes,execution_receipt_json,execution_receipt_sha256,candidate_pins_json,candidate_pins_sha256 FROM noesis_graph_outcome_evaluations WHERE report_sha256=?1",
                 [&report_sha256],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
             )
             .optional()?;
-        if let Some((existing_id, existing_bytes, existing_receipt, existing_receipt_sha256)) =
-            existing
+        if let Some((
+            existing_id,
+            existing_bytes,
+            existing_receipt,
+            existing_receipt_sha256,
+            existing_candidate_pins,
+            existing_candidate_pins_sha256,
+        )) = existing
         {
             ensure!(
                 existing_bytes.as_slice() == record.report_bytes,
@@ -252,12 +312,17 @@ impl Store {
                     && existing_receipt_sha256 == execution_receipt_sha256,
                 "Stored graph outcome report already has different execution provenance"
             );
+            ensure!(
+                existing_candidate_pins == candidate_pins_json
+                    && existing_candidate_pins_sha256 == candidate_pins_sha256,
+                "Stored graph outcome report already has different candidate registry links"
+            );
             tx.commit()?;
             drop(connection);
             return self.graph_outcome_evaluation(&existing_id);
         }
         tx.execute(
-                "INSERT INTO noesis_graph_outcome_evaluations(id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,task_call_limit,task_cycle_limit,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,created,execution_receipt_json,execution_receipt_sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,0,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)",
+                "INSERT INTO noesis_graph_outcome_evaluations(id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,task_call_limit,task_cycle_limit,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,created,execution_receipt_json,execution_receipt_sha256,candidate_pins_json,candidate_pins_sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,0,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)",
             params![
                 id,
                 report.evaluator_id,
@@ -291,6 +356,8 @@ impl Store {
                 created,
                 execution_receipt_json,
                 execution_receipt_sha256,
+                candidate_pins_json,
+                candidate_pins_sha256,
             ],
         )?;
         tx.execute(
@@ -304,6 +371,7 @@ impl Store {
                     "promotion_authority": false,
                     "supervised_execution": record.execution_receipt.is_some(),
                     "execution_receipt_sha256": execution_receipt_sha256.as_deref(),
+                    "linked_candidate_count": candidate_pins.as_ref().map_or(0, |pins| pins.count()),
                 }))?,
                 created,
             ],
@@ -317,7 +385,7 @@ impl Store {
         let connection = self.lock()?;
         let evaluation = connection
             .query_row(
-                "SELECT id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,execution_receipt_json,execution_receipt_sha256,created FROM noesis_graph_outcome_evaluations WHERE id=?1",
+                "SELECT id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,execution_receipt_json,execution_receipt_sha256,candidate_pins_json,candidate_pins_sha256,created FROM noesis_graph_outcome_evaluations WHERE id=?1",
                 [id],
                 |row| {
                     let receipt_json: Option<String> = row.get(28)?;
@@ -330,6 +398,12 @@ impl Store {
                             rusqlite::types::Type::Text,
                             Box::new(error),
                         ))?;
+                    let candidate_pins_json: Option<String> = row.get(30)?;
+                    let candidate_pins = candidate_pins_json
+                        .as_deref()
+                        .map(|value| parse_candidate_pins(value.as_bytes()))
+                        .transpose()
+                        .map_err(|error| sql_text_conversion_error(30, error))?;
                     Ok(GraphOutcomeEvaluation {
                         id: row.get(0)?,
                         evaluator_id: row.get(1)?,
@@ -361,12 +435,15 @@ impl Store {
                         praxis_bundle: row.get(27)?,
                         execution_receipt: receipt,
                         execution_receipt_sha256: row.get(29)?,
-                        created: row.get(30)?,
+                        candidate_pins,
+                        candidate_pins_sha256: row.get(31)?,
+                        created: row.get(32)?,
                     })
                 },
             )
             .context("Unknown graph outcome evaluation")?;
         validate_stored_evaluation(&evaluation)?;
+        validate_candidate_pin_registry(&connection, &evaluation)?;
         Ok(evaluation)
     }
 
@@ -380,10 +457,40 @@ impl Store {
         );
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT id,evaluator_sha256,snapshot_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,independent_evaluation,report_sha256,execution_receipt_json IS NOT NULL,created FROM noesis_graph_outcome_evaluations ORDER BY created DESC,id LIMIT ?1",
+            "SELECT id,evaluator_sha256,snapshot_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,independent_evaluation,report_sha256,execution_receipt_json IS NOT NULL,candidate_pins_json,candidate_pins_sha256,created FROM noesis_graph_outcome_evaluations ORDER BY created DESC,id LIMIT ?1",
         )?;
         let summaries = statement
             .query_map([limit], |row| {
+                let candidate_pins_json: Option<String> = row.get(14)?;
+                let candidate_pins_sha256: Option<String> = row.get(15)?;
+                let candidate_pins = candidate_pins_json
+                    .as_deref()
+                    .map(|value| parse_candidate_pins(value.as_bytes()))
+                    .transpose()
+                    .map_err(|error| sql_text_conversion_error(14, error))?;
+                if candidate_pins.is_some() != candidate_pins_sha256.is_some() {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                if let Some(pins) = &candidate_pins {
+                    if sha256(&serde_json::to_vec(pins).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            14,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?) != candidate_pins_sha256.as_deref().unwrap_or_default()
+                    {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                    validate_candidate_pin_values(
+                        pins,
+                        &row.get::<_, String>(3)?,
+                        &row.get::<_, String>(4)?,
+                        &row.get::<_, String>(5)?,
+                        &row.get::<_, String>(6)?,
+                    )
+                    .map_err(|error| sql_text_conversion_error(14, error))?;
+                }
                 Ok(GraphOutcomeEvaluationSummary {
                     id: row.get(0)?,
                     evaluator_sha256: row.get(1)?,
@@ -399,10 +506,17 @@ impl Store {
                     independent_evaluation: row.get(11)?,
                     report_sha256: row.get(12)?,
                     supervised_execution: row.get(13)?,
-                    created: row.get(14)?,
+                    candidate_pins,
+                    created: row.get(16)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(statement);
+        for summary in &summaries {
+            if let Some(pins) = &summary.candidate_pins {
+                validate_candidate_pin_registry_rows(&connection, pins)?;
+            }
+        }
         Ok(summaries)
     }
 }
@@ -569,6 +683,179 @@ fn validate_report(
         "Graph outcome aggregate scores do not match the cases"
     );
     Ok(())
+}
+
+fn resolve_candidate_pin(
+    db: &rusqlite::Connection,
+    role: &str,
+    capability: &str,
+    artifact_sha256: &str,
+) -> Result<Option<GraphOutcomeCandidatePin>> {
+    let mut statement = db.prepare(
+        "SELECT id,version FROM native_model_candidates WHERE role=?1 AND capability=?2 AND artifact_sha256=?3 ORDER BY id LIMIT 2",
+    )?;
+    let candidates = statement
+        .query_map(params![role, capability, artifact_sha256], |row| {
+            Ok(GraphOutcomeCandidatePin {
+                candidate_id: row.get(0)?,
+                candidate_version: row.get(1)?,
+                role: role.to_owned(),
+                capability: capability.to_owned(),
+                artifact_sha256: artifact_sha256.to_owned(),
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if candidates.len() == 1 {
+        Ok(candidates.into_iter().next())
+    } else {
+        Ok(None)
+    }
+}
+
+fn resolve_candidate_pins(
+    db: &rusqlite::Connection,
+    report: &EvaluationReport,
+) -> Result<Option<GraphOutcomeCandidatePins>> {
+    let pins = GraphOutcomeCandidatePins {
+        standalone_solver: resolve_candidate_pin(
+            db,
+            "solver",
+            "path.solve",
+            &report.standalone_solver_artifact_sha256,
+        )?,
+        pair_solver: resolve_candidate_pin(
+            db,
+            "solver",
+            "path.solve",
+            &report.pair_solver_artifact_sha256,
+        )?,
+        critic: resolve_candidate_pin(db, "critic", "path.critic", &report.critic_artifact_sha256)?,
+        praxis: resolve_candidate_pin(
+            db,
+            "praxis",
+            "maze.executor.dispatch.v1",
+            &report.praxis_artifact_sha256,
+        )?,
+    };
+    Ok((pins.count() > 0).then_some(pins))
+}
+
+fn validate_candidate_pin_values(
+    pins: &GraphOutcomeCandidatePins,
+    standalone_solver_sha256: &str,
+    pair_solver_sha256: &str,
+    critic_sha256: &str,
+    praxis_sha256: &str,
+) -> Result<()> {
+    for (pin, expected_role, expected_capability, expected_sha256) in [
+        (
+            pins.standalone_solver.as_ref(),
+            "solver",
+            "path.solve",
+            standalone_solver_sha256,
+        ),
+        (
+            pins.pair_solver.as_ref(),
+            "solver",
+            "path.solve",
+            pair_solver_sha256,
+        ),
+        (pins.critic.as_ref(), "critic", "path.critic", critic_sha256),
+        (
+            pins.praxis.as_ref(),
+            "praxis",
+            "maze.executor.dispatch.v1",
+            praxis_sha256,
+        ),
+    ] {
+        if let Some(pin) = pin {
+            ensure!(
+                Uuid::parse_str(&pin.candidate_id).is_ok()
+                    && pin.candidate_version > 0
+                    && pin.role == expected_role
+                    && pin.capability == expected_capability
+                    && pin.artifact_sha256 == expected_sha256,
+                "Graph outcome candidate registry link does not match the evaluated artifact"
+            );
+        }
+    }
+    ensure!(
+        pins.count() > 0,
+        "Graph outcome candidate registry links are empty"
+    );
+    Ok(())
+}
+
+fn validate_candidate_pin_registry(
+    db: &rusqlite::Connection,
+    evaluation: &GraphOutcomeEvaluation,
+) -> Result<()> {
+    ensure!(
+        evaluation.candidate_pins.is_some() == evaluation.candidate_pins_sha256.is_some(),
+        "Stored graph outcome candidate registry pin hash is incomplete"
+    );
+    if let Some(pins) = &evaluation.candidate_pins {
+        let report: EvaluationReport = serde_json::from_value(crate::strict_json::value(
+            &evaluation.report_bytes,
+            MAX_REPORT_BYTES,
+        )?)?;
+        validate_candidate_pin_values(
+            pins,
+            &report.standalone_solver_artifact_sha256,
+            &report.pair_solver_artifact_sha256,
+            &report.critic_artifact_sha256,
+            &report.praxis_artifact_sha256,
+        )?;
+        let pins_sha256 = sha256(&serde_json::to_vec(pins)?);
+        ensure!(
+            evaluation.candidate_pins_sha256.as_deref() == Some(pins_sha256.as_str()),
+            "Stored graph outcome candidate registry pin checksum mismatch"
+        );
+        validate_candidate_pin_registry_rows(db, pins)?;
+    }
+    Ok(())
+}
+
+fn validate_candidate_pin_registry_rows(
+    db: &rusqlite::Connection,
+    pins: &GraphOutcomeCandidatePins,
+) -> Result<()> {
+    for pin in [
+        pins.standalone_solver.as_ref(),
+        pins.pair_solver.as_ref(),
+        pins.critic.as_ref(),
+        pins.praxis.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_model_candidates WHERE id=?1 AND version=?2 AND role=?3 AND capability=?4 AND artifact_sha256=?5)",
+            params![pin.candidate_id,pin.candidate_version,pin.role,pin.capability,pin.artifact_sha256],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            exists,
+            "Linked graph outcome candidate no longer matches the immutable registry"
+        );
+    }
+    Ok(())
+}
+
+fn parse_candidate_pins(json_bytes: &[u8]) -> Result<GraphOutcomeCandidatePins> {
+    let value = crate::strict_json::value(json_bytes, 8192)?;
+    Ok(serde_json::from_value(value)?)
+}
+
+fn sql_text_conversion_error(index: usize, error: anyhow::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            error.to_string(),
+        )),
+    )
 }
 
 fn validate_mode(
@@ -884,6 +1171,30 @@ mod tests {
         .unwrap()
     }
 
+    fn insert_candidate_fixture(
+        db: &rusqlite::Connection,
+        role: &str,
+        capability: &str,
+        version: u32,
+        artifact_sha256: &str,
+    ) -> String {
+        let id = Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO native_model_candidates(id,capability,role,version,job_id,spec_sha256,trainer_sha256,architecture_id,architecture_revision,artifact_sha256,artifact_bytes,evaluation_sha256,state,created) VALUES(?1,?2,?3,?4,?5,?6,?6,'jev.test','1',?7,1,?6,'inactive',0)",
+            params![
+                id,
+                capability,
+                role,
+                version,
+                Uuid::new_v4().to_string(),
+                "a".repeat(64),
+                artifact_sha256,
+            ],
+        )
+        .unwrap();
+        id
+    }
+
     fn invalid_record<'a>(report_bytes: &'a [u8]) -> GraphOutcomeEvaluationRecord<'a> {
         GraphOutcomeEvaluationRecord {
             report_bytes,
@@ -966,6 +1277,62 @@ mod tests {
     }
 
     #[test]
+    fn candidate_registry_links_require_one_exact_role_capability_and_digest_match() {
+        let store = Store::in_memory().unwrap();
+        let db = store.lock().unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        let report: EvaluationReport = serde_json::from_slice(&execution_report_fixture()).unwrap();
+        let standalone_id = insert_candidate_fixture(
+            &db,
+            "solver",
+            "path.solve",
+            1,
+            &report.standalone_solver_artifact_sha256,
+        );
+        let pair_solver_id = insert_candidate_fixture(
+            &db,
+            "solver",
+            "path.solve",
+            2,
+            &report.pair_solver_artifact_sha256,
+        );
+        let critic_id = insert_candidate_fixture(
+            &db,
+            "critic",
+            "path.critic",
+            1,
+            &report.critic_artifact_sha256,
+        );
+        let praxis_id = insert_candidate_fixture(
+            &db,
+            "praxis",
+            "maze.executor.dispatch.v1",
+            1,
+            &report.praxis_artifact_sha256,
+        );
+
+        let pins = resolve_candidate_pins(&db, &report).unwrap().unwrap();
+        assert_eq!(pins.count(), 4);
+        assert_eq!(pins.standalone_solver.unwrap().candidate_id, standalone_id);
+        assert_eq!(pins.pair_solver.unwrap().candidate_id, pair_solver_id);
+        assert_eq!(pins.critic.unwrap().candidate_id, critic_id);
+        assert_eq!(pins.praxis.unwrap().candidate_id, praxis_id);
+
+        let ambiguous_id = insert_candidate_fixture(
+            &db,
+            "solver",
+            "path.solve",
+            3,
+            &report.standalone_solver_artifact_sha256,
+        );
+        assert_ne!(ambiguous_id, standalone_id);
+        let pins = resolve_candidate_pins(&db, &report).unwrap().unwrap();
+        assert_eq!(pins.count(), 3);
+        assert!(pins.standalone_solver.is_none());
+        assert_eq!(pins.pair_solver.unwrap().candidate_id, pair_solver_id);
+    }
+
+    #[test]
     fn graph_outcome_ledger_migrates_from_schema_35() {
         let root = std::env::temp_dir().join(format!("graph-outcome-ledger-{}", Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -996,12 +1363,12 @@ mod tests {
         assert_eq!(version, super::super::CURRENT_SCHEMA_VERSION);
         let triggers: u64 = db
             .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('noesis_graph_outcome_evaluations_receipt_pair','noesis_graph_outcome_evaluations_receipt_quota','noesis_graph_outcome_evaluations_no_update','noesis_graph_outcome_evaluations_no_delete','noesis_graph_outcome_evaluation_events_no_update','noesis_graph_outcome_evaluation_events_no_delete')",
+                "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('noesis_graph_outcome_evaluations_receipt_pair','noesis_graph_outcome_evaluations_receipt_quota','noesis_graph_outcome_evaluations_candidate_pin_pair','noesis_graph_outcome_evaluations_candidate_pin_quota','noesis_graph_outcome_evaluations_no_update','noesis_graph_outcome_evaluations_no_delete','noesis_graph_outcome_evaluation_events_no_update','noesis_graph_outcome_evaluation_events_no_delete')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(triggers, 6);
+        assert_eq!(triggers, 8);
         db.execute(
                 "INSERT INTO noesis_graph_outcome_evaluations(id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,task_call_limit,task_cycle_limit,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,created) VALUES(?1,'jev_lab.noesis_graph_outcome_evaluator','0.1.6','standalone_rust_binary',?2,?2,?2,?2,?2,?2,?2,?2,?2,1,0,0,0,32,64,0,?2,x'7b7d',x'7b7d',x'78',x'78',x'7b7d',x'78',x'78',x'78',x'78',0)",
             params![Uuid::new_v4().to_string(), "0".repeat(64)],

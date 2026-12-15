@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 37;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 38;
 
 const PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29: &str = r#"
 CREATE TABLE praxis_model_candidate_external_evaluations (
@@ -1960,6 +1960,32 @@ impl Store {
                 )?;
             } else {
                 tx.pragma_update(None, "user_version", 37)?;
+            }
+        }
+        if version < 38 {
+            let (candidate_columns, candidate_triggers): (i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM pragma_table_info('noesis_graph_outcome_evaluations') WHERE name IN ('candidate_pins_json','candidate_pins_sha256')), (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('noesis_graph_outcome_evaluations_candidate_pin_pair','noesis_graph_outcome_evaluations_candidate_pin_quota'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            anyhow::ensure!(
+                matches!((candidate_columns, candidate_triggers), (0, 0) | (2, 2)),
+                "Graph outcome candidate pin migration is partially applied"
+            );
+            if candidate_columns == 0 {
+                tx.execute_batch(
+                    "ALTER TABLE noesis_graph_outcome_evaluations ADD COLUMN candidate_pins_json TEXT CHECK(candidate_pins_json IS NULL OR length(CAST(candidate_pins_json AS BLOB)) BETWEEN 2 AND 8192);
+                     ALTER TABLE noesis_graph_outcome_evaluations ADD COLUMN candidate_pins_sha256 TEXT CHECK(candidate_pins_sha256 IS NULL OR (length(candidate_pins_sha256)=64 AND candidate_pins_sha256 NOT GLOB '*[^0-9a-f]*'));
+                     CREATE TRIGGER noesis_graph_outcome_evaluations_candidate_pin_pair BEFORE INSERT ON noesis_graph_outcome_evaluations
+                     WHEN (NEW.candidate_pins_json IS NULL) != (NEW.candidate_pins_sha256 IS NULL)
+                     BEGIN SELECT RAISE(ABORT,'Graph outcome candidate registry pin hash is incomplete'); END;
+                     CREATE TRIGGER noesis_graph_outcome_evaluations_candidate_pin_quota BEFORE INSERT ON noesis_graph_outcome_evaluations
+                     WHEN (SELECT coalesce(sum(length(candidate_pins_json)),0) FROM noesis_graph_outcome_evaluations)+length(NEW.candidate_pins_json)>8388608
+                     BEGIN SELECT RAISE(ABORT,'Graph outcome candidate pin capacity exhausted'); END;
+                     PRAGMA user_version=38;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 38)?;
             }
         }
         tx.commit()?;
