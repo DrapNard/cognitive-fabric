@@ -10394,6 +10394,36 @@ Critic selection from exact gap profiles. Candidate weights in the routing
 regression are fixtures, and the actual waypoint artifact remains 0/8 on its
 same-runner held-out route set.
 
+## Praxis graph dispatcher action coverage — Partial / Experimental, 2026-12-15
+
+`research/jev-lab/src/bin/praxis_graph_path_dispatch.rs` trainer revision
+0.1.1 creates deterministic stratified splits for all three dispatcher actions
+and records support, correct predictions and accuracy per action. Preparation
+reports pin split action counts. Rust job completion validates action support,
+per-action accuracy, and aggregate accuracy; native candidate registration
+rechecks the stored evaluation. Trainer revision 0.1.0 remains accepted for
+existing durable jobs and exact runner/checkpoint identity. Focused trainer
+tests (6), graph preparation tests (2), graph-gap CLI integration (1), and
+candidate registration (1) passed. Root `cargo check --all-targets`,
+`cargo clippy --all-targets -- -D warnings`, and serial
+`RUST_MIN_STACK=16777216 cargo test --all-targets --quiet -- --test-threads=1`
+passed (1,057 library tests, 4 ignored, all enabled targets). The default-stack
+run hit an existing benchmarking-test stack overflow; the larger stack plus
+serial run passed.
+The initial focused-test pass established observable training coverage and
+report integrity, not useful route selection or independent competence. A
+later disposable-home run completed the v0.1.1 job (32/8/8 examples, 64 CPU
+updates), registered candidate v3 and explicitly selected it in that scratch
+registry. Held-out agreement was
+3/8 with per-action counts 0/3 for native Solver, 3/3 for Solver/Critic and
+0/2 for reject; validation had the same counts. An authenticated Engine task
+with the exact artifact selected the available native Solver when the pair was
+masked and passed compiled verification in 2 calls/2 cycles. A 24-node Engine
+task selected the real Solver/Critic pair; the compiled checker rejected its
+route after both models ran. The results verify integration and demonstrate
+the checker remains authoritative, but do not show useful learned route
+selection or independent competence.
+
 ## Verification refresh — 2026-12-15
 
 `cargo fmt --all -- --check` and the research-lab format check passed;

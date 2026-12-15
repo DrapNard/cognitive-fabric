@@ -53,6 +53,19 @@ graph Praxis v1 registry candidates. The ledger returned all four exact
 ID/version pins through reopened `show` and `list`; the route scores remain
 same-project outcomes, not competence evidence.
 
+Trainer revision 0.1.1 now stratifies generated splits across all three actions
+and reports support and accuracy per action. Preparation and supervisor checks
+reject missing action coverage or inconsistent aggregate metrics; candidate
+registration revalidates the stored metrics. Revision 0.1.0 remains supported
+for pinned durable jobs. Focused tests pass, and the full v0.1.1 supervised
+training and Engine run was validated in a disposable home: 32/8/8 examples,
+64 CPU updates, candidate v3 and explicit scratch selection. The model chose
+the available native Solver on a two-node task and completed verified; it
+chose Solver/Critic on a 24-node task, whose output failed compiled shortest-
+path verification. Held-out agreement was 3/8 with per-action counts 0/3,
+3/3, and 0/2. This is wiring evidence, not useful dispatch quality. Prioritize
+broader Engine lifecycle and concurrency coverage over miniature-model tuning.
+
 When a graph Solver/Critic pair is loaded without a graph Praxis dispatcher,
 Engine now records `path.executor.dispatch.v1` as an optional advisory gap and
 continues pair execution. The same Engine regression creates an immutable

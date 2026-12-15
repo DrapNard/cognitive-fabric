@@ -38,8 +38,8 @@ use std::{
 };
 
 const TRAINER_ID: &str = "jev_lab.praxis_graph_path_dispatch";
-const TRAINER_REVISION: &str = "0.1.0";
-const EXPERIMENT: &str = "jev_praxis_graph_path_dispatch_training_v1";
+const TRAINER_REVISION: &str = "0.1.1";
+const EXPERIMENT: &str = "jev_praxis_graph_path_dispatch_training_v2";
 const HIDDEN_WIDTH: usize = 32;
 const MESSAGE_WIDTH: usize = 8;
 const PARAMETER_COUNT: usize = 5_516;
@@ -128,6 +128,9 @@ struct PreparationReport {
     learning_rate_micros: u32,
     max_optimizer_updates: u32,
     parameter_count: u32,
+    train_action_counts: ActionCounts,
+    validation_action_counts: ActionCounts,
+    test_action_counts: ActionCounts,
     dataset_identities: DatasetIdentity,
 }
 
@@ -152,12 +155,50 @@ struct TrainingReport {
     optimizer_updates: u32,
     parameter_count: u32,
     learning_rate_micros: u32,
+    train_action_counts: ActionCounts,
+    validation_action_metrics: Vec<ActionMetric>,
+    test_action_metrics: Vec<ActionMetric>,
     validation_dispatch_accuracy: f64,
     test_dispatch_accuracy: f64,
     evaluator_id: String,
     evaluator_independent: bool,
     dataset_identities: DatasetIdentity,
     caveat: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ActionCounts {
+    native_solver: u32,
+    solver_critic_pair: u32,
+    reject: u32,
+}
+
+impl ActionCounts {
+    fn from_examples(examples: &[TrainingExample]) -> Result<Self> {
+        let mut counts = Self::default();
+        for example in examples {
+            match GraphExecutorAction::try_from(example.label as usize)? {
+                GraphExecutorAction::NativeSolver => counts.native_solver += 1,
+                GraphExecutorAction::SolverCriticPair => counts.solver_critic_pair += 1,
+                GraphExecutorAction::Reject => counts.reject += 1,
+            }
+        }
+        Ok(counts)
+    }
+
+    fn total(&self) -> u32 {
+        self.native_solver + self.solver_critic_pair + self.reject
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ActionMetric {
+    action: GraphExecutorAction,
+    support: u32,
+    correct: u32,
+    accuracy: f64,
 }
 
 fn learning_rate_micros(value: f64) -> Result<u32> {
@@ -219,16 +260,22 @@ fn teacher_action(observation: GraphExecutorObservation) -> GraphExecutorAction 
     }
 }
 
-fn example(seed: u64) -> Result<TrainingExample> {
+fn example(seed: u64, desired: GraphExecutorAction) -> Result<TrainingExample> {
     use std::collections::BTreeSet;
 
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let node_count = 8 + (rng.next_u32() % 57) as usize;
+    let node_count = match desired {
+        GraphExecutorAction::NativeSolver => 8 + (rng.next_u32() % 16) as usize,
+        GraphExecutorAction::SolverCriticPair => 24 + (rng.next_u32() % 41) as usize,
+        GraphExecutorAction::Reject => 8 + (rng.next_u32() % 57) as usize,
+    };
     let node_ids: Vec<_> = (0..node_count).map(|node| format!("n{node}")).collect();
     let mut edges = BTreeSet::new();
-    // Include a guaranteed route in most examples and leave some disconnected
-    // so the policy receives explicit reject supervision for impossible tasks.
-    if rng.next_u32() % 5 != 0 {
+    let reject_unavailable = desired == GraphExecutorAction::Reject && rng.next_u32() % 2 == 0;
+    let reject_unreachable = desired == GraphExecutorAction::Reject && !reject_unavailable;
+    // Keep positive-route examples connected. Reject examples include both an
+    // unreachable goal and a reachable task with no available executor.
+    if !reject_unreachable {
         for node in 0..node_count - 1 {
             edges.insert([node, node + 1]);
         }
@@ -239,7 +286,12 @@ fn example(seed: u64) -> Result<TrainingExample> {
             break;
         }
         let from = rng.next_u32() as usize % node_count;
-        let mut to = rng.next_u32() as usize % (node_count - 1);
+        let edge_node_count = if reject_unreachable {
+            node_count - 1
+        } else {
+            node_count
+        };
+        let mut to = rng.next_u32() as usize % (edge_node_count - 1);
         if to >= from {
             to += 1;
         }
@@ -251,12 +303,22 @@ fn example(seed: u64) -> Result<TrainingExample> {
         start: 0,
         goal: node_count - 1,
     };
-    let call_limit = [1_u8, 2, 3, 4, 8][(rng.next_u32() % 5) as usize];
-    let cycle_limit = [1_u8, 2, 3, 4, 8, 16][(rng.next_u32() % 6) as usize];
-    let remaining_calls = (rng.next_u32() % (u32::from(call_limit) + 1)) as u8;
-    let remaining_cycles = (rng.next_u32() % (u32::from(cycle_limit) + 1)) as u8;
-    let solver_available = remaining_calls > 0 && remaining_cycles > 0 && rng.next_u32() % 4 != 0;
-    let pair_available = remaining_calls >= 3 && remaining_cycles >= 3 && rng.next_u32() % 3 != 0;
+    let (solver_available, pair_available, remaining_calls, call_limit, remaining_cycles, cycle_limit) =
+        match desired {
+            GraphExecutorAction::NativeSolver if rng.next_u32() % 2 == 0 => {
+                (true, false, 2, 8, 2, 8)
+            }
+            GraphExecutorAction::NativeSolver | GraphExecutorAction::SolverCriticPair => (
+                true,
+                true,
+                3 + (rng.next_u32() % 6) as u8,
+                8,
+                3 + (rng.next_u32() % 6) as u8,
+                8,
+            ),
+            GraphExecutorAction::Reject if reject_unavailable => (false, false, 0, 8, 0, 8),
+            GraphExecutorAction::Reject => (true, true, 4, 8, 4, 8),
+        };
     let observation = GraphExecutorObservation::from_task(
         &task,
         solver_available,
@@ -267,6 +329,10 @@ fn example(seed: u64) -> Result<TrainingExample> {
         cycle_limit,
     )?;
     let label = teacher_action(observation) as u8;
+    ensure!(
+        GraphExecutorAction::try_from(label as usize)? == desired,
+        "Stratified graph-dispatch example does not match its requested action"
+    );
     observation.encode()?;
     observation.validate_action(GraphExecutorAction::try_from(label as usize)?)?;
     Ok(TrainingExample { observation, label })
@@ -274,7 +340,14 @@ fn example(seed: u64) -> Result<TrainingExample> {
 
 fn split(seed: u64, domain: u64, count: usize) -> Result<Vec<TrainingExample>> {
     (0..count)
-        .map(|index| example(mix_seed(seed, domain, index)))
+        .map(|index| {
+            let action = match index % 3 {
+                0 => GraphExecutorAction::NativeSolver,
+                1 => GraphExecutorAction::SolverCriticPair,
+                _ => GraphExecutorAction::Reject,
+            };
+            example(mix_seed(seed, domain, index), action)
+        })
         .collect()
 }
 
@@ -290,7 +363,7 @@ fn identities(args: &Args) -> Result<DatasetIdentity> {
     let validation_split_sha256 = sha256(&serde_json::to_vec(&validation)?);
     let test_split_sha256 = sha256(&serde_json::to_vec(&test)?);
     let mut dataset = Sha256::new();
-    dataset.update(b"jev-praxis-graph-path-dispatch-dataset-v1\0");
+    dataset.update(b"jev-praxis-graph-path-dispatch-dataset-v2\0");
     for hash in [
         &train_split_sha256,
         &validation_split_sha256,
@@ -300,7 +373,7 @@ fn identities(args: &Args) -> Result<DatasetIdentity> {
     }
     Ok(DatasetIdentity {
         generator_id: "jev_lab.praxis_graph_path_dispatch".into(),
-        generator_revision: "1".into(),
+        generator_revision: "2".into(),
         train_split_sha256,
         validation_split_sha256,
         test_split_sha256,
@@ -490,9 +563,30 @@ fn write_training_checkpoint(
 }
 
 fn preparation(args: &Args, updates: u32, rate: u32) -> Result<PreparationReport> {
+    let train_action_counts = ActionCounts::from_examples(&split(
+        args.seed,
+        0x0054_5241_494e,
+        args.train_examples,
+    )?)?;
+    let validation_action_counts = ActionCounts::from_examples(&split(
+        args.seed,
+        0x0056_414c_4944,
+        args.validation_examples,
+    )?)?;
+    let test_action_counts = ActionCounts::from_examples(&split(
+        args.seed,
+        0x5445_5354,
+        args.test_examples,
+    )?)?;
+    ensure!(
+        train_action_counts.total() as usize == args.train_examples
+            && validation_action_counts.total() as usize == args.validation_examples
+            && test_action_counts.total() as usize == args.test_examples,
+        "Praxis graph-dispatch split counts do not match generated examples"
+    );
     Ok(PreparationReport {
         format_version: 1,
-        experiment: "jev_praxis_graph_path_dispatch_dataset_preparation_v1".into(),
+        experiment: "jev_praxis_graph_path_dispatch_dataset_preparation_v2".into(),
         trainer_id: TRAINER_ID.into(),
         trainer_revision: TRAINER_REVISION.into(),
         architecture_id: ARTIFACT_ARCHITECTURE_ID.into(),
@@ -508,13 +602,29 @@ fn preparation(args: &Args, updates: u32, rate: u32) -> Result<PreparationReport
         learning_rate_micros: rate,
         max_optimizer_updates: updates,
         parameter_count: PARAMETER_COUNT as u32,
+        train_action_counts,
+        validation_action_counts,
+        test_action_counts,
         dataset_identities: identities(args)?,
     })
 }
 
-fn accuracy(model: &PraxisModel, device: &Device, examples: &[TrainingExample]) -> Result<f64> {
-    let mut correct = 0_usize;
+fn action_metrics(
+    model: &PraxisModel,
+    device: &Device,
+    examples: &[TrainingExample],
+) -> Result<Vec<ActionMetric>> {
+    let actions = [
+        GraphExecutorAction::NativeSolver,
+        GraphExecutorAction::SolverCriticPair,
+        GraphExecutorAction::Reject,
+    ];
+    let mut supports = [0_u32; ACTION_COUNT];
+    let mut correct = [0_u32; ACTION_COUNT];
     for example in examples {
+        let label = GraphExecutorAction::try_from(example.label as usize)?;
+        let label_index = label as usize;
+        supports[label_index] += 1;
         let features = example.observation.encode()?;
         let output = model.forward(
             Tensor::from_data(
@@ -526,9 +636,27 @@ fn accuracy(model: &PraxisModel, device: &Device, examples: &[TrainingExample]) 
         )?;
         let logits = output.action_logits.into_data().try_to_vec::<f32>()?;
         let predicted = action_from_logits(&logits)? as usize;
-        correct += usize::from(predicted == example.label as usize);
+        if predicted == label_index {
+            correct[label_index] += 1;
+        }
     }
-    Ok(correct as f64 / examples.len() as f64)
+    Ok(actions
+        .into_iter()
+        .enumerate()
+        .map(|(index, action)| ActionMetric {
+            action,
+            support: supports[index],
+            correct: correct[index],
+            accuracy: correct[index] as f64 / supports[index].max(1) as f64,
+        })
+        .collect())
+}
+
+fn total_accuracy(metrics: &[ActionMetric]) -> Result<f64> {
+    let support: u32 = metrics.iter().map(|metric| metric.support).sum();
+    let correct: u32 = metrics.iter().map(|metric| metric.correct).sum();
+    ensure!(support > 0, "Praxis evaluation split has no action examples");
+    Ok(correct as f64 / support as f64)
 }
 
 fn output_directory(path: &std::path::Path, allow_existing: bool) -> Result<()> {
@@ -728,8 +856,11 @@ fn run() -> Result<()> {
         }
     }
     let model = model.valid();
-    let validation_accuracy = accuracy(&model, &device, &validation)?;
-    let test_accuracy = accuracy(&model, &device, &test)?;
+    let train_action_counts = ActionCounts::from_examples(&train)?;
+    let validation_action_metrics = action_metrics(&model, &device, &validation)?;
+    let test_action_metrics = action_metrics(&model, &device, &test)?;
+    let validation_accuracy = total_accuracy(&validation_action_metrics)?;
+    let test_accuracy = total_accuracy(&test_action_metrics)?;
     let report = TrainingReport {
         format_version: 1,
         experiment: EXPERIMENT.into(),
@@ -749,9 +880,12 @@ fn run() -> Result<()> {
         optimizer_updates: u32::try_from(completed_updates)?,
         parameter_count: model.parameter_count() as u32,
         learning_rate_micros: rate,
+        train_action_counts,
+        validation_action_metrics,
+        test_action_metrics,
         validation_dispatch_accuracy: validation_accuracy,
         test_dispatch_accuracy: test_accuracy,
-        evaluator_id: "praxis_graph_path_dispatch.same_runner_test_split.v1".into(),
+        evaluator_id: "praxis_graph_path_dispatch.same_runner_test_split.v2".into(),
         evaluator_independent: false,
         dataset_identities: prepared.dataset_identities.clone(),
         caveat: "Procedural synthetic graph routing-choice labels. Same-runner held-out accuracy measures agreement with the deterministic teacher, not executor quality, independent capability, neural safety, or general reasoning.".into(),
@@ -817,6 +951,59 @@ mod tests {
             first.dataset_identities.train_split_sha256,
             first.dataset_identities.test_split_sha256
         );
+    }
+
+    #[test]
+    fn every_generated_split_covers_all_three_dispatch_actions() {
+        let args = Args::try_parse_from([
+            "praxis_graph_path_dispatch",
+            "--train-examples",
+            "32",
+            "--validation-examples",
+            "8",
+            "--test-examples",
+            "8",
+            "--epochs",
+            "2",
+        ])
+        .unwrap();
+        let report = preparation(&args, 64, 1_000).unwrap();
+        for (counts, expected) in [
+            (&report.train_action_counts, 32),
+            (&report.validation_action_counts, 8),
+            (&report.test_action_counts, 8),
+        ] {
+            assert_eq!(counts.total(), expected);
+            assert!(counts.native_solver > 0);
+            assert!(counts.solver_critic_pair > 0);
+            assert!(counts.reject > 0);
+        }
+        assert_eq!(report.dataset_identities.generator_revision, "2");
+    }
+
+    #[test]
+    fn action_metrics_report_support_per_route() {
+        let examples = split(20261215, 0x5445_5354, 8).unwrap();
+        let counts = ActionCounts::from_examples(&examples).unwrap();
+        assert_eq!(counts, ActionCounts { native_solver: 3, solver_critic_pair: 3, reject: 2 });
+        let device = cpu_device();
+        let model = PraxisModel::new(
+            OBSERVATION_WIDTH,
+            HIDDEN_WIDTH,
+            MESSAGE_WIDTH,
+            ACTION_COUNT,
+            &device,
+        )
+        .unwrap();
+        let metrics = action_metrics(&model, &device, &examples).unwrap();
+        assert_eq!(metrics[0].action, GraphExecutorAction::NativeSolver);
+        assert_eq!(metrics[0].support, counts.native_solver);
+        assert_eq!(metrics[1].action, GraphExecutorAction::SolverCriticPair);
+        assert_eq!(metrics[1].support, counts.solver_critic_pair);
+        assert_eq!(metrics[2].action, GraphExecutorAction::Reject);
+        assert_eq!(metrics[2].support, counts.reject);
+        assert!(metrics.iter().all(|metric| metric.accuracy.is_finite()));
+        assert!(total_accuracy(&metrics).unwrap().is_finite());
     }
 
     #[test]

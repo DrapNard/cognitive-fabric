@@ -1427,9 +1427,9 @@ impl Store {
             job.spec.format_version == 2
                 && if praxis_candidate {
                     if praxis_graph_dispatch_candidate {
-                        job.spec.trainer_revision
-                            == training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
-                            && job.spec.role == "praxis"
+                        training_jobs::supports_praxis_graph_dispatch_revision(
+                            &job.spec.trainer_revision,
+                        ) && job.spec.role == "praxis"
                             && job.spec.capability == "path.executor.dispatch.v1"
                             && job.spec.architecture_id
                                 == training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
@@ -1707,7 +1707,13 @@ impl Store {
         } else if praxis_graph_dispatch_candidate {
             (
                 "test_dispatch_accuracy",
-                "praxis_graph_path_dispatch.same_runner_test_split.v1",
+                if job.spec.trainer_revision
+                    == training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+                {
+                    "praxis_graph_path_dispatch.same_runner_test_split.v2"
+                } else {
+                    "praxis_graph_path_dispatch.same_runner_test_split.v1"
+                },
             )
         } else if praxis_candidate {
             (
@@ -1779,6 +1785,106 @@ impl Store {
             "Native candidate provenance requires a same-runner evaluation report for its exact role"
         );
         if praxis_candidate {
+            if praxis_graph_dispatch_candidate
+                && job.spec.trainer_revision
+                    == training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+            {
+                let validate_counts = |field: &str, expected: u64| -> Result<()> {
+                    let counts = evaluation
+                        .get(field)
+                        .ok_or_else(|| anyhow!("Graph-dispatch evaluation is missing {field}"))?;
+                    let values = ["native_solver", "solver_critic_pair", "reject"]
+                        .iter()
+                        .map(|action| {
+                            counts
+                                .get(action)
+                                .and_then(serde_json::Value::as_u64)
+                                .filter(|value| *value > 0)
+                                .ok_or_else(|| {
+                                    anyhow!("Graph-dispatch evaluation has incomplete coverage")
+                                })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    ensure!(
+                        values.iter().sum::<u64>() == expected,
+                        "Graph-dispatch evaluation counts do not match split size"
+                    );
+                    Ok(())
+                };
+                let validate_metrics = |field: &str, expected: u64| -> Result<()> {
+                    let metrics = evaluation
+                        .get(field)
+                        .and_then(serde_json::Value::as_array)
+                        .ok_or_else(|| anyhow!("Graph-dispatch evaluation is missing {field}"))?;
+                    let actions = ["native_solver", "solver_critic_pair", "reject"];
+                    ensure!(
+                        metrics.len() == actions.len(),
+                        "Graph-dispatch evaluation metrics are incomplete"
+                    );
+                    let mut support_total = 0_u64;
+                    let mut correct_total = 0_u64;
+                    for (metric, action) in metrics.iter().zip(actions) {
+                        ensure!(
+                            metric.get("action").and_then(serde_json::Value::as_str)
+                                == Some(action),
+                            "Graph-dispatch evaluation metrics are out of order"
+                        );
+                        let support = metric
+                            .get("support")
+                            .and_then(serde_json::Value::as_u64)
+                            .filter(|value| *value > 0)
+                            .ok_or_else(|| anyhow!("Graph-dispatch action has no support"))?;
+                        let correct = metric
+                            .get("correct")
+                            .and_then(serde_json::Value::as_u64)
+                            .filter(|value| *value <= support)
+                            .ok_or_else(|| anyhow!("Graph-dispatch action metric is invalid"))?;
+                        let accuracy = metric
+                            .get("accuracy")
+                            .and_then(serde_json::Value::as_f64)
+                            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                            .ok_or_else(|| anyhow!("Graph-dispatch action accuracy is invalid"))?;
+                        ensure!(
+                            (accuracy - correct as f64 / support as f64).abs() <= 1e-9,
+                            "Graph-dispatch action accuracy does not match counts"
+                        );
+                        support_total += support;
+                        correct_total += correct;
+                    }
+                    ensure!(
+                        support_total == expected,
+                        "Graph-dispatch metric support does not match split size"
+                    );
+                    let aggregate = correct_total as f64 / support_total as f64;
+                    let expected_accuracy = evaluation
+                        .get(if field == "test_action_metrics" {
+                            "metric_value"
+                        } else {
+                            "validation_dispatch_accuracy"
+                        })
+                        .and_then(serde_json::Value::as_f64)
+                        .ok_or_else(|| anyhow!("Graph-dispatch aggregate accuracy is missing"))?;
+                    ensure!(
+                        (aggregate - expected_accuracy).abs() <= 1e-9,
+                        "Graph-dispatch aggregate accuracy does not match action metrics"
+                    );
+                    Ok(())
+                };
+                let Some(training_jobs::TrainingJobConfig::PraxisGraphDispatch {
+                    train_examples,
+                    validation_examples,
+                    test_examples,
+                    ..
+                }) = job.spec.trainer_config.as_ref()
+                else {
+                    return Err(anyhow!(
+                        "Praxis graph-dispatch candidate has no pinned training configuration"
+                    ));
+                };
+                validate_counts("train_action_counts", u64::from(*train_examples))?;
+                validate_metrics("validation_action_metrics", u64::from(*validation_examples))?;
+                validate_metrics("test_action_metrics", u64::from(*test_examples))?;
+            }
             let (manifest_bytes, checkpoint_bytes) =
                 cogfabric_jev_model::decode_jev_artifact_bundle(&artifact)?;
             let loaded = cogfabric_jev_model::LoadedJevArtifact::load_bytes(
@@ -4990,11 +5096,23 @@ mod tests {
         )
         .unwrap();
         let evaluation = serde_json::to_vec(&json!({
-            "evaluator_id":"praxis_graph_path_dispatch.same_runner_test_split.v1",
+            "evaluator_id":"praxis_graph_path_dispatch.same_runner_test_split.v2",
             "evaluator_independent":false,
             "held_out_examples":4,
             "metric_name":"test_dispatch_accuracy",
             "metric_value":0.25,
+            "validation_dispatch_accuracy":0.25,
+            "train_action_counts":{"native_solver":3,"solver_critic_pair":3,"reject":2},
+            "validation_action_metrics":[
+                {"action":"native_solver","support":2,"correct":1,"accuracy":0.5},
+                {"action":"solver_critic_pair","support":1,"correct":0,"accuracy":0.0},
+                {"action":"reject","support":1,"correct":0,"accuracy":0.0}
+            ],
+            "test_action_metrics":[
+                {"action":"native_solver","support":2,"correct":1,"accuracy":0.5},
+                {"action":"solver_critic_pair","support":1,"correct":0,"accuracy":0.0},
+                {"action":"reject","support":1,"correct":0,"accuracy":0.0}
+            ],
             "trainer_sha256":runner.sha256,
             "optimizer_updates":8,
             "dataset_identity":{
@@ -5015,7 +5133,7 @@ mod tests {
                     artifact_bytes: bundle.len() as u64,
                     evaluation_sha256: hash(&evaluation),
                     evaluation_bytes: evaluation.len() as u64,
-                    evaluator_id: "praxis_graph_path_dispatch.same_runner_test_split.v1".into(),
+                    evaluator_id: "praxis_graph_path_dispatch.same_runner_test_split.v2".into(),
                     held_out_examples: 4,
                     metric_name: "test_dispatch_accuracy".into(),
                     metric_value: 0.25,

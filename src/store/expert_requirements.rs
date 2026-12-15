@@ -15,11 +15,10 @@ use crate::store::training_jobs::{
     NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION, NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT,
     NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID, NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID,
     NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
-    PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
-    PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
-    PRAXIS_MAZE_DISPATCH_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
-    PRAXIS_ORCHESTRATION_PARAMETER_COUNT, PRAXIS_ORCHESTRATION_TRAINER_ID,
-    PRAXIS_ORCHESTRATION_TRAINER_REVISION,
+    PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
+    PRAXIS_MAZE_DISPATCH_TRAINER_ID, PRAXIS_MAZE_DISPATCH_TRAINER_REVISION,
+    PRAXIS_ORCHESTRATION_ARCHITECTURE_ID, PRAXIS_ORCHESTRATION_PARAMETER_COUNT,
+    PRAXIS_ORCHESTRATION_TRAINER_ID, PRAXIS_ORCHESTRATION_TRAINER_REVISION,
 };
 use anyhow::{bail, ensure, Result};
 use rusqlite::{params, OptionalExtension};
@@ -370,7 +369,9 @@ fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("Expert requirement update count overflow"))?;
             ensure!(
                 spec.trainer_id == PRAXIS_GRAPH_DISPATCH_TRAINER_ID
-                    && spec.trainer_revision == PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+                    && crate::store::training_jobs::supports_praxis_graph_dispatch_revision(
+                        &spec.trainer_revision,
+                    )
                     && spec.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
                     && spec.architecture_revision == "2"
                     && (8..=10_000).contains(train_examples)

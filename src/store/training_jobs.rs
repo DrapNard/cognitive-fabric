@@ -62,8 +62,16 @@ pub const PRAXIS_MAZE_DISPATCH_TRAINER_ID: &str = "jev_lab.praxis_maze_dispatch"
 pub const PRAXIS_MAZE_DISPATCH_TRAINER_REVISION: &str = "0.1.0";
 pub const PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT: u32 = 6_764;
 pub const PRAXIS_GRAPH_DISPATCH_TRAINER_ID: &str = "jev_lab.praxis_graph_path_dispatch";
-pub const PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION: &str = "0.1.0";
+pub const PRAXIS_GRAPH_DISPATCH_PREVIOUS_TRAINER_REVISION: &str = "0.1.0";
+pub const PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION: &str = "0.1.1";
 pub const PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT: u32 = 5_516;
+
+pub fn supports_praxis_graph_dispatch_revision(revision: &str) -> bool {
+    matches!(
+        revision,
+        PRAXIS_GRAPH_DISPATCH_PREVIOUS_TRAINER_REVISION | PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+    )
+}
 
 pub fn supports_noesis_single_role_revision(revision: &str) -> bool {
     matches!(
@@ -605,7 +613,7 @@ impl TrainingJobSpec {
             ) => {
                 ensure!(
                     self.trainer_id == PRAXIS_GRAPH_DISPATCH_TRAINER_ID
-                        && self.trainer_revision == PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+                        && supports_praxis_graph_dispatch_revision(&self.trainer_revision)
                         && self.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
                         && self.architecture_revision == "2"
                         && self.role == "praxis"
@@ -2089,7 +2097,7 @@ fn validate_runner_identity(trainer_id: &str, trainer_revision: &str) -> Result<
             || (trainer_id == PRAXIS_MAZE_DISPATCH_TRAINER_ID
                 && trainer_revision == PRAXIS_MAZE_DISPATCH_TRAINER_REVISION)
             || (trainer_id == PRAXIS_GRAPH_DISPATCH_TRAINER_ID
-                && trainer_revision == PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION),
+                && supports_praxis_graph_dispatch_revision(trainer_revision)),
         "Training runner identity is not in the reviewed native trainer set"
     );
     for (name, value, maximum) in [
@@ -3337,6 +3345,12 @@ mod tests {
             ..spec()
         };
         valid.validate().unwrap();
+        let previous_revision = TrainingJobSpec {
+            trainer_revision: PRAXIS_GRAPH_DISPATCH_PREVIOUS_TRAINER_REVISION.into(),
+            ..valid.clone()
+        };
+        previous_revision.validate().unwrap();
+        assert!(!supports_praxis_graph_dispatch_revision("0.1.2"));
         assert!(TrainingJobSpec {
             max_updates: 63,
             ..valid.clone()
@@ -3356,7 +3370,7 @@ mod tests {
         .validate()
         .is_err());
         assert!(TrainingJobSpec {
-            trainer_revision: "0.1.1".into(),
+            trainer_revision: "0.1.2".into(),
             ..valid.clone()
         }
         .validate()

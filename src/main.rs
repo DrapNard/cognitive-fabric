@@ -2489,6 +2489,7 @@ struct NoesisWaypointReflectorPreparationReport {
 async fn validate_training_runner_descriptor(
     binary: &std::path::Path,
     trainer_id: &str,
+    trainer_revision: &str,
 ) -> Result<()> {
     use tokio::io::AsyncReadExt;
 
@@ -2797,8 +2798,10 @@ async fn validate_training_runner_descriptor(
                 descriptor.format_version == 1
                     && descriptor.trainer_id
                         == cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_ID
-                    && descriptor.trainer_revision
-                        == cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+                    && cogfabric::store::training_jobs::supports_praxis_graph_dispatch_revision(
+                        &descriptor.trainer_revision,
+                    )
+                    && descriptor.trainer_revision == trainer_revision
                     && descriptor.architecture_id
                         == cogfabric::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
                     && descriptor.architecture_revision == "2"
@@ -3158,8 +3161,7 @@ fn validate_praxis_task_dispatch_checkpoint_for_job(
     graph_dispatch: bool,
 ) -> Result<cogfabric_jev_model::praxis_training_checkpoint::DecodedPraxisTrainingCheckpoint> {
     use cogfabric::store::training_jobs::{
-        TrainingJobConfig, PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
-        PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
+        TrainingJobConfig, PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
         PRAXIS_MAZE_DISPATCH_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
     };
     let (examples, learning_rate_micros, trainer_id, trainer_revision, task_name) =
@@ -3175,7 +3177,7 @@ fn validate_praxis_task_dispatch_checkpoint_for_job(
                 *train_examples,
                 *learning_rate_micros,
                 PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
-                PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
+                job.spec.trainer_revision.as_str(),
                 "graph-dispatch",
             ),
             (
@@ -4755,7 +4757,12 @@ async fn execute_training_job(
         &job.spec.trainer_revision,
         &runner_root,
     )?;
-    validate_training_runner_descriptor(&runner.executable, &job.spec.trainer_id).await?;
+    validate_training_runner_descriptor(
+        &runner.executable,
+        &job.spec.trainer_id,
+        &job.spec.trainer_revision,
+    )
+    .await?;
 
     let resume_checkpoint = if job.state == TrainingJobState::Checkpointed
         || (job.state == TrainingJobState::Interrupted && job.checkpoint_sha256.is_some())
@@ -5301,7 +5308,12 @@ async fn execute_praxis_training_job(
         &job.spec.trainer_revision,
         &runner_root,
     )?;
-    validate_training_runner_descriptor(&runner.executable, &job.spec.trainer_id).await?;
+    validate_training_runner_descriptor(
+        &runner.executable,
+        &job.spec.trainer_id,
+        &job.spec.trainer_revision,
+    )
+    .await?;
 
     let checkpoint_root = cfg.home.join("training-checkpoints");
     let resume_checkpoint = if job.state == TrainingJobState::Checkpointed
@@ -5658,6 +5670,72 @@ async fn execute_praxis_training_job(
     }
 }
 
+fn validate_graph_dispatch_counts(value: &Value, expected_total: u64) -> Result<()> {
+    let actions = ["native_solver", "solver_critic_pair", "reject"];
+    let counts = actions
+        .iter()
+        .map(|action| {
+            value
+                .get(action)
+                .and_then(Value::as_u64)
+                .filter(|count| *count > 0)
+                .ok_or_else(|| anyhow!("Praxis graph-dispatch action counts are incomplete"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        counts.iter().sum::<u64>() == expected_total,
+        "Praxis graph-dispatch action counts do not match the split size"
+    );
+    Ok(())
+}
+
+fn validate_graph_dispatch_metrics(
+    value: &Value,
+    expected_total: u64,
+    expected_accuracy: f64,
+) -> Result<()> {
+    let actions = ["native_solver", "solver_critic_pair", "reject"];
+    let metrics = value
+        .as_array()
+        .filter(|metrics| metrics.len() == actions.len())
+        .ok_or_else(|| anyhow!("Praxis graph-dispatch report has incomplete action metrics"))?;
+    let mut support_total = 0_u64;
+    let mut correct_total = 0_u64;
+    for (metric, expected_action) in metrics.iter().zip(actions) {
+        anyhow::ensure!(
+            metric.get("action").and_then(Value::as_str) == Some(expected_action),
+            "Praxis graph-dispatch action metrics are out of order"
+        );
+        let support = metric
+            .get("support")
+            .and_then(Value::as_u64)
+            .filter(|support| *support > 0)
+            .ok_or_else(|| anyhow!("Praxis graph-dispatch action metric has no support"))?;
+        let correct = metric
+            .get("correct")
+            .and_then(Value::as_u64)
+            .filter(|correct| *correct <= support)
+            .ok_or_else(|| anyhow!("Praxis graph-dispatch action metric is invalid"))?;
+        let accuracy = metric
+            .get("accuracy")
+            .and_then(Value::as_f64)
+            .filter(|accuracy| accuracy.is_finite() && (0.0..=1.0).contains(accuracy))
+            .ok_or_else(|| anyhow!("Praxis graph-dispatch action accuracy is invalid"))?;
+        anyhow::ensure!(
+            (accuracy - correct as f64 / support as f64).abs() <= 1e-9,
+            "Praxis graph-dispatch action accuracy does not match its counts"
+        );
+        support_total += support;
+        correct_total += correct;
+    }
+    anyhow::ensure!(
+        support_total == expected_total
+            && (expected_accuracy - correct_total as f64 / support_total as f64).abs() <= 1e-9,
+        "Praxis graph-dispatch aggregate accuracy does not match action metrics"
+    );
+    Ok(())
+}
+
 async fn execute_praxis_task_dispatch_training_job(
     store: &Store,
     cfg: &Config,
@@ -5710,6 +5788,7 @@ async fn execute_praxis_task_dispatch_training_job(
             ),
             _ => bail!("The queued job has no matching Praxis task-dispatch configuration"),
         };
+    let graph_dispatch_revision = job.spec.trainer_revision.as_str();
     let (
         experiment_id,
         trainer_id,
@@ -5722,17 +5801,28 @@ async fn execute_praxis_task_dispatch_training_job(
         artifact_name,
         evaluation_id,
     ) = if graph_dispatch {
+        let revision = graph_dispatch_revision;
+        let v2 =
+            revision == cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION;
         (
-            "jev_praxis_graph_path_dispatch_training_v1",
+            if v2 {
+                "jev_praxis_graph_path_dispatch_training_v2"
+            } else {
+                "jev_praxis_graph_path_dispatch_training_v1"
+            },
             cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
-            cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
+            revision,
             cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID,
             cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_WIDTH,
             cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_SCHEMA_ID,
             cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_COUNT,
             PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
             "praxis-graph-dispatch.bpk",
-            "praxis_graph_path_dispatch.same_runner_test_split.v1",
+            if v2 {
+                "praxis_graph_path_dispatch.same_runner_test_split.v2"
+            } else {
+                "praxis_graph_path_dispatch.same_runner_test_split.v1"
+            },
         )
     } else {
         (
@@ -5754,7 +5844,12 @@ async fn execute_praxis_task_dispatch_training_job(
         &job.spec.trainer_revision,
         &runner_root,
     )?;
-    validate_training_runner_descriptor(&runner.executable, &job.spec.trainer_id).await?;
+    validate_training_runner_descriptor(
+        &runner.executable,
+        &job.spec.trainer_id,
+        &job.spec.trainer_revision,
+    )
+    .await?;
 
     let checkpoint_root = cfg.home.join("training-checkpoints");
     let resume_checkpoint = if job.state == TrainingJobState::Checkpointed
@@ -6020,6 +6115,34 @@ async fn execute_praxis_task_dispatch_training_job(
             .and_then(Value::as_f64)
             .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
             .ok_or_else(|| anyhow!("Praxis report has an invalid held-out metric"))?;
+        if graph_dispatch
+            && job.spec.trainer_revision
+                == cogfabric::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+        {
+            validate_graph_dispatch_counts(
+                report
+                    .get("train_action_counts")
+                    .ok_or_else(|| anyhow!("Praxis report has no action-count coverage"))?,
+                train_examples.parse::<u64>()?,
+            )?;
+            validate_graph_dispatch_metrics(
+                report
+                    .get("validation_action_metrics")
+                    .ok_or_else(|| anyhow!("Praxis report has no validation action metrics"))?,
+                validation_examples.parse::<u64>()?,
+                report
+                    .get("validation_dispatch_accuracy")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| anyhow!("Praxis report has invalid validation accuracy"))?,
+            )?;
+            validate_graph_dispatch_metrics(
+                report
+                    .get("test_action_metrics")
+                    .ok_or_else(|| anyhow!("Praxis report has no held-out action metrics"))?,
+                test_examples.parse::<u64>()?,
+                metric_value,
+            )?;
+        }
         let manifest_bytes = security::read_regular_bytes(
             &output_directory.join("praxis.manifest.json"),
             16 * 1024,
@@ -6067,9 +6190,13 @@ async fn execute_praxis_task_dispatch_training_job(
             "held_out_examples":test_examples.parse::<u32>()?,
             "metric_name":"test_dispatch_accuracy",
             "metric_value":metric_value,
+            "validation_dispatch_accuracy":report.get("validation_dispatch_accuracy"),
             "dataset_identity":identity,
             "optimizer_updates":expected_updates,
             "trainer_sha256":runner.sha256,
+            "train_action_counts":report.get("train_action_counts"),
+            "validation_action_metrics":report.get("validation_action_metrics"),
+            "test_action_metrics":report.get("test_action_metrics"),
         }))?;
         let result = TrainingResult {
             artifact_sha256: format!("{:x}", Sha256::digest(&artifact_bytes)),
@@ -6699,7 +6826,28 @@ struct PraxisGraphDispatchPreparationReport {
     learning_rate_micros: u32,
     max_optimizer_updates: u32,
     parameter_count: u32,
+    train_action_counts: PraxisGraphDispatchActionCounts,
+    validation_action_counts: PraxisGraphDispatchActionCounts,
+    test_action_counts: PraxisGraphDispatchActionCounts,
     dataset_identities: PraxisDatasetIdentities,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PraxisGraphDispatchActionCounts {
+    native_solver: u32,
+    solver_critic_pair: u32,
+    reject: u32,
+}
+
+impl PraxisGraphDispatchActionCounts {
+    fn total(&self) -> u64 {
+        u64::from(self.native_solver) + u64::from(self.solver_critic_pair) + u64::from(self.reject)
+    }
+
+    fn covers_each_action(&self) -> bool {
+        self.native_solver > 0 && self.solver_critic_pair > 0 && self.reject > 0
+    }
 }
 
 fn praxis_maze_dispatch_spec_from_preparation(
@@ -6794,7 +6942,7 @@ fn praxis_graph_dispatch_spec_from_preparation(
     anyhow::ensure!(
         capability == "path.executor.dispatch.v1"
             && report.format_version == 1
-            && report.experiment == "jev_praxis_graph_path_dispatch_dataset_preparation_v1"
+            && report.experiment == "jev_praxis_graph_path_dispatch_dataset_preparation_v2"
             && report.trainer_id == PRAXIS_GRAPH_DISPATCH_TRAINER_ID
             && report.trainer_revision == PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
             && report.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
@@ -6812,7 +6960,13 @@ fn praxis_graph_dispatch_spec_from_preparation(
             && report.max_optimizer_updates == expected_updates
             && report.parameter_count == PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT
             && report.dataset_identities.generator_id == PRAXIS_GRAPH_DISPATCH_TRAINER_ID
-            && report.dataset_identities.generator_revision == "1",
+            && report.dataset_identities.generator_revision == "2"
+            && report.train_action_counts.total() == u64::from(report.train_examples)
+            && report.validation_action_counts.total() == u64::from(report.validation_examples)
+            && report.test_action_counts.total() == u64::from(report.test_examples)
+            && report.train_action_counts.covers_each_action()
+            && report.validation_action_counts.covers_each_action()
+            && report.test_action_counts.covers_each_action(),
         "Dataset-preparation report does not match the pinned Praxis graph-dispatch contract"
     );
     let identities = report.dataset_identities;
@@ -8096,7 +8250,7 @@ async fn run_cli() -> Result<()> {
                             *max_wall_seconds,
                         )?)
                     }
-                    Some("jev_praxis_graph_path_dispatch_dataset_preparation_v1") => {
+                    Some("jev_praxis_graph_path_dispatch_dataset_preparation_v2") => {
                         let report: PraxisGraphDispatchPreparationReport =
                             serde_json::from_value(parsed)?;
                         Some(praxis_graph_dispatch_spec_from_preparation(
@@ -8148,7 +8302,7 @@ async fn run_cli() -> Result<()> {
                     binary,
                     cogfabric::store::training_jobs::MAX_TRAINER_BINARY_BYTES,
                 )?;
-                validate_training_runner_descriptor(binary, trainer_id).await?;
+                validate_training_runner_descriptor(binary, trainer_id, trainer_revision).await?;
                 let after_descriptor = security::read_regular_bytes(
                     binary,
                     cogfabric::store::training_jobs::MAX_TRAINER_BINARY_BYTES,
@@ -10082,7 +10236,8 @@ mod training_preparation_tests {
         noesis_training_spec_from_preparation, noesis_waypoint_planner_spec_from_preparation,
         noesis_waypoint_reflector_spec_from_preparation,
         praxis_graph_dispatch_spec_from_preparation, praxis_maze_dispatch_spec_from_preparation,
-        praxis_training_spec_from_preparation, NoesisDatasetPreparationReport,
+        praxis_training_spec_from_preparation, validate_graph_dispatch_counts,
+        validate_graph_dispatch_metrics, NoesisDatasetPreparationReport,
         NoesisGraphCriticPreparationReport, NoesisGraphPathPreparationReport,
         NoesisWaypointPlannerPreparationReport, NoesisWaypointReflectorPreparationReport,
         PraxisDatasetPreparationReport, PraxisGraphDispatchPreparationReport,
@@ -10527,9 +10682,9 @@ mod training_preparation_tests {
     fn praxis_graph_dispatch_report() -> PraxisGraphDispatchPreparationReport {
         serde_json::from_value(json!({
             "format_version":1,
-            "experiment":"jev_praxis_graph_path_dispatch_dataset_preparation_v1",
+            "experiment":"jev_praxis_graph_path_dispatch_dataset_preparation_v2",
             "trainer_id":"jev_lab.praxis_graph_path_dispatch",
-            "trainer_revision":"0.1.0",
+            "trainer_revision":"0.1.1",
             "architecture_id":"jev_shared_recurrent_graph_v2",
             "architecture_revision":"2",
             "observation_schema_id":"jev.praxis.graph_path_executor_dispatch/v1",
@@ -10543,9 +10698,12 @@ mod training_preparation_tests {
             "learning_rate_micros":1000,
             "max_optimizer_updates":64,
             "parameter_count":5516,
+            "train_action_counts":{"native_solver":11,"solver_critic_pair":11,"reject":10},
+            "validation_action_counts":{"native_solver":3,"solver_critic_pair":3,"reject":2},
+            "test_action_counts":{"native_solver":3,"solver_critic_pair":3,"reject":2},
             "dataset_identities":{
                 "generator_id":"jev_lab.praxis_graph_path_dispatch",
-                "generator_revision":"1",
+                "generator_revision":"2",
                 "train_split_sha256":"a".repeat(64),
                 "validation_split_sha256":"b".repeat(64),
                 "test_split_sha256":"c".repeat(64),
@@ -10610,6 +10768,30 @@ mod training_preparation_tests {
             "fixture".into(),
             "CC0".into(),
             180,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn graph_dispatch_report_requires_per_action_coverage_and_consistent_accuracy() {
+        let metrics = json!([
+            {"action":"native_solver","support":2,"correct":1,"accuracy":0.5},
+            {"action":"solver_critic_pair","support":1,"correct":1,"accuracy":1.0},
+            {"action":"reject","support":1,"correct":0,"accuracy":0.0}
+        ]);
+        validate_graph_dispatch_metrics(&metrics, 4, 0.5).unwrap();
+        assert!(validate_graph_dispatch_metrics(&metrics, 5, 0.5).is_err());
+
+        let mut reordered = metrics.clone();
+        reordered[0]["action"] = json!("reject");
+        assert!(validate_graph_dispatch_metrics(&reordered, 4, 0.5).is_err());
+
+        let counts = json!({"native_solver":1,"solver_critic_pair":1,"reject":1});
+        assert!(validate_graph_dispatch_counts(&counts, 3).is_ok());
+        assert!(validate_graph_dispatch_counts(&counts, 4).is_err());
+        assert!(validate_graph_dispatch_counts(
+            &json!({"native_solver":3,"solver_critic_pair":0,"reject":1}),
+            4
         )
         .is_err());
     }

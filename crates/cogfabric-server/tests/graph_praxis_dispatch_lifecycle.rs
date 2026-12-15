@@ -102,10 +102,22 @@ fn fixture_dispatch_candidate(
     )
     .unwrap();
     let evaluation = serde_json::to_vec(&json!({
-        "evaluator_id":"praxis_graph_path_dispatch.same_runner_test_split.v1",
+        "evaluator_id":"praxis_graph_path_dispatch.same_runner_test_split.v2",
         "held_out_examples":4,
         "metric_name":"test_dispatch_accuracy",
         "metric_value":0.25,
+        "validation_dispatch_accuracy":0.25,
+        "train_action_counts":{"native_solver":3,"solver_critic_pair":3,"reject":2},
+        "validation_action_metrics":[
+            {"action":"native_solver","support":2,"correct":1,"accuracy":0.5},
+            {"action":"solver_critic_pair","support":1,"correct":0,"accuracy":0.0},
+            {"action":"reject","support":1,"correct":0,"accuracy":0.0}
+        ],
+        "test_action_metrics":[
+            {"action":"native_solver","support":2,"correct":1,"accuracy":0.5},
+            {"action":"solver_critic_pair","support":1,"correct":0,"accuracy":0.0},
+            {"action":"reject","support":1,"correct":0,"accuracy":0.0}
+        ],
         "evaluator_independent":false,
         "trainer_sha256":runner.sha256,
         "optimizer_updates":8,
@@ -124,7 +136,7 @@ fn fixture_dispatch_candidate(
         artifact_bytes: artifact.len() as u64,
         evaluation_sha256: cogfabric::store::sha256(&evaluation),
         evaluation_bytes: evaluation.len() as u64,
-        evaluator_id: "praxis_graph_path_dispatch.same_runner_test_split.v1".into(),
+        evaluator_id: "praxis_graph_path_dispatch.same_runner_test_split.v2".into(),
         held_out_examples: 4,
         metric_name: "test_dispatch_accuracy".into(),
         metric_value: 0.25,

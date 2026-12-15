@@ -398,6 +398,35 @@ does not establish useful dispatch. All reports remain same-project evidence;
 the candidate stayed inactive except for explicit selection in the disposable
 registry.
 
+Trainer revision 0.1.1 now stratifies deterministic training, validation and
+test splits across native Solver, Solver/Critic pair and reject actions. The
+preparation report pins per-action split counts; the training report records
+per-action support, correct predictions and accuracy, and the Rust supervisor
+checks those metrics against split totals and aggregate accuracy before job
+completion. Candidate registration revalidates the recorded action metrics.
+Revision 0.1.0 remains accepted for durable jobs and runner/checkpoint recovery;
+its report contract stays version-pinned. Focused trainer, preparation, CLI
+requirement and candidate-registration tests pass. Neither this training
+contract nor the prior same-runner agreement establishes useful route choice.
+Root `cargo test --all-targets` passed serially with a 16 MiB Rust test-thread
+stack: 1,057 library tests passed, 4 were ignored, and all enabled binary,
+server and integration targets passed. The larger stack accommodates an
+existing deep benchmarking test; the default-stack run overflowed there before
+the serial retry.
+
+A fresh disposable-home v0.1.1 lifecycle then prepared 32/8/8 stratified
+examples, created a requirement from the persisted gap, registered the exact
+runner, completed a 64-update CPU job, registered candidate v3, and selected
+that candidate only in the scratch registry. Held-out accuracy was 3/8: pair
+3/3, native Solver 0/3, reject 0/2; validation had the same counts, so the
+metrics are weak same-runner evidence. An authenticated Engine task with the
+actual candidate selected the available native Solver when the pair was
+masked, completed in 2 calls/2 cycles, and passed compiled verification. A
+24-node task selected the real Solver/Critic pair; both models ran, but the
+compiled shortest-path checker rejected the Solver route at 4 calls/4 cycles.
+This verifies the new trainer-to-Engine artifact path and preserves the
+independent checker; it does not demonstrate useful dispatch quality.
+
 ## Graph-path Critic proposal schema — 2026-12-14
 
 The graph-path schema accepts a distinct
