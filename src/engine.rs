@@ -7793,6 +7793,11 @@ impl Engine {
         session.finish_subtasks(&status)?;
         self.store.finish_task(&id, &status, &answer)?;
         self.store.event(&id,"outcome","praxis",json!({"status":status,"resources":session.resources,"stop_reason":session.stop_reason,"evidence":evidence}))?;
+        if status == "completed" {
+            // Memory capture is best-effort: a storage quota or integrity
+            // failure must not change the already verified task outcome.
+            let _ = self.store.capture_verified_episodic_memory(&id);
+        }
         Ok(Outcome {
             task_id: id,
             answer,
@@ -8723,6 +8728,21 @@ mod tests {
                 && event["payload"]["criterion"] == "shortest_path/v1"
                 && event["payload"]["verified"] == true
         }));
+        assert!(events.iter().any(|event| {
+            event["kind"] == "episodic_memory_capture"
+                && event["source"] == "engine"
+                && event["payload"]["origin"] == "verified_engine"
+        }));
+        let captured = store
+            .search_episodic_memories(None, Some("completed"), None, 10)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.task_id == outcome.task_id)
+            .expect("verified task should have a durable automatic episode");
+        assert_eq!(captured.origin, "verified_engine");
+        let encoded = serde_json::to_string(&captured).unwrap();
+        assert!(!encoded.contains("\"nodes\""));
+        assert!(!encoded.contains("\"edges\""));
 
         let unreachable = engine
             .run(
@@ -11408,6 +11428,12 @@ mod execution_settings_tests {
                 && event["payload"]["checker"] == "maze4x4/v1"
                 && event["payload"]["candidate_task_id"].is_string()
         }));
+        if outcome.status == "completed" {
+            assert!(events.iter().any(|event| {
+                event["kind"] == "episodic_memory_capture"
+                    && event["payload"]["origin"] == "verified_engine"
+            }));
+        }
     }
 
     #[tokio::test]

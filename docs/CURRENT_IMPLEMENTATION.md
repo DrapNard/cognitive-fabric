@@ -1,5 +1,27 @@
 # Current Rust implementation
 
+## Automatic verified episodic capture — 2026-12-15
+
+The Engine now best-effort captures a hash-only episode after a task completes
+when its final persisted answer still passes a supported compiled criterion
+and a matching successful `compiled_criterion/v1` or `maze4x4/v1` verifier
+event is present.
+The immutable record exposes `origin: verified_engine`; schema 35 adds that
+provenance while preserving the checksum format and `operator` origin of older
+records. The capture transaction appends an audit and task event, which are
+excluded from the source-evidence digest so later integrity checks remain
+stable. Repeated capture and empty-tag manual publication are idempotent.
+
+This captures verified task history, not a lesson or semantic memory claim.
+It stores no raw objective, answer or event text; unsupported verifier routes,
+unverified tasks and answers changed by later presentation are skipped. The
+supported checks currently cover structured ordering, sorting, shortest-path,
+finite-domain and Maze4x4 criteria.
+Automatic capture is best-effort and does not change task success on a storage
+failure. Episode-to-lesson creation still requires an operator-authored typed
+proposal, explicit review and separate publication; general task-time search
+and lesson extraction remain absent.
+
 ## Native waypoint Planner held-out evaluation — 2026-12-15
 
 `research/jev-lab/src/noesis_waypoint_planner_snapshot.rs` generates a

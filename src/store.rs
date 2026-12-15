@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 34;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 35;
 
 const PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29: &str = r#"
 CREATE TABLE praxis_model_candidate_external_evaluations (
@@ -1841,6 +1841,23 @@ impl Store {
                 tx.pragma_update(None, "user_version", 34)?;
             }
         }
+        if version < 35 {
+            let origin_column: i64 = tx.query_row(
+                "SELECT count(*) FROM pragma_table_info('episodic_memory_records') WHERE name='origin'",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                matches!(origin_column, 0 | 1),
+                "Episodic memory origin migration is partially applied"
+            );
+            if origin_column == 0 {
+                tx.execute_batch(
+                    "ALTER TABLE episodic_memory_records ADD COLUMN origin TEXT NOT NULL DEFAULT 'operator' CHECK(origin IN ('operator','verified_engine'));",
+                )?;
+            }
+            tx.pragma_update(None, "user_version", 35)?;
+        }
         tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
@@ -3567,6 +3584,46 @@ mod tests {
             .unwrap();
         drop(store);
         assert!(Store::open(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_thirty_four_migrates_episodic_origin_without_changing_legacy_hashes() {
+        let path = database_path();
+        let legacy_checksum;
+        let task_id;
+        {
+            let store = Store::open(&path).unwrap();
+            task_id = store
+                .create_task("sort:{\"values\":[2,1]}", "fast")
+                .unwrap();
+            store.finish_task(&task_id, "completed", "[1,2]").unwrap();
+            let record = store.publish_episodic_memory(&task_id, &[]).unwrap();
+            legacy_checksum = record.record_sha256;
+        }
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "ALTER TABLE episodic_memory_records DROP COLUMN origin; PRAGMA user_version=34;",
+            )
+            .unwrap();
+        }
+        let migrated = Store::open(&path).unwrap();
+        let record = migrated
+            .search_episodic_memories(None, None, None, 10)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.task_id == task_id)
+            .unwrap();
+        assert_eq!(record.origin, "operator");
+        assert_eq!(record.record_sha256, legacy_checksum);
+        let version: i64 = migrated
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 35);
+        drop(migrated);
         std::fs::remove_file(path).unwrap();
     }
 
