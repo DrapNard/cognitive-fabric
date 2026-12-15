@@ -352,6 +352,100 @@ fn cli_persists_a_praxis_dispatch_requirement_from_its_preparation_report() {
 }
 
 #[test]
+fn cli_creates_a_gap_bound_praxis_orchestration_requirement_from_preparation() {
+    let home = std::env::temp_dir().join(format!(
+        "cgf-praxis-orchestration-requirement-cli-{}",
+        Uuid::new_v4()
+    ));
+    fs::create_dir(&home).unwrap();
+    let store = cogfabric::store::Store::open(&home.join("fabric.sqlite3")).unwrap();
+    let task = store
+        .create_task("Find a Praxis orchestration expert", "standard")
+        .unwrap();
+    store
+        .event(
+            &task,
+            "capability_gap",
+            "praxis",
+            serde_json::json!({"missing":["praxis.orchestration"]}),
+        )
+        .unwrap();
+    drop(store);
+
+    let report = home.join("praxis-orchestration-preparation.json");
+    fs::write(
+        &report,
+        serde_json::json!({
+            "format_version":1,
+            "experiment":"jev_praxis_outcome_orchestration_dataset_preparation_v1",
+            "trainer_id":"jev_lab.praxis_orchestration",
+            "trainer_revision":"0.1.4",
+            "architecture_id":"jev_shared_recurrent_graph_v2",
+            "architecture_revision":"2",
+            "observation_schema_id":"jev.praxis.orchestration.simulator/v1",
+            "action_schema_id":"jev.praxis.orchestration.action/v1",
+            "role":"praxis",
+            "training_mode":"outcome",
+            "objective":"actor_critic",
+            "curriculum":false,
+            "pretrain_epochs":0,
+            "seed":7,
+            "train_episodes":16,
+            "validation_episodes":8,
+            "test_episodes":8,
+            "epochs":1,
+            "learning_rate_micros":1000,
+            "max_optimizer_updates":16,
+            "parameter_count":21849,
+            "dataset_identities":{
+                "generator_id":"jev_lab.praxis_orchestration_environment",
+                "generator_revision":"1",
+                "train_split_sha256":"a".repeat(64),
+                "validation_split_sha256":"b".repeat(64),
+                "test_split_sha256":"c".repeat(64),
+                "dataset_sha256":"d".repeat(64)
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let requirement = require_success(run(
+        &home,
+        &[
+            "training-job",
+            "create-requirement-from-gap",
+            &task,
+            report.to_str().unwrap(),
+            "--capability",
+            "praxis.orchestration",
+            "--source",
+            "authored-fixture",
+            "--license",
+            "CC0",
+        ],
+    ));
+    assert_eq!(requirement["capability"], "praxis.orchestration");
+    assert_eq!(requirement["spec"]["role"], "praxis");
+    assert_eq!(
+        requirement["spec"]["trainer_id"],
+        "jev_lab.praxis_orchestration"
+    );
+    assert_eq!(requirement["spec"]["max_updates"], 16);
+    let no_runner = run(
+        &home,
+        &[
+            "training-job",
+            "create-from-gap",
+            requirement["id"].as_str().unwrap(),
+        ],
+    );
+    assert!(!no_runner.status.success());
+    assert!(String::from_utf8_lossy(&no_runner.stderr).contains("trainer is not installed"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn cli_persists_a_graph_dispatch_requirement_and_requires_its_exact_runner() {
     let home = std::env::temp_dir().join(format!(
         "cgf-praxis-graph-dispatch-requirement-cli-{}",

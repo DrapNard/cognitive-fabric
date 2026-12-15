@@ -55,6 +55,9 @@ fn inactive_native_candidate_options(
                     cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID
                         .to_owned(),
                 ),
+                "praxis.orchestration" => {
+                    Some(cogfabric_jev_model::praxis_schema::OBSERVATION_SCHEMA_ID.to_owned())
+                }
                 "maze.executor.dispatch.v1" => {
                     Some(cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID.to_owned())
                 }
@@ -340,6 +343,12 @@ fn native_gap_profile(
             noesis_architecture,
             "2",
         )),
+        "praxis.orchestration" => Some((
+            "praxis",
+            cogfabric_jev_model::praxis_schema::OBSERVATION_SCHEMA_ID,
+            praxis_architecture,
+            "2",
+        )),
         "maze.executor.dispatch.v1" => Some((
             "praxis",
             cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID,
@@ -544,6 +553,20 @@ mod tests {
             Some(cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID)
         );
 
+        let mut praxis_orchestration =
+            native_candidate("praxis-orchestration", "praxis.orchestration", "inactive");
+        praxis_orchestration.role = "praxis".into();
+        praxis_orchestration.architecture_id =
+            crate::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID.into();
+        let orchestration_options =
+            inactive_native_candidate_options([praxis_orchestration], "praxis.orchestration");
+        assert_eq!(orchestration_options.len(), 1);
+        assert_eq!(orchestration_options[0].role, "praxis");
+        assert_eq!(
+            orchestration_options[0].task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::praxis_schema::OBSERVATION_SCHEMA_ID)
+        );
+
         let mut maze_dispatch = native_candidate(
             "maze-praxis-dispatch",
             "maze.executor.dispatch.v1",
@@ -633,7 +656,15 @@ mod tests {
                 "2"
             ))
         );
-        assert!(native_gap_profile("praxis.orchestration").is_none());
+        assert_eq!(
+            native_gap_profile("praxis.orchestration"),
+            Some((
+                "praxis",
+                cogfabric_jev_model::praxis_schema::OBSERVATION_SCHEMA_ID,
+                crate::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+                "2"
+            ))
+        );
     }
 
     #[test]

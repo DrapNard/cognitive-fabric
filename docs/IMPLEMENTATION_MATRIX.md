@@ -44,7 +44,7 @@ Relevant files: `crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs`
 **Status: Partial / Experimental.** Schema 28 stores immutable expert
 requirements with a checksum of the exact Praxis capability-gap event, a
 versioned reviewed graph Solver/Critic/Explorer, Noesis Solver/Critic pair,
-Praxis maze-dispatch, or Praxis graph-path-dispatch `TrainingJobSpec`, and
+Praxis orchestration, Praxis maze-dispatch, or Praxis graph-path-dispatch `TrainingJobSpec`, and
 append-only creation evidence. The CLI can create, inspect and list requirements
 and create one durable training job from a requirement after its exact native
 trainer is installed. Job provenance retains the requirement and original gap
@@ -56,7 +56,10 @@ parameter count, update budget and CPU-only execution; CLI coverage confirms
 gap-bound preparation and runner gating. The pair profile validates its
 trainer revision, architecture, run/teacher identities, 3× update cap and CPU
 budget; Store and CLI regressions cover prepared-report conversion, exact-gap
-pinning and idempotent runner-gated job creation. Other Noesis roles and broad
+pinning and idempotent runner-gated job creation. Praxis orchestration now has
+the same exact-gap requirement path with its simulator schema, split contract,
+exact update count and CPU profile; an integrated candidate regression checks
+registration, gap selection and Engine reload. Other Noesis roles and broad
 capability families remain unsupported. The Expert Factory still needs general
 profile dispatch, automated evaluation across profiles and an
 evaluation-informed activation policy.

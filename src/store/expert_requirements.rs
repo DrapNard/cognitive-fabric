@@ -15,7 +15,8 @@ use crate::store::training_jobs::{
     PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT, PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
     PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION, PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
     PRAXIS_MAZE_DISPATCH_TRAINER_ID, PRAXIS_MAZE_DISPATCH_TRAINER_REVISION,
-    PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+    PRAXIS_ORCHESTRATION_ARCHITECTURE_ID, PRAXIS_ORCHESTRATION_PARAMETER_COUNT,
+    PRAXIS_ORCHESTRATION_TRAINER_ID, PRAXIS_ORCHESTRATION_TRAINER_REVISION,
 };
 use anyhow::{bail, ensure, Result};
 use rusqlite::{params, OptionalExtension};
@@ -259,6 +260,37 @@ fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
                     && spec.max_trainable_parameters == PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT
                     && spec.max_cuda_vram_bytes == 0,
                 "Praxis maze-dispatch requirement does not match its reviewed trainer and resource profile"
+            );
+        }
+        (
+            "praxis.orchestration",
+            "praxis",
+            Some(TrainingJobConfig::PraxisOrchestration {
+                train_episodes,
+                validation_episodes,
+                test_episodes,
+                ..
+            }),
+        ) => {
+            let expected_updates = train_episodes
+                .checked_mul(spec.max_epochs)
+                .ok_or_else(|| anyhow::anyhow!("Expert requirement update count overflow"))?;
+            let expected_validation = (*train_episodes).min(256) / 2;
+            let expected_test = (*train_episodes).min(256) - expected_validation;
+            ensure!(
+                spec.trainer_id == PRAXIS_ORCHESTRATION_TRAINER_ID
+                    && spec.trainer_revision == PRAXIS_ORCHESTRATION_TRAINER_REVISION
+                    && spec.architecture_id == PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+                    && spec.architecture_revision == "2"
+                    && (16..=4096).contains(train_episodes)
+                    && *validation_episodes == expected_validation
+                    && *test_episodes == expected_test
+                    && (1..=100).contains(&spec.max_epochs)
+                    && expected_updates <= 20_000
+                    && spec.max_updates == expected_updates
+                    && spec.max_trainable_parameters == PRAXIS_ORCHESTRATION_PARAMETER_COUNT
+                    && spec.max_cuda_vram_bytes == 0,
+                "Praxis orchestration requirement does not match its reviewed trainer and resource profile"
             );
         }
         (

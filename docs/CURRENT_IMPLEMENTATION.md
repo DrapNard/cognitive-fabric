@@ -6526,6 +6526,22 @@ strict all-target Clippy. `cargo test --all-targets` also passes. The new pair
 profile uses fixture preparation and job artifacts in these tests; no new model
 training or competence claim is implied.
 
+## Gap-bound Praxis orchestration candidate lifecycle — 2026-12-15
+
+The reviewed `praxis.orchestration` preparation report can now create an
+immutable expert requirement from its exact capability-gap event. The profile
+pins the current Praxis trainer and architecture revisions, simulator
+observation schema, episode split contract, exact optimizer update count,
+parameter count and CPU-only budget. A durable job can be created only after
+the exact trainer is registered. Completed candidate registration and gap
+selection revalidate the orchestration observation/action schema; selection
+remains inactive, unverified and permission-free until a separate operator
+load. The integrated Store regression follows gap → requirement → job →
+candidate → gap selection → rollback and Engine reload. CLI preparation-report
+conversion and missing-runner refusal are also covered. The synthetic training
+fixture and same-runner metric do not measure useful orchestration competence
+or independent quality.
+
 ## Native selection and rollback history — 2026-12-12
 
 Schema 17 adds append-only selection pins for exact native candidate ID,

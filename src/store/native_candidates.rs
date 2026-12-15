@@ -1394,6 +1394,10 @@ impl Store {
                             && loaded.manifest.hidden_width == 64
                             && loaded.manifest.message_width == 12
                             && loaded.manifest.action_count == 12
+                            && loaded.manifest.observation_schema_id
+                                == cogfabric_jev_model::praxis_schema::OBSERVATION_SCHEMA_ID
+                            && loaded.manifest.action_schema_id.as_deref()
+                                == Some(cogfabric_jev_model::praxis_schema::ACTION_SCHEMA_ID)
                     },
                 "Praxis artifact does not match the completed job contract"
             );
@@ -1666,7 +1670,30 @@ impl Store {
             )?;
             ensure!(
                 loaded.manifest.architecture_id == candidate.architecture_id
-                    && loaded.manifest.role == cogfabric_jev_model::CognitiveRole::Praxis,
+                    && loaded.manifest.role == cogfabric_jev_model::CognitiveRole::Praxis
+                    && match candidate.capability.as_str() {
+                        "praxis.orchestration" => {
+                            loaded.manifest.observation_schema_id
+                                == cogfabric_jev_model::praxis_schema::OBSERVATION_SCHEMA_ID
+                                && loaded.manifest.action_schema_id.as_deref()
+                                    == Some(cogfabric_jev_model::praxis_schema::ACTION_SCHEMA_ID)
+                        }
+                        "maze.executor.dispatch.v1" => {
+                            loaded.manifest.observation_schema_id
+                                == cogfabric_jev_model::praxis_task_schema::OBSERVATION_SCHEMA_ID
+                                && loaded.manifest.action_schema_id.as_deref()
+                                    == Some(
+                                        cogfabric_jev_model::praxis_task_schema::ACTION_SCHEMA_ID,
+                                    )
+                        }
+                        "path.executor.dispatch.v1" => {
+                            loaded.manifest.observation_schema_id
+                                == cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID
+                                && loaded.manifest.action_schema_id.as_deref()
+                                    == Some(cogfabric_jev_model::praxis_graph_dispatch_schema::ACTION_SCHEMA_ID)
+                        }
+                        _ => false,
+                    },
                 "Native Praxis candidate manifest identity changed"
             );
         } else {
@@ -3757,6 +3784,20 @@ mod tests {
                 &runner_root,
             )
             .unwrap();
+        let gap_task = store
+            .create_task("Find a Praxis orchestration expert", "standard")
+            .unwrap();
+        store
+            .event(
+                &gap_task,
+                "capability_gap",
+                "praxis",
+                json!({
+                    "missing":["praxis.orchestration"],
+                    "task_schema_id":cogfabric_jev_model::praxis_schema::OBSERVATION_SCHEMA_ID
+                }),
+            )
+            .unwrap();
         let job_spec = TrainingJobSpec {
             format_version: 2,
             capability: "praxis.orchestration".into(),
@@ -3784,7 +3825,12 @@ mod tests {
             max_wall_seconds: 30,
             max_cuda_vram_bytes: 0,
         };
-        let job = store.create_training_job(job_spec).unwrap();
+        let requirement = store
+            .create_expert_requirement_from_gap(&gap_task, job_spec.clone())
+            .unwrap();
+        let job = store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .unwrap();
         let running = store
             .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
             .unwrap();
@@ -3792,12 +3838,13 @@ mod tests {
         let device = cogfabric_jev_model::cpu_device();
         let model = cogfabric_jev_model::PraxisModel::new(33, 64, 12, 12, &device).unwrap();
         let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
-        let manifest = cogfabric_jev_model::ArtifactManifest::for_praxis(
+        let manifest = cogfabric_jev_model::ArtifactManifest::for_praxis_orchestration(
             "praxis.orchestration.test",
             &model,
             16,
             &checkpoint,
-        );
+        )
+        .unwrap();
         let bundle = cogfabric_jev_model::encode_jev_artifact_bundle(
             &manifest.to_json_bytes().unwrap(),
             &checkpoint,
@@ -3861,18 +3908,22 @@ mod tests {
             loaded.manifest.parameter_count,
             PRAXIS_ORCHESTRATION_PARAMETER_COUNT as usize
         );
-        let selection = store
-            .select_native_candidate(
-                &candidate.id,
-                &candidate.capability,
-                &candidate.role,
-                candidate.version,
-                &candidate.artifact_sha256,
-                0,
-                true,
-                &artifact_root,
-            )
-            .unwrap();
+        let gap_selection = crate::gaps::select_native_candidate_from_gap(
+            &store,
+            &gap_task,
+            "praxis.orchestration",
+            &candidate.id,
+            0,
+            true,
+            &artifact_root,
+        )
+        .unwrap();
+        assert_eq!(gap_selection.selection.candidate_id, candidate.id);
+        assert_eq!(gap_selection.gap_event_id, requirement.gap_event_id);
+        assert!(!gap_selection.verified);
+        assert!(!gap_selection.permissions_granted);
+        assert!(gap_selection.requires_operator_load);
+        let selection = gap_selection.selection;
         assert_eq!(selection.candidate_id, candidate.id);
         assert_eq!(selection.candidate_version, candidate.version);
         assert_eq!(selection.role, "praxis");
