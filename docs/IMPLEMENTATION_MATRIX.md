@@ -10188,6 +10188,34 @@ final checkpoint after the child is reaped, avoiding a race with a newer
 checkpoint written after an earlier file sample while retaining exactly-once
 event assertions for the adopted and final persisted checkpoints.
 
+## Managed receipt resident-catalog binding — 2026-12-15
+
+**Status: Partial.** `resource_scheduler::Configuration::resident_reservation`
+creates a canonical binding from the complete resident-catalog digest, the
+aggregate declared host/device footprint for the exact target, and its
+canonical endpoint/model. Managed receipt format 3 stores that binding while
+formats 1 and 2 remain backward-compatible. The managed-load CLI and both
+on-demand and configured task lifecycles create receipts with the binding;
+release intent and completion evidence preserve it. First-use reuse and
+restoration compare the receipt against the active catalog and reject stale or
+missing bindings before inference. Static pool allocation remains charged once
+for the pool lifetime; this binding does not measure provider memory or alter
+physical residency.
+
+Tests: `resource_scheduler::resident::tests::managed_reservation_pins_canonical_catalog_capacity_and_exact_target`,
+`residency::lifecycle::lazy::resident_binding_tests::reused_managed_receipt_requires_the_exact_current_resident_catalog`,
+and `tests/managed_residency.rs::two_managed_loads_release_and_provider_id_reuse_advance_the_exact_cohort_digest`.
+The managed integration verifies two configured model loads, exact per-target
+bindings, durable receipt reuse by a separate release CLI process, and binding
+retention in release evidence. Changed-catalog denial is covered at the
+on-demand receipt validator; a complete ordinary task using a preloaded
+resource-bound receipt remains to be exercised. Validation on this revision:
+`cargo fmt --all -- --check`, `cargo check --all-targets`,
+`RUST_MIN_STACK=16777216 cargo test --all-targets -- --test-threads=1`,
+`cargo clippy --all-targets -- -D warnings`, and `git diff --check` passed.
+The full test run includes existing artifact-, hardware-, and installed-client-
+gated tests that remain ignored unless their external prerequisites are present.
+
 Validation on this revision: `cargo fmt --all -- --check`,
 `cargo check --all-targets`, `cargo test --all-targets`,
 `cargo clippy --all-targets -- -D warnings`, and `git diff --check` pass. The

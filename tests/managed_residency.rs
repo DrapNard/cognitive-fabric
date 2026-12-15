@@ -198,9 +198,55 @@ fn managed_command(action: &str, api_base: &str, model_or_receipt: &str) -> Vec<
 async fn two_managed_loads_release_and_provider_id_reuse_advance_the_exact_cohort_digest() {
     let _serial = serial().await;
     let home = home();
-    let cfg = create_home(&home);
+    let mut cfg = create_home(&home);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_base = base(&listener);
+    let resident = |model: &str| cogfabric::resource_scheduler::ResidentAllocation {
+        id: format!("backbone.{model}"),
+        version: "1.0.0".into(),
+        weights_sha256: "c".repeat(64),
+        host_memory_bytes: 20,
+        device_memory_bytes: 25,
+        consumers: vec![cogfabric::resource_scheduler::ResidentConsumer {
+            api_base: api_base.clone(),
+            model: model.into(),
+        }],
+    };
+    cfg.resource_admission = Some(cogfabric::resource_scheduler::Configuration {
+        settings: cogfabric::resource_scheduler::Settings {
+            label: "managed.residency".into(),
+            capacity: cogfabric::resource_scheduler::Allocation {
+                compute_slots: 2,
+                host_memory_bytes: 100,
+                device_memory_bytes: 100,
+            },
+            max_pending: 4,
+            max_wait_ms: 1000,
+            max_execution_ms: 1000,
+            scheduling: None,
+        },
+        allocation: cogfabric::resource_scheduler::Allocation {
+            compute_slots: 1,
+            host_memory_bytes: 10,
+            device_memory_bytes: 10,
+        },
+        residents: vec![resident("alpha"), resident("beta")],
+        working_profiles: Vec::new(),
+        gpu_observation: None,
+    });
+    cfg.save().unwrap();
+    let alpha_binding = cfg
+        .resource_admission
+        .as_ref()
+        .unwrap()
+        .resident_reservation(cogfabric::backend::InferenceTarget::LocalHttp(
+            cogfabric::backend::ModelTarget {
+                api_base: api_base.clone(),
+                model: "alpha".into(),
+            },
+        ))
+        .unwrap()
+        .unwrap();
     let server_db = cfg.db();
     let server = tokio::spawn(async move {
         let mut loaded = BTreeMap::<String, Vec<(String, u64)>>::new();
@@ -256,6 +302,11 @@ async fn two_managed_loads_release_and_provider_id_reuse_advance_the_exact_cohor
     assert_eq!(first["ownership_established"], false);
     assert_eq!(first["weights_attested"], false);
     assert_eq!(first["physical_residency_attested"], false);
+    assert_eq!(first["receipt"]["format_version"], 3);
+    assert_eq!(
+        first["receipt"]["resident_reservation"],
+        json!(alpha_binding)
+    );
     let first_receipt = first["receipt"]["receipt_id"].as_str().unwrap().to_owned();
     assert_eq!(
         receipts(&cfg.db())
@@ -312,6 +363,7 @@ async fn two_managed_loads_release_and_provider_id_reuse_advance_the_exact_cohor
     let release: Value = serde_json::from_slice(&release.stdout).unwrap();
     assert_eq!(release["server_confirmed"], true);
     assert_eq!(release["receipt_id"], first_receipt);
+    assert_eq!(release["resident_reservation"], json!(alpha_binding));
     let rows = receipts(&cfg.db());
     let released = rows
         .iter()

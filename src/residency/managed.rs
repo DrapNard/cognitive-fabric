@@ -49,6 +49,10 @@ pub struct Receipt {
     /// Inventory at receipt creation; the mutable ledger digest advances only
     /// after another exact, confirmed managed transition on this endpoint.
     pub initial_inventory_sha256: String,
+    /// Exact declared resident-pool accounting used to admit this load. Older
+    /// receipts have no such binding and remain readable as versions 1 or 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_reservation: Option<crate::resource_scheduler::ResidentReservation>,
 }
 
 #[derive(Debug)]
@@ -93,7 +97,7 @@ fn valid_digest(value: &str) -> bool {
 }
 
 fn validate_receipt(receipt: &Receipt) -> Result<()> {
-    if !matches!(receipt.format_version, 1 | 2)
+    if !matches!(receipt.format_version, 1..=3)
         || receipt.adapter != "lmstudio-native-v1"
         || Uuid::parse_str(&receipt.receipt_id).is_err()
         || canonical_inventory_endpoint(&receipt.endpoint)? != receipt.endpoint
@@ -110,8 +114,28 @@ fn validate_receipt(receipt: &Receipt) -> Result<()> {
         || (receipt.format_version == 2
             && (receipt.offload_kv_cache_to_gpu.is_none()
                 || !matches!(receipt.model_type.as_str(), "llm" | "decision")))
+        || (receipt.offload_kv_cache_to_gpu.is_some()
+            && !matches!(receipt.model_type.as_str(), "llm" | "decision"))
+        || (receipt.format_version == 3 && receipt.resident_reservation.is_none())
+        || (receipt.format_version != 3 && receipt.resident_reservation.is_some())
     {
         bail!("Invalid managed residency receipt")
+    }
+    if let Some(reservation) = &receipt.resident_reservation {
+        let target = reservation.target.canonical()?;
+        if reservation.format_version != 1
+            || !valid_digest(&reservation.catalog_sha256)
+            || reservation.allocation.compute_slots != 0
+            || reservation.allocation.host_memory_bytes > (1 << 60)
+            || reservation.allocation.device_memory_bytes > (1 << 60)
+            || (reservation.allocation.host_memory_bytes == 0
+                && reservation.allocation.device_memory_bytes == 0)
+            || target != reservation.target
+            || target.api_base != canonical_reservation_api_base(&receipt.endpoint)?
+            || target.model != receipt.model_key
+        {
+            bail!("Managed receipt resident reservation does not match its model")
+        }
     }
     Ok(())
 }
@@ -127,6 +151,24 @@ fn canonical_inventory_endpoint(value: &str) -> Result<String> {
         bail!("Managed receipt endpoint is not a canonical local native endpoint")
     }
     Ok(canonical)
+}
+
+fn canonical_provider_base(value: &str) -> Result<String> {
+    let mut url = url::Url::parse(value)?;
+    if url.path() != "/api/v1/models" || url.as_str() != value {
+        bail!("Managed receipt endpoint is not canonical")
+    }
+    url.set_path("/api/v1");
+    Ok(url.to_string())
+}
+
+fn canonical_reservation_api_base(value: &str) -> Result<String> {
+    Ok(crate::backend::ModelTarget {
+        api_base: canonical_provider_base(value)?,
+        model: "reservation.validation".into(),
+    }
+    .canonical()?
+    .api_base)
 }
 
 fn receipt_hash(receipt: &Receipt) -> Result<(String, String)> {
@@ -683,7 +725,33 @@ pub async fn load_with_gpu(
     offload_kv_cache_to_gpu: Option<bool>,
     human_approve: bool,
 ) -> Result<Value> {
-    load_owned_with_gpu(
+    load_with_gpu_and_reservation(
+        store,
+        base,
+        authenticate,
+        model_key,
+        context_length,
+        offload_kv_cache_to_gpu,
+        human_approve,
+        None,
+    )
+    .await
+}
+
+/// Explicit operator-approved load bound to an immutable declared resource
+/// reservation when the configured catalog contains the requested target.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_with_gpu_and_reservation(
+    store: &Store,
+    base: &str,
+    authenticate: bool,
+    model_key: &str,
+    context_length: u32,
+    offload_kv_cache_to_gpu: Option<bool>,
+    human_approve: bool,
+    reservation: Option<crate::resource_scheduler::ResidentReservation>,
+) -> Result<Value> {
+    load_owned_with_gpu_and_reservation(
         store,
         base,
         authenticate,
@@ -691,6 +759,7 @@ pub async fn load_with_gpu(
         context_length,
         offload_kv_cache_to_gpu,
         (human_approve, None),
+        reservation,
     )
     .await
 }
@@ -704,16 +773,44 @@ pub(crate) async fn load_owned_with_gpu(
     offload_kv_cache_to_gpu: Option<bool>,
     approval: (bool, Option<&super::lifecycle::Ownership>),
 ) -> Result<Value> {
-    load_owned_with_options(ManagedLoadRequest {
+    load_owned_with_gpu_and_reservation(
         store,
         base,
         authenticate,
         model_key,
         context_length,
         offload_kv_cache_to_gpu,
-        parallel_slots: None,
         approval,
-    })
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_owned_with_gpu_and_reservation(
+    store: &Store,
+    base: &str,
+    authenticate: bool,
+    model_key: &str,
+    context_length: u32,
+    offload_kv_cache_to_gpu: Option<bool>,
+    approval: (bool, Option<&super::lifecycle::Ownership>),
+    reservation: Option<crate::resource_scheduler::ResidentReservation>,
+) -> Result<Value> {
+    load_owned_with_options(
+        ManagedLoadRequest {
+            store,
+            base,
+            authenticate,
+            model_key,
+            context_length,
+            offload_kv_cache_to_gpu,
+            parallel_slots: None,
+            approval,
+            resident_reservation: reservation.clone(),
+        },
+        reservation,
+    )
     .await
 }
 
@@ -726,6 +823,7 @@ pub(crate) struct ManagedLoadRequest<'a> {
     pub(crate) offload_kv_cache_to_gpu: Option<bool>,
     pub(crate) parallel_slots: Option<u32>,
     pub(crate) approval: (bool, Option<&'a super::lifecycle::Ownership>),
+    pub(crate) resident_reservation: Option<crate::resource_scheduler::ResidentReservation>,
 }
 
 pub(crate) async fn load_owned_with_parallel_slots(
@@ -735,10 +833,14 @@ pub(crate) async fn load_owned_with_parallel_slots(
     if !(1..=4).contains(&parallel_slots) {
         bail!("Managed provider parallel slots must be between one and four")
     }
-    load_owned_with_options(request).await
+    let reservation = request.resident_reservation.clone();
+    load_owned_with_options(request, reservation).await
 }
 
-async fn load_owned_with_options(load: ManagedLoadRequest<'_>) -> Result<Value> {
+async fn load_owned_with_options(
+    load: ManagedLoadRequest<'_>,
+    reservation: Option<crate::resource_scheduler::ResidentReservation>,
+) -> Result<Value> {
     let ManagedLoadRequest {
         store,
         base,
@@ -748,6 +850,7 @@ async fn load_owned_with_options(load: ManagedLoadRequest<'_>) -> Result<Value> 
         offload_kv_cache_to_gpu,
         parallel_slots,
         approval,
+        ..
     } = load;
     let (human_approve, ownership) = approval;
     security::authorize("human-cli", "model.residency.change")?;
@@ -757,6 +860,22 @@ async fn load_owned_with_options(load: ManagedLoadRequest<'_>) -> Result<Value> 
     let native_endpoint = endpoint(base)?;
     if !identity(model_key) || !(1..=32768).contains(&context_length) {
         bail!("Invalid managed load identity or context ceiling")
+    }
+    if let Some(binding) = &reservation {
+        let target = binding.target.canonical()?;
+        if binding.format_version != 1
+            || !valid_digest(&binding.catalog_sha256)
+            || binding.allocation.compute_slots != 0
+            || binding.allocation.host_memory_bytes > (1 << 60)
+            || binding.allocation.device_memory_bytes > (1 << 60)
+            || (binding.allocation.host_memory_bytes == 0
+                && binding.allocation.device_memory_bytes == 0)
+            || target != binding.target
+            || target.api_base != canonical_reservation_api_base(native_endpoint.as_str())?
+            || target.model != model_key
+        {
+            bail!("Managed load resident reservation does not match the requested model")
+        }
     }
     let _leases = match ownership {
         Some(owner) => {
@@ -807,7 +926,7 @@ async fn load_owned_with_options(load: ManagedLoadRequest<'_>) -> Result<Value> 
     let task = create_managed_task(
         store,
         "Operator-approved managed native model load",
-        &json!({"state":"requested","adapter":"lmstudio-native-v1","managed":true,"endpoint":native_endpoint.as_str(),"action":action,"provider_parallel_slots":parallel_slots,"loader":if parallel_slots.is_some() {"lms_cli"} else {"native_rest"},"external_outcome":"unknown","permissions_granted":false}),
+        &json!({"state":"requested","adapter":"lmstudio-native-v1","managed":true,"endpoint":native_endpoint.as_str(),"action":action,"resident_reservation":reservation,"provider_parallel_slots":parallel_slots,"loader":if parallel_slots.is_some() {"lms_cli"} else {"native_rest"},"external_outcome":"unknown","permissions_granted":false}),
     )?;
     let result = async {
         let response = if let Some(slots) = parallel_slots {
@@ -874,7 +993,14 @@ async fn load_owned_with_options(load: ManagedLoadRequest<'_>) -> Result<Value> 
             bail!("LM Studio did not report the requested prediction-slot count")
         }
         let after_digest = inventory_digest(&after)?;
-        let receipt = Receipt { format_version:if offload_kv_cache_to_gpu.is_some() { 2 } else { 1 }, receipt_id:Uuid::new_v4().to_string(), adapter:"lmstudio-native-v1".into(), endpoint:native_endpoint.as_str().to_owned(), model_key:model_key.to_owned(), model_type:model.kind.clone(), context_length, offload_kv_cache_to_gpu, instance_id:instance_id.to_owned(), load_task_id:task.clone(), initial_inventory_sha256:after_digest.clone() };
+        let format_version = if reservation.is_some() {
+            3
+        } else if offload_kv_cache_to_gpu.is_some() {
+            2
+        } else {
+            1
+        };
+        let receipt = Receipt { format_version, receipt_id:Uuid::new_v4().to_string(), adapter:"lmstudio-native-v1".into(), endpoint:native_endpoint.as_str().to_owned(), model_key:model_key.to_owned(), model_type:model.kind.clone(), context_length, offload_kv_cache_to_gpu, instance_id:instance_id.to_owned(), load_task_id:task.clone(), initial_inventory_sha256:after_digest.clone(), resident_reservation:reservation.clone() };
         let report = json!({"receipt":receipt,"action":action,"provider_parallel_slots":parallel_slots,"loader":if parallel_slots.is_some() {"lms_cli"} else {"native_rest"},"server_confirmed":true,"before_inventory_sha256":before_digest,"after_inventory_sha256":after_digest,"elapsed_ms":started.elapsed().as_secs_f64()*1000.0,"provider_load_seconds":response.get("load_time_seconds"),"weights_attested":false,"generation_tested":false,"ownership_established":false,"physical_residency_attested":false,"automatic_cleanup":false});
         finish_load(store,&task,&receipt,&before_digest,report.clone())?;
         Ok::<_,anyhow::Error>(report)
@@ -975,7 +1101,7 @@ pub(crate) async fn release_owned(
     let task = Uuid::new_v4().to_string();
     // Receipt transition, task creation and exact release intent are one durable
     // transaction before the provider can receive an unload request.
-    let intent = json!({"state":"requested","adapter":"lmstudio-native-v1","managed":true,"endpoint":native_endpoint.as_str(),"receipt_id":receipt_id,"action":{"operation":"unload","instance_id":saved.receipt.instance_id},"external_outcome":"unknown","permissions_granted":false});
+    let intent = json!({"state":"requested","adapter":"lmstudio-native-v1","managed":true,"endpoint":native_endpoint.as_str(),"receipt_id":receipt_id,"resident_reservation":saved.receipt.resident_reservation,"action":{"operation":"unload","instance_id":saved.receipt.instance_id},"external_outcome":"unknown","permissions_granted":false});
     let raw = serde_json::to_string(&intent)?;
     if raw.len() > MAX_EVENT_BYTES {
         bail!("Managed release intent exceeds bounds")
@@ -1008,7 +1134,7 @@ pub(crate) async fn release_owned(
                 bail!("Another managed instance or its KV-cache placement changed during release")
             }
         }
-        let report=json!({"receipt_id":receipt_id,"instance_id":saved.receipt.instance_id,"server_confirmed":true,"before_inventory_sha256":before_digest,"after_inventory_sha256":after_digest,"elapsed_ms":started.elapsed().as_secs_f64()*1000.0,"weights_attested":false,"generation_tested":false,"ownership_established":false,"physical_residency_attested":false,"automatic_retry":false,"automatic_cleanup":false});
+        let report=json!({"receipt_id":receipt_id,"instance_id":saved.receipt.instance_id,"resident_reservation":saved.receipt.resident_reservation,"server_confirmed":true,"before_inventory_sha256":before_digest,"after_inventory_sha256":after_digest,"elapsed_ms":started.elapsed().as_secs_f64()*1000.0,"weights_attested":false,"generation_tested":false,"ownership_established":false,"physical_residency_attested":false,"automatic_retry":false,"automatic_cleanup":false});
         finish_release(store,&task,&saved,&after_digest,report.clone())?;
         Ok::<_,anyhow::Error>(report)
     }.await;

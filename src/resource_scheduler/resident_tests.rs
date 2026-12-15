@@ -42,6 +42,64 @@ fn resident() -> ResidentAllocation {
         ],
     }
 }
+
+#[test]
+fn managed_reservation_pins_canonical_catalog_capacity_and_exact_target() {
+    let target = ResidentConsumer {
+        api_base: "http://localhost:1234/v1".into(),
+        model: "shared-solver".into(),
+    };
+    let mut catalog = resident();
+    catalog.consumers = vec![target.clone()];
+    let configuration = Configuration {
+        settings: settings(),
+        allocation: allocation(1, 10, 10),
+        residents: vec![catalog.clone()],
+        working_profiles: Vec::new(),
+        gpu_observation: None,
+    };
+    let binding = configuration
+        .resident_reservation(crate::backend::InferenceTarget::LocalHttp(target.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.format_version, 1);
+    assert_eq!(binding.target, target.canonical().unwrap());
+    assert_eq!(binding.allocation, allocation(0, 60, 65));
+
+    let mut reordered = configuration.clone();
+    reordered.residents.reverse();
+    assert_eq!(
+        reordered
+            .resident_reservation(crate::backend::InferenceTarget::LocalHttp(
+                catalog.consumers[0].clone(),
+            ))
+            .unwrap()
+            .unwrap()
+            .catalog_sha256,
+        binding.catalog_sha256
+    );
+
+    let mut changed = configuration;
+    changed.residents[0].device_memory_bytes += 1;
+    assert_ne!(
+        changed
+            .resident_reservation(crate::backend::InferenceTarget::LocalHttp(
+                catalog.consumers[0].clone(),
+            ))
+            .unwrap()
+            .unwrap()
+            .catalog_sha256,
+        binding.catalog_sha256
+    );
+    assert!(reordered
+        .resident_reservation(crate::backend::InferenceTarget::LocalHttp(
+            ResidentConsumer {
+                api_base: "http://localhost:1234/v1".into(),
+                model: "missing-model".into(),
+            },
+        ))
+        .is_err());
+}
 fn task(pool: &ResourcePool) -> String {
     pool.store
         .create_task("Resident accounting fixture", "fast")

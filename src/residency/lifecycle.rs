@@ -1054,7 +1054,25 @@ async fn run_internal(
             } else {
                 ensure_setup_active(deadline, &cancel_rx)?;
                 let loaded = tokio::select! {
-                    loaded=managed::load_owned_with_gpu(&store,&request.api_base,request.authenticate,model,ensure.context_length,ensure.offload_kv_cache_to_gpu,(true,Some(&ownership))) => loaded?,
+                    loaded=managed::load_owned_with_gpu_and_reservation(
+                        &store,
+                        &request.api_base,
+                        request.authenticate,
+                        model,
+                        ensure.context_length,
+                        ensure.offload_kv_cache_to_gpu,
+                        (true,Some(&ownership)),
+                        cfg.resource_admission.as_ref().map(|admission| {
+                            admission.resident_reservation(
+                                crate::backend::InferenceTarget::LocalHttp(
+                                    crate::backend::ModelTarget {
+                                        api_base: request.api_base.clone(),
+                                        model: model.clone(),
+                                    },
+                                ),
+                            )
+                        }).transpose()?.flatten(),
+                    ) => loaded?,
                     _=wait_for_cancel(cancel_rx.clone()) => bail!("Native lifecycle cancelled during model load")
                 };
                 let receipt =
@@ -1062,6 +1080,24 @@ async fn run_internal(
                 newly_loaded.insert(receipt.receipt_id.clone());
                 receipt
             };
+            let expected_reservation = cfg
+                .resource_admission
+                .as_ref()
+                .map(|admission| {
+                    admission.resident_reservation(crate::backend::InferenceTarget::LocalHttp(
+                        crate::backend::ModelTarget {
+                            api_base: request.api_base.clone(),
+                            model: model.clone(),
+                        },
+                    ))
+                })
+                .transpose()?
+                .flatten();
+            if expected_reservation != receipt.resident_reservation {
+                bail!(
+                    "Managed receipt resident reservation differs from the active resource catalog"
+                )
+            }
             receipts.insert(model.clone(), receipt);
             ensure_setup_active(deadline, &cancel_rx)?;
         }

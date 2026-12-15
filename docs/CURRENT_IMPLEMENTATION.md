@@ -1,5 +1,22 @@
 # Current Rust implementation
 
+## Managed receipt resident-catalog binding — 2026-12-15
+
+Managed receipt format 3 now binds a load to the canonical resource-catalog
+digest, the declared host/device footprint for the exact endpoint/model, and
+the target identity. Configured and on-demand task lifecycles include that
+binding on new loads and require an exact match when reusing or restoring a
+receipt; load/release audit events preserve it across separate CLI processes.
+Receipt formats 1 and 2 remain compatible when no resident reservation is
+configured. The pool still charges static operator declarations for its whole
+lifetime. This records declared accounting only; it does not observe provider
+memory, dynamically resize the pool, or enforce physical GPU limits.
+
+The managed residency suite passes with the new configured load/release path,
+and the resource reservation and stale-catalog validators have focused unit
+coverage. Full ordinary Engine execution with a preloaded resource-bound
+receipt remains the next lifecycle integration case.
+
 ## Automatic verified episodic capture — 2026-12-15
 
 The Engine now best-effort captures a hash-only episode after a task completes

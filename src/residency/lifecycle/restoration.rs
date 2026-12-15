@@ -817,6 +817,7 @@ pub(crate) async fn prepare(
                 .instant()?,
                 cancel_rx,
                 initial,
+                cfg.resource_admission.clone(),
             )?;
             let lazy_backend = crate::residency::lifecycle::lazy::LazyBackend::new(
                 cfg,

@@ -102,6 +102,18 @@ pub struct Configuration {
     pub gpu_observation: Option<GpuObservationAdmission>,
 }
 
+/// Immutable binding between a managed native model instance and the exact
+/// operator-declared resident catalog that reserved its host/device budget.
+/// This records declared accounting only; it is not a provider memory receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentReservation {
+    pub format_version: u32,
+    pub catalog_sha256: String,
+    pub allocation: Allocation,
+    pub target: crate::backend::ModelTarget,
+}
+
 /// Explicit operator-selected GPU identity and conservative free-memory margin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,6 +167,47 @@ impl Configuration {
         let (residents, _) = resident::canonical(&self.residents, self.settings.capacity)?;
         resident::coverage(&residents, Some(target))?;
         Ok(())
+    }
+
+    /// Return the immutable pool reservation that admits a local provider
+    /// target. Empty catalogs retain legacy behavior and return `None`.
+    pub fn resident_reservation(
+        &self,
+        target: crate::backend::InferenceTarget,
+    ) -> Result<Option<ResidentReservation>> {
+        self.validate()?;
+        if self.residents.is_empty() {
+            return Ok(None);
+        }
+        let target = match target {
+            crate::backend::InferenceTarget::LocalHttp(target) => target.canonical()?,
+            _ => bail!("Managed provider reservations require a local HTTP model target"),
+        };
+        let (residents, _) = resident::canonical(&self.residents, self.settings.capacity)?;
+        resident::coverage(
+            &residents,
+            Some(crate::backend::InferenceTarget::LocalHttp(target.clone())),
+        )?;
+        let mut allocation = Allocation::default();
+        for resident in residents
+            .iter()
+            .filter(|resident| resident.consumers.binary_search(&target).is_ok())
+        {
+            allocation.host_memory_bytes = allocation
+                .host_memory_bytes
+                .checked_add(resident.host_memory_bytes)
+                .ok_or_else(|| anyhow!("Resident host-memory total overflow"))?;
+            allocation.device_memory_bytes = allocation
+                .device_memory_bytes
+                .checked_add(resident.device_memory_bytes)
+                .ok_or_else(|| anyhow!("Resident device-memory total overflow"))?;
+        }
+        Ok(Some(ResidentReservation {
+            format_version: 1,
+            catalog_sha256: crate::store::sha256(&serde_json::to_vec(&residents)?),
+            allocation,
+            target,
+        }))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

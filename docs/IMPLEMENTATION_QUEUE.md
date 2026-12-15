@@ -254,19 +254,16 @@ task persisted its evidence trace. The loaded Solver/Critic pair was not
 invoked on this route, so the trace has no Critic pin; the outcome ledger
 remained a report store and did not choose or activate these candidates.
 
-**Next verifiable slice:** improve dispatcher training observability and
-coverage. The actual gap→requirement→durable job→inactive candidate path now
-completed with 512/128/128 examples and 5,120 CPU updates; overall same-runner
-teacher agreement was 127/128, but the candidate still never selected the
-pair on the 10-case Moving AI run and chose an incorrect standalone route on a
-32-node Engine task. The trainer report currently has no per-action support or
-recall. Add deterministic action-count/per-action metrics to preparation and
-evaluation, measure action coverage on every split, and only then adjust
-sampling if pair-route support is insufficient. Train a versioned candidate
-and re-run the frozen evaluator plus a large-graph server task; require trace
-evidence for the exact pair Solver/Critic pins and Critic-before-checker order
-before claiming that route learned. Preserve the standalone Solver route and
-label all project-authored results as non-independent.
+**Next verifiable slice:** improve graph dispatch quality through better
+training coverage or a revised observation contract only when the evidence
+supports the change. Revision 0.1.1 now reports per-action support and
+accuracy, and a real 32/8/8 CPU job completed 64 updates. Its held-out score
+was 3/8 (Solver 0/3, pair 3/3, reject 0/2). The selected candidate executed a
+verified two-node Solver task, then chose the pair on a 24-node task whose
+Solver result the compiled checker rejected. These traces establish route
+integration, not useful dispatch quality. Keep candidate activation explicit,
+retain the compiled checker as authority, and avoid spending further effort on
+same-runner agreement as a proxy for competence.
 The durable pair
 selection/reload path, revision exhaustion, active-task pinning, replacement
 and rollback are covered with fixture artifacts; all calls remain under the
@@ -420,10 +417,13 @@ artifact pins. The catalog marks them non-executable; it does not infer process
 load state, and selection, operator load and task authorization remain
 separate.
 
-The selected Maze4x4 and graph-path Solvers now have task-specific Engine
-routes, exact artifact pins and independent compiled checkers. This does not
-make native candidates a general Expert Network provider; capability schemas
-and execution adapters remain explicit per task family.
+Selected native experts now have task-specific Engine routes across Maze4x4,
+directed graph paths, and ordered 6×6 waypoint mazes. Graph execution includes
+Solver, Critic, Explorer and Verifier roles; waypoint execution includes
+Planner and optional Reflector. Routes pin exact artifact and selection
+identities and retain compiled task-family verification. These explicit
+adapters do not yet form a general Expert Network provider: discovery,
+capability schemas, lifecycle and execution remain task-specific.
 
 **Next verifiable slice:** define a versioned native expert binding for
 additional task families and test in-flight version pinning, replacement and
@@ -533,20 +533,27 @@ charges the aggregate host/device footprint once per backbone, rejects working
 allocations that exceed the remainder, and pins the declaration digest into
 resource intents. Tests cover invalid/stale live catalogs, shared consumers,
 concurrent dispatch pressure, cancellation/quarantine accounting and CPU-only
-operation. This is arithmetic over operator declarations, not measured memory.
-The config-aware native lifecycle and `residency-managed-load` CLI now check
-every requested endpoint/model against the catalog before provider contact.
-This verifies declared target coverage only. The external managed
-load/replacement/unload lifecycle is not dynamically bound to revisioned
-resident reservations; physical GPU memory enforcement, model-load cost and
-process-isolated inference remain unestablished. Durable Noesis/Praxis training
-profiles are currently CPU-only and bounded by host process limits.
+operation. Managed native load and release use durable exact-inventory receipts,
+unknown-outcome quarantine, crash recovery gates, explicit reconciliation, and
+provider mutation exclusion while a task resource pool is live. Config-aware
+load paths preflight every endpoint/model against the resident catalog before
+provider contact. The pool reservation remains a static operator declaration.
+New format-3 managed receipts pin the canonical resident-catalog digest, the
+matching target's declared host/device allocation and its canonical
+endpoint/model. Load, release, first-use reuse and restored on-demand tasks
+carry or validate that exact binding; older receipt versions remain readable
+when no reservation is configured. This does not change pool allocation or
+measure provider memory. Physical GPU memory
+enforcement, model-load cost and process-isolated inference remain
+unestablished. Durable Noesis/Praxis training profiles are currently CPU-only
+and bounded by host process limits.
 
-**Next verifiable slice:** bind one explicitly approved managed model load and
-unload lifecycle to a revisioned resident reservation, with crash recovery,
-unknown provider outcomes, stale inventory and rollback tests. Keep the existing
-static declaration path clearly distinguished until provider lifecycle and
-physical usage can be measured. Do not present observation as enforcement.
+**Next verifiable slice:** exercise a resource-bound managed receipt through a
+complete ordinary task lifecycle, including receipt reuse and release after
+reopen; verify that a changed resident catalog blocks reuse before inference.
+Then reconcile reservation snapshots with pool startup/recovery without
+double-charging static allocations. Keep declarations distinct from measured
+provider or physical memory; do not present observation as enforcement.
 
 Evidence to advance: `src/resource_scheduler/{resident,admission,configured}.rs`,
 `src/residency/managed.rs`, `src/residency/lifecycle.rs`, `src/gpu/`,

@@ -123,6 +123,7 @@ pub(crate) struct Coordinator {
     cancel: tokio::sync::watch::Receiver<bool>,
     models: BTreeMap<String, planning::EnsureLoaded>,
     provider_parallel_slots: BTreeMap<String, u32>,
+    resource_admission: Option<crate::resource_scheduler::Configuration>,
     cells: Mutex<BTreeMap<String, Arc<ModelCell>>>,
     prediction_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
     initial: BTreeMap<String, BoundReceipt>,
@@ -144,6 +145,7 @@ impl Coordinator {
         deadline_cap: Instant,
         cancel: tokio::sync::watch::Receiver<bool>,
         initial: BTreeMap<String, BoundReceipt>,
+        resource_admission: Option<crate::resource_scheduler::Configuration>,
     ) -> Result<Arc<Self>> {
         policy.validate()?;
         if policy.format_version != 3 || authenticate != policy.authenticate {
@@ -175,6 +177,12 @@ impl Coordinator {
                 anyhow::anyhow!("Restored receipt is outside the approved model scope")
             })?;
             Self::validate_receipt(approved, &binding.receipt, &endpoint)?;
+            validate_resource_reservation(
+                resource_admission.as_ref(),
+                &api_base,
+                approved,
+                &binding.receipt,
+            )?;
         }
         Ok(Arc::new(Self {
             store,
@@ -190,6 +198,7 @@ impl Coordinator {
             cancel,
             models,
             provider_parallel_slots: policy.provider_parallel_slots.clone(),
+            resource_admission,
             cells: Mutex::new(BTreeMap::new()),
             prediction_gates: Mutex::new(prediction_gates),
             committed: Mutex::new(initial.clone()),
@@ -408,6 +417,12 @@ impl Coordinator {
         let mut binding = if let Some(row) = matching.first() {
             let receipt: managed::Receipt = serde_json::from_value(row["receipt"].clone())?;
             Self::validate_receipt(ensure, &receipt, &self.endpoint)?;
+            validate_resource_reservation(
+                self.resource_admission.as_ref(),
+                &self.api_base,
+                ensure,
+                &receipt,
+            )?;
             let observed = managed::validate_task_binding(
                 &self.store,
                 &receipt.receipt_id,
@@ -444,10 +459,25 @@ impl Coordinator {
                         offload_kv_cache_to_gpu: ensure.offload_kv_cache_to_gpu,
                         parallel_slots: Some(*slots),
                         approval: (true, Some(&self.owner)),
+                        resident_reservation: self
+                            .resource_admission
+                            .as_ref()
+                            .map(|admission| {
+                                admission.resident_reservation(
+                                    crate::backend::InferenceTarget::LocalHttp(
+                                        crate::backend::ModelTarget {
+                                            api_base: self.api_base.clone(),
+                                            model: model.to_owned(),
+                                        },
+                                    ),
+                                )
+                            })
+                            .transpose()?
+                            .flatten(),
                     })
                     .await
                 } else {
-                    managed::load_owned_with_gpu(
+                    managed::load_owned_with_gpu_and_reservation(
                         &self.store,
                         &self.api_base,
                         self.authenticate,
@@ -455,6 +485,20 @@ impl Coordinator {
                         ensure.context_length,
                         ensure.offload_kv_cache_to_gpu,
                         (true, Some(&self.owner)),
+                        self.resource_admission
+                            .as_ref()
+                            .map(|admission| {
+                                admission.resident_reservation(
+                                    crate::backend::InferenceTarget::LocalHttp(
+                                        crate::backend::ModelTarget {
+                                            api_base: self.api_base.clone(),
+                                            model: model.to_owned(),
+                                        },
+                                    ),
+                                )
+                            })
+                            .transpose()?
+                            .flatten(),
                     )
                     .await
                 }
@@ -476,6 +520,15 @@ impl Coordinator {
                 }
             };
             if let Err(error) = Self::validate_receipt(ensure, &receipt, &self.endpoint) {
+                *state = Activation::Unknown;
+                return Err(error);
+            }
+            if let Err(error) = validate_resource_reservation(
+                self.resource_admission.as_ref(),
+                &self.api_base,
+                ensure,
+                &receipt,
+            ) {
                 *state = Activation::Unknown;
                 return Err(error);
             }
@@ -678,6 +731,29 @@ impl Coordinator {
             }),
         )
     }
+}
+
+fn validate_resource_reservation(
+    admission: Option<&crate::resource_scheduler::Configuration>,
+    api_base: &str,
+    ensure: &planning::EnsureLoaded,
+    receipt: &managed::Receipt,
+) -> Result<()> {
+    let expected = admission
+        .map(|admission| {
+            admission.resident_reservation(crate::backend::InferenceTarget::LocalHttp(
+                crate::backend::ModelTarget {
+                    api_base: api_base.to_owned(),
+                    model: ensure.model.clone(),
+                },
+            ))
+        })
+        .transpose()?
+        .flatten();
+    if expected != receipt.resident_reservation {
+        bail!("Managed receipt resident reservation differs from the active resource catalog")
+    }
+    Ok(())
 }
 
 async fn bounded<T>(
@@ -1168,6 +1244,7 @@ pub(crate) async fn run_on_demand(
         deadline,
         cancel.clone(),
         BTreeMap::new(),
+        cfg.resource_admission.clone(),
     )?;
     let mut native_cfg = cfg.clone();
     native_cfg.api_base = request.api_base.clone();
@@ -1339,4 +1416,87 @@ pub(crate) async fn run_on_demand(
         provider_stop_proven: false,
         ownership_established: false,
     })
+}
+
+#[cfg(test)]
+mod resident_binding_tests {
+    use super::*;
+
+    fn configuration() -> crate::resource_scheduler::Configuration {
+        crate::resource_scheduler::Configuration {
+            settings: crate::resource_scheduler::Settings {
+                label: "binding.resources".into(),
+                capacity: crate::resource_scheduler::Allocation {
+                    compute_slots: 2,
+                    host_memory_bytes: 100,
+                    device_memory_bytes: 100,
+                },
+                max_pending: 4,
+                max_wait_ms: 1000,
+                max_execution_ms: 1000,
+                scheduling: None,
+            },
+            allocation: crate::resource_scheduler::Allocation {
+                compute_slots: 1,
+                host_memory_bytes: 10,
+                device_memory_bytes: 10,
+            },
+            residents: vec![crate::resource_scheduler::ResidentAllocation {
+                id: "language.backbone".into(),
+                version: "1.0.0".into(),
+                weights_sha256: "a".repeat(64),
+                host_memory_bytes: 40,
+                device_memory_bytes: 50,
+                consumers: vec![crate::resource_scheduler::ResidentConsumer {
+                    api_base: "http://127.0.0.1:1234/api/v1".into(),
+                    model: "local.language-model".into(),
+                }],
+            }],
+            working_profiles: Vec::new(),
+            gpu_observation: None,
+        }
+    }
+
+    #[test]
+    fn reused_managed_receipt_requires_the_exact_current_resident_catalog() {
+        let admission = configuration();
+        let api_base = "http://127.0.0.1:1234/api/v1";
+        let ensure = planning::EnsureLoaded {
+            model: "local.language-model".into(),
+            context_length: 4096,
+            offload_kv_cache_to_gpu: None,
+        };
+        let reservation = admission
+            .resident_reservation(crate::backend::InferenceTarget::LocalHttp(
+                crate::backend::ModelTarget {
+                    api_base: api_base.into(),
+                    model: ensure.model.clone(),
+                },
+            ))
+            .unwrap();
+        let receipt = managed::Receipt {
+            format_version: 3,
+            receipt_id: uuid::Uuid::new_v4().to_string(),
+            adapter: "lmstudio-native-v1".into(),
+            endpoint: "http://127.0.0.1:1234/api/v1/models".into(),
+            model_key: ensure.model.clone(),
+            model_type: "llm".into(),
+            context_length: ensure.context_length,
+            offload_kv_cache_to_gpu: None,
+            instance_id: "instance-one".into(),
+            load_task_id: uuid::Uuid::new_v4().to_string(),
+            initial_inventory_sha256: "b".repeat(64),
+            resident_reservation: reservation,
+        };
+        assert!(
+            validate_resource_reservation(Some(&admission), api_base, &ensure, &receipt).is_ok()
+        );
+
+        let mut changed = admission.clone();
+        changed.residents[0].device_memory_bytes += 1;
+        assert!(
+            validate_resource_reservation(Some(&changed), api_base, &ensure, &receipt).is_err()
+        );
+        assert!(validate_resource_reservation(None, api_base, &ensure, &receipt).is_err());
+    }
 }
