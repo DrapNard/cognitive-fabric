@@ -161,6 +161,98 @@ fn cli_persists_gap_bound_expert_requirement_and_requires_its_exact_runner() {
 }
 
 #[test]
+fn cli_creates_a_gap_bound_maze_solver_requirement_from_noesis_preparation() {
+    let home = std::env::temp_dir().join(format!(
+        "cgf-maze-solver-requirement-cli-{}",
+        Uuid::new_v4()
+    ));
+    fs::create_dir(&home).unwrap();
+    let store = cogfabric::store::Store::open(&home.join("fabric.sqlite3")).unwrap();
+    let task = store
+        .create_task("Find a Maze4x4 Solver for this gap", "standard")
+        .unwrap();
+    store
+        .event(
+            &task,
+            "capability_gap",
+            "praxis",
+            serde_json::json!({"missing":["maze.solve"]}),
+        )
+        .unwrap();
+    drop(store);
+
+    let report = home.join("maze-solver-preparation.json");
+    fs::write(
+        &report,
+        serde_json::json!({
+            "format_version":1,
+            "experiment":"jev_modular_noesis_dataset_preparation_v1",
+            "trainer_id":"jev_lab.noesis_roles",
+            "trainer_revision":"0.1.6",
+            "architecture_id":"jev.arche.modular_noesis/v2",
+            "architecture_revision":"2",
+            "selected_role":"solver",
+            "seeds":[24680],
+            "train_instances_per_seed":8,
+            "validation_instances_per_seed":4,
+            "test_instances_per_seed":4,
+            "epochs":2,
+            "preparation_optimizer_updates":0,
+            "learning_rate":0.001,
+            "dataset_identities":[{
+                "seed":24680,
+                "role":"solver",
+                "train_split_sha256":"a".repeat(64),
+                "validation_split_sha256":"b".repeat(64),
+                "test_split_sha256":"c".repeat(64),
+                "dataset_sha256":"d".repeat(64)
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let requirement = require_success(run(
+        &home,
+        &[
+            "training-job",
+            "create-requirement-from-gap",
+            &task,
+            report.to_str().unwrap(),
+            "--capability",
+            "maze.solve",
+            "--source",
+            "authored-fixture",
+            "--license",
+            "CC0",
+        ],
+    ));
+    assert_eq!(requirement["capability"], "maze.solve");
+    assert_eq!(requirement["spec"]["role"], "solver");
+    assert_eq!(requirement["spec"]["trainer_id"], "jev_lab.noesis_roles");
+    assert_eq!(requirement["spec"]["max_updates"], 16);
+    assert_eq!(
+        requirement["spec"]["max_trainable_parameters"],
+        cogfabric::store::training_jobs::NOESIS_ROLE_PARAMETER_COUNT
+    );
+    assert_eq!(
+        requirement["spec"]["trainer_config"]["kind"],
+        "noesis_roles"
+    );
+    let missing_runner = run(
+        &home,
+        &[
+            "training-job",
+            "create-from-gap",
+            requirement["id"].as_str().unwrap(),
+        ],
+    );
+    assert!(!missing_runner.status.success());
+    assert!(String::from_utf8_lossy(&missing_runner.stderr).contains("trainer is not installed"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn cli_creates_a_gap_bound_noesis_pair_requirement_from_preparation() {
     let home = std::env::temp_dir().join(format!(
         "cgf-noesis-pair-requirement-cli-{}",

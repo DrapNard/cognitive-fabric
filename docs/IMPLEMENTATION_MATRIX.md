@@ -43,9 +43,9 @@ Relevant files: `crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs`
 
 **Status: Partial / Experimental.** Schema 28 stores immutable expert
 requirements with a checksum of the exact Praxis capability-gap event, a
-versioned reviewed graph Solver/Critic/Explorer, Noesis Solver/Critic pair,
-waypoint Planner/Reflector, Praxis orchestration, Praxis maze-dispatch, or
-Praxis graph-path-dispatch `TrainingJobSpec`, and
+versioned reviewed Maze4x4 Noesis Solver, graph Solver/Critic/Explorer,
+Noesis Solver/Critic pair, waypoint Planner/Reflector, Praxis orchestration,
+Praxis maze-dispatch, or Praxis graph-path-dispatch `TrainingJobSpec`, and
 append-only creation evidence. The CLI can create, inspect and list requirements
 and create one durable training job from a requirement after its exact native
 trainer is installed. Job provenance retains the requirement and original gap
@@ -60,10 +60,15 @@ budget; Store and CLI regressions cover prepared-report conversion, exact-gap
 pinning and idempotent runner-gated job creation. Praxis orchestration now has
 the same exact-gap requirement path with its simulator schema, split contract,
 exact update count and CPU profile; an integrated candidate regression checks
-registration, gap selection and Engine reload. Generic/other Noesis task
-profiles and broad capability families remain unsupported. The Expert Factory
-still needs general profile dispatch, automated evaluation across profiles and
-an evaluation-informed activation policy.
+registration, gap selection and Engine reload. The generic Noesis `NoesisRoles`
+profile is now accepted for the exact `maze.solve`/Solver contract with its
+trainer revision, role, architecture, split counts, exact update count,
+parameter count and CPU budget pinned; `expert_requirements.rs` covers exact-gap
+creation, profile drift rejection, runner gating, idempotent job creation and
+database reopen. Other generic Noesis role/task-schema mappings and broad
+capability families remain unsupported. The Expert Factory still needs general
+profile dispatch, automated evaluation across profiles and an
+evaluation-informed activation policy.
 The waypoint Reflector now has an exact-gap requirement and runner-gated job
 path matching the already-supported waypoint Planner profile; Store and CLI
 regressions cover profile drift, report conversion and persistence. The

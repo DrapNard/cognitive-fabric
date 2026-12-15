@@ -7,16 +7,17 @@ use crate::store::training_jobs::{
     NOESIS_GRAPH_EXPLORER_SCHEMA_ID, NOESIS_GRAPH_EXPLORER_TRAINER_ID,
     NOESIS_GRAPH_EXPLORER_TRAINER_REVISION, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
     NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID, NOESIS_GRAPH_PATH_TRAINER_REVISION,
-    NOESIS_PAIR_PARAMETER_COUNT, NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_TRAINER_ID,
-    NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT, NOESIS_WAYPOINT_PLANNER_SCHEMA_ID,
-    NOESIS_WAYPOINT_PLANNER_TRAINER_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION,
-    NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT, NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID,
-    NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID, NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION,
-    PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT, PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
-    PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION, PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
-    PRAXIS_MAZE_DISPATCH_TRAINER_ID, PRAXIS_MAZE_DISPATCH_TRAINER_REVISION,
-    PRAXIS_ORCHESTRATION_ARCHITECTURE_ID, PRAXIS_ORCHESTRATION_PARAMETER_COUNT,
-    PRAXIS_ORCHESTRATION_TRAINER_ID, PRAXIS_ORCHESTRATION_TRAINER_REVISION,
+    NOESIS_PAIR_PARAMETER_COUNT, NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_PARAMETER_COUNT,
+    NOESIS_ROLE_TRAINER_ID, NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
+    NOESIS_WAYPOINT_PLANNER_SCHEMA_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
+    NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION, NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT,
+    NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID, NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID,
+    NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+    PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
+    PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
+    PRAXIS_MAZE_DISPATCH_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+    PRAXIS_ORCHESTRATION_PARAMETER_COUNT, PRAXIS_ORCHESTRATION_TRAINER_ID,
+    PRAXIS_ORCHESTRATION_TRAINER_REVISION,
 };
 use anyhow::{bail, ensure, Result};
 use rusqlite::{params, OptionalExtension};
@@ -50,6 +51,36 @@ fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
         spec.role.as_str(),
         spec.trainer_config.as_ref(),
     ) {
+        (
+            "maze.solve",
+            "solver",
+            Some(TrainingJobConfig::NoesisRoles {
+                train_instances,
+                validation_instances,
+                test_instances,
+                learning_rate_micros,
+            }),
+        ) => {
+            let expected_updates = train_instances
+                .checked_mul(spec.max_epochs)
+                .ok_or_else(|| anyhow::anyhow!("Expert requirement update count overflow"))?;
+            ensure!(
+                spec.trainer_id == NOESIS_ROLE_TRAINER_ID
+                    && crate::store::training_jobs::supports_noesis_single_role_revision(
+                        &spec.trainer_revision,
+                    )
+                    && spec.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                    && spec.architecture_revision == "2"
+                    && (8..=10_000).contains(train_instances)
+                    && (4..=10_000).contains(validation_instances)
+                    && (4..=10_000).contains(test_instances)
+                    && (1..=20_000).contains(learning_rate_micros)
+                    && spec.max_updates == expected_updates
+                    && spec.max_trainable_parameters == NOESIS_ROLE_PARAMETER_COUNT
+                    && spec.max_cuda_vram_bytes == 0,
+                "Maze Solver requirement does not match its reviewed Noesis training profile"
+            );
+        }
         (
             "waypoint.plan",
             "planner",
@@ -554,13 +585,14 @@ mod tests {
     use crate::store::training_jobs::{
         TrainingJobConfig, NOESIS_GRAPH_PATH_PARAMETER_COUNT, NOESIS_GRAPH_PATH_SCHEMA_ID,
         NOESIS_GRAPH_PATH_TRAINER_ID, NOESIS_GRAPH_PATH_TRAINER_REVISION,
-        NOESIS_PAIR_PARAMETER_COUNT, NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_TRAINER_ID,
-        NOESIS_ROLE_TRAINER_REVISION, NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
-        NOESIS_WAYPOINT_PLANNER_SCHEMA_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
-        NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION, PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
-        PRAXIS_GRAPH_DISPATCH_TRAINER_ID, PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION,
-        PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT, PRAXIS_MAZE_DISPATCH_TRAINER_ID,
-        PRAXIS_MAZE_DISPATCH_TRAINER_REVISION, PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
+        NOESIS_PAIR_PARAMETER_COUNT, NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_PARAMETER_COUNT,
+        NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
+        NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT, NOESIS_WAYPOINT_PLANNER_SCHEMA_ID,
+        NOESIS_WAYPOINT_PLANNER_TRAINER_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_REVISION,
+        PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT, PRAXIS_GRAPH_DISPATCH_TRAINER_ID,
+        PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION, PRAXIS_MAZE_DISPATCH_PARAMETER_COUNT,
+        PRAXIS_MAZE_DISPATCH_TRAINER_ID, PRAXIS_MAZE_DISPATCH_TRAINER_REVISION,
+        PRAXIS_ORCHESTRATION_ARCHITECTURE_ID,
     };
     use std::os::unix::fs::DirBuilderExt;
 
@@ -590,6 +622,36 @@ mod tests {
             max_epochs: 2,
             max_updates: 16,
             max_trainable_parameters: NOESIS_GRAPH_PATH_PARAMETER_COUNT,
+            max_wall_seconds: 3600,
+            max_cuda_vram_bytes: 0,
+        }
+    }
+
+    fn maze_solver_spec() -> TrainingJobSpec {
+        TrainingJobSpec {
+            format_version: 2,
+            capability: "maze.solve".into(),
+            role: "solver".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+            trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisRoles {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+            }),
+            dataset_sha256: sha256(b"maze Solver requirement dataset"),
+            train_split_sha256: sha256(b"maze Solver requirement train"),
+            validation_split_sha256: sha256(b"maze Solver requirement validation"),
+            test_split_sha256: sha256(b"maze Solver requirement test"),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed: 24680,
+            max_epochs: 2,
+            max_updates: 16,
+            max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
             max_wall_seconds: 3600,
             max_cuda_vram_bytes: 0,
         }
@@ -819,6 +881,98 @@ mod tests {
         let restored = reopened.training_job(&job.id).unwrap();
         assert_eq!(
             restored.expert_requirement.unwrap().requirement_id,
+            requirement.id
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn maze_solver_requirement_binds_exact_gap_and_runner_gated_job() {
+        let root =
+            std::env::temp_dir().join(format!("maze-solver-requirement-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&root)
+            .unwrap();
+        let database = root.join("fabric.sqlite3");
+        let store = Store::open(&database).unwrap();
+        let task = store
+            .create_task("Find a Maze4x4 Solver for a recorded gap", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                serde_json::json!({"missing":["maze.solve"]}),
+            )
+            .unwrap();
+
+        let spec = maze_solver_spec();
+        validate_spec(&spec).unwrap();
+        let mut wrong_role = spec.clone();
+        wrong_role.role = "critic".into();
+        assert!(validate_spec(&wrong_role).is_err());
+        let mut wrong_updates = spec.clone();
+        wrong_updates.max_updates -= 1;
+        assert!(validate_spec(&wrong_updates).is_err());
+        let mut wrong_parameters = spec.clone();
+        wrong_parameters.max_trainable_parameters += 1;
+        assert!(validate_spec(&wrong_parameters).is_err());
+
+        let requirement = store
+            .create_expert_requirement_from_gap(&task, spec.clone())
+            .unwrap();
+        let repeated = store
+            .create_expert_requirement_from_gap(&task, spec)
+            .unwrap();
+        assert_eq!(requirement.id, repeated.id);
+        assert_eq!(requirement.capability, "maze.solve");
+        assert_eq!(requirement.spec.role, "solver");
+        assert!(store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .is_err());
+
+        let runner_root = root.join("training-runners");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        store
+            .register_training_runner(
+                NOESIS_ROLE_TRAINER_ID,
+                NOESIS_ROLE_TRAINER_REVISION,
+                b"\x7fELF-reviewed-maze-Solver-runner",
+                &runner_root,
+            )
+            .unwrap();
+        let job = store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .unwrap();
+        let repeated_job = store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .unwrap();
+        assert_eq!(job.id, repeated_job.id);
+        assert_eq!(job.spec.capability, "maze.solve");
+        assert!(matches!(
+            job.spec.trainer_config,
+            Some(TrainingJobConfig::NoesisRoles { .. })
+        ));
+        let pin = job.expert_requirement.unwrap();
+        assert_eq!(pin.requirement_id, requirement.id);
+        assert_eq!(pin.gap_task_id, task);
+
+        drop(store);
+        let reopened = Store::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .training_job(&job.id)
+                .unwrap()
+                .expert_requirement
+                .unwrap()
+                .requirement_id,
             requirement.id
         );
         drop(reopened);
