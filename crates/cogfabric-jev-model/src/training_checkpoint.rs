@@ -62,7 +62,13 @@ impl NoesisTrainingCheckpointMetadata {
         ensure!(
             matches!(
                 self.role.as_str(),
-                "solver" | "critic" | "explorer" | "planner" | "reflector" | "solver_critic_pair"
+                "solver"
+                    | "critic"
+                    | "explorer"
+                    | "planner"
+                    | "reflector"
+                    | "verifier"
+                    | "solver_critic_pair"
             ),
             "Invalid Noesis training checkpoint role"
         );
@@ -298,6 +304,22 @@ mod tests {
         let encoded = encode_noesis_training_checkpoint(&expected, model, optimizer).unwrap();
         let decoded = decode_noesis_training_checkpoint(&encoded).unwrap();
         assert_eq!(decoded.metadata, expected);
+        assert_eq!(decoded.model_state, model);
+        assert_eq!(decoded.optimizer_state, optimizer);
+    }
+
+    #[test]
+    fn checkpoint_accepts_the_native_verifier_role() {
+        let model = b"verifier model state";
+        let optimizer = b"verifier optimizer state";
+        let mut metadata = metadata(model, optimizer);
+        metadata.trainer_id = "jev_lab.noesis_graph_verifier".into();
+        metadata.trainer_revision = "0.1.0".into();
+        metadata.role = "verifier".into();
+        metadata.teacher_model_sha256 = None;
+        let bytes = encode_noesis_training_checkpoint(&metadata, model, optimizer).unwrap();
+        let decoded = decode_noesis_training_checkpoint(&bytes).unwrap();
+        assert_eq!(decoded.metadata.role, "verifier");
         assert_eq!(decoded.model_state, model);
         assert_eq!(decoded.optimizer_state, optimizer);
     }

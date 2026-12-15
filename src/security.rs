@@ -67,6 +67,7 @@ impl TaskPolicy {
 
     /// Task-local grant for the typed native graph-path Solver. The separate
     /// Praxis verifier grant is required before accepting any proposed path.
+    #[cfg(test)]
     pub(crate) fn native_graph_path_solver(task: &str) -> Result<Self> {
         Self::scoped(task, &[("noesis", "path.solve")])
     }
@@ -88,6 +89,7 @@ impl TaskPolicy {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn native_graph_path_solver_with_explorer(task: &str) -> Result<Self> {
         Self::scoped(
             task,
@@ -95,10 +97,12 @@ impl TaskPolicy {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn native_graph_path_pair(task: &str) -> Result<Self> {
         Self::scoped(task, &[("noesis", "path.solve"), ("noesis", "path.critic")])
     }
 
+    #[cfg(test)]
     pub(crate) fn native_graph_path_pair_with_explorer(task: &str) -> Result<Self> {
         Self::scoped(
             task,
@@ -108,6 +112,31 @@ impl TaskPolicy {
                 ("noesis", "path.explore"),
             ],
         )
+    }
+
+    /// Task-local grants for one bounded graph Solver and optional advisory
+    /// Noesis roles. The compiled path verifier remains a separate authority.
+    pub(crate) fn native_graph_path_roles(
+        task: &str,
+        critic: bool,
+        explorer: bool,
+        verifier: bool,
+    ) -> Result<Self> {
+        let mut grants = vec!["path.solve"];
+        if critic {
+            grants.push("path.critic");
+        }
+        if explorer {
+            grants.push("path.explore");
+        }
+        if verifier {
+            grants.push("path.assess");
+        }
+        let grants = grants
+            .into_iter()
+            .map(|capability| ("noesis", capability))
+            .collect::<Vec<_>>();
+        Self::scoped(task, &grants)
     }
 
     /// Task-local authority for one registered Solver→Critic pair inference on
@@ -238,6 +267,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "maze.solve.pair"
                 | "path.solve"
                 | "path.explore"
+                | "path.assess"
                 | "path.critic"
                 | "waypoint.plan"
                 | "waypoint.reflect"
@@ -569,6 +599,20 @@ mod tests {
         assert!(pair_policy
             .authorize(&task, "praxis", "path.explore")
             .is_err());
+    }
+
+    #[test]
+    fn graph_verifier_grant_is_scoped_advisory_and_cannot_replace_the_checker() {
+        let task = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let policy = TaskPolicy::native_graph_path_roles(&task, false, false, true).unwrap();
+        policy.authorize(&task, "noesis", "path.solve").unwrap();
+        policy.authorize(&task, "noesis", "path.assess").unwrap();
+        assert!(policy.authorize(&other, "noesis", "path.assess").is_err());
+        assert!(policy.authorize(&task, "praxis", "path.assess").is_err());
+        assert!(policy.authorize(&task, "noesis", "path.verify").is_err());
+        assert!(policy.authorize(&task, "noesis", "shell.execute").is_err());
+        assert!(policy.authorize(&task, "praxis", "path.verify").is_err());
     }
 
     #[test]

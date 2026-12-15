@@ -38,6 +38,10 @@ pub const NOESIS_GRAPH_EXPLORER_TRAINER_ID: &str = "jev_lab.noesis_graph_explore
 pub const NOESIS_GRAPH_EXPLORER_TRAINER_REVISION: &str = "0.1.0";
 pub const NOESIS_GRAPH_EXPLORER_SCHEMA_ID: &str = "jev.noesis.graph64-path-explorer/v1";
 pub const NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT: u32 = 12_755;
+pub const NOESIS_GRAPH_VERIFIER_TRAINER_ID: &str = "jev_lab.noesis_graph_verifier";
+pub const NOESIS_GRAPH_VERIFIER_TRAINER_REVISION: &str = "0.1.0";
+pub const NOESIS_GRAPH_VERIFIER_SCHEMA_ID: &str = "jev.noesis.graph64-path-verifier/v1";
+pub const NOESIS_GRAPH_VERIFIER_PARAMETER_COUNT: u32 = 11_254;
 pub const NOESIS_GRAPH_CRITIC_TRAINER_ID: &str = "jev_lab.noesis_graph_critic";
 pub const NOESIS_GRAPH_CRITIC_TRAINER_REVISION: &str = "0.1.1";
 pub const NOESIS_GRAPH_CRITIC_SCHEMA_ID: &str = "jev.noesis.graph64-shortest-path-critic/v1";
@@ -349,7 +353,7 @@ impl TrainingJobSpec {
                             NOESIS_GRAPH_PATH_SCHEMA_ID,
                             NOESIS_GRAPH_PATH_PARAMETER_COUNT,
                         )
-                    } else {
+                    } else if self.role == "explorer" {
                         (
                             NOESIS_GRAPH_EXPLORER_TRAINER_ID,
                             NOESIS_GRAPH_EXPLORER_TRAINER_REVISION,
@@ -357,6 +361,15 @@ impl TrainingJobSpec {
                             "path.explore",
                             NOESIS_GRAPH_EXPLORER_SCHEMA_ID,
                             NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT,
+                        )
+                    } else {
+                        (
+                            NOESIS_GRAPH_VERIFIER_TRAINER_ID,
+                            NOESIS_GRAPH_VERIFIER_TRAINER_REVISION,
+                            "verifier",
+                            "path.assess",
+                            NOESIS_GRAPH_VERIFIER_SCHEMA_ID,
+                            NOESIS_GRAPH_VERIFIER_PARAMETER_COUNT,
                         )
                     };
                 ensure!(
@@ -367,7 +380,7 @@ impl TrainingJobSpec {
                         && self.role == role
                         && self.capability == capability
                         && task_schema_id == schema_id,
-                    "Durable graph-path jobs require a reviewed native Solver or Explorer contract"
+                    "Durable graph-path jobs require a reviewed native Solver, Explorer, or Verifier contract"
                 );
                 ensure!(
                     (8..=2_000).contains(train_graphs)
@@ -1460,10 +1473,10 @@ impl Store {
             }) => (
                 *train_graphs,
                 *test_graphs
-                    * if current.spec.role == "explorer" {
-                        2
-                    } else {
-                        1
+                    * match current.spec.role.as_str() {
+                        "explorer" => 2,
+                        "verifier" => 4,
+                        _ => 1,
                     },
             ),
             Some(TrainingJobConfig::NoesisGraphCritic {
@@ -1500,6 +1513,7 @@ impl Store {
         };
         let update_multiplier = if current.spec.trainer_id == NOESIS_GRAPH_CRITIC_TRAINER_ID
             || current.spec.trainer_id == NOESIS_GRAPH_EXPLORER_TRAINER_ID
+            || current.spec.trainer_id == NOESIS_GRAPH_VERIFIER_TRAINER_ID
             || current.spec.trainer_id == NOESIS_WAYPOINT_PLANNER_TRAINER_ID
             || current.spec.trainer_id == NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID
             || current.spec.role == "solver"
@@ -2062,6 +2076,8 @@ fn validate_runner_identity(trainer_id: &str, trainer_revision: &str) -> Result<
                 && trainer_revision == NOESIS_GRAPH_PATH_TRAINER_REVISION)
             || (trainer_id == NOESIS_GRAPH_EXPLORER_TRAINER_ID
                 && trainer_revision == NOESIS_GRAPH_EXPLORER_TRAINER_REVISION)
+            || (trainer_id == NOESIS_GRAPH_VERIFIER_TRAINER_ID
+                && trainer_revision == NOESIS_GRAPH_VERIFIER_TRAINER_REVISION)
             || (trainer_id == NOESIS_GRAPH_CRITIC_TRAINER_ID
                 && trainer_revision == NOESIS_GRAPH_CRITIC_TRAINER_REVISION)
             || (trainer_id == NOESIS_WAYPOINT_PLANNER_TRAINER_ID
@@ -2880,6 +2896,41 @@ mod tests {
         let mut bad = explorer;
         bad.max_updates = 15;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn graph_verifier_job_pins_advisory_schema_role_and_budget() {
+        let mut verifier = noesis_graph_path_spec();
+        verifier.capability = "path.assess".into();
+        verifier.role = "verifier".into();
+        verifier.trainer_id = NOESIS_GRAPH_VERIFIER_TRAINER_ID.into();
+        verifier.trainer_revision = NOESIS_GRAPH_VERIFIER_TRAINER_REVISION.into();
+        verifier.max_trainable_parameters = NOESIS_GRAPH_VERIFIER_PARAMETER_COUNT;
+        if let Some(TrainingJobConfig::NoesisGraphPath { task_schema_id, .. }) =
+            verifier.trainer_config.as_mut()
+        {
+            *task_schema_id = NOESIS_GRAPH_VERIFIER_SCHEMA_ID.into();
+        }
+        verifier.validate().unwrap();
+        validate_runner_identity(
+            NOESIS_GRAPH_VERIFIER_TRAINER_ID,
+            NOESIS_GRAPH_VERIFIER_TRAINER_REVISION,
+        )
+        .unwrap();
+
+        let mut wrong_role = verifier.clone();
+        wrong_role.role = "explorer".into();
+        assert!(wrong_role.validate().is_err());
+        let mut wrong_schema = verifier.clone();
+        if let Some(TrainingJobConfig::NoesisGraphPath { task_schema_id, .. }) =
+            wrong_schema.trainer_config.as_mut()
+        {
+            *task_schema_id = NOESIS_GRAPH_EXPLORER_SCHEMA_ID.into();
+        }
+        assert!(wrong_schema.validate().is_err());
+        let mut wrong_capability = verifier;
+        wrong_capability.capability = "path.solve".into();
+        assert!(wrong_capability.validate().is_err());
     }
 
     #[test]

@@ -62,6 +62,11 @@ fn native_noesis_candidate_schema_matches(
                 && manifest.task_schema_id.as_deref()
                     == Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID)
         }
+        "path.assess" => {
+            mechanism == NoesisMechanism::Verifier
+                && manifest.task_schema_id.as_deref()
+                    == Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_SCHEMA_ID)
+        }
         "path.critic" => {
             mechanism == NoesisMechanism::Critic
                 && manifest.task_schema_id.as_deref()
@@ -2123,6 +2128,239 @@ impl Engine {
         Ok(loaded)
     }
 
+    fn loaded_native_graph_path_verifier(&self) -> Result<Option<LoadedNoesisMechanism>> {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let Some(models) = &self.modular_noesis_models else {
+            return Ok(None);
+        };
+        let loaded = models
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?
+            .get(&NoesisMechanism::Verifier)
+            .filter(|model| model.native_capability.as_deref() == Some("path.assess"))
+            .cloned();
+        if let Some(model) = &loaded {
+            let dimensions = model.model.dimensions();
+            anyhow::ensure!(
+                model.native_candidate.is_some()
+                    && native_noesis_candidate_schema_matches(
+                        "path.assess",
+                        NoesisMechanism::Verifier,
+                        &model.model.manifest,
+                    )
+                    && model.model.manifest.training_steps > 0
+                    && dimensions.observation_width
+                        == cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH
+                    && dimensions.candidate_width
+                        == cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH
+                    && dimensions.hidden_width
+                        == cogfabric_jev_model::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH
+                    && dimensions.message_width
+                        == cogfabric_jev_model::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH
+                    && dimensions.output_width
+                        == cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_CLASS_COUNT,
+                "Loaded graph-path Verifier does not match its exact advisory task schema"
+            );
+        }
+        Ok(loaded)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn infer_native_graph_path_verifier(
+        &self,
+        task_id: &str,
+        graph: &cogfabric_jev_model::graph_path_schema::GraphPathTask,
+        proposed_path: &[usize],
+        verifier: &LoadedNoesisMechanism,
+        session: &mut Session,
+        deadline: Instant,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<cogfabric_jev_model::graph_path_schema::VerifierAdvice>> {
+        use cogfabric_jev_model::graph_path_schema::{
+            GRAPH_PATH_MESSAGE_WIDTH, GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH,
+            GRAPH_PATH_VERIFIER_CLASS_COUNT,
+        };
+        use cogfabric_jev_model::modular_noesis::{NoesisMechanism, MAX_REASONING_STEPS};
+
+        let candidate = verifier
+            .native_candidate
+            .as_ref()
+            .context("Graph-path Verifier has no registered candidate identity")?;
+        if session.remaining_calls() == 0
+            || session.remaining_cycles() == 0
+            || Instant::now() >= deadline
+            || *cancel.borrow()
+        {
+            self.store.event(
+                task_id,
+                "native_graph_path_verifier_skipped",
+                "noesis",
+                json!({
+                    "reason":if *cancel.borrow() {"cancelled"} else {"task_budget_exhausted"},
+                    "candidate_id":candidate.0,
+                    "candidate_version":candidate.1,
+                    "artifact_sha256":verifier.artifact_sha256,
+                    "verified":false
+                }),
+            )?;
+            return Ok(None);
+        }
+
+        let dimensions = verifier.model.dimensions();
+        anyhow::ensure!(
+            verifier.native_capability.as_deref() == Some("path.assess")
+                && native_noesis_candidate_schema_matches(
+                    "path.assess",
+                    NoesisMechanism::Verifier,
+                    &verifier.model.manifest,
+                )
+                && dimensions.candidate_width == GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH
+                && dimensions.output_width == GRAPH_PATH_VERIFIER_CLASS_COUNT,
+            "Graph-path Verifier is not pinned to its advisory task schema"
+        );
+        let (input, attention_mask) = graph.verifier_input(proposed_path)?;
+        let state = verifier.model.initialize_state(graph.node_ids.clone())?;
+        let max_steps = session.remaining_cycles().min(MAX_REASONING_STEPS);
+        let estimated_bytes = verifier
+            .model
+            .manifest
+            .parameter_count
+            .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_add(
+                graph
+                    .node_ids
+                    .len()
+                    .saturating_mul(
+                        dimensions.observation_width
+                            + dimensions.candidate_width
+                            + dimensions.hidden_width.saturating_mul(4)
+                            + dimensions.message_width,
+                    )
+                    .saturating_mul(std::mem::size_of::<f32>())
+                    .saturating_mul(max_steps),
+            );
+        let admission_timeout =
+            std::time::Duration::from_secs(self.cfg.timeout_seconds.min(self.cfg.max_wall_seconds));
+        let mut slot_wait_cancel = cancel.clone();
+        let slot = tokio::select! {
+            biased;
+            _ = wait_for_native_cancel(&mut slot_wait_cancel) => {
+                session.stop_reason = "cancelled".into();
+                return Ok(None);
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                session.stop_reason = "budget_exhausted".into();
+                return Ok(None);
+            }
+            result = tokio::time::timeout(admission_timeout, self.experimental_jev_slots.clone().acquire_owned()) => {
+                match result {
+                    Ok(Ok(slot)) => slot,
+                    Ok(Err(_)) => bail!("Noesis local compute admission is closed"),
+                    Err(_) => {
+                        session.stop_reason = "budget_exhausted".into();
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+        let allocation = crate::resource_scheduler::Allocation {
+            compute_slots: 1,
+            host_memory_bytes: estimated_bytes as u64,
+            device_memory_bytes: 0,
+        };
+        let resource = if let Some(pool) = session.resource_pool.as_ref() {
+            let mut resource_wait_cancel = cancel.clone();
+            tokio::select! {
+                biased;
+                _ = wait_for_native_cancel(&mut resource_wait_cancel) => {
+                    drop(slot);
+                    session.stop_reason = "cancelled".into();
+                    return Ok(None);
+                }
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    drop(slot);
+                    session.stop_reason = "budget_exhausted".into();
+                    return Ok(None);
+                }
+                result = pool.acquire_native_jev(task_id, allocation) => Some(result?)
+            }
+        } else {
+            None
+        };
+        if let Some(resource) = &resource {
+            resource.dispatch()?;
+        }
+        session.resources.calls = session.resources.calls.saturating_add(1);
+        session.resources.cycles = session.resources.cycles.saturating_add(max_steps as u32);
+        let model = verifier.model.clone();
+        let peer_message = vec![0.0_f32; GRAPH_PATH_MESSAGE_WIDTH];
+        let worker = tokio::task::spawn_blocking(move || {
+            model.infer_bounded(
+                &attention_mask,
+                &peer_message,
+                &input,
+                state,
+                max_steps,
+                0.0,
+            )
+        });
+        let mut worker_owner = own_native_graph_inference(worker, slot, resource);
+        let started = Instant::now();
+        let inference = tokio::select! {
+            biased;
+            _ = wait_for_native_cancel(&mut cancel) => {
+                let _ = (&mut worker_owner).await;
+                session.stop_reason = "cancelled".into();
+                return Ok(None);
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                let _ = (&mut worker_owner).await;
+                session.stop_reason = "budget_exhausted".into();
+                return Ok(None);
+            }
+            result = &mut worker_owner => result??
+        };
+        session.resources.inference_ms += started.elapsed().as_secs_f64() * 1000.0;
+        session.resources.cycles = session
+            .resources
+            .cycles
+            .saturating_sub(max_steps.saturating_sub(inference.steps) as u32);
+        anyhow::ensure!(
+            inference.steps > 0
+                && inference.candidate_logits.len()
+                    == graph.node_ids.len() * GRAPH_PATH_VERIFIER_CLASS_COUNT
+                && inference
+                    .candidate_logits
+                    .iter()
+                    .all(|value| value.is_finite()),
+            "Graph-path Verifier returned malformed assessment logits"
+        );
+        let advice = graph.decode_verifier_advice(&inference.candidate_logits)?;
+        self.store.event(
+            task_id,
+            "native_graph_path_verifier_advice",
+            "noesis",
+            json!({
+                "format_version":1,
+                "task_schema_id":cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_SCHEMA_ID,
+                "candidate_id":candidate.0,
+                "candidate_version":candidate.1,
+                "artifact_sha256":verifier.artifact_sha256,
+                "selection_id":verifier.native_selection.as_ref().map(|pin|&pin.id),
+                "selection_revision":verifier.native_selection.as_ref().map(|pin|pin.revision),
+                "input_sha256":crate::store::sha256(&serde_json::to_vec(&(graph, proposed_path))?),
+                "logits_sha256":crate::store::sha256(&serde_json::to_vec(&inference.candidate_logits)?),
+                "advice":advice,
+                "inference_steps":inference.steps,
+                "trusted":false,
+                "changes_route":false,
+                "verified":false
+            }),
+        )?;
+        Ok(Some(advice))
+    }
+
     fn loaded_native_graph_path_pair(&self) -> Result<Option<LoadedNoesisPair>> {
         let Some(pair_registry) = &self.modular_noesis_pair else {
             return Ok(None);
@@ -2570,6 +2808,7 @@ impl Engine {
         loaded: LoadedNoesisMechanism,
         pair: Option<LoadedNoesisPair>,
         explorer: Option<LoadedNoesisMechanism>,
+        verifier: Option<LoadedNoesisMechanism>,
         session: &mut Session,
         deadline: Instant,
         mut cancel: tokio::sync::watch::Receiver<bool>,
@@ -2622,6 +2861,28 @@ impl Engine {
                 "Native graph-path Explorer does not match its exact candidate-conditioned schema"
             );
         }
+        if let Some(verifier) = &verifier {
+            let dimensions = verifier.model.dimensions();
+            anyhow::ensure!(
+                verifier.native_capability.as_deref() == Some("path.assess")
+                    && verifier.native_candidate.is_some()
+                    && native_noesis_candidate_schema_matches(
+                        "path.assess",
+                        NoesisMechanism::Verifier,
+                        &verifier.model.manifest,
+                    )
+                    && dimensions.observation_width
+                        == cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH
+                    && dimensions.candidate_width
+                        == cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH
+                    && dimensions.hidden_width
+                        == cogfabric_jev_model::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH
+                    && dimensions.message_width == GRAPH_PATH_MESSAGE_WIDTH
+                    && dimensions.output_width
+                        == cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_CLASS_COUNT,
+                "Native graph-path Verifier does not match its exact advisory schema"
+            );
+        }
         let candidate = loaded
             .native_candidate
             .as_ref()
@@ -2640,22 +2901,21 @@ impl Engine {
                     == cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH,
             "Native graph-path Solver dimensions do not match the task schema"
         );
-        let task_policy = match (pair.is_some(), explorer.is_some()) {
-            (true, true) => {
-                crate::security::TaskPolicy::native_graph_path_pair_with_explorer(task_id)?
-            }
-            (true, false) => crate::security::TaskPolicy::native_graph_path_pair(task_id)?,
-            (false, true) => {
-                crate::security::TaskPolicy::native_graph_path_solver_with_explorer(task_id)?
-            }
-            (false, false) => crate::security::TaskPolicy::native_graph_path_solver(task_id)?,
-        };
+        let task_policy = crate::security::TaskPolicy::native_graph_path_roles(
+            task_id,
+            pair.is_some(),
+            explorer.is_some(),
+            verifier.is_some(),
+        )?;
         task_policy.authorize(task_id, "noesis", "path.solve")?;
         if pair.is_some() {
             task_policy.authorize(task_id, "noesis", "path.critic")?;
         }
         if explorer.is_some() {
             task_policy.authorize(task_id, "noesis", "path.explore")?;
+        }
+        if verifier.is_some() {
+            task_policy.authorize(task_id, "noesis", "path.assess")?;
         }
         session.authorize_tool("path.verify")?;
         self.store.event(
@@ -2700,6 +2960,26 @@ impl Engine {
                     "artifact_sha256":explorer.artifact_sha256,
                     "selection_id":explorer.native_selection.as_ref().map(|pin|&pin.id),
                     "selection_revision":explorer.native_selection.as_ref().map(|pin|pin.revision)
+                }),
+            )?;
+        }
+        if let Some(verifier) = &verifier {
+            self.store.event(
+                task_id,
+                "policy",
+                "security-kernel",
+                json!({
+                    "task_id":task_id,
+                    "actor":"noesis",
+                    "capability":"path.assess",
+                    "allowed":true,
+                    "effect":"advisory_only",
+                    "task_schema_id":cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_SCHEMA_ID,
+                    "candidate_id":verifier.native_candidate.as_ref().map(|candidate|&candidate.0),
+                    "candidate_version":verifier.native_candidate.as_ref().map(|candidate|candidate.1),
+                    "artifact_sha256":verifier.artifact_sha256,
+                    "selection_id":verifier.native_selection.as_ref().map(|pin|&pin.id),
+                    "selection_revision":verifier.native_selection.as_ref().map(|pin|pin.revision)
                 }),
             )?;
         }
@@ -3063,6 +3343,19 @@ impl Engine {
             }
         }
         let mut answer = answer.unwrap_or_else(|| "[]".to_owned());
+        if let (Some(verifier), false) = (verifier.as_ref(), path.is_empty()) {
+            let _ = self
+                .infer_native_graph_path_verifier(
+                    task_id,
+                    &graph,
+                    &path,
+                    verifier,
+                    session,
+                    deadline,
+                    cancel.clone(),
+                )
+                .await?;
+        }
         session.verification_attempted = true;
         let verification = criterion.check(&answer);
         let mut verified = verification.is_ok();
@@ -5581,6 +5874,7 @@ impl Engine {
                         None => self.loaded_native_graph_path_solver()?,
                     };
                     let explorer = self.loaded_native_graph_path_explorer()?;
+                    let verifier = self.loaded_native_graph_path_verifier()?;
                     let praxis_graph_dispatch_loaded = if let Some(models) =
                         &self.experimental_jev_models
                     {
@@ -5792,6 +6086,7 @@ impl Engine {
                                             solver,
                                             None,
                                             explorer.clone(),
+                                            verifier.clone(),
                                             &mut session,
                                             deadline,
                                             native_cancel_rx.clone(),
@@ -5810,6 +6105,7 @@ impl Engine {
                                             selected.solver.clone(),
                                             Some(selected),
                                             explorer.clone(),
+                                            verifier.clone(),
                                             &mut session,
                                             deadline,
                                             native_cancel_rx.clone(),
@@ -5837,6 +6133,7 @@ impl Engine {
                                 loaded,
                                 pair,
                                 explorer,
+                                verifier,
                                 &mut session,
                                 deadline,
                                 native_cancel_rx.clone(),
@@ -8222,6 +8519,57 @@ mod tests {
         (candidate, bundle)
     }
 
+    pub(super) fn graph_verifier_candidate_fixture() -> (
+        crate::store::native_candidates::NativeModelCandidate,
+        Vec<u8>,
+    ) {
+        use cogfabric_jev_model::modular_noesis::{
+            encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
+        };
+
+        let device = cogfabric_jev_model::cpu_device();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Verifier,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH,
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_CLASS_COUNT,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = cogfabric_jev_model::checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "graph-verifier-engine-fixture",
+            NoesisMechanism::Verifier,
+            &model,
+            1,
+            &checkpoint,
+        );
+        manifest.task_schema_id =
+            Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_SCHEMA_ID.into());
+        let bundle =
+            encode_artifact_bundle(&manifest.to_json_bytes().unwrap(), &checkpoint).unwrap();
+        let candidate = crate::store::native_candidates::NativeModelCandidate {
+            id: uuid::Uuid::new_v4().to_string(),
+            capability: "path.assess".into(),
+            role: "verifier".into(),
+            version: 1,
+            job_id: uuid::Uuid::new_v4().to_string(),
+            spec_sha256: "4".repeat(64),
+            trainer_sha256: "5".repeat(64),
+            architecture_id: cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID
+                .into(),
+            architecture_revision: "2".into(),
+            artifact_sha256: crate::store::sha256(&bundle),
+            artifact_bytes: bundle.len() as u64,
+            evaluation_sha256: "6".repeat(64),
+            state: "inactive".into(),
+            created: 1.0,
+        };
+        (candidate, bundle)
+    }
+
     fn graph_resource_configuration(max_wait_ms: u64) -> crate::resource_scheduler::Configuration {
         use crate::resource_scheduler::{Allocation, Configuration, Settings};
 
@@ -8588,6 +8936,60 @@ mod tests {
             .iter()
             .filter(|event| event["kind"] == "verification")
             .all(|event| { event["payload"]["checker"] == "compiled_criterion/v1" }));
+    }
+
+    #[tokio::test]
+    async fn graph_path_verifier_runs_as_advice_before_compiled_route_check() {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (solver_candidate, solver_bundle) = graph_solver_candidate_fixture();
+        let (verifier_candidate, verifier_bundle) = graph_verifier_candidate_fixture();
+        let engine = Engine::new(
+            Config {
+                max_calls: 8,
+                max_cycles: 8,
+                ..Config::default()
+            },
+            store.clone(),
+        )
+        .with_registered_modular_noesis_candidates(
+            [
+                (NoesisMechanism::Solver, (solver_candidate, solver_bundle)),
+                (
+                    NoesisMechanism::Verifier,
+                    (verifier_candidate.clone(), verifier_bundle),
+                ),
+            ]
+            .into(),
+            true,
+        )
+        .unwrap()
+        .with_graph_path_solver_step_override(1);
+
+        let outcome = engine
+            .run(
+                r#"path:{"nodes":["s","dead","a","g"],"edges":[["s","dead"],["s","a"],["a","g"]],"start":"s","goal":"g"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        let events = store.task(&outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let advice = events
+            .iter()
+            .find(|event| event["kind"] == "native_graph_path_verifier_advice")
+            .expect("selected Verifier must run on the Solver route proposal");
+        assert_eq!(advice["payload"]["candidate_id"], verifier_candidate.id);
+        assert_eq!(advice["payload"]["trusted"], false);
+        assert_eq!(advice["payload"]["changes_route"], false);
+        assert!(events.iter().any(|event| {
+            event["kind"] == "verification"
+                && event["payload"]["checker"] == "compiled_criterion/v1"
+        }));
+        assert!(outcome.calls <= 8 && outcome.cycles <= 8);
     }
 
     #[tokio::test]

@@ -1008,6 +1008,8 @@ impl Store {
             job.spec.trainer_id == training_jobs::NOESIS_GRAPH_PATH_TRAINER_ID;
         let noesis_graph_explorer_candidate =
             job.spec.trainer_id == training_jobs::NOESIS_GRAPH_EXPLORER_TRAINER_ID;
+        let noesis_graph_verifier_candidate =
+            job.spec.trainer_id == training_jobs::NOESIS_GRAPH_VERIFIER_TRAINER_ID;
         let noesis_graph_critic_candidate =
             job.spec.trainer_id == training_jobs::NOESIS_GRAPH_CRITIC_TRAINER_ID;
         let noesis_waypoint_planner_candidate =
@@ -1088,6 +1090,20 @@ impl Store {
                                     task_schema_id,
                                     ..
                                 }) if task_schema_id == training_jobs::NOESIS_GRAPH_EXPLORER_SCHEMA_ID
+                            )
+                    } else if noesis_graph_verifier_candidate {
+                        job.spec.trainer_revision
+                            == training_jobs::NOESIS_GRAPH_VERIFIER_TRAINER_REVISION
+                            && job.spec.role == "verifier"
+                            && job.spec.capability == "path.assess"
+                            && job.spec.architecture_id
+                                == training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                            && matches!(
+                                job.spec.trainer_config.as_ref(),
+                                Some(training_jobs::TrainingJobConfig::NoesisGraphPath {
+                                    task_schema_id,
+                                    ..
+                                }) if task_schema_id == training_jobs::NOESIS_GRAPH_VERIFIER_SCHEMA_ID
                             )
                     } else if noesis_graph_critic_candidate {
                         job.spec.trainer_revision
@@ -1206,6 +1222,11 @@ impl Store {
                 test_graphs,
                 ..
             }) if noesis_graph_explorer_candidate => (*train_graphs, *test_graphs * 2),
+            Some(training_jobs::TrainingJobConfig::NoesisGraphPath {
+                train_graphs,
+                test_graphs,
+                ..
+            }) if noesis_graph_verifier_candidate => (*train_graphs, *test_graphs * 4),
             Some(training_jobs::TrainingJobConfig::NoesisGraphCritic {
                 train_graphs,
                 test_graphs,
@@ -1231,6 +1252,7 @@ impl Store {
             || noesis_graph_critic_candidate
             || noesis_graph_path_candidate
             || noesis_graph_explorer_candidate
+            || noesis_graph_verifier_candidate
             || noesis_waypoint_planner_candidate
             || noesis_waypoint_reflector_candidate
             || job.spec.role == "solver"
@@ -1258,6 +1280,11 @@ impl Store {
             (
                 "same_runner_test_success_rate",
                 "noesis_graph_explorer.same_runner_alternative_path.v1",
+            )
+        } else if noesis_graph_verifier_candidate {
+            (
+                "same_runner_verifier_accuracy",
+                "noesis_graph_verifier.same_runner_route_assessment.v1",
             )
         } else if noesis_waypoint_planner_candidate {
             (
@@ -1428,6 +1455,15 @@ impl Store {
                                 == cogfabric_jev_model::modular_noesis::NoesisMechanism::Explorer
                             && loaded.manifest.parameter_count
                                 == training_jobs::NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT as usize
+                            && loaded.manifest.training_steps == expected_updates
+                    } else if noesis_graph_verifier_candidate {
+                        loaded.manifest.task_schema_id.as_deref()
+                            == Some(training_jobs::NOESIS_GRAPH_VERIFIER_SCHEMA_ID)
+                            && job.spec.capability == "path.assess"
+                            && loaded.manifest.mechanism
+                                == cogfabric_jev_model::modular_noesis::NoesisMechanism::Verifier
+                            && loaded.manifest.parameter_count
+                                == training_jobs::NOESIS_GRAPH_VERIFIER_PARAMETER_COUNT as usize
                             && loaded.manifest.training_steps == expected_updates
                     } else if noesis_graph_critic_candidate {
                         loaded.manifest.task_schema_id.as_deref()
@@ -1716,6 +1752,8 @@ impl Store {
                             == Some(training_jobs::NOESIS_GRAPH_PATH_SCHEMA_ID),
                         "path.explore" => loaded.manifest.task_schema_id.as_deref()
                             == Some(training_jobs::NOESIS_GRAPH_EXPLORER_SCHEMA_ID),
+                        "path.assess" => loaded.manifest.task_schema_id.as_deref()
+                            == Some(training_jobs::NOESIS_GRAPH_VERIFIER_SCHEMA_ID),
                         "waypoint.plan" => {
                             cogfabric_jev_model::waypoint6x6_schema::candidate_matches_waypoint_planner(
                                 &candidate.capability,

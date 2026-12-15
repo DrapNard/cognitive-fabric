@@ -388,7 +388,8 @@ impl GraphPathTask {
 
 /// Learned graph-path assessment. It is advisory and never replaces compiled
 /// validation of route structure, task completion, or shortest-path criteria.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum VerifierAdvice {
     Invalid,
     ValidButNonShortest,

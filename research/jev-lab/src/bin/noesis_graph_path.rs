@@ -15,10 +15,12 @@ use clap::{Parser, ValueEnum};
 use cogfabric_jev_model::{
     checkpoint_bytes,
     graph_path_schema::{
-        GraphPathTask, GRAPH_PATH_CANDIDATE_WIDTH, GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH,
-        GRAPH_PATH_EXPLORER_SCHEMA_ID, GRAPH_PATH_HIDDEN_WIDTH, GRAPH_PATH_MESSAGE_WIDTH,
-        GRAPH_PATH_NODE_LIMIT, GRAPH_PATH_OBSERVATION_WIDTH, GRAPH_PATH_OUTPUT_WIDTH,
-        GRAPH_PATH_SCHEMA_ID,
+        GraphPathTask, VerifierAdvice, GRAPH_PATH_CANDIDATE_WIDTH,
+        GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH, GRAPH_PATH_EXPLORER_SCHEMA_ID,
+        GRAPH_PATH_HIDDEN_WIDTH, GRAPH_PATH_MESSAGE_WIDTH, GRAPH_PATH_NODE_LIMIT,
+        GRAPH_PATH_OBSERVATION_WIDTH, GRAPH_PATH_OUTPUT_WIDTH, GRAPH_PATH_SCHEMA_ID,
+        GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH, GRAPH_PATH_VERIFIER_CLASS_COUNT,
+        GRAPH_PATH_VERIFIER_SCHEMA_ID,
     },
     modular_noesis::{
         LoadedModularNoesis, ModularNoesisInput, ModularNoesisManifest, ModularNoesisModel,
@@ -47,16 +49,21 @@ const SOLVER_TRAINER_ID: &str = "jev_lab.noesis_graph_path";
 const SOLVER_TRAINER_REVISION: &str = "0.1.2";
 const EXPLORER_TRAINER_ID: &str = "jev_lab.noesis_graph_explorer";
 const EXPLORER_TRAINER_REVISION: &str = "0.1.0";
+const VERIFIER_TRAINER_ID: &str = "jev_lab.noesis_graph_verifier";
+const VERIFIER_TRAINER_REVISION: &str = "0.1.0";
 const MAX_GRAPHS_PER_SPLIT: usize = 2_000;
 const MAX_UPDATES: usize = 20_000;
 const MAX_EPOCHS: usize = 1_000;
 const REASONING_STEPS: usize = 3;
 const CHECKPOINT_INTERVAL_UPDATES: usize = 8;
+const VERIFIER_INVALID_CLASS: usize = 0;
+const VERIFIER_NON_SHORTEST_CLASS: usize = 1;
+const VERIFIER_SHORTEST_CLASS: usize = 2;
 
 #[derive(Parser, Debug)]
-#[command(about = "Train/evaluate a native Noesis Solver on bounded graph-path tasks")]
+#[command(about = "Train/evaluate native graph-path Noesis roles on bounded directed graphs")]
 struct Args {
-    /// Train the Solver policy or candidate-conditioned Explorer.
+    /// Train the Solver policy, candidate-conditioned Explorer, or advisory Verifier.
     #[arg(long, value_enum, default_value = "solver")]
     role: TrainerRole,
     /// Print the immutable trainer contract without training.
@@ -100,6 +107,7 @@ enum TrainerRole {
     #[default]
     Solver,
     Explorer,
+    Verifier,
 }
 
 impl TrainerRole {
@@ -107,6 +115,7 @@ impl TrainerRole {
         match self {
             Self::Solver => SOLVER_TRAINER_ID,
             Self::Explorer => EXPLORER_TRAINER_ID,
+            Self::Verifier => VERIFIER_TRAINER_ID,
         }
     }
 
@@ -114,6 +123,7 @@ impl TrainerRole {
         match self {
             Self::Solver => SOLVER_TRAINER_REVISION,
             Self::Explorer => EXPLORER_TRAINER_REVISION,
+            Self::Verifier => VERIFIER_TRAINER_REVISION,
         }
     }
 
@@ -121,6 +131,7 @@ impl TrainerRole {
         match self {
             Self::Solver => GRAPH_PATH_SCHEMA_ID,
             Self::Explorer => GRAPH_PATH_EXPLORER_SCHEMA_ID,
+            Self::Verifier => GRAPH_PATH_VERIFIER_SCHEMA_ID,
         }
     }
 
@@ -128,6 +139,7 @@ impl TrainerRole {
         match self {
             Self::Solver => "solver",
             Self::Explorer => "explorer",
+            Self::Verifier => "verifier",
         }
     }
 
@@ -135,6 +147,7 @@ impl TrainerRole {
         match self {
             Self::Solver => "path.solve",
             Self::Explorer => "path.explore",
+            Self::Verifier => "path.assess",
         }
     }
 
@@ -142,6 +155,7 @@ impl TrainerRole {
         match self {
             Self::Solver => NoesisMechanism::Solver,
             Self::Explorer => NoesisMechanism::Explorer,
+            Self::Verifier => NoesisMechanism::Verifier,
         }
     }
 
@@ -149,6 +163,14 @@ impl TrainerRole {
         match self {
             Self::Solver => GRAPH_PATH_CANDIDATE_WIDTH,
             Self::Explorer => GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH,
+            Self::Verifier => GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH,
+        }
+    }
+
+    fn output_width(self) -> usize {
+        match self {
+            Self::Solver | Self::Explorer => GRAPH_PATH_OUTPUT_WIDTH,
+            Self::Verifier => GRAPH_PATH_VERIFIER_CLASS_COUNT,
         }
     }
 }
@@ -204,7 +226,12 @@ struct Report {
     test_reachable_tasks: usize,
     test_shortest_paths: usize,
     test_alternative_shortest_paths: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_correct_predictions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_verifier_accuracy: Option<f64>,
     same_runner_test_success_rate: f64,
+    metric_name: &'static str,
     independent_evaluation: bool,
     parameter_count: usize,
     training_seconds: f64,
@@ -248,10 +275,12 @@ fn main() -> Result<()> {
     let output_dir = args.output_dir.clone().unwrap_or_else(|| match args.role {
         TrainerRole::Solver => PathBuf::from("/tmp/jev-graph-path-artifacts"),
         TrainerRole::Explorer => PathBuf::from("/tmp/jev-graph-path-explorer-artifacts"),
+        TrainerRole::Verifier => PathBuf::from("/tmp/jev-graph-path-verifier-artifacts"),
     });
     let report_path = args.report.clone().unwrap_or_else(|| match args.role {
         TrainerRole::Solver => PathBuf::from("/tmp/jev-graph-path-report.json"),
         TrainerRole::Explorer => PathBuf::from("/tmp/jev-graph-path-explorer-report.json"),
+        TrainerRole::Verifier => PathBuf::from("/tmp/jev-graph-path-verifier-report.json"),
     });
     ensure!(
         !report_path.exists(),
@@ -315,6 +344,7 @@ fn main() -> Result<()> {
             experiment: match args.role {
                 TrainerRole::Solver => "jev_noesis_graph_path_dataset_preparation_v1",
                 TrainerRole::Explorer => "jev_noesis_graph_explorer_dataset_preparation_v1",
+                TrainerRole::Verifier => "jev_noesis_graph_verifier_dataset_preparation_v1",
             },
             trainer_id: args.role.trainer_id(),
             trainer_revision: args.role.trainer_revision(),
@@ -413,6 +443,7 @@ fn main() -> Result<()> {
     let artifact_stem = match args.role {
         TrainerRole::Solver => "graph-path",
         TrainerRole::Explorer => "graph-path-explorer",
+        TrainerRole::Verifier => "graph-path-verifier",
     };
     let manifest_path = output_dir.join(format!("{artifact_stem}.manifest.json"));
     let checkpoint_path = output_dir.join(format!("{artifact_stem}.manifest.bpk"));
@@ -435,14 +466,27 @@ fn main() -> Result<()> {
         validation_loss,
         test_graphs: test.len(),
         test_reachable_tasks,
-        test_shortest_paths,
+        test_shortest_paths: if args.role == TrainerRole::Verifier {
+            0
+        } else {
+            test_shortest_paths
+        },
         test_alternative_shortest_paths: if args.role == TrainerRole::Explorer {
             test_shortest_paths
         } else {
             0
         },
+        test_correct_predictions: (args.role == TrainerRole::Verifier)
+            .then_some(test_shortest_paths),
+        test_verifier_accuracy: (args.role == TrainerRole::Verifier)
+            .then_some(test_shortest_paths as f64 / test_reachable_tasks.max(1) as f64),
         same_runner_test_success_rate: test_shortest_paths as f64
             / test_reachable_tasks.max(1) as f64,
+        metric_name: if args.role == TrainerRole::Verifier {
+            "same_runner_verifier_accuracy"
+        } else {
+            "same_runner_test_success_rate"
+        },
         independent_evaluation: false,
         parameter_count,
         training_seconds,
@@ -493,6 +537,12 @@ fn train_updates(
                     (&second, &first)
                 };
                 explorer_loss(model, task, proposal, target, device)?
+            }
+            TrainerRole::Verifier => {
+                let examples = verifier_examples(task)?;
+                let example_index = ((update / train.len()) + task_index) % examples.len();
+                let (proposal, class) = &examples[example_index];
+                verifier_loss(model, task, proposal, *class, device)?
             }
         };
         let scalar = loss.clone().into_scalar::<f32>();
@@ -580,7 +630,7 @@ fn new_model(device: &Device, role: TrainerRole) -> Result<ModularNoesisModel> {
         role.candidate_width(),
         GRAPH_PATH_HIDDEN_WIDTH,
         GRAPH_PATH_MESSAGE_WIDTH,
-        GRAPH_PATH_OUTPUT_WIDTH,
+        role.output_width(),
         device,
     )
 }
@@ -600,8 +650,13 @@ fn make_split(
             attempts <= count.saturating_mul(32).saturating_add(64),
             "could not generate disjoint graph splits within the attempt bound"
         );
-        let task = make_graph(&mut rng);
-        if role == TrainerRole::Explorer && shortest_route_pair(&task).is_err() {
+        let mut task = make_graph(&mut rng);
+        if role == TrainerRole::Verifier {
+            add_verifier_detour(&mut task)?;
+        }
+        if matches!(role, TrainerRole::Explorer | TrainerRole::Verifier)
+            && shortest_route_pair(&task).is_err()
+        {
             continue;
         }
         let identity = digest_json(&task)?;
@@ -636,6 +691,29 @@ fn make_graph(rng: &mut ChaCha8Rng) -> GraphPathTask {
         start: order[0],
         goal: order[count - 1],
     }
+}
+
+fn add_verifier_detour(task: &mut GraphPathTask) -> Result<()> {
+    let mut branches = task
+        .edges
+        .iter()
+        .filter_map(|[from, to]| (*from == task.start).then_some(*to))
+        .collect::<Vec<_>>();
+    branches.sort_unstable();
+    ensure!(
+        branches.len() == 2,
+        "Verifier graph must have two start branches"
+    );
+    let detour = [branches[0], branches[1]];
+    ensure!(
+        task.edges.iter().any(|[from, _]| *from == detour[0])
+            && task.edges.iter().any(|[from, _]| *from == detour[1]),
+        "Verifier detour branches must reach the goal"
+    );
+    task.edges.push(detour);
+    task.edges.sort_unstable();
+    task.edges.dedup();
+    task.validate()
 }
 
 fn dataset_identity(
@@ -850,6 +928,21 @@ fn explorer_training_input(
     )
 }
 
+fn verifier_training_input(
+    task: &GraphPathTask,
+    proposal: &[usize],
+    device: &Device,
+) -> Result<ModularNoesisTrainInput> {
+    let (input, attention) = task.verifier_input(proposal)?;
+    training_input_from(
+        task,
+        input,
+        attention,
+        GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH,
+        device,
+    )
+}
+
 fn training_input_from(
     task: &GraphPathTask,
     input: ModularNoesisInput,
@@ -974,6 +1067,37 @@ fn explorer_loss(
     Ok((weighted_log_success.sum().mean() * -1.0) / target_path.len().saturating_sub(1) as f32)
 }
 
+fn verifier_loss(
+    model: &ModularNoesisModel,
+    task: &GraphPathTask,
+    proposal: &[usize],
+    target_class: usize,
+    device: &Device,
+) -> Result<Tensor<1>> {
+    ensure!(
+        target_class < GRAPH_PATH_VERIFIER_CLASS_COUNT
+            && route_class(task, proposal)? == target_class,
+        "Verifier target class disagrees with the graph-path reference"
+    );
+    let output = model.forward_training(verifier_training_input(task, proposal, device)?)?;
+    let count = task.node_ids.len();
+    ensure!(
+        output.candidate_logits.dims() == [count, GRAPH_PATH_VERIFIER_CLASS_COUNT],
+        "Verifier model output does not match its three-class contract"
+    );
+    let probabilities = activation::softmax(output.candidate_logits, 1);
+    let mut targets = vec![0.0_f32; count * GRAPH_PATH_VERIFIER_CLASS_COUNT];
+    for row in 0..count {
+        targets[row * GRAPH_PATH_VERIFIER_CLASS_COUNT + target_class] = 1.0;
+    }
+    let correct_class_probability = (probabilities
+        * tensor2(targets, [count, GRAPH_PATH_VERIFIER_CLASS_COUNT], device))
+    .sum_dim(1)
+    .clamp_min(1.0e-8)
+    .log();
+    Ok(correct_class_probability.mean() * -1.0)
+}
+
 fn supervised_sources(task: &GraphPathTask) -> Result<Vec<usize>> {
     let (_, weights) = task.shortest_successor_targets()?;
     Ok(weights
@@ -1056,6 +1180,110 @@ fn shortest_route_pair(task: &GraphPathTask) -> Result<[Vec<usize>; 2]> {
     Ok([routes.remove(0), routes.remove(0)])
 }
 
+fn enumerate_simple_paths(task: &GraphPathTask) -> Result<Vec<Vec<usize>>> {
+    task.validate()?;
+    fn visit(
+        task: &GraphPathTask,
+        current: usize,
+        path: &mut Vec<usize>,
+        routes: &mut Vec<Vec<usize>>,
+        expanded: &mut usize,
+    ) -> Result<()> {
+        *expanded = expanded.saturating_add(1);
+        ensure!(
+            *expanded <= 4096,
+            "Verifier route enumeration exceeded its bound"
+        );
+        if current == task.goal {
+            if routes.len() < 64 {
+                routes.push(path.clone());
+            }
+            return Ok(());
+        }
+        if path.len() >= GRAPH_PATH_NODE_LIMIT || routes.len() >= 64 {
+            return Ok(());
+        }
+        let mut successors = task
+            .edges
+            .iter()
+            .filter_map(|[from, to]| (*from == current).then_some(*to))
+            .filter(|next| !path.contains(next))
+            .collect::<Vec<_>>();
+        successors.sort_unstable();
+        for next in successors {
+            path.push(next);
+            visit(task, next, path, routes, expanded)?;
+            path.pop();
+            if routes.len() >= 64 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    let mut routes = Vec::new();
+    let mut expanded = 0;
+    visit(
+        task,
+        task.start,
+        &mut vec![task.start],
+        &mut routes,
+        &mut expanded,
+    )?;
+    routes.sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
+    Ok(routes)
+}
+
+fn route_class(task: &GraphPathTask, path: &[usize]) -> Result<usize> {
+    task.validate()?;
+    let mut visited = BTreeSet::new();
+    let valid = path.len() >= 2
+        && path.len() <= GRAPH_PATH_NODE_LIMIT
+        && path.first() == Some(&task.start)
+        && path.last() == Some(&task.goal)
+        && path
+            .iter()
+            .all(|node| *node < task.node_ids.len() && visited.insert(*node))
+        && path
+            .windows(2)
+            .all(|pair| task.edges.contains(&[pair[0], pair[1]]));
+    if !valid {
+        return Ok(VERIFIER_INVALID_CLASS);
+    }
+    if is_shortest_path_reference(task, path)? {
+        Ok(VERIFIER_SHORTEST_CLASS)
+    } else {
+        Ok(VERIFIER_NON_SHORTEST_CLASS)
+    }
+}
+
+fn verifier_examples(task: &GraphPathTask) -> Result<Vec<(Vec<usize>, usize)>> {
+    let [first, second] = shortest_route_pair(task)?;
+    let routes = enumerate_simple_paths(task)?;
+    let non_shortest = routes
+        .into_iter()
+        .find(|path| path.len() > first.len())
+        .ok_or_else(|| anyhow::anyhow!("Verifier graph has no valid non-shortest route"))?;
+    let invalid = if task.edges.contains(&[task.start, task.goal]) {
+        vec![task.start, task.start, task.goal]
+    } else {
+        vec![task.start, task.goal]
+    };
+    let examples = vec![
+        (first, VERIFIER_SHORTEST_CLASS),
+        (second, VERIFIER_SHORTEST_CLASS),
+        (non_shortest, VERIFIER_NON_SHORTEST_CLASS),
+        (invalid, VERIFIER_INVALID_CLASS),
+    ];
+    for (path, class) in &examples {
+        ensure!(
+            route_class(task, path)? == *class,
+            "Verifier example labels do not match the independent route checker"
+        );
+    }
+    Ok(examples)
+}
+
 fn mean_split_loss(
     model: &ModularNoesisModel,
     tasks: &[GraphPathTask],
@@ -1082,6 +1310,14 @@ fn mean_split_loss(
                     explorer_loss(model, task, &second, &first, device)?.into_scalar::<f32>()
                         as f64,
                 );
+            }
+            TrainerRole::Verifier => {
+                for (proposal, class) in verifier_examples(task)? {
+                    losses.push(
+                        verifier_loss(model, task, &proposal, class, device)?.into_scalar::<f32>()
+                            as f64,
+                    );
+                }
             }
         }
     }
@@ -1148,9 +1384,36 @@ fn evaluate(
                     }
                 }
             }
+            TrainerRole::Verifier => {
+                for (proposal, expected_class) in verifier_examples(task)? {
+                    let (input, attention) = task.verifier_input(&proposal)?;
+                    let state = model.initialize_state(task.node_ids.clone())?;
+                    let output = model.infer_bounded(
+                        &attention,
+                        &[0.0; GRAPH_PATH_MESSAGE_WIDTH],
+                        &input,
+                        state,
+                        REASONING_STEPS,
+                        0.0,
+                    )?;
+                    let advice = task.decode_verifier_advice(&output.candidate_logits)?;
+                    evaluated += 1;
+                    if verifier_advice_class(advice) == expected_class {
+                        shortest += 1;
+                    }
+                }
+            }
         }
     }
     Ok((evaluated, shortest))
+}
+
+fn verifier_advice_class(advice: VerifierAdvice) -> usize {
+    match advice {
+        VerifierAdvice::Invalid => VERIFIER_INVALID_CLASS,
+        VerifierAdvice::ValidButNonShortest => VERIFIER_NON_SHORTEST_CLASS,
+        VerifierAdvice::ValidShortest => VERIFIER_SHORTEST_CLASS,
+    }
 }
 
 /// Separate reference BFS used only for the report. It does not influence
@@ -1265,6 +1528,94 @@ mod tests {
         assert!(is_shortest_path_reference(&task, &second).unwrap());
         let (input, _) = task.explorer_input(&first).unwrap();
         assert_eq!(input.candidate_features.len(), task.node_ids.len() * 2);
+    }
+
+    #[test]
+    fn verifier_examples_cover_three_distinct_assessments_and_exact_route_encoding() {
+        let mut task = make_graph(&mut ChaCha8Rng::seed_from_u64(7752));
+        add_verifier_detour(&mut task).unwrap();
+        let examples = verifier_examples(&task).unwrap();
+        assert_eq!(examples.len(), 4);
+        assert_eq!(examples[0].1, VERIFIER_SHORTEST_CLASS);
+        assert_eq!(examples[1].1, VERIFIER_SHORTEST_CLASS);
+        assert_eq!(examples[2].1, VERIFIER_NON_SHORTEST_CLASS);
+        assert_eq!(examples[3].1, VERIFIER_INVALID_CLASS);
+        assert!(is_shortest_path_reference(&task, &examples[0].0).unwrap());
+        assert!(is_shortest_path_reference(&task, &examples[1].0).unwrap());
+        assert_eq!(
+            route_class(&task, &examples[2].0).unwrap(),
+            VERIFIER_NON_SHORTEST_CLASS
+        );
+        assert_eq!(
+            route_class(&task, &examples[3].0).unwrap(),
+            VERIFIER_INVALID_CLASS
+        );
+        let (input, _) = task.verifier_input(&examples[2].0).unwrap();
+        assert_eq!(
+            input.candidate_features.len(),
+            task.node_ids.len() * GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH
+        );
+        assert_eq!(input.candidate_hypothesis.unwrap().values.len(), 1);
+    }
+
+    #[test]
+    fn verifier_role_trains_and_reloads_an_advisory_artifact() {
+        let seed = 55222;
+        let mut seen = BTreeSet::new();
+        let train =
+            make_split(8, seed ^ 0x0054_5241_494e, &mut seen, TrainerRole::Verifier).unwrap();
+        let validation =
+            make_split(4, seed ^ 0x0056_414c_4944, &mut seen, TrainerRole::Verifier).unwrap();
+        let test =
+            make_split(4, seed ^ 0x0000_5445_5354, &mut seen, TrainerRole::Verifier).unwrap();
+        let dataset =
+            dataset_identity(TrainerRole::Verifier, seed, &train, &validation, &test).unwrap();
+        let device = Device::flex();
+        let train_device = device.clone().autodiff();
+        train_device.seed(seed);
+        let mut model = new_model(&train_device, TrainerRole::Verifier).unwrap();
+        let initial_loss =
+            mean_split_loss(&model, &train, &train_device, TrainerRole::Verifier).unwrap();
+        let args = Args {
+            role: TrainerRole::Verifier,
+            ..test_args(seed, None, None)
+        };
+        let mut optimizer = AdamConfig::new().init();
+        train_updates(
+            &args,
+            &train,
+            &dataset,
+            &train_device,
+            &mut model,
+            &mut optimizer,
+            0,
+            16,
+            16,
+        )
+        .unwrap();
+        let trained_loss =
+            mean_split_loss(&model, &train, &train_device, TrainerRole::Verifier).unwrap();
+        assert!(initial_loss.is_finite() && trained_loss.is_finite());
+        let valid_model = model.valid();
+        let checkpoint = checkpoint_bytes(&valid_model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "graph-path-verifier-training-test",
+            NoesisMechanism::Verifier,
+            &valid_model,
+            16,
+            &checkpoint,
+        );
+        manifest.task_schema_id = Some(GRAPH_PATH_VERIFIER_SCHEMA_ID.into());
+        let manifest_bytes = manifest.to_json_bytes().unwrap();
+        let loaded = LoadedModularNoesis::load_bytes(&manifest_bytes, &checkpoint, device).unwrap();
+        let (evaluated, correct) = evaluate(&loaded, &test, TrainerRole::Verifier).unwrap();
+        assert_eq!(evaluated, test.len() * 4);
+        assert!(correct <= evaluated);
+        assert!(
+            mean_split_loss(&model, &validation, &train_device, TrainerRole::Verifier)
+                .unwrap()
+                .is_finite()
+        );
     }
 
     #[test]

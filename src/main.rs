@@ -2197,6 +2197,34 @@ async fn validate_training_runner_descriptor(
             );
             Ok(())
         }
+        Some(cogfabric::store::training_jobs::NOESIS_GRAPH_VERIFIER_TRAINER_ID) => {
+            let descriptor: NoesisGraphPathRunnerDescriptor = serde_json::from_value(value)?;
+            anyhow::ensure!(
+                descriptor.format_version == 1
+                    && descriptor.trainer_id
+                        == cogfabric::store::training_jobs::NOESIS_GRAPH_VERIFIER_TRAINER_ID
+                    && descriptor.trainer_revision
+                        == cogfabric::store::training_jobs::NOESIS_GRAPH_VERIFIER_TRAINER_REVISION
+                    && descriptor.architecture_id
+                        == cogfabric::store::training_jobs::NOESIS_ROLE_ARCHITECTURE_ID
+                    && descriptor.architecture_revision == "2"
+                    && descriptor.task_schema_id
+                        == cogfabric::store::training_jobs::NOESIS_GRAPH_VERIFIER_SCHEMA_ID
+                    && descriptor.role == "verifier"
+                    && descriptor.capability == "path.assess"
+                    && descriptor.device == "flex-cpu"
+                    && descriptor.parameter_count
+                        == cogfabric::store::training_jobs::NOESIS_GRAPH_VERIFIER_PARAMETER_COUNT
+                            as usize
+                    && descriptor.max_nodes == 64
+                    && descriptor.max_edges == 256
+                    && descriptor.max_graphs_per_split == 2_000
+                    && descriptor.max_optimizer_updates == 20_000
+                    && descriptor.supports_resume,
+                "Training runner descriptor does not match the reviewed graph Verifier contract"
+            );
+            Ok(())
+        }
         Some(cogfabric::store::training_jobs::NOESIS_GRAPH_CRITIC_TRAINER_ID) => {
             let descriptor: NoesisGraphCriticRunnerDescriptor = serde_json::from_value(value)?;
             anyhow::ensure!(
@@ -2389,11 +2417,18 @@ fn validate_noesis_runner_descriptor(value: Value) -> Result<()> {
     Ok(())
 }
 
-fn load_selected_waypoint_planner(engine: Engine, store: &Store, cfg: &Config) -> Result<Engine> {
+fn load_selected_native_noesis_candidates(
+    engine: Engine,
+    store: &Store,
+    cfg: &Config,
+) -> Result<Engine> {
     use cogfabric_jev_model::modular_noesis::NoesisMechanism;
 
     let mut candidates = std::collections::BTreeMap::new();
     for (capability, role, mechanism) in [
+        ("path.solve", "solver", NoesisMechanism::Solver),
+        ("path.explore", "explorer", NoesisMechanism::Explorer),
+        ("path.assess", "verifier", NoesisMechanism::Verifier),
         ("waypoint.plan", "planner", NoesisMechanism::Planner),
         ("waypoint.reflect", "reflector", NoesisMechanism::Reflector),
     ] {
@@ -2492,16 +2527,20 @@ fn validate_noesis_checkpoint_for_job(
                     metadata.pair_run_sha256.is_none()
                 }
                 Some(TrainingJobConfig::NoesisGraphPath { task_schema_id, .. }) => {
-                    let (trainer_id, expected_schema) = if job.spec.role == "solver" {
-                        (
+                    let (trainer_id, expected_schema) = match job.spec.role.as_str() {
+                        "solver" => (
                             cogfabric::store::training_jobs::NOESIS_GRAPH_PATH_TRAINER_ID,
                             cogfabric::store::training_jobs::NOESIS_GRAPH_PATH_SCHEMA_ID,
-                        )
-                    } else {
-                        (
+                        ),
+                        "explorer" => (
                             cogfabric::store::training_jobs::NOESIS_GRAPH_EXPLORER_TRAINER_ID,
                             cogfabric::store::training_jobs::NOESIS_GRAPH_EXPLORER_SCHEMA_ID,
-                        )
+                        ),
+                        "verifier" => (
+                            cogfabric::store::training_jobs::NOESIS_GRAPH_VERIFIER_TRAINER_ID,
+                            cogfabric::store::training_jobs::NOESIS_GRAPH_VERIFIER_SCHEMA_ID,
+                        ),
+                        _ => ("", ""),
                     };
                     metadata.pair_run_sha256.is_none()
                         && metadata.teacher_model_sha256.is_none()
@@ -3357,7 +3396,7 @@ fn finish_durable_noesis_graph_path_job(
                 cogfabric::store::training_jobs::NOESIS_GRAPH_PATH_PARAMETER_COUNT,
                 "graph-path",
             )
-        } else {
+        } else if job.spec.role == "explorer" {
             (
                 "explorer",
                 "path.explore",
@@ -3367,6 +3406,16 @@ fn finish_durable_noesis_graph_path_job(
                 cogfabric::store::training_jobs::NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT,
                 "graph-path-explorer",
             )
+        } else {
+            (
+                "verifier",
+                "path.assess",
+                cogfabric::store::training_jobs::NOESIS_GRAPH_VERIFIER_TRAINER_ID,
+                cogfabric::store::training_jobs::NOESIS_GRAPH_VERIFIER_TRAINER_REVISION,
+                cogfabric::store::training_jobs::NOESIS_GRAPH_VERIFIER_SCHEMA_ID,
+                cogfabric::store::training_jobs::NOESIS_GRAPH_VERIFIER_PARAMETER_COUNT,
+                "graph-path-verifier",
+            )
         };
     let number = |value: &Value, field: &str| -> Result<u64> {
         value
@@ -3375,7 +3424,12 @@ fn finish_durable_noesis_graph_path_job(
             .ok_or_else(|| anyhow!("Graph-path report is missing integer field {field}"))
     };
     let expected_updates = u64::from(job.spec.max_epochs) * u64::from(train_graphs);
-    let expected_evaluations = u64::from(test_graphs) * if role == "explorer" { 2 } else { 1 };
+    let expected_evaluations = u64::from(test_graphs)
+        * match role {
+            "explorer" => 2,
+            "verifier" => 4,
+            _ => 1,
+        };
     let identity = report
         .get("dataset")
         .ok_or_else(|| anyhow!("Graph-path report has no dataset identity"))?;
@@ -3403,6 +3457,10 @@ fn finish_durable_noesis_graph_path_job(
             && number(report, "test_graphs")? == u64::from(test_graphs)
             && number(report, "test_reachable_tasks")? == expected_evaluations
             && number(report, "test_shortest_paths")? <= expected_evaluations
+            && (role != "verifier"
+                || (number(report, "test_correct_predictions")? <= expected_evaluations
+                    && report.get("metric_name").and_then(Value::as_str)
+                        == Some("same_runner_verifier_accuracy")))
             && report
                 .get("independent_evaluation")
                 .and_then(Value::as_bool)
@@ -3421,9 +3479,18 @@ fn finish_durable_noesis_graph_path_job(
             && number(identity, "test_graphs")? == u64::from(test_graphs),
         "Graph-path report does not match the durable job pins"
     );
-    let metric_name = "same_runner_test_success_rate";
+    let metric_name = if role == "verifier" {
+        "same_runner_verifier_accuracy"
+    } else {
+        "same_runner_test_success_rate"
+    };
+    let metric_field = if role == "verifier" {
+        "same_runner_test_success_rate"
+    } else {
+        metric_name
+    };
     let metric_value = report
-        .get(metric_name)
+        .get(metric_field)
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
         .ok_or_else(|| anyhow!("Graph-path report has an invalid held-out metric"))?;
@@ -3442,10 +3509,10 @@ fn finish_durable_noesis_graph_path_job(
     anyhow::ensure!(
         loaded.manifest.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
             && loaded.manifest.mechanism
-                == if role == "solver" {
-                    cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver
-                } else {
-                    cogfabric_jev_model::modular_noesis::NoesisMechanism::Explorer
+                == match role {
+                    "solver" => cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver,
+                    "explorer" => cogfabric_jev_model::modular_noesis::NoesisMechanism::Explorer,
+                    _ => cogfabric_jev_model::modular_noesis::NoesisMechanism::Verifier,
                 }
             && loaded.manifest.task_schema_id.as_deref() == Some(task_schema_id)
             && loaded.manifest.training_steps == expected_updates
@@ -3475,7 +3542,7 @@ fn finish_durable_noesis_graph_path_job(
         "test_split_sha256":job.spec.test_split_sha256,
     });
     let evaluation_bytes = serde_json::to_vec(&json!({
-        "evaluator_id":if role == "solver" { "noesis_graph_path.same_runner_bfs.v1" } else { "noesis_graph_explorer.same_runner_alternative_path.v1" },
+        "evaluator_id":match role { "solver" => "noesis_graph_path.same_runner_bfs.v1", "explorer" => "noesis_graph_explorer.same_runner_alternative_path.v1", _ => "noesis_graph_verifier.same_runner_route_assessment.v1" },
         "evaluator_independent":false,
         "held_out_examples":expected_evaluations,
         "metric_name":metric_name,
@@ -3489,10 +3556,10 @@ fn finish_durable_noesis_graph_path_job(
         artifact_bytes: artifact_bytes.len() as u64,
         evaluation_sha256: format!("{:x}", Sha256::digest(&evaluation_bytes)),
         evaluation_bytes: evaluation_bytes.len() as u64,
-        evaluator_id: if role == "solver" {
-            "noesis_graph_path.same_runner_bfs.v1".into()
-        } else {
-            "noesis_graph_explorer.same_runner_alternative_path.v1".into()
+        evaluator_id: match role {
+            "solver" => "noesis_graph_path.same_runner_bfs.v1".into(),
+            "explorer" => "noesis_graph_explorer.same_runner_alternative_path.v1".into(),
+            _ => "noesis_graph_verifier.same_runner_route_assessment.v1".into(),
         },
         held_out_examples: u32::try_from(expected_evaluations)?,
         metric_name: metric_name.into(),
@@ -5756,7 +5823,9 @@ fn noesis_graph_path_spec_from_preparation(
         NOESIS_GRAPH_EXPLORER_SCHEMA_ID, NOESIS_GRAPH_EXPLORER_TRAINER_ID,
         NOESIS_GRAPH_EXPLORER_TRAINER_REVISION, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
         NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID,
-        NOESIS_GRAPH_PATH_TRAINER_REVISION, NOESIS_ROLE_ARCHITECTURE_ID,
+        NOESIS_GRAPH_PATH_TRAINER_REVISION, NOESIS_GRAPH_VERIFIER_PARAMETER_COUNT,
+        NOESIS_GRAPH_VERIFIER_SCHEMA_ID, NOESIS_GRAPH_VERIFIER_TRAINER_ID,
+        NOESIS_GRAPH_VERIFIER_TRAINER_REVISION, NOESIS_ROLE_ARCHITECTURE_ID,
     };
 
     let (experiment, role, capability, trainer_id, trainer_revision, schema_id, parameters) =
@@ -5770,7 +5839,7 @@ fn noesis_graph_path_spec_from_preparation(
                 NOESIS_GRAPH_PATH_SCHEMA_ID,
                 NOESIS_GRAPH_PATH_PARAMETER_COUNT,
             )
-        } else {
+        } else if report.role == "explorer" {
             (
                 "jev_noesis_graph_explorer_dataset_preparation_v1",
                 "explorer",
@@ -5779,6 +5848,16 @@ fn noesis_graph_path_spec_from_preparation(
                 NOESIS_GRAPH_EXPLORER_TRAINER_REVISION,
                 NOESIS_GRAPH_EXPLORER_SCHEMA_ID,
                 NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT,
+            )
+        } else {
+            (
+                "jev_noesis_graph_verifier_dataset_preparation_v1",
+                "verifier",
+                "path.assess",
+                NOESIS_GRAPH_VERIFIER_TRAINER_ID,
+                NOESIS_GRAPH_VERIFIER_TRAINER_REVISION,
+                NOESIS_GRAPH_VERIFIER_SCHEMA_ID,
+                NOESIS_GRAPH_VERIFIER_PARAMETER_COUNT,
             )
         };
 
@@ -5802,7 +5881,7 @@ fn noesis_graph_path_spec_from_preparation(
             && report.dataset.test_graphs == report.test_graphs
             && report.max_optimizer_updates == expected_updates
             && report.parameter_count == parameters,
-        "Dataset-preparation report does not match the pinned graph Solver or Explorer contract"
+        "Dataset-preparation report does not match the pinned graph Solver, Explorer, or Verifier contract"
     );
     let learning_rate_micros = report.learning_rate * 1_000_000.0;
     anyhow::ensure!(
@@ -7365,6 +7444,16 @@ async fn run_cli() -> Result<()> {
                             *max_wall_seconds,
                         )?)
                     }
+                    Some("jev_noesis_graph_verifier_dataset_preparation_v1") => {
+                        let report: NoesisGraphPathPreparationReport =
+                            serde_json::from_value(parsed)?;
+                        Some(noesis_graph_path_spec_from_preparation(
+                            report,
+                            source.clone(),
+                            license.clone(),
+                            *max_wall_seconds,
+                        )?)
+                    }
                     Some("jev_noesis_graph_critic_dataset_preparation_v1") => {
                         let report: NoesisGraphCriticPreparationReport =
                             serde_json::from_value(parsed)?;
@@ -8266,7 +8355,7 @@ async fn run_cli() -> Result<()> {
     store::bootstrap(&store)?;
     let engine = Engine::new(cfg.clone(), store.clone());
     let engine = if matches!(&cli.command, Command::Ask { .. } | Command::Serve { .. }) {
-        load_selected_waypoint_planner(engine, store.as_ref(), &cfg)?
+        load_selected_native_noesis_candidates(engine, store.as_ref(), &cfg)?
     } else {
         engine
     };
@@ -9601,6 +9690,44 @@ mod training_preparation_tests {
         assert!(noesis_graph_path_spec_from_preparation(
             malformed,
             "authored-fixture".into(),
+            "CC0".into(),
+            3600,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn graph_verifier_preparation_builds_a_strict_advisory_job() {
+        let mut report = graph_path_report();
+        report.experiment = "jev_noesis_graph_verifier_dataset_preparation_v1".into();
+        report.trainer_id = "jev_lab.noesis_graph_verifier".into();
+        report.trainer_revision = "0.1.0".into();
+        report.task_schema_id = "jev.noesis.graph64-path-verifier/v1".into();
+        report.role = "verifier".into();
+        report.capability = "path.assess".into();
+        report.parameter_count = 11_254;
+        let spec = noesis_graph_path_spec_from_preparation(
+            report,
+            "generated-fixture".into(),
+            "CC0".into(),
+            3600,
+        )
+        .unwrap();
+        spec.validate().unwrap();
+        assert_eq!(spec.capability, "path.assess");
+        assert_eq!(spec.role, "verifier");
+        assert_eq!(spec.max_updates, 16);
+        assert!(matches!(
+            spec.trainer_config,
+            Some(TrainingJobConfig::NoesisGraphPath { task_schema_id, .. })
+                if task_schema_id == "jev.noesis.graph64-path-verifier/v1"
+        ));
+
+        let mut invalid = graph_path_report();
+        invalid.role = "verifier".into();
+        assert!(noesis_graph_path_spec_from_preparation(
+            invalid,
+            "generated-fixture".into(),
             "CC0".into(),
             3600,
         )

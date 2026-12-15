@@ -47,6 +47,10 @@ fn inactive_native_candidate_options(
                     cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID
                         .to_owned(),
                 ),
+                "path.assess" => Some(
+                    cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_SCHEMA_ID
+                        .to_owned(),
+                ),
                 "waypoint.plan" => Some(
                     cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID
                         .to_owned(),
@@ -325,6 +329,12 @@ fn native_gap_profile(
             noesis_architecture,
             "2",
         )),
+        "path.assess" => Some((
+            "verifier",
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_SCHEMA_ID,
+            noesis_architecture,
+            "2",
+        )),
         "path.critic" => Some((
             "critic",
             cogfabric_jev_model::graph_path_schema::GRAPH_PATH_CRITIC_SCHEMA_ID,
@@ -531,6 +541,16 @@ mod tests {
             Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID)
         );
 
+        let mut graph_verifier = native_candidate("graph-verifier", "path.assess", "inactive");
+        graph_verifier.role = "verifier".into();
+        let verifier_options = inactive_native_candidate_options([graph_verifier], "path.assess");
+        assert_eq!(verifier_options.len(), 1);
+        assert_eq!(verifier_options[0].role, "verifier");
+        assert_eq!(
+            verifier_options[0].task_schema_id.as_deref(),
+            Some(cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_SCHEMA_ID)
+        );
+
         let mut waypoint_planner =
             native_candidate("waypoint-planner", "waypoint.plan", "inactive");
         waypoint_planner.role = "planner".into();
@@ -616,6 +636,15 @@ mod tests {
             Some((
                 "explorer",
                 cogfabric_jev_model::graph_path_schema::GRAPH_PATH_EXPLORER_SCHEMA_ID,
+                cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID,
+                "2"
+            ))
+        );
+        assert_eq!(
+            native_gap_profile("path.assess"),
+            Some((
+                "verifier",
+                cogfabric_jev_model::graph_path_schema::GRAPH_PATH_VERIFIER_SCHEMA_ID,
                 cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID,
                 "2"
             ))

@@ -7,6 +7,8 @@ use crate::store::training_jobs::{
     NOESIS_GRAPH_EXPLORER_SCHEMA_ID, NOESIS_GRAPH_EXPLORER_TRAINER_ID,
     NOESIS_GRAPH_EXPLORER_TRAINER_REVISION, NOESIS_GRAPH_PATH_PARAMETER_COUNT,
     NOESIS_GRAPH_PATH_SCHEMA_ID, NOESIS_GRAPH_PATH_TRAINER_ID, NOESIS_GRAPH_PATH_TRAINER_REVISION,
+    NOESIS_GRAPH_VERIFIER_PARAMETER_COUNT, NOESIS_GRAPH_VERIFIER_SCHEMA_ID,
+    NOESIS_GRAPH_VERIFIER_TRAINER_ID, NOESIS_GRAPH_VERIFIER_TRAINER_REVISION,
     NOESIS_PAIR_PARAMETER_COUNT, NOESIS_ROLE_ARCHITECTURE_ID, NOESIS_ROLE_PARAMETER_COUNT,
     NOESIS_ROLE_TRAINER_ID, NOESIS_WAYPOINT_PLANNER_PARAMETER_COUNT,
     NOESIS_WAYPOINT_PLANNER_SCHEMA_ID, NOESIS_WAYPOINT_PLANNER_TRAINER_ID,
@@ -231,6 +233,35 @@ fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
                     && spec.max_trainable_parameters == NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT
                     && spec.max_cuda_vram_bytes == 0,
                 "Graph Explorer requirement does not match its reviewed trainer and resource profile"
+            );
+        }
+        (
+            "path.assess",
+            "verifier",
+            Some(TrainingJobConfig::NoesisGraphPath {
+                train_graphs,
+                validation_graphs,
+                test_graphs,
+                task_schema_id,
+                ..
+            }),
+        ) => {
+            let expected_updates = train_graphs
+                .checked_mul(spec.max_epochs)
+                .ok_or_else(|| anyhow::anyhow!("Expert requirement update count overflow"))?;
+            ensure!(
+                spec.trainer_id == NOESIS_GRAPH_VERIFIER_TRAINER_ID
+                    && spec.trainer_revision == NOESIS_GRAPH_VERIFIER_TRAINER_REVISION
+                    && spec.architecture_id == NOESIS_ROLE_ARCHITECTURE_ID
+                    && spec.architecture_revision == "2"
+                    && task_schema_id == NOESIS_GRAPH_VERIFIER_SCHEMA_ID
+                    && (8..=2_000).contains(train_graphs)
+                    && (4..=2_000).contains(validation_graphs)
+                    && (4..=2_000).contains(test_graphs)
+                    && spec.max_updates == expected_updates
+                    && spec.max_trainable_parameters == NOESIS_GRAPH_VERIFIER_PARAMETER_COUNT
+                    && spec.max_cuda_vram_bytes == 0,
+                "Graph Verifier requirement does not match its reviewed trainer and resource profile"
             );
         }
         (

@@ -2,14 +2,23 @@
 
 ## Native Noesis Verifier contract — 2026-12-15
 
-The shared model enum now reserves an independent `Verifier` mechanism. A
-candidate-conditioned graph-path contract pins the verifier schema, role,
-feature dimensions and three advisory classes. Its bounded node-by-position
-route tensor preserves order and repeated visits, while the typed route
-proposal remains available as evidence. This is interface and artifact-validation
-groundwork only: there is no verifier training job or ordinary Engine route;
-compiled Rust criteria remain the only acceptance authority. See the
-implementation matrix for exact tests and outstanding lifecycle work.
+The graph-path Verifier now has a distinct trainable objective, deterministic
+prepare/train/evaluate runner, resumable optimizer checkpoint, durable CPU job
+profile, exact `path.assess` requirement and gap-selection route. A trained
+artifact can be registered inactive and explicitly selected. Ask/Serve load
+selected graph roles; Engine invokes a selected Verifier on the Solver route
+under the task's call, cycle, wall-time and resource limits. Its three-class
+prediction is recorded as untrusted advice and cannot change the route or
+replace the compiled shortest-path checker.
+
+Evidence: `tests/noesis_graph_verifier_lifecycle_cli.rs` passed a real seed
+24680, 8/4/4-graph, one-epoch CPU training job through durable registration,
+gap selection and native Engine inference. The 16-example same-runner held-out
+accuracy was 0.25, below the one-third uniform-class rate; evaluation is not
+independent and does not demonstrate useful competence. This remains an
+experimental graph-specific role, not a general-purpose Verifier. The compiled
+Rust criterion remains the only acceptance authority. See the implementation
+matrix for exact boundaries and outstanding lifecycle work.
 
 ## Ordered-waypoint Planner task contract — 2026-12-14
 

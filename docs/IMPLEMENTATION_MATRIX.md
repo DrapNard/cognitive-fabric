@@ -2,21 +2,31 @@
 
 ## Native Noesis Verifier contract — 2026-12-15
 
-**Status: Partial.** `NoesisMechanism::Verifier` and the graph-path
-`jev.noesis.graph64-path-verifier/v1` artifact contract now define a separate
-advisory role. `GraphPathTask::verifier_input` binds the exact Solver route and
-encodes a bounded node-by-position route tensor preserving exact order and
-repeated visits; a typed
-three-class decoder reports invalid, valid-non-shortest, or valid-shortest
-advice. Model tests cover ordered/repeated route evidence, malformed bounds,
-class decoding, and artifact role/dimension mismatch. The API explicitly keeps
-this advice separate from compiled acceptance. The Verifier has **no dedicated
-training objective, durable training-job profile, capability-gap mapping,
-candidate selection route, or Engine inference integration yet**; this schema
-work does not constitute a trained or operational Verifier.
+**Status: Experimental (graph-specific).** The native graph-path Verifier has
+an exact candidate-conditioned route schema, a three-class advisory objective,
+deterministic split preparation, CPU training/evaluation and resumable optimizer
+checkpoints. The durable `NoesisGraphPath` job contract, runner descriptor,
+checkpoint validation, completion report, inactive candidate registration,
+`path.assess` requirement and exact capability-gap selection are wired. Ask and
+Serve load the selected graph role; Engine runs Verifier inference within the
+task call/cycle/resource budget and records candidate, selection, artifact,
+input and output hashes. Neural advice is marked untrusted and cannot alter the
+route or grant authority. The compiled shortest-path checker still runs and
+alone determines acceptance.
 
-Relevant files: `crates/cogfabric-jev-model/src/modular_noesis.rs` and
-`crates/cogfabric-jev-model/src/graph_path_schema.rs`.
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Bind an exact graph route, role, schema and advisory output | Implemented | `GraphPathTask::verifier_input`, the `Verifier` manifest contract and candidate schema checks pin ordered/repeated route input and three output classes; malformed role/schema/dimensions are rejected | This schema is only for bounded directed graph paths, not a general Verifier |
+| Prepare, train and resume a native Verifier artifact | Experimental | `research/jev-lab/src/bin/noesis_graph_path.rs --role verifier` trains autodiff cross-entropy over shortest, longer-valid and invalid proposals; checkpoint and split identity are pinned; a CPU run completed 8 updates | The 16-example same-runner held-out score was 0.25, below the one-third uniform-class rate; evaluation is not independent and competence is unproven |
+| Complete durable training, inactive registration and gap selection | Implemented experimentally | `tests/noesis_graph_verifier_lifecycle_cli.rs` completes a real 8/4/4-graph job, registers its artifact inactive, selects it only from the exact `path.assess` gap and confirms selection grants no permissions | Broader automated Expert Factory dispatch and independent evaluation remain incomplete |
+| Run a selected Verifier in native Engine execution | Experimental | The lifecycle test loads the selected real artifact with a graph Solver; `native_graph_path_verifier_advice` records the advice and the `compiled_criterion/v1` event still controls acceptance; task call/cycle assertions pass | No useful learned competence is demonstrated; other Noesis tasks and general Verifier roles are not covered |
+
+Relevant files: `crates/cogfabric-jev-model/src/modular_noesis.rs`,
+`crates/cogfabric-jev-model/src/graph_path_schema.rs`, `src/engine.rs`,
+`src/security.rs`, `src/gaps.rs`, `src/store/training_jobs.rs`,
+`src/store/expert_requirements.rs`, `src/store/native_candidates.rs`,
+`research/jev-lab/src/bin/noesis_graph_path.rs`, and
+`tests/noesis_graph_verifier_lifecycle_cli.rs`.
 
 ## Praxis graph-path dispatch contract — 2026-12-14
 
@@ -10274,7 +10284,7 @@ The recorded earlier Planner run used runner SHA-256 `557b9a9f4566afed3cf780ad30
 
 | Requirement | Status | Evidence | Remaining work |
 | --- | --- | --- | --- |
-| Offer task-schema-pinned native candidates for exact gaps | Implemented for `maze.solve`, `path.solve`, `path.explore`, `path.critic`, `waypoint.plan`, `waypoint.reflect`, `maze.executor.dispatch.v1`, and `path.executor.dispatch.v1` | `src/gaps.rs` maps each capability to its exact role, observation/task schema, architecture ID and revision; incompatible identity, active state, or unverified candidate metadata fails closed | Other task schemas and generic expert capabilities still need reviewed mappings |
+| Offer task-schema-pinned native candidates for exact gaps | Implemented for `maze.solve`, `path.solve`, `path.explore`, `path.assess`, `path.critic`, `waypoint.plan`, `waypoint.reflect`, `maze.executor.dispatch.v1`, and `path.executor.dispatch.v1` | `src/gaps.rs` maps each capability to its exact role, observation/task schema, architecture ID and revision; incompatible identity, active state, or unverified candidate metadata fails closed | Other task schemas and generic expert capabilities still need reviewed mappings |
 | Select a completed candidate from the gap that requested it | Implemented for the listed Noesis and Praxis profiles | `select_native_candidate_from_gap` requires `model.select`, explicit approval and expected current revision; `Store` revalidates the candidate bundle and exact gap event checksum in the append-only selection transaction. Praxis maze-dispatch integration test selects only from its recorded gap; payload remains `verified=false`, permissions remain absent, and selection still requires a separate load | Selection does not itself load the process or establish competence; the operator must separately load the explicit current pin |
 | Detect a missing waypoint Planner during ordinary task admission | Implemented | Engine records `capability_gap` for exact `waypoint.plan` schema when a valid waypoint task arrives without a matching selected Planner; the fail-closed regression passes that recorded event to the gap preparation API | Automated requirement creation, dataset preparation and training are not launched without operator review; this mechanism is currently specific to the waypoint task contract |
 | Execute the selected gap candidate on a later task | Experimental | `completed_waypoint_planner_job_selects_from_gap_and_executes_later_task` registers a completed fixture job, selects through the recorded gap, loads the current selection, and confirms the following task trace carries the candidate and selection pins under bounded inference and Rust verification | Fixture weights validate wiring only; the actual CPU artifact scored 0/8 held-out routes |
