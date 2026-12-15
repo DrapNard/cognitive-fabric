@@ -2368,6 +2368,7 @@ fn role_salt(mechanism: NoesisMechanism) -> u64 {
         NoesisMechanism::Explorer => 0x53,
         NoesisMechanism::Planner => 0x54,
         NoesisMechanism::Reflector => 0x55,
+        NoesisMechanism::Verifier => 0x56,
     }
 }
 

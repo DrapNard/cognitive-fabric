@@ -31,7 +31,7 @@ pub const MODULAR_NOESIS_INPUT_SCHEMA_VERSION: u16 = 2;
 /// execution must require this exact identifier before adapting inputs.
 pub const MODULAR_NOESIS_MAZE4X4_SOLVER_SCHEMA_ID: &str = "jev.noesis.maze4x4-solver/v1";
 
-/// Separate trainable policies for the five Noesis responsibilities. Each
+/// Separate trainable policies for the six Noesis responsibilities. Each
 /// artifact has its own Arche weights; modules can be trained or replaced
 /// independently while retaining one observation/message contract.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -42,6 +42,7 @@ pub enum NoesisMechanism {
     Explorer,
     Planner,
     Reflector,
+    Verifier,
 }
 
 impl NoesisMechanism {
@@ -52,6 +53,7 @@ impl NoesisMechanism {
             Self::Explorer => "explorer",
             Self::Planner => "planner",
             Self::Reflector => "reflector",
+            Self::Verifier => "verifier",
         }
     }
 }
@@ -234,6 +236,18 @@ impl ModularNoesisInput {
             ensure!(
                 self.candidate_hypothesis.is_some(),
                 "Critic input must include the exact typed candidate"
+            );
+        }
+        if mechanism == NoesisMechanism::Verifier {
+            ensure!(
+                self.candidate_hypothesis.as_ref().is_some_and(|candidate| {
+                    candidate.origin == NoesisMechanism::Solver
+                        && matches!(
+                            candidate.values.as_slice(),
+                            [StructuredValue::IntegerVector(_)]
+                        )
+                }),
+                "Verifier input must include the exact typed Solver route"
             );
         }
         if let Some(candidate) = &self.candidate_hypothesis {
@@ -1103,6 +1117,18 @@ impl ModularNoesisManifest {
                                 == super::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH
                             && self.output_width
                                 == super::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH)
+                        || (schema_id == super::graph_path_schema::GRAPH_PATH_VERIFIER_SCHEMA_ID
+                            && self.mechanism == NoesisMechanism::Verifier
+                            && self.observation_width
+                                == super::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH
+                            && self.candidate_width
+                                == super::graph_path_schema::GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH
+                            && self.hidden_width
+                                == super::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH
+                            && self.message_width
+                                == super::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH
+                            && self.output_width
+                                == super::graph_path_schema::GRAPH_PATH_VERIFIER_CLASS_COUNT)
                         || (schema_id == super::waypoint6x6_schema::WAYPOINT6X6_PLANNER_SCHEMA_ID
                             && self.mechanism == NoesisMechanism::Planner
                             && self.observation_width
@@ -1704,6 +1730,38 @@ mod tests {
         assert!(manifest.to_json_bytes().is_ok());
         let mut wrong_width = manifest.clone();
         wrong_width.candidate_width = super::super::graph_path_schema::GRAPH_PATH_CANDIDATE_WIDTH;
+        assert!(wrong_width.to_json_bytes().is_err());
+        let mut wrong_role = manifest;
+        wrong_role.mechanism = NoesisMechanism::Solver;
+        assert!(wrong_role.to_json_bytes().is_err());
+    }
+
+    #[test]
+    fn graph_path_verifier_schema_has_an_advisory_only_artifact_contract() {
+        let device = Device::flex();
+        let model = ModularNoesisModel::new(
+            NoesisMechanism::Verifier,
+            super::super::graph_path_schema::GRAPH_PATH_OBSERVATION_WIDTH,
+            super::super::graph_path_schema::GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH,
+            super::super::graph_path_schema::GRAPH_PATH_HIDDEN_WIDTH,
+            super::super::graph_path_schema::GRAPH_PATH_MESSAGE_WIDTH,
+            super::super::graph_path_schema::GRAPH_PATH_VERIFIER_CLASS_COUNT,
+            &device,
+        )
+        .unwrap();
+        let checkpoint = checkpoint_bytes(&model).unwrap();
+        let mut manifest = ModularNoesisManifest::for_model(
+            "graph-path-verifier-test",
+            NoesisMechanism::Verifier,
+            &model,
+            1,
+            &checkpoint,
+        );
+        manifest.task_schema_id =
+            Some(super::super::graph_path_schema::GRAPH_PATH_VERIFIER_SCHEMA_ID.to_owned());
+        assert!(manifest.to_json_bytes().is_ok());
+        let mut wrong_width = manifest.clone();
+        wrong_width.output_width = super::super::graph_path_schema::GRAPH_PATH_OUTPUT_WIDTH;
         assert!(wrong_width.to_json_bytes().is_err());
         let mut wrong_role = manifest;
         wrong_role.mechanism = NoesisMechanism::Solver;

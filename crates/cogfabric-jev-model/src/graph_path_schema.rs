@@ -12,6 +12,8 @@ use std::collections::{BTreeSet, VecDeque};
 pub const GRAPH_PATH_SCHEMA_ID: &str = "jev.noesis.graph64-shortest-path/v1";
 /// Separate artifact contract for a candidate-conditioned graph-path Explorer.
 pub const GRAPH_PATH_EXPLORER_SCHEMA_ID: &str = "jev.noesis.graph64-path-explorer/v1";
+/// Candidate-conditioned advisory assessment contract for graph-path Verifier.
+pub const GRAPH_PATH_VERIFIER_SCHEMA_ID: &str = "jev.noesis.graph64-path-verifier/v1";
 /// Separate artifact contract for a learned Critic inspecting a graph-path
 /// proposal. It must not be used by Solver artifacts or Maze4x4 candidates.
 pub const GRAPH_PATH_CRITIC_SCHEMA_ID: &str = "jev.noesis.graph64-shortest-path-critic/v1";
@@ -23,6 +25,11 @@ pub const GRAPH_PATH_CRITIC_CANDIDATE_WIDTH: usize = 2;
 /// Explorer sees the proposed route as membership and normalized position
 /// features for each graph node.
 pub const GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH: usize = 2;
+/// Each node receives a 64-position bit vector, preserving route order and
+/// repeated nodes for every bounded proposal.
+pub const GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH: usize = GRAPH_PATH_NODE_LIMIT;
+/// Advisory classes: invalid, valid but non-shortest, and valid shortest.
+pub const GRAPH_PATH_VERIFIER_CLASS_COUNT: usize = 3;
 pub const GRAPH_PATH_OUTPUT_WIDTH: usize = GRAPH_PATH_NODE_LIMIT;
 /// Fixed recurrent state width for graph-path Solver artifacts. Pinning these
 /// widths in the task schema keeps serialized artifacts and runners compatible.
@@ -197,6 +204,69 @@ impl GraphPathTask {
         ))
     }
 
+    /// Encode a bounded route proposal for the trainable Verifier. This is
+    /// only an advisory input: the Engine's compiled criterion remains the
+    /// authority for accepting a result.
+    pub fn verifier_input(&self, proposed_path: &[usize]) -> Result<(ModularNoesisInput, Vec<u8>)> {
+        use super::modular_noesis::{NoesisMechanism, StructuredValue, TypedHypothesis};
+
+        self.validate()?;
+        ensure!(
+            !proposed_path.is_empty()
+                && proposed_path.len() <= GRAPH_PATH_NODE_LIMIT
+                && proposed_path.iter().all(|node| *node < self.node_ids.len()),
+            "Graph-path Verifier proposal exceeds its bounded node vocabulary"
+        );
+        let (observation, attention_mask) = self.observation(self.start)?;
+        let mut candidate_features =
+            vec![0.0_f32; self.node_ids.len() * GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH];
+        for (position, node) in proposed_path.iter().copied().enumerate() {
+            let offset = node * GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH;
+            candidate_features[offset + position] = 1.0;
+        }
+        let candidate = TypedHypothesis {
+            id: "graph-path-verifier-proposal".into(),
+            values: vec![StructuredValue::IntegerVector(
+                proposed_path.iter().map(|node| *node as i64).collect(),
+            )],
+            confidence: 0.0,
+            origin: NoesisMechanism::Solver,
+        };
+        Ok((
+            ModularNoesisInput::new(observation, candidate_features).with_candidate(candidate),
+            attention_mask,
+        ))
+    }
+
+    /// Reduce entity-level class logits to one task-level advisory class.
+    /// This decoder has no authority to alter the compiled route check.
+    pub fn decode_verifier_advice(&self, logits: &[f32]) -> Result<VerifierAdvice> {
+        self.validate()?;
+        ensure!(
+            logits.len() == self.node_ids.len() * GRAPH_PATH_VERIFIER_CLASS_COUNT
+                && logits.iter().all(|value| value.is_finite()),
+            "Graph-path Verifier logits do not match the task contract"
+        );
+        let mut scores = [0.0_f64; GRAPH_PATH_VERIFIER_CLASS_COUNT];
+        for row in logits.chunks_exact(GRAPH_PATH_VERIFIER_CLASS_COUNT) {
+            for (score, value) in scores.iter_mut().zip(row) {
+                *score += f64::from(*value);
+            }
+        }
+        let winner = scores
+            .iter()
+            .enumerate()
+            .max_by(|left, right| left.1.total_cmp(right.1))
+            .map(|(index, _)| index)
+            .expect("the verifier class set is nonempty");
+        Ok(match winner {
+            0 => VerifierAdvice::Invalid,
+            1 => VerifierAdvice::ValidButNonShortest,
+            2 => VerifierAdvice::ValidShortest,
+            _ => unreachable!("verifier class index is bounded"),
+        })
+    }
+
     /// Produce multi-label shortest-successor targets for every node. The
     /// per-node weight is zero for unreachable nodes and the goal, which have
     /// no next-edge action under this schema.
@@ -316,6 +386,15 @@ impl GraphPathTask {
     }
 }
 
+/// Learned graph-path assessment. It is advisory and never replaces compiled
+/// validation of route structure, task completion, or shortest-path criteria.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VerifierAdvice {
+    Invalid,
+    ValidButNonShortest,
+    ValidShortest,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +497,69 @@ mod tests {
         assert!(task
             .explorer_input(&vec![0; GRAPH_PATH_NODE_LIMIT + 1])
             .is_err());
+    }
+
+    #[test]
+    fn graph_path_verifier_input_preserves_order_and_repeated_nodes() {
+        use super::super::modular_noesis::{NoesisMechanism, StructuredValue};
+
+        let task = task();
+        let (input, mask) = task.verifier_input(&[0, 1, 1, 3]).unwrap();
+        input.validate(NoesisMechanism::Verifier).unwrap();
+        assert_eq!(mask.len(), 25);
+        assert_eq!(
+            input.candidate_features.len(),
+            5 * GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH
+        );
+        let width = GRAPH_PATH_VERIFIER_CANDIDATE_WIDTH;
+        let node_zero = &input.candidate_features[0..width];
+        let node_one = &input.candidate_features[width..2 * width];
+        let node_three = &input.candidate_features[3 * width..4 * width];
+        assert_eq!(node_zero[0], 1.0);
+        assert_eq!(node_one[1], 1.0);
+        assert_eq!(node_one[2], 1.0);
+        assert_eq!(node_one.iter().filter(|value| **value == 1.0).count(), 2);
+        assert_eq!(node_three[3], 1.0);
+        let hypothesis = input.candidate_hypothesis.as_ref().unwrap();
+        assert_eq!(hypothesis.origin, NoesisMechanism::Solver);
+        assert_eq!(
+            hypothesis.values,
+            vec![StructuredValue::IntegerVector(vec![0, 1, 1, 3])]
+        );
+        let mut missing_candidate = input.clone();
+        missing_candidate.candidate_hypothesis = None;
+        assert!(missing_candidate
+            .validate(NoesisMechanism::Verifier)
+            .is_err());
+        let mut wrong_origin = input.clone();
+        wrong_origin.candidate_hypothesis.as_mut().unwrap().origin = NoesisMechanism::Explorer;
+        assert!(wrong_origin.validate(NoesisMechanism::Verifier).is_err());
+        assert!(task.verifier_input(&[]).is_err());
+        assert!(task.verifier_input(&[0, 8]).is_err());
+        assert!(task
+            .verifier_input(&vec![0; GRAPH_PATH_NODE_LIMIT + 1])
+            .is_err());
+    }
+
+    #[test]
+    fn graph_path_verifier_advice_reduces_logits_without_claiming_authority() {
+        let task = task();
+        let mut logits = vec![0.0; 5 * GRAPH_PATH_VERIFIER_CLASS_COUNT];
+        for row in logits.chunks_exact_mut(GRAPH_PATH_VERIFIER_CLASS_COUNT) {
+            row[2] = 1.0;
+        }
+        assert_eq!(
+            task.decode_verifier_advice(&logits).unwrap(),
+            VerifierAdvice::ValidShortest
+        );
+        for row in logits.chunks_exact_mut(GRAPH_PATH_VERIFIER_CLASS_COUNT) {
+            row[1] = 2.0;
+        }
+        assert_eq!(
+            task.decode_verifier_advice(&logits).unwrap(),
+            VerifierAdvice::ValidButNonShortest
+        );
+        assert!(task.decode_verifier_advice(&[f32::NAN]).is_err());
     }
 
     #[test]

@@ -1,5 +1,16 @@
 # Current Rust implementation
 
+## Native Noesis Verifier contract — 2026-12-15
+
+The shared model enum now reserves an independent `Verifier` mechanism. A
+candidate-conditioned graph-path contract pins the verifier schema, role,
+feature dimensions and three advisory classes. Its bounded node-by-position
+route tensor preserves order and repeated visits, while the typed route
+proposal remains available as evidence. This is interface and artifact-validation
+groundwork only: there is no verifier training job or ordinary Engine route;
+compiled Rust criteria remain the only acceptance authority. See the
+implementation matrix for exact tests and outstanding lifecycle work.
+
 ## Ordered-waypoint Planner task contract — 2026-12-14
 
 `crates/cogfabric-jev-model/src/waypoint6x6_schema.rs` now defines the exact

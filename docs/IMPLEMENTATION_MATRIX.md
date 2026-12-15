@@ -1,5 +1,23 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Native Noesis Verifier contract — 2026-12-15
+
+**Status: Partial.** `NoesisMechanism::Verifier` and the graph-path
+`jev.noesis.graph64-path-verifier/v1` artifact contract now define a separate
+advisory role. `GraphPathTask::verifier_input` binds the exact Solver route and
+encodes a bounded node-by-position route tensor preserving exact order and
+repeated visits; a typed
+three-class decoder reports invalid, valid-non-shortest, or valid-shortest
+advice. Model tests cover ordered/repeated route evidence, malformed bounds,
+class decoding, and artifact role/dimension mismatch. The API explicitly keeps
+this advice separate from compiled acceptance. The Verifier has **no dedicated
+training objective, durable training-job profile, capability-gap mapping,
+candidate selection route, or Engine inference integration yet**; this schema
+work does not constitute a trained or operational Verifier.
+
+Relevant files: `crates/cogfabric-jev-model/src/modular_noesis.rs` and
+`crates/cogfabric-jev-model/src/graph_path_schema.rs`.
+
 ## Praxis graph-path dispatch contract — 2026-12-14
 
 **Status: Partial / Experimental.** `praxis_graph_dispatch_schema.rs` defines
