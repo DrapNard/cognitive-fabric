@@ -5887,6 +5887,22 @@ impl Engine {
                     } else {
                         false
                     };
+                    if pair.is_some() && !praxis_graph_dispatch_loaded {
+                        self.store.event(
+                            &id,
+                            "capability_gap",
+                            "praxis",
+                            json!({
+                                "format_version":1,
+                                "missing":["path.executor.dispatch.v1"],
+                                "task_schema_id":cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID,
+                                "optional":true,
+                                "advisory":true,
+                                "route_execution_blocked":false,
+                                "action":"Record the gap for operator-reviewed graph dispatcher preparation; no permissions granted"
+                            }),
+                        )?;
+                    }
                     if praxis_graph_dispatch_loaded {
                         use cogfabric_jev_model::praxis_graph_dispatch_schema::{
                             select_feasible_action, GraphExecutorAction, GraphExecutorObservation,
@@ -11573,6 +11589,148 @@ mod execution_settings_tests {
         assert!(events
             .iter()
             .any(|event| event["kind"] == "native_graph_path_task_pin"));
+    }
+
+    #[tokio::test]
+    async fn graph_pair_execution_records_optional_dispatcher_gap_without_blocking_route() {
+        use super::tests::{graph_critic_candidate_fixture, graph_solver_candidate_fixture};
+        use cogfabric_jev_model::modular_noesis::{
+            decode_artifact_bundle, ModularNoesisManifest, ModularNoesisPairContract,
+            NoesisMechanism,
+        };
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (solver_candidate, solver_bundle) = graph_solver_candidate_fixture();
+        let (critic_candidate, critic_bundle) = graph_critic_candidate_fixture();
+        let (solver_manifest_bytes, _) = decode_artifact_bundle(&solver_bundle).unwrap();
+        let (critic_manifest_bytes, _) = decode_artifact_bundle(&critic_bundle).unwrap();
+        let solver_manifest: ModularNoesisManifest =
+            serde_json::from_slice(&solver_manifest_bytes).unwrap();
+        let critic_manifest: ModularNoesisManifest =
+            serde_json::from_slice(&critic_manifest_bytes).unwrap();
+        let contract = ModularNoesisPairContract::graph_path_solver_critic(
+            &solver_manifest,
+            &critic_manifest,
+            &"4".repeat(64),
+        )
+        .unwrap();
+        let mut engine = Engine::new(Config::default(), store.clone())
+            .with_modular_noesis_bundles(
+                [
+                    (NoesisMechanism::Solver, solver_bundle),
+                    (NoesisMechanism::Critic, critic_bundle),
+                ]
+                .into(),
+                true,
+            )
+            .unwrap();
+        let (solver, critic) = {
+            let mut models = engine
+                .modular_noesis_models
+                .as_ref()
+                .unwrap()
+                .write()
+                .unwrap();
+            let solver = models.get_mut(&NoesisMechanism::Solver).unwrap();
+            solver.native_candidate = Some((solver_candidate.id.clone(), solver_candidate.version));
+            solver.native_capability = Some("path.solve".into());
+            let solver = solver.clone();
+            let critic = models.get_mut(&NoesisMechanism::Critic).unwrap();
+            critic.native_candidate = Some((critic_candidate.id.clone(), critic_candidate.version));
+            critic.native_capability = Some("path.critic".into());
+            (solver, critic.clone())
+        };
+        engine.modular_noesis_pair = Some(Arc::new(std::sync::RwLock::new(LoadedNoesisPair {
+            solver,
+            critic,
+            contract: contract.clone(),
+            contract_sha256: contract.contract_sha256().unwrap(),
+            artifact_sha256: "5".repeat(64),
+            candidate_id: uuid::Uuid::new_v4().to_string(),
+            candidate_version: 1,
+            native_selection: None,
+        })));
+
+        let outcome = engine
+            .run(
+                r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        let events = store.task(&outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let gap = events
+            .iter()
+            .find(|event| event["kind"] == "capability_gap")
+            .expect("a missing graph dispatcher should be recorded as an optional gap");
+        assert_eq!(gap["source"], "praxis");
+        assert_eq!(
+            gap["payload"]["missing"],
+            json!(["path.executor.dispatch.v1"])
+        );
+        assert_eq!(
+            gap["payload"]["task_schema_id"],
+            cogfabric_jev_model::graph_path_schema::GRAPH_PATH_SCHEMA_ID
+        );
+        assert_eq!(gap["payload"]["optional"], true);
+        assert_eq!(gap["payload"]["advisory"], true);
+        assert_eq!(gap["payload"]["route_execution_blocked"], false);
+        assert!(!events
+            .iter()
+            .any(|event| event["kind"] == "praxis_graph_route_selected"));
+        assert!(events.iter().any(|event| {
+            event["kind"] == "native_graph_path_task_pin"
+                && event["payload"]["candidate_id"] == solver_candidate.id
+        }));
+        assert!(events
+            .iter()
+            .any(|event| event["kind"] == "native_graph_path_critic"));
+
+        let job_config = crate::store::training_jobs::TrainingJobConfig::PraxisGraphDispatch {
+            train_examples: 8,
+            validation_examples: 4,
+            test_examples: 4,
+            learning_rate_micros: 1_000,
+        };
+        let spec = crate::store::training_jobs::TrainingJobSpec {
+            format_version: 2,
+            capability: "path.executor.dispatch.v1".into(),
+            role: "praxis".into(),
+            architecture_id: crate::store::training_jobs::PRAXIS_ORCHESTRATION_ARCHITECTURE_ID
+                .into(),
+            architecture_revision: "2".into(),
+            trainer_id: crate::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_ID.into(),
+            trainer_revision: crate::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
+                .into(),
+            trainer_config: Some(job_config),
+            dataset_sha256: "d".repeat(64),
+            train_split_sha256: "e".repeat(64),
+            validation_split_sha256: "f".repeat(64),
+            test_split_sha256: "1".repeat(64),
+            source: "engine-recorded-gap-fixture".into(),
+            license: "CC0".into(),
+            seed: 19,
+            max_epochs: 1,
+            max_updates: 8,
+            max_trainable_parameters:
+                crate::store::training_jobs::PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let requirement = store
+            .create_expert_requirement_from_gap(&outcome.task_id, spec)
+            .unwrap();
+        assert_eq!(requirement.gap_task_id, outcome.task_id);
+        assert_eq!(requirement.capability, "path.executor.dispatch.v1");
+        assert!(requirement.gap_event_id > 0);
+        assert_eq!(requirement.spec.role, "praxis");
+        assert_eq!(
+            requirement.spec.trainer_id,
+            crate::store::training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_ID
+        );
     }
 
     #[tokio::test]

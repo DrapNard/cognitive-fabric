@@ -376,6 +376,27 @@ graph-dispatch candidates, loads the exact current selection, reloads the
 replacement, rolls back to the original selection, and checks candidate and
 selection pins on later tasks. That lifecycle test uses fixture weights;
 learned route quality and independent evaluation remain unverified.
+When a graph Solver/Critic pair is loaded without a graph Praxis dispatcher,
+Engine now records `path.executor.dispatch.v1` as an optional advisory gap
+while continuing the pair route. The event is consumable by the existing
+gap-bound Expert Requirement API; the regression checks the exact capability,
+task schema, non-blocking status, and requirement creation. It grants no
+permissions and does not automatically start training or activate a candidate.
+An actual disposable-home workflow then carried this gap through requirement
+`019608d1-e0fd-4c73-8dc3-04949c831d1c`, durable job
+`c7f8dd6e-7a9c-4eea-b9b6-84d43042cd50`, and inactive Praxis candidate v2
+`105140f1-a7ac-4b23-a09c-ecb57843770f`. The CPU job used 512/128/128 examples,
+10 epochs and 5,120 updates; its same-runner label agreement was 127/128
+(0.9921875). After explicit selection in that disposable home, the separate
+Moving AI evaluator report `bf25499dddac8c65a112d28f88656a4b8ed97a61ade7c54f7926f6b2eb095d72`
+scored Solver-only 6/10, Solver/Critic 6/10 and Praxis 5/10. Praxis selected
+standalone Solver in nine cases and reject in one; it never selected the pair.
+A 32-node/31-edge ordinary server task also selected standalone Solver, whose
+proposal failed compiled shortest-path verification. These results show the
+gap-to-training and runtime lifecycle works, but the high same-runner score
+does not establish useful dispatch. All reports remain same-project evidence;
+the candidate stayed inactive except for explicit selection in the disposable
+registry.
 
 ## Graph-path Critic proposal schema — 2026-12-14
 

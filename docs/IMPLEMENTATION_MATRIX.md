@@ -114,7 +114,24 @@ verification. A Store/Engine lifecycle integration uses fixture artifacts to
 select the exact dispatcher, reload a replacement, roll back to the original
 selection and verify later task traces retain each selection pin. This proves
 the lifecycle path only; learned route quality and independent evaluation are
-not established. The separate Maze4x4 Praxis contract is unchanged.
+not established. If a graph Solver/Critic pair is present and graph Praxis is
+not loaded, Engine records `path.executor.dispatch.v1` as an optional,
+non-blocking capability gap and continues pair execution. The Engine regression
+consumes that exact persisted gap through `create_expert_requirement_from_gap`
+and checks its task-schema binding; no permission is granted and training or
+candidate activation remains an explicit separate operation. The separate
+Maze4x4 Praxis contract is unchanged.
+
+A real disposable-home gap-to-job run used seed 20261215, 512/128/128 examples,
+10 epochs and 5,120 CPU updates. The supervisor registered Praxis candidate v2
+`105140f1-a7ac-4b23-a09c-ecb57843770f` inactive with 127/128 same-runner label
+agreement. A separate 10-case Moving AI run scored Solver-only 6/10,
+Solver/Critic 6/10, and Praxis 5/10; the dispatcher proposed standalone Solver
+nine times and reject once, with no pair selections. A selected disposable
+candidate also chose standalone Solver on a 32-node/31-edge Engine task, and
+the compiled checker rejected its proposal. The high training agreement is
+therefore not evidence of useful route selection. Dataset and evaluator remain
+same-project; no automatic promotion occurs.
 
 Relevant files: `crates/cogfabric-jev-model/src/praxis_graph_dispatch_schema.rs`,
 `crates/cogfabric-jev-model/src/graph_path_schema.rs`, `src/engine.rs`,

@@ -53,6 +53,12 @@ graph Praxis v1 registry candidates. The ledger returned all four exact
 ID/version pins through reopened `show` and `list`; the route scores remain
 same-project outcomes, not competence evidence.
 
+When a graph Solver/Critic pair is loaded without a graph Praxis dispatcher,
+Engine now records `path.executor.dispatch.v1` as an optional advisory gap and
+continues pair execution. The same Engine regression creates an immutable
+gap-bound Expert Requirement from that persisted event, without granting
+permissions or starting training.
+
 The graph-path schema now has a distinct Critic proposal input contract, and
 `research/jev-lab/src/bin/noesis_graph_critic.rs` trains/reloads a separate
 CPU artifact on deterministic route corruptions. Its optimizer checkpoint
@@ -235,17 +241,19 @@ task persisted its evidence trace. The loaded Solver/Critic pair was not
 invoked on this route, so the trace has no Critic pin; the outcome ledger
 remained a report store and did not choose or activate these candidates.
 
-**Next verifiable slice:** make the Praxis graph dispatcher represent and
-select the active Solver/Critic pair as a distinct executor route when its
-contract is compatible; the route is implemented and fixture-tested, but the
-registered Praxis candidate selected standalone Solver in all 10 evaluator
-cases. Improve training coverage and run a genuinely held-out same-project
-evaluation that exercises pair selection, then trace that route through the
-server to confirm both exact candidate pins, Critic review before the Rust
-checker, bounded budgets, permission scope and rollback. Preserve the
-standalone Solver route. Keep the 6/10, 5/10 and 6/10 route measurements
-labeled as same-project outcomes; the same-runner and project-authored reports
-remain non-independent.
+**Next verifiable slice:** improve dispatcher training observability and
+coverage. The actual gap→requirement→durable job→inactive candidate path now
+completed with 512/128/128 examples and 5,120 CPU updates; overall same-runner
+teacher agreement was 127/128, but the candidate still never selected the
+pair on the 10-case Moving AI run and chose an incorrect standalone route on a
+32-node Engine task. The trainer report currently has no per-action support or
+recall. Add deterministic action-count/per-action metrics to preparation and
+evaluation, measure action coverage on every split, and only then adjust
+sampling if pair-route support is insufficient. Train a versioned candidate
+and re-run the frozen evaluator plus a large-graph server task; require trace
+evidence for the exact pair Solver/Critic pins and Critic-before-checker order
+before claiming that route learned. Preserve the standalone Solver route and
+label all project-authored results as non-independent.
 The durable pair
 selection/reload path, revision exhaustion, active-task pinning, replacement
 and rollback are covered with fixture artifacts; all calls remain under the
