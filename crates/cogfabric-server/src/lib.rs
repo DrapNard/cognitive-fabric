@@ -216,6 +216,10 @@ impl Server {
                 post(step_experimental_jev_pair_session),
             )
             .route(
+                "/v1/jev/praxis-noesis-sessions/{id}/native-input",
+                post(step_experimental_jev_pair_native_input_session),
+            )
+            .route(
                 "/v1/jev/praxis-noesis-sessions/{id}/recover",
                 post(recover_experimental_jev_pair_session),
             )
@@ -344,6 +348,31 @@ struct ExperimentalJevPairSessionStepRequest {
     praxis_observation: Vec<f32>,
     noesis_observations: Vec<f32>,
     attention_mask: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeInputWire {
+    input_id: String,
+    modality: cogfabric::native_input::Modality,
+    target: cogfabric::native_input::Target,
+    provenance: cogfabric::native_input::Provenance,
+    payload_base64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExperimentalJevPairNativeInputRequest {
+    schema_version: u16,
+    expected_revision: u32,
+    inputs: Vec<NativeInputWire>,
+    attention_mask: Vec<u8>,
+    #[serde(default = "native_input_cpu")]
+    execution_device: cogfabric::native_input::ExecutionDevice,
+}
+
+fn native_input_cpu() -> cogfabric::native_input::ExecutionDevice {
+    cogfabric::native_input::ExecutionDevice::Cpu
 }
 
 #[derive(Deserialize)]
@@ -1847,6 +1876,117 @@ async fn step_experimental_jev_pair_session(
         Err(_) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Praxis-Noesis session worker failed",
+        ),
+    }
+}
+
+async fn step_experimental_jev_pair_native_input_session(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 512 * 1024).and_then(|value| {
+        Ok(serde_json::from_value::<
+            ExperimentalJevPairNativeInputRequest,
+        >(value)?)
+    }) {
+        Ok(request)
+            if request.schema_version == 1
+                && !request.inputs.is_empty()
+                && request.inputs.len() <= cogfabric::native_input::MAX_NATIVE_INPUTS_PER_BATCH =>
+        {
+            request
+        }
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid native input session request",
+            )
+        }
+    };
+    let mut inputs = Vec::with_capacity(request.inputs.len());
+    for wire in request.inputs {
+        let payload = match base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            wire.payload_base64.as_bytes(),
+        ) {
+            Ok(payload) => payload,
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "Native input payload is not valid base64",
+                )
+            }
+        };
+        match cogfabric::native_input::NativeInput::new(
+            wire.input_id,
+            wire.modality,
+            wire.target,
+            wire.provenance,
+            payload,
+        ) {
+            Ok(input) => inputs.push(input),
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "Native input envelope is invalid or oversized",
+                )
+            }
+        }
+    }
+    let permit = match server.admission.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server request capacity exhausted",
+            )
+        }
+    };
+    let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
+    let _disconnect_signal = TaskDisconnectSignal(Some(disconnect_tx));
+    let engine = server.engine.clone();
+    let lifecycle = server.native_model_lifecycle.clone();
+    let stopped = stop_signal(&server);
+    let execution = tokio::spawn(async move {
+        let _permit = permit;
+        let _lifecycle = lifecycle.lock_owned().await;
+        engine
+            .step_experimental_jev_pair_native_inputs(
+                &id,
+                request.expected_revision,
+                inputs,
+                request.attention_mask,
+                request.execution_device,
+                async move {
+                    tokio::select! {
+                        _ = disconnect_rx => (),
+                        _ = stopped => (),
+                    }
+                },
+            )
+            .await
+    });
+    match execution.await {
+        Ok(Ok(outcome)) => Json(json!({"schema_version":1,"result":outcome})).into_response(),
+        Ok(Err(_)) => error(
+            StatusCode::CONFLICT,
+            "Native modality session step failed, was cancelled, or became stale",
+        ),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Native modality session worker failed",
         ),
     }
 }

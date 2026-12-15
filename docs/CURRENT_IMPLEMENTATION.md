@@ -1,5 +1,29 @@
 # Current Rust implementation
 
+## Modality-aware native session inputs — 2026-12-15
+
+`src/native_input.rs` defines versioned opaque-byte envelopes for source code,
+tokens, ASTs, intermediate representations, graphs, structured tool results,
+compiler diagnostics, patches and binary data. Each input retains its original
+bytes, payload digest, target Praxis/Noesis entity and source/tool provenance
+beside its encoded vector. A replaceable per-modality encoder registry supports
+batch encoding, content-addressed incremental cache reuse with encoder-generation
+fencing, CPU/CUDA device selection and explicit learned-parameter identity. The
+built-in encoder is a deterministic structural byte hash; it is not semantic
+and is not trained.
+
+The authenticated `POST /v1/jev/praxis-noesis-sessions/{id}/native-input`
+route maps these heterogeneous inputs into the loaded roles' observation widths
+and executes one ordinary persisted native graph cycle. Correlated OpenCode tool
+results can target Noesis entities directly. The route makes zero provider or
+LLM calls and returns native role outputs plus provenance and encoded-receipt
+digests. The original source envelopes remain in memory through inference, but
+raw payloads and encoded vectors are not yet persisted with the session after
+the call. The default structural encoder is CPU-only; trainable artifact loading,
+an encoder trainer, real GPU dispatch and a general OpenCode adapter remain open.
+Fixture tests cover all nine modalities and the OpenCode-shaped tool-result path;
+they establish integration only, not learned competence.
+
 ## Durable native Praxis–Noesis pair sessions — 2026-12-15
 
 Schema 39 adds an experimental coupled session checkpoint for the local native

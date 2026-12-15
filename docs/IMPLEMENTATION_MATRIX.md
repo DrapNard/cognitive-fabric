@@ -1,5 +1,21 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Modality-aware native session inputs — 2026-12-15
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Ingest heterogeneous source bytes without an LLM translation hop | Implemented experimentally | `src/native_input.rs` defines nine versioned modality classes and keeps original payload bytes, digest, target and provenance beside encoded vectors; authenticated `POST /v1/jev/praxis-noesis-sessions/{id}/native-input` routes them directly into the pinned native Praxis/Noesis graph cycle; OpenCode-style tool results target Noesis entities and report zero provider/LLM calls | Raw source payloads and encoded vectors are not retained after the inference call; no automatic OpenCode client hook yet |
+| Modality-specific encoder extension, batching and incremental reuse | Partial | `ModalityEncoder` pins encoder identity/revision/generation, supports learned-parameter attestation and CPU/CUDA device selection; registry batches by modality/width and caches by source digest, encoder identity/generation, width and device; all nine modalities have structural fixture encoders | Only deterministic byte-hash encoders ship; no trained encoder architecture/artifact loader or encoder training pipeline, and no real GPU implementation/dispatch |
+| Heterogeneous input to native generation with learned latent exchange | Implemented experimentally | Engine projects Praxis-targeted and per-entity Noesis inputs into each loaded artifact's observation width, then reuses native graph inference and persistent recurrent peer state; native fixture integration checks role output, cycle persistence, provenance and zero external calls | Fixed-width feature projections are structural only; output remains unverified native scores/state, not generated language or evidence of learned competence |
+
+Validation: `cargo test -p cogfabric native_input::tests --lib` passed (3
+tests), and `cargo test -p cogfabric-server --test native_candidate_startup
+approved_experimental_jev_pair_starts_and_serves_native_graph_inference --
+--exact` passed (1 end-to-end fixture). `cargo check --all-targets`, strict
+Clippy, formatting and whitespace checks passed after implementation. No external
+LLM/provider was configured or called by the fixture path. No encoder training
+campaign or physical GPU run was performed.
+
 ## Automatic verified episodic capture — 2026-12-15
 
 **Status: Partial.** Schema 35 adds an immutable origin marker while preserving

@@ -12,6 +12,7 @@ nvml-gpu = ["cogfabric/nvml-gpu"]
 [dependencies]
 cogfabric = { path = "../.." }
 anyhow = "1"
+base64 = "0.22"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

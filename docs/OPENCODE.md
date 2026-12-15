@@ -116,6 +116,23 @@ model turn; an explicitly configured client collective adds bounded Praxis and N
 orchestration. General heterogeneous reasoning and recovery remain incomplete.
 The selected model still needs reliable tool-calling ability for client tools.
 
+## Direct native input path
+
+An OpenCode bridge that already has a native Praxis–Noesis session can forward a
+tool result directly to
+`POST /v1/jev/praxis-noesis-sessions/{session_id}/native-input`. This endpoint
+accepts base64 payloads tagged with a modality, a Praxis or Noesis entity target,
+and source/tool-call provenance. It runs one local native graph cycle and reports
+zero provider and LLM calls; no natural-language paraphrase is required. The
+native response is structured latent/action output, not a Chat Completions answer.
+The endpoint is authenticated and uses the exact pair already loaded and pinned
+by the server. It does not automatically intercept OpenCode's normal tool loop:
+an adapter must explicitly forward the tool output here rather than resubmitting
+it only as a conversation continuation. Current byte-hash encoders are untrained
+CPU fixtures; raw payloads are held only during the call, and only provenance
+and representation digests are returned. This verifies plumbing, not learned
+interpretation.
+
 An opt-in installed OpenCode test exercises project skill loading and synthetic
 REA/web MCP tools through an isolated loopback fixture:
 

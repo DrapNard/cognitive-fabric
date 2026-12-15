@@ -303,6 +303,16 @@ pub struct ExperimentalJevGraphPairOutcome {
     pub elapsed_ms: f64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativeJevInputOutcome {
+    pub format_version: u16,
+    pub result: ExperimentalJevGraphPairOutcome,
+    pub inputs: Vec<crate::native_input::InputReceipt>,
+    pub provider_calls: u32,
+    pub llm_calls: u32,
+    pub learned_encoder: bool,
+}
+
 /// Result from one independently loaded native Noesis mechanism. Proposals
 /// stay unverified and carry no authority to execute external actions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -460,6 +470,7 @@ pub struct Engine {
     >,
     modular_noesis_pair: Option<Arc<std::sync::RwLock<LoadedNoesisPair>>>,
     experimental_jev_slots: Arc<tokio::sync::Semaphore>,
+    native_input_encoders: Arc<crate::native_input::EncoderRegistry>,
     #[cfg(test)]
     graph_inference_test_gate: Option<Arc<NativeGraphInferenceTestGate>>,
     #[cfg(test)]
@@ -496,6 +507,19 @@ fn own_native_graph_inference<T: Send + 'static>(
 }
 
 impl Engine {
+    /// Register a replaceable native encoder for one modality. The extension
+    /// may wrap an immutable trainable artifact; its identity is preserved in
+    /// receipts and cache keys.
+    pub fn with_native_modality_encoder(
+        mut self,
+        encoder: Arc<dyn crate::native_input::ModalityEncoder>,
+    ) -> Result<Self> {
+        Arc::get_mut(&mut self.native_input_encoders)
+            .context("Native encoder registry is already shared with an Engine clone")?
+            .register(encoder)?;
+        Ok(self)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_graph_inference_test_gate(
         mut self,
@@ -4541,6 +4565,61 @@ impl Engine {
         self.store.create_jev_pair_session(identity, state)
     }
 
+    /// Ingest heterogeneous opaque source payloads directly into the native
+    /// Praxis–Noesis session, preserving each source envelope through inference.
+    /// This path does not call the Language Interface or an external provider.
+    pub async fn step_experimental_jev_pair_native_inputs<F>(
+        &self,
+        session_id: &str,
+        expected_revision: u32,
+        inputs: Vec<crate::native_input::NativeInput>,
+        attention_mask: Vec<u8>,
+        device: crate::native_input::ExecutionDevice,
+        cancel: F,
+    ) -> Result<NativeJevInputOutcome>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        let session = self.store.inspect_jev_pair_session(session_id)?;
+        anyhow::ensure!(
+            session.revision == expected_revision && session.status == "active",
+            "Native session input references a stale session revision"
+        );
+        let (praxis, noesis) = self.loaded_experimental_jev_pair()?;
+        let encoded = self.native_input_encoders.encode_session_inputs(
+            &inputs,
+            &session.state.entity_ids,
+            praxis.model.manifest.observation_width,
+            noesis.model.manifest.observation_width,
+            device,
+        )?;
+        let native_encoder = encoded
+            .receipts
+            .iter()
+            .all(|receipt| receipt.encoder_has_learned_parameters);
+        let result = self
+            .step_experimental_jev_pair_session(
+                session_id,
+                expected_revision,
+                encoded.praxis_observation.clone(),
+                encoded.noesis_observations.clone(),
+                attention_mask,
+                cancel,
+            )
+            .await?;
+        // Keep the byte-preserving input envelopes alive until native inference
+        // and checkpoint publication have both completed.
+        let _retained_source_envelopes = encoded.encoded_inputs;
+        Ok(NativeJevInputOutcome {
+            format_version: 1,
+            result,
+            inputs: encoded.receipts,
+            provider_calls: 0,
+            llm_calls: 0,
+            learned_encoder: native_encoder,
+        })
+    }
+
     /// Execute and atomically persist one bounded local Praxis–Noesis cycle.
     /// A failed cycle leaves the prior checkpoint intact and marks it
     /// interrupted; recovery requires explicit operator approval because a
@@ -5325,6 +5404,9 @@ impl Engine {
             modular_noesis_models: None,
             modular_noesis_pair: None,
             experimental_jev_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            native_input_encoders: Arc::new(
+                crate::native_input::EncoderRegistry::with_structural_fallbacks(),
+            ),
             #[cfg(test)]
             graph_inference_test_gate: None,
             #[cfg(test)]

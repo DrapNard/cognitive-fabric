@@ -306,6 +306,51 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
     assert_eq!(inspected["session"]["steps"], 1);
     assert_eq!(inspected["session"]["status"], "active");
 
+    // OpenCode's correlated tool output can enter both native roles directly.
+    // The endpoint consumes opaque bytes and never asks the chat provider to
+    // translate the result into a natural-language prompt.
+    let native_session = client
+        .post(&sessions_url)
+        .bearer_auth(key)
+        .json(&session_body)
+        .send()
+        .await
+        .unwrap();
+    let native_session: Value = native_session.json().await.unwrap();
+    let native_id = native_session["session"]["id"].as_str().unwrap();
+    let native_result = client
+        .post(format!("{sessions_url}/{native_id}/native-input"))
+        .bearer_auth(key)
+        .json(&json!({
+            "schema_version":1,
+            "expected_revision":0,
+            "attention_mask":[1,1,1,1],
+            "inputs":[
+                {"input_id":"goal","modality":"source_code","target":{"role":"praxis"},"provenance":{"source":"opencode","source_id":"session-1","media_type":"text/x-rust"},"payload_base64":"Zm9vKCk7"},
+                {"input_id":"tool-1","modality":"structured_tool_result","target":{"role":"noesis","entity_id":"task-a"},"provenance":{"source":"opencode","source_id":"tool.execute","tool_call_id":"call_abc","media_type":"application/json"},"payload_base64":"eyJvayI6dHJ1ZX0="},
+                {"input_id":"tool-2","modality":"compiler_diagnostics","target":{"role":"noesis","entity_id":"task-b"},"provenance":{"source":"compiler","source_id":"rustc-fixture","tool_call_id":"call_abc","media_type":"application/octet-stream"},"payload_base64":"cnVzdGM6IG5vIGVycm9ycyI="}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let native_status = native_result.status();
+    let native_body = native_result.text().await.unwrap();
+    assert_eq!(native_status, reqwest::StatusCode::OK, "{native_body}");
+    let native_result: Value = serde_json::from_str(&native_body).unwrap();
+    assert_eq!(native_result["result"]["result"]["state"]["cycle"], 1);
+    assert_eq!(native_result["result"]["provider_calls"], 0);
+    assert_eq!(native_result["result"]["llm_calls"], 0);
+    assert_eq!(native_result["result"]["learned_encoder"], false);
+    assert_eq!(
+        native_result["result"]["inputs"][1]["modality"],
+        "structured_tool_result"
+    );
+    assert_eq!(
+        native_result["result"]["inputs"][1]["provenance"]["tool_call_id"],
+        "call_abc"
+    );
+
     let failed_session = client
         .post(&sessions_url)
         .bearer_auth(key)

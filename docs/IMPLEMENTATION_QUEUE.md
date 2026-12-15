@@ -5,6 +5,28 @@ prioritizes verifiable work toward the complete architecture; it does not narrow
 the canonical scope in [ARCHITECTURE.md](ARCHITECTURE.md). Status details and
 older evidence remain in [IMPLEMENTATION_MATRIX.md](IMPLEMENTATION_MATRIX.md).
 
+## Priority 0 — Complete modality-aware native inputs and encoder lifecycle
+
+**Status: Partial / Experimental.** `src/native_input.rs` defines byte-preserving
+inputs for code, tokens, ASTs, IR, graphs, structured tool results, compiler
+diagnostics, patches and binary payloads. Versioned provenance remains beside
+each in-memory representation. The authenticated native pair-session route sends
+these vectors directly into native Praxis/Noesis graph generation; an OpenCode-
+shaped tool result reaches Noesis without a provider call. The registry batches
+by modality and width, reuses digest/version/generation-keyed encodings, and
+lets a custom modality encoder declare CPU or CUDA execution and whether it has
+pinned learned parameters. The shipped structural byte-hash encoder is CPU-only
+and untrained.
+
+Next verifiable work: add immutable encoder artifact manifests/loading and a
+reproducible modality-specific training/checkpoint pipeline; persist bounded
+original input payloads with provenance and encoded-representation identity in
+the native session ledger; exercise cache invalidation and real CPU/GPU backends;
+connect an OpenCode adapter that forwards tool outputs automatically. Keep raw
+inputs untrusted, do not place binary contents in ordinary audit events, and do
+not treat structural fixture success as learned competence. No general native
+language decoder is supplied by this slice.
+
 ## Priority 1 — Connect Praxis executive routing to ordinary Engine tasks
 
 **Status: Partial / Experimental.** Ordinary full-profile Engine routing now

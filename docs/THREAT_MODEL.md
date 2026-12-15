@@ -223,6 +223,23 @@ processes sharing one database, and a hard process crash can leave a session in
 `running`; cross-process liveness and automatic crash recovery remain open.
 Native proposals remain unverified and carry no authority to perform actions.
 
+## Modality-aware native input route
+
+The paired session `native-input` endpoint accepts bounded opaque payloads with
+one of nine declared modality tags, a target role/entity and caller-provided
+provenance. Payloads are digest-checked and remain untrusted data; modality tags,
+source IDs, tool-call IDs and media types are assertions by the authenticated
+caller, not signatures or permission grants. The server decodes a bounded
+base64 JSON body and the Engine caps individual payloads, batch count and total
+bytes before encoder dispatch. Encoders return bounded finite vectors and cannot
+change the task policy. No generic LLM, tool executor, file reader or provider
+is called on this route. Raw payloads are kept in request memory only and are
+not copied into ordinary events; durable raw-source retention needs an explicit
+quota and privacy design. The shipped structural encoder is CPU-only and
+untrained. Registered custom encoders are trusted in-process host code, not
+sandboxed model weights; selecting an encoder does not verify its training,
+meaning or GPU resource claims.
+
 ## Read-only native restoration inspection
 
 The operator supplies the original policy; model text cannot choose new receipt

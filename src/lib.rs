@@ -22,6 +22,7 @@ pub mod math;
 pub mod memory;
 pub mod models;
 pub mod module_tasks;
+pub mod native_input;
 pub mod planning;
 pub mod process_limits;
 pub mod project_memory;
