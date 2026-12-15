@@ -225,6 +225,40 @@ struct GraphVerifierCaseScore {
     correct: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaypointPlannerEvaluationReport {
+    format_version: u16,
+    evaluator_id: String,
+    evaluator_revision: String,
+    evaluator_sha256: String,
+    evaluator_execution: String,
+    artifact_sha256: String,
+    architecture_id: String,
+    architecture_revision: String,
+    artifact_format_version: u16,
+    role: String,
+    snapshot_sha256: String,
+    snapshot_split: String,
+    snapshot_generator_id: String,
+    snapshot_generator_revision: String,
+    cases: u32,
+    successes: u32,
+    metric_name: String,
+    metric_value: f64,
+    inference_steps: u8,
+    independent_evaluation: bool,
+    independence_limit: String,
+    case_scores: Vec<WaypointPlannerCaseScore>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaypointPlannerCaseScore {
+    case_id: String,
+    completed_ordered_route: bool,
+}
+
 pub const MAX_NATIVE_EVALUATION_REPORT_BYTES: usize = 2_000_000;
 
 fn validate_solver_evaluation_report(report: &SolverEvaluationReport) -> Result<()> {
@@ -394,6 +428,56 @@ fn validate_graph_verifier_evaluation_report(report: &GraphVerifierEvaluationRep
     Ok(())
 }
 
+fn validate_waypoint_planner_evaluation_report(
+    report: &WaypointPlannerEvaluationReport,
+) -> Result<()> {
+    ensure!(
+        report.format_version == 1
+            && report.evaluator_id == "jev_lab.noesis_waypoint_planner_evaluator"
+            && report.evaluator_revision == "0.1.6"
+            && report.evaluator_execution == "standalone Rust CLI binary"
+            && valid_sha256(&report.evaluator_sha256)
+            && report.architecture_id == "jev.arche.modular_noesis/v2"
+            && report.architecture_revision == "2"
+            && report.artifact_format_version == 2
+            && report.role == "planner"
+            && valid_sha256(&report.artifact_sha256)
+            && valid_sha256(&report.snapshot_sha256)
+            && report.snapshot_split == "held_out_test"
+            && report.snapshot_generator_id == "jev_lab.noesis_waypoint_planner_snapshot"
+            && report.snapshot_generator_revision == "1"
+            && (3..=2_000).contains(&report.cases)
+            && report.successes <= report.cases
+            && report.metric_name == "planner_complete_ordered_route_rate"
+            && report.metric_value.is_finite()
+            && (report.metric_value - report.successes as f64 / report.cases as f64).abs() < 1e-12
+            && report.inference_steps == 3
+            && !report.independent_evaluation
+            && report.independence_limit.len() <= 1024
+            && report
+                .independence_limit
+                .to_ascii_lowercase()
+                .contains("not a neural safety evaluation")
+            && report.case_scores.len() == report.cases as usize,
+        "Report does not match the fixed waypoint Planner evaluator contract"
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    let successes = report
+        .case_scores
+        .iter()
+        .filter(|score| score.completed_ordered_route)
+        .count();
+    ensure!(
+        report.case_scores.iter().all(|score| {
+            !score.case_id.is_empty()
+                && score.case_id.len() <= 96
+                && ids.insert(score.case_id.as_str())
+        }) && successes == report.successes as usize,
+        "Planner report scores are inconsistent or contain duplicate IDs"
+    );
+    Ok(())
+}
+
 fn validate_native_evaluation_receipt(
     receipt: &NativeEvaluationExecutionReceipt,
     report: &GraphExplorerEvaluationReport,
@@ -448,6 +532,35 @@ fn validate_graph_verifier_evaluation_receipt(
             && receipt.stdout_bytes <= receipt.max_output_bytes_per_stream
             && receipt.stderr_bytes <= receipt.max_output_bytes_per_stream,
         "Execution receipt does not match the fixed graph Verifier supervisor contract"
+    );
+    Ok(())
+}
+
+fn validate_waypoint_planner_evaluation_receipt(
+    receipt: &NativeEvaluationExecutionReceipt,
+    report: &WaypointPlannerEvaluationReport,
+    report_bytes: &[u8],
+) -> Result<()> {
+    ensure!(
+        receipt.format_version == 1
+            && receipt.supervisor_id
+                == "cogfabric.native_candidate_cli.waypoint_planner_evaluator.v1"
+            && receipt.evaluator_sha256 == report.evaluator_sha256
+            && receipt.artifact_sha256 == report.artifact_sha256
+            && receipt.snapshot_sha256 == report.snapshot_sha256
+            && receipt.report_sha256 == super::sha256(report_bytes)
+            && receipt.process_exit_codes == [0]
+            && !receipt.timed_out
+            && receipt.max_process_wall_millis == 30_000
+            && receipt.max_cpu_seconds == 30
+            && receipt.max_address_space_bytes == 1024 * 1024 * 1024
+            && receipt.max_output_bytes_per_stream == 64 * 1024
+            && receipt.max_snapshot_bytes == 4_000_000
+            && receipt.max_report_bytes == MAX_NATIVE_EVALUATION_REPORT_BYTES as u32
+            && receipt.observed_wall_millis <= receipt.max_process_wall_millis
+            && receipt.stdout_bytes <= receipt.max_output_bytes_per_stream
+            && receipt.stderr_bytes <= receipt.max_output_bytes_per_stream,
+        "Execution receipt does not match the fixed waypoint Planner supervisor contract"
     );
     Ok(())
 }
@@ -543,6 +656,11 @@ impl Store {
         if value.get("role").and_then(serde_json::Value::as_str) == Some("verifier") {
             return Err(anyhow!(
                 "Graph Verifier evaluations require a supervised execution receipt"
+            ));
+        }
+        if value.get("role").and_then(serde_json::Value::as_str) == Some("planner") {
+            return Err(anyhow!(
+                "Waypoint Planner evaluations require a supervised execution receipt"
             ));
         }
         let report: SolverEvaluationReport = serde_json::from_value(value)?;
@@ -643,10 +761,85 @@ impl Store {
                     receipt,
                 )
             }
+            Some("planner") => {
+                let report: WaypointPlannerEvaluationReport =
+                    serde_json::from_value(report_value)?;
+                validate_waypoint_planner_evaluation_report(&report)?;
+                validate_waypoint_planner_evaluation_receipt(receipt, &report, report_bytes)?;
+                self.record_waypoint_planner_candidate_evaluation(
+                    candidate_id,
+                    report_bytes,
+                    report,
+                    receipt,
+                )
+            }
             _ => Err(anyhow!(
-                "Execution receipts are supported only for graph Explorer and Verifier reports"
+                "Execution receipts are supported only for graph Explorer, graph Verifier, and waypoint Planner reports"
             )),
         }
+    }
+
+    fn record_waypoint_planner_candidate_evaluation(
+        &self,
+        candidate_id: &str,
+        report_bytes: &[u8],
+        report: WaypointPlannerEvaluationReport,
+        receipt: &NativeEvaluationExecutionReceipt,
+    ) -> Result<NativeCandidateEvaluation> {
+        let report_sha256 = super::sha256(report_bytes);
+        let created = now();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let candidate: (u32, String, String, String, String) = tx
+            .query_row(
+                "SELECT version,artifact_sha256,architecture_id,architecture_revision,capability FROM native_model_candidates WHERE id=?1 AND state='inactive' AND role='planner'",
+                [candidate_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("Unknown or non-inactive Planner candidate"))?;
+        ensure!(
+            report.artifact_sha256 == candidate.1
+                && report.architecture_id == candidate.2
+                && report.architecture_revision == candidate.3
+                && candidate.4 == "waypoint.plan",
+            "Evaluation report does not match the candidate artifact"
+        );
+        let existing: Option<(String, Vec<u8>, Option<String>)> = tx
+            .query_row(
+                "SELECT id,report_bytes,execution_receipt_json FROM native_waypoint_planner_candidate_evaluations WHERE candidate_id=?1 AND report_sha256=?2",
+                params![candidate_id, report_sha256],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((id, existing_bytes, existing_receipt)) = existing {
+            ensure!(
+                existing_bytes.as_slice() == report_bytes,
+                "Stored report bytes do not match the retry"
+            );
+            let expected_receipt = serde_json::to_string(receipt)?;
+            ensure!(
+                existing_receipt.as_deref() == Some(expected_receipt.as_str()),
+                "Stored evaluation receipt does not match the retry"
+            );
+            tx.commit()?;
+            drop(connection);
+            return self.native_candidate_evaluation(&id);
+        }
+        let id = Uuid::new_v4().to_string();
+        let receipt_json = serde_json::to_string(receipt)?;
+        let receipt_sha256 = super::sha256(receipt_json.as_bytes());
+        tx.execute(
+            "INSERT INTO native_waypoint_planner_candidate_evaluations(id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,report_bytes,created,execution_receipt_json,execution_receipt_sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16,?17,?18,?19,?20)",
+            params![id,candidate_id,candidate.0,candidate.1,report.evaluator_id,report.evaluator_revision,report.evaluator_sha256,report.snapshot_sha256,report.snapshot_split,report.snapshot_generator_id,report.snapshot_generator_revision,report.cases,report.successes,report.metric_name,report.metric_value,report_sha256,report_bytes,created,receipt_json,receipt_sha256],
+        )?;
+        tx.execute(
+            "INSERT INTO native_waypoint_planner_candidate_evaluation_events(evaluation_id,kind,payload_json,created) VALUES(?1,'evaluation_recorded',?2,?3)",
+            params![id,serde_json::to_string(&json!({"candidate_id":candidate_id,"candidate_version":candidate.0,"report_sha256":report_sha256,"independent_evaluation":false}))?,created],
+        )?;
+        tx.commit()?;
+        drop(connection);
+        self.native_candidate_evaluation(&id)
     }
 
     fn record_graph_verifier_candidate_evaluation(
@@ -794,7 +987,7 @@ impl Store {
         crate::security::authorize("human-cli", "model.select")?;
         let db = self.lock()?;
         let row: NativeCandidateEvaluation = db.query_row(
-            "SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),execution_receipt_json,execution_receipt_sha256,created FROM native_model_candidate_evaluations WHERE id=?1 UNION ALL SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),execution_receipt_json,execution_receipt_sha256,created FROM native_graph_explorer_candidate_evaluations WHERE id=?1 UNION ALL SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),execution_receipt_json,execution_receipt_sha256,created FROM native_graph_verifier_candidate_evaluations WHERE id=?1 LIMIT 1",
+            "SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),execution_receipt_json,execution_receipt_sha256,created FROM native_model_candidate_evaluations WHERE id=?1 UNION ALL SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),execution_receipt_json,execution_receipt_sha256,created FROM native_graph_explorer_candidate_evaluations WHERE id=?1 UNION ALL SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),execution_receipt_json,execution_receipt_sha256,created FROM native_graph_verifier_candidate_evaluations WHERE id=?1 UNION ALL SELECT id,candidate_id,candidate_version,artifact_sha256,evaluator_id,evaluator_revision,evaluator_sha256,snapshot_sha256,snapshot_split,snapshot_generator_id,snapshot_generator_revision,cases,successes,metric_name,metric_value,independent_evaluation,report_sha256,length(report_bytes),execution_receipt_json,execution_receipt_sha256,created FROM native_waypoint_planner_candidate_evaluations WHERE id=?1 LIMIT 1",
             [evaluation_id],
             |row| {
                 let receipt_json: Option<String> = row.get(18)?;
@@ -832,7 +1025,7 @@ impl Store {
             );
         }
         let bytes: Vec<u8> = db.query_row(
-            "SELECT report_bytes FROM (SELECT id,report_bytes FROM native_model_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_graph_explorer_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_graph_verifier_candidate_evaluations) WHERE id=?1",
+            "SELECT report_bytes FROM (SELECT id,report_bytes FROM native_model_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_graph_explorer_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_graph_verifier_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_waypoint_planner_candidate_evaluations) WHERE id=?1",
             [evaluation_id],
             |row| row.get(0),
         )?;
@@ -851,7 +1044,7 @@ impl Store {
         let ids = {
             let db = self.lock()?;
             let mut statement = db.prepare(
-                "SELECT id FROM (SELECT id,candidate_id,created FROM native_model_candidate_evaluations UNION ALL SELECT id,candidate_id,created FROM native_graph_explorer_candidate_evaluations UNION ALL SELECT id,candidate_id,created FROM native_graph_verifier_candidate_evaluations) WHERE candidate_id=?1 ORDER BY created,id LIMIT 4096",
+                "SELECT id FROM (SELECT id,candidate_id,created FROM native_model_candidate_evaluations UNION ALL SELECT id,candidate_id,created FROM native_graph_explorer_candidate_evaluations UNION ALL SELECT id,candidate_id,created FROM native_graph_verifier_candidate_evaluations UNION ALL SELECT id,candidate_id,created FROM native_waypoint_planner_candidate_evaluations) WHERE candidate_id=?1 ORDER BY created,id LIMIT 4096",
             )?;
             let rows = statement
                 .query_map([candidate_id], |row| row.get::<_, String>(0))?
@@ -867,7 +1060,7 @@ impl Store {
         let metadata = self.native_candidate_evaluation(evaluation_id)?;
         let db = self.lock()?;
         let bytes: Vec<u8> = db.query_row(
-            "SELECT report_bytes FROM (SELECT id,report_bytes FROM native_model_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_graph_explorer_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_graph_verifier_candidate_evaluations) WHERE id=?1",
+            "SELECT report_bytes FROM (SELECT id,report_bytes FROM native_model_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_graph_explorer_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_graph_verifier_candidate_evaluations UNION ALL SELECT id,report_bytes FROM native_waypoint_planner_candidate_evaluations) WHERE id=?1",
             [evaluation_id],
             |row| row.get(0),
         )?;

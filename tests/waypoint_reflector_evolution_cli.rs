@@ -90,6 +90,40 @@ fn build_runner(repository: &Path) -> PathBuf {
         .join("debug/noesis_role_objectives")
 }
 
+fn build_planner_evaluator(repository: &Path) -> PathBuf {
+    let manifest = repository.join("research/jev-lab/Cargo.toml");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = Command::new(&cargo)
+        .args(["build", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--bin", "noesis_waypoint_planner_evaluator"])
+        .current_dir(repository)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "Planner evaluator build failed:\n{}\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let metadata = Command::new(cargo)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .current_dir(repository)
+        .output()
+        .unwrap();
+    assert!(metadata.status.success());
+    let metadata: Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    PathBuf::from(metadata["target_directory"].as_str().unwrap())
+        .join("debug/noesis_waypoint_planner_evaluator")
+}
+
 fn build_server(repository: &Path) -> PathBuf {
     let manifest = repository.join("Cargo.toml");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -246,6 +280,7 @@ async fn real_waypoint_roles_train_from_gap_requirements_and_execute_with_exact_
     .unwrap();
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let runner = build_runner(&repository);
+    let planner_evaluator = build_planner_evaluator(&repository);
     let store = Store::open(&home.path().join("fabric.sqlite3")).unwrap();
     let planner_gap_task = store
         .create_task("Find a Planner for an ordered-waypoint task", "standard")
@@ -363,6 +398,67 @@ async fn real_waypoint_roles_train_from_gap_requirements_and_execute_with_exact_
     ));
     assert_eq!(planner_candidate["state"], "inactive");
     assert_eq!(reflector_candidate["state"], "inactive");
+
+    let planner_snapshot = home.path().join("planner-held-out-snapshot.json");
+    let snapshot_output = run_runner(
+        &planner_evaluator,
+        &[
+            "create-snapshot",
+            "--seed",
+            "7431",
+            "--cases",
+            "12",
+            "--output",
+            planner_snapshot.to_str().unwrap(),
+        ],
+    );
+    require_runner_success(snapshot_output);
+    let planner_evaluation = require_success(run(
+        home.path(),
+        &[
+            "native-candidate",
+            "run-waypoint-planner-evaluation",
+            planner_candidate["id"].as_str().unwrap(),
+            planner_snapshot.to_str().unwrap(),
+            "--evaluator-binary",
+            planner_evaluator.to_str().unwrap(),
+            "--approve",
+        ],
+    ));
+    assert_eq!(
+        planner_evaluation["evaluator_id"],
+        "jev_lab.noesis_waypoint_planner_evaluator"
+    );
+    assert_eq!(
+        planner_evaluation["metric_name"],
+        "planner_complete_ordered_route_rate"
+    );
+    assert_eq!(planner_evaluation["cases"], 12);
+    assert_eq!(planner_evaluation["independent_evaluation"], false);
+    assert!(planner_evaluation["execution_receipt"].is_object());
+    let stored_evaluations = require_success(run(
+        home.path(),
+        &[
+            "native-candidate",
+            "evaluations",
+            planner_candidate["id"].as_str().unwrap(),
+        ],
+    ));
+    assert_eq!(stored_evaluations.as_array().unwrap().len(), 1);
+    assert_eq!(stored_evaluations[0]["id"], planner_evaluation["id"]);
+    let stored_report = require_success(run(
+        home.path(),
+        &[
+            "native-candidate",
+            "evaluation-report",
+            planner_evaluation["id"].as_str().unwrap(),
+        ],
+    ));
+    assert_eq!(
+        stored_report["artifact_sha256"],
+        planner_evaluation["artifact_sha256"]
+    );
+    assert_eq!(stored_report["case_scores"].as_array().unwrap().len(), 12);
 
     let planner_selection = require_success(run(
         home.path(),

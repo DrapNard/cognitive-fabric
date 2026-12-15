@@ -1,5 +1,29 @@
 # Current Rust implementation
 
+## Native waypoint Planner held-out evaluation — 2026-12-15
+
+`research/jev-lab/src/noesis_waypoint_planner_snapshot.rs` generates a
+deterministic, frozen snapshot of fresh 6×6 ordered-waypoint tasks without
+embedding reference routes or expected success labels. A separate
+`noesis_waypoint_planner_evaluator` process validates the exact Planner
+artifact schema, runs bounded native inference, and scores completed routes
+with the typed Rust route verifier. The CLI's
+`native-candidate run-waypoint-planner-evaluation` command copies the evaluator,
+artifact and snapshot into a private directory, applies existing process
+limits, binds report metadata to the executable digest, and records the report
+and execution receipt in an append-only, quota-bounded Store ledger (schema
+34).
+
+The expanded `tests/waypoint_reflector_evolution_cli.rs` flow trained a real
+CPU Planner through its gap-bound job, registered it inactive, evaluated it on
+12 fresh cases in the separate process and persisted the report/receipt before
+explicitly selecting it. This confirms lifecycle and storage integration only.
+The cases are project-authored and task-family-related to the training data;
+the result is not independent evaluation, useful learned competence, or neural
+safety evidence. The metric does not automatically approve candidate selection.
+See `docs/IMPLEMENTATION_MATRIX.md` for the precise contract and remaining
+limits.
+
 ## Native Noesis Verifier contract — 2026-12-15
 
 The graph-path Verifier now has a distinct trainable objective, deterministic

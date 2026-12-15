@@ -1,5 +1,31 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Native waypoint Planner evaluation — 2026-12-15
+
+**Status: Experimental (task-specific).** A separate Rust evaluator now scores
+inactive `waypoint.plan` artifacts on a frozen, input-only snapshot of fresh
+6×6 ordered-waypoint mazes. The snapshot contains task features only; the
+evaluator runs the pinned native Planner and checks each proposed route with the
+typed Rust route verifier. `native-candidate run-waypoint-planner-evaluation`
+copies the evaluator, artifact and snapshot into a private temporary directory,
+runs the evaluator under existing bounded-process limits, verifies the
+executable/report binding and records a host-observed receipt. Schema 34 stores
+reports and receipts in a quota-bounded append-only Planner ledger. These
+project-authored cases use a task family related to the trainer's maze
+distribution. Separate-process execution and new inputs do not establish
+external dataset or semantic independence, useful learned competence, or
+neural safety. Candidate selection remains an explicit operator action and
+does not consume this metric as an activation threshold.
+
+The end-to-end `tests/waypoint_reflector_evolution_cli.rs` flow trains a real
+CPU Planner, registers the artifact inactive, creates a fresh 12-case snapshot,
+records the evaluation report/receipt and then selects the candidate through
+its exact capability gap. The run verifies lifecycle wiring only; it does not
+claim a quality gain. Relevant files: `research/jev-lab/src/noesis_waypoint_planner_snapshot.rs`,
+`research/jev-lab/src/bin/noesis_waypoint_planner_evaluator.rs`,
+`src/main.rs`, `src/store.rs`, `src/store/native_candidates.rs`, and
+`tests/waypoint_reflector_evolution_cli.rs`.
+
 ## Native Noesis Verifier contract — 2026-12-15
 
 **Status: Experimental (graph-specific).** The native graph-path Verifier has

@@ -606,6 +606,112 @@ fn run_and_record_graph_verifier_evaluation(
     )?)
 }
 
+fn run_and_record_waypoint_planner_evaluation(
+    store: &Store,
+    cfg: &Config,
+    candidate_id: &str,
+    snapshot_source: &Path,
+    evaluator_binary: &Path,
+    approve: bool,
+) -> Result<serde_json::Value> {
+    security::authorize("human-cli", "candidate.evaluate")?;
+    ensure!(
+        approve,
+        "Running and recording Planner evaluation requires --approve"
+    );
+    let evaluator_bytes = security::read_regular_bytes(
+        evaluator_binary,
+        cogfabric::store::praxis_candidate_evaluations::MAX_EVALUATOR_BYTES,
+    )?;
+    let evaluator_sha256 = format!("{:x}", Sha256::digest(&evaluator_bytes));
+    let snapshot_bytes = security::read_regular_bytes(snapshot_source, 4_000_000)?;
+    let snapshot_sha256 = format!("{:x}", Sha256::digest(&snapshot_bytes));
+    let (candidate, artifact) =
+        store.native_candidate_bundle(candidate_id, &cfg.home.join("training-artifacts"))?;
+    ensure!(
+        candidate.role == "planner" && candidate.capability == "waypoint.plan",
+        "Waypoint Planner evaluation requires an inactive waypoint.plan candidate"
+    );
+
+    let run_path = std::env::temp_dir().join(format!(
+        "cogfabric-waypoint-planner-eval-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700).create(&run_path)?;
+    let run_dir = PraxisEvaluationRunDirectory(run_path);
+    let evaluator_copy = run_dir.0.join("evaluator");
+    let artifact_path = run_dir.0.join("candidate.bundle");
+    let snapshot_path = run_dir.0.join("snapshot.json");
+    let report_path = run_dir.0.join("report.json");
+    write_new_private_file(&evaluator_copy, &evaluator_bytes, 0o500)?;
+    write_new_private_file(&artifact_path, &artifact, 0o400)?;
+    write_new_private_file(&snapshot_path, &snapshot_bytes, 0o400)?;
+
+    let artifact_sha256 = format!("{:x}", Sha256::digest(&artifact));
+    let run = run_bounded_evaluator_process(
+        &evaluator_copy,
+        &[
+            "evaluate",
+            "--artifact-bundle",
+            artifact_path.to_str().context("Invalid artifact path")?,
+            "--artifact-sha256",
+            &artifact_sha256,
+            "--snapshot",
+            snapshot_path.to_str().context("Invalid snapshot path")?,
+            "--snapshot-sha256",
+            &snapshot_sha256,
+            "--report",
+            report_path.to_str().context("Invalid report path")?,
+        ],
+        &run_dir.0,
+    )?;
+    ensure!(
+        run.status.success(),
+        "Waypoint Planner evaluator process failed"
+    );
+    let report_bytes = security::read_regular_bytes(
+        &report_path,
+        cogfabric::store::native_candidates::MAX_NATIVE_EVALUATION_REPORT_BYTES,
+    )?;
+    validate_evaluator_binary_report_binding(&report_bytes, &evaluator_bytes)?;
+    let after_run = security::read_regular_bytes(
+        &evaluator_copy,
+        cogfabric::store::praxis_candidate_evaluations::MAX_EVALUATOR_BYTES,
+    )?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&after_run)) == evaluator_sha256,
+        "Waypoint Planner evaluator executable changed during the supervised run"
+    );
+    let receipt = cogfabric::store::native_candidates::NativeEvaluationExecutionReceipt {
+        format_version: 1,
+        supervisor_id: "cogfabric.native_candidate_cli.waypoint_planner_evaluator.v1".into(),
+        evaluator_sha256,
+        artifact_sha256,
+        snapshot_sha256,
+        report_sha256: format!("{:x}", Sha256::digest(&report_bytes)),
+        process_exit_codes: vec![run.status.code().unwrap_or(-1)],
+        timed_out: false,
+        max_process_wall_millis: 30_000,
+        max_cpu_seconds: 30,
+        max_address_space_bytes: 1024 * 1024 * 1024,
+        max_output_bytes_per_stream: MAX_PRAXIS_EVALUATOR_STREAM_BYTES as u32,
+        max_snapshot_bytes: 4_000_000,
+        max_report_bytes: cogfabric::store::native_candidates::MAX_NATIVE_EVALUATION_REPORT_BYTES
+            as u32,
+        observed_wall_millis: u32::try_from(run.elapsed.as_millis())?,
+        stdout_bytes: u32::try_from(run.stdout.len())?,
+        stderr_bytes: u32::try_from(run.stderr.len())?,
+    };
+    Ok(serde_json::to_value(
+        store.record_native_candidate_evaluation_with_receipt(
+            candidate_id,
+            &report_bytes,
+            &receipt,
+        )?,
+    )?)
+}
+
 fn validate_evaluator_binary_report_binding(
     report_bytes: &[u8],
     binary_bytes: &[u8],
@@ -1634,6 +1740,16 @@ enum NativeCandidateAction {
     },
     /// Run a supplied graph Verifier evaluator in a bounded local subprocess and record its receipt.
     RunVerifierEvaluation {
+        candidate_id: String,
+        snapshot: PathBuf,
+        /// Evaluator executable copied into a private temporary directory before execution.
+        #[arg(long, required = true)]
+        evaluator_binary: PathBuf,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// Run a supplied waypoint Planner evaluator in a bounded subprocess and record its receipt.
+    RunWaypointPlannerEvaluation {
         candidate_id: String,
         snapshot: PathBuf,
         /// Evaluator executable copied into a private temporary directory before execution.
@@ -7312,6 +7428,19 @@ async fn run_cli() -> Result<()> {
                 evaluator_binary,
                 approve,
             } => run_and_record_graph_verifier_evaluation(
+                &store,
+                &cfg,
+                candidate_id,
+                snapshot,
+                evaluator_binary,
+                *approve,
+            )?,
+            NativeCandidateAction::RunWaypointPlannerEvaluation {
+                candidate_id,
+                snapshot,
+                evaluator_binary,
+                approve,
+            } => run_and_record_waypoint_planner_evaluation(
                 &store,
                 &cfg,
                 candidate_id,

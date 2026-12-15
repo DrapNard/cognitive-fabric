@@ -30,6 +30,7 @@ pub mod noesis_graph_explorer_snapshot;
 pub mod noesis_graph_verifier_snapshot;
 pub mod noesis_maze_snapshot;
 pub mod noesis_pair_evaluation;
+pub mod noesis_waypoint_planner_snapshot;
 pub mod praxis_maze_evaluation;
 pub use cogfabric_jev_model as jev_model;
 

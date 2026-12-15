@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 33;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 34;
 
 const PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29: &str = r#"
 CREATE TABLE praxis_model_candidate_external_evaluations (
@@ -241,6 +241,62 @@ CREATE TRIGGER native_graph_verifier_candidate_evaluation_events_no_delete BEFOR
  SELECT RAISE(ABORT,'graph Verifier evaluation events are append-only');
 END;
 PRAGMA user_version=33;
+"#;
+
+const WAYPOINT_PLANNER_EVALUATIONS_SCHEMA_V34: &str = r#"
+CREATE TABLE native_waypoint_planner_candidate_evaluations (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ candidate_id TEXT NOT NULL REFERENCES native_model_candidates(id) ON DELETE RESTRICT,
+ candidate_version INTEGER NOT NULL CHECK(candidate_version BETWEEN 1 AND 1000000),
+ artifact_sha256 TEXT NOT NULL CHECK(length(artifact_sha256)=64 AND artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ evaluator_id TEXT NOT NULL CHECK(evaluator_id='jev_lab.noesis_waypoint_planner_evaluator'),
+ evaluator_revision TEXT NOT NULL CHECK(evaluator_revision='0.1.6'),
+ evaluator_sha256 TEXT NOT NULL CHECK(length(evaluator_sha256)=64 AND evaluator_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_sha256 TEXT NOT NULL CHECK(length(snapshot_sha256)=64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_split TEXT NOT NULL CHECK(snapshot_split='held_out_test'),
+ snapshot_generator_id TEXT NOT NULL CHECK(snapshot_generator_id='jev_lab.noesis_waypoint_planner_snapshot'),
+ snapshot_generator_revision TEXT NOT NULL CHECK(snapshot_generator_revision='1'),
+ cases INTEGER NOT NULL CHECK(cases BETWEEN 3 AND 2000),
+ successes INTEGER NOT NULL CHECK(successes BETWEEN 0 AND cases),
+ metric_name TEXT NOT NULL CHECK(metric_name='planner_complete_ordered_route_rate'),
+ metric_value REAL NOT NULL CHECK(metric_value BETWEEN 0.0 AND 1.0),
+ independent_evaluation INTEGER NOT NULL CHECK(independent_evaluation=0),
+ report_sha256 TEXT NOT NULL CHECK(length(report_sha256)=64 AND report_sha256 NOT GLOB '*[^0-9a-f]*'),
+ report_bytes BLOB NOT NULL CHECK(length(report_bytes) BETWEEN 1 AND 2000000),
+ created REAL NOT NULL,
+ execution_receipt_json TEXT NOT NULL,
+ execution_receipt_sha256 TEXT NOT NULL CHECK(length(execution_receipt_sha256)=64 AND execution_receipt_sha256 NOT GLOB '*[^0-9a-f]*'),
+ UNIQUE(candidate_id,report_sha256),
+ CHECK(abs(metric_value - (1.0 * successes / cases)) < 0.000000000001)
+);
+CREATE INDEX native_waypoint_planner_candidate_evaluations_candidate
+ ON native_waypoint_planner_candidate_evaluations(candidate_id,id);
+CREATE TRIGGER native_waypoint_planner_candidate_evaluations_quota BEFORE INSERT ON native_waypoint_planner_candidate_evaluations
+WHEN (SELECT count(*) FROM native_waypoint_planner_candidate_evaluations)>=4096
+ OR (SELECT coalesce(sum(length(report_bytes)),0) FROM native_waypoint_planner_candidate_evaluations)+length(NEW.report_bytes)>64000000
+BEGIN SELECT RAISE(ABORT,'waypoint Planner evaluation ledger capacity exhausted'); END;
+CREATE TRIGGER native_waypoint_planner_candidate_evaluations_no_update BEFORE UPDATE ON native_waypoint_planner_candidate_evaluations BEGIN
+ SELECT RAISE(ABORT,'waypoint Planner candidate evaluations are append-only');
+END;
+CREATE TRIGGER native_waypoint_planner_candidate_evaluations_no_delete BEFORE DELETE ON native_waypoint_planner_candidate_evaluations BEGIN
+ SELECT RAISE(ABORT,'waypoint Planner candidate evaluations are append-only');
+END;
+CREATE TABLE native_waypoint_planner_candidate_evaluation_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ evaluation_id TEXT NOT NULL REFERENCES native_waypoint_planner_candidate_evaluations(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind='evaluation_recorded'),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE INDEX native_waypoint_planner_candidate_evaluation_events_record
+ ON native_waypoint_planner_candidate_evaluation_events(evaluation_id,id);
+CREATE TRIGGER native_waypoint_planner_candidate_evaluation_events_no_update BEFORE UPDATE ON native_waypoint_planner_candidate_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'waypoint Planner evaluation events are append-only');
+END;
+CREATE TRIGGER native_waypoint_planner_candidate_evaluation_events_no_delete BEFORE DELETE ON native_waypoint_planner_candidate_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'waypoint Planner evaluation events are append-only');
+END;
+PRAGMA user_version=34;
 "#;
 
 const EXPERT_REQUIREMENTS_SCHEMA_V28: &str = r#"
@@ -1767,6 +1823,22 @@ impl Store {
                 tx.execute_batch(GRAPH_VERIFIER_EVALUATIONS_SCHEMA_V33)?;
             } else {
                 tx.pragma_update(None, "user_version", 33)?;
+            }
+        }
+        if version < 34 {
+            let schema_objects: (i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('native_waypoint_planner_candidate_evaluations','native_waypoint_planner_candidate_evaluation_events')), (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('native_waypoint_planner_candidate_evaluations_quota','native_waypoint_planner_candidate_evaluations_no_update','native_waypoint_planner_candidate_evaluations_no_delete','native_waypoint_planner_candidate_evaluation_events_no_update','native_waypoint_planner_candidate_evaluation_events_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0) | (2, 5)),
+                "Waypoint Planner evaluation schema migration is partially applied"
+            );
+            if schema_objects == (0, 0) {
+                tx.execute_batch(WAYPOINT_PLANNER_EVALUATIONS_SCHEMA_V34)?;
+            } else {
+                tx.pragma_update(None, "user_version", 34)?;
             }
         }
         tx.commit()?;
@@ -3756,6 +3828,53 @@ mod tests {
             .unwrap();
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
         assert_eq!((table_count, trigger_count), (2, 2));
+        assert!(db
+            .query_row("SELECT 1 FROM tasks WHERE id=?1", [&task], |_| Ok(()))
+            .is_ok());
+        drop(db);
+        drop(migrated);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_thirty_three_migrates_waypoint_planner_evaluation_ledger() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        let task = store
+            .create_task("preserve schema 33 state", "standard")
+            .unwrap();
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch(
+                "DROP TRIGGER native_waypoint_planner_candidate_evaluations_quota;
+                 DROP TRIGGER native_waypoint_planner_candidate_evaluations_no_update;
+                 DROP TRIGGER native_waypoint_planner_candidate_evaluations_no_delete;
+                 DROP TRIGGER native_waypoint_planner_candidate_evaluation_events_no_update;
+                 DROP TRIGGER native_waypoint_planner_candidate_evaluation_events_no_delete;
+                 DROP INDEX native_waypoint_planner_candidate_evaluation_events_record;
+                 DROP INDEX native_waypoint_planner_candidate_evaluations_candidate;
+                 DROP TABLE native_waypoint_planner_candidate_evaluation_events;
+                 DROP TABLE native_waypoint_planner_candidate_evaluations;
+                 PRAGMA user_version=33;",
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let migrated = Store::open(&path).unwrap();
+        let db = migrated.lock().unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let (table_count, trigger_count): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('native_waypoint_planner_candidate_evaluations','native_waypoint_planner_candidate_evaluation_events')), (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('native_waypoint_planner_candidate_evaluations_quota','native_waypoint_planner_candidate_evaluations_no_update','native_waypoint_planner_candidate_evaluations_no_delete','native_waypoint_planner_candidate_evaluation_events_no_update','native_waypoint_planner_candidate_evaluation_events_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert_eq!((table_count, trigger_count), (2, 5));
         assert!(db
             .query_row("SELECT 1 FROM tasks WHERE id=?1", [&task], |_| Ok(()))
             .is_ok());
