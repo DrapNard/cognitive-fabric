@@ -28,6 +28,7 @@ const MAX_PROMPT_BYTES: usize = 32_000;
 const MAX_OUTPUT_TOKENS: usize = 16_384;
 const MAX_OUTPUT_CHARS: usize = 24_000;
 const RESIDENCY_CREDENTIAL_ENV: &str = "COGFABRIC_RESIDENCY_API_KEY";
+pub(crate) const LANGUAGE_ROLES: [&str; 2] = ["interface", "synthesizer"];
 
 #[derive(Clone)]
 pub struct NativeBackend {
@@ -71,16 +72,15 @@ impl NativeBackend {
             model_instance_id: model_instance_id.into(),
         }
         .canonical()?;
-        let targets = crate::fabric::protocol::ROLES
+        let targets = LANGUAGE_ROLES
             .iter()
             .map(|role| ((*role).to_string(), target.clone()))
             .collect();
         Self::with_role_targets(config, targets, authenticate)
     }
 
-    /// Construct one backend whose roles each use an explicitly pinned native
-    /// instance. Every role must be mapped so fallback cannot select another
-    /// role's model instance.
+    /// Construct the Language Interface adapter with explicitly pinned native
+    /// instances. Conventional LLM inference is never mapped to cognitive roles.
     pub fn with_role_targets(
         config: Config,
         targets: BTreeMap<String, NativeModelTarget>,
@@ -90,10 +90,14 @@ impl NativeBackend {
         if config.input_token_admission.is_some() {
             bail!("Input-token admission is unsupported by the native LM Studio adapter")
         }
-        if targets.len() != crate::fabric::protocol::ROLES.len() {
-            bail!("Native adapter requires one target for every supported role")
+        if targets.len() != LANGUAGE_ROLES.len()
+            || targets
+                .keys()
+                .any(|role| !LANGUAGE_ROLES.contains(&role.as_str()))
+        {
+            bail!("Native adapter requires only Language Interface role targets")
         }
-        for role in &crate::fabric::protocol::ROLES {
+        for role in &LANGUAGE_ROLES {
             let target = targets
                 .get(*role)
                 .ok_or_else(|| anyhow::anyhow!("Native adapter role target is missing"))?
@@ -403,6 +407,33 @@ struct NativeStats {
 #[cfg(test)]
 mod metric_tests {
     use super::*;
+
+    #[test]
+    fn native_chat_adapter_maps_only_language_interface_roles() {
+        let config = Config {
+            backend: "openai-local".into(),
+            api_base: "http://127.0.0.1:1234/api/v1".into(),
+            role_profiles: BTreeMap::from([(
+                "language".into(),
+                crate::config::RoleProfile {
+                    model: "language-model".into(),
+                    temperature: 0.0,
+                },
+            )]),
+            ..Config::default()
+        };
+        let adapter =
+            NativeBackend::with_target(config, "language-model", "language-instance", false)
+                .unwrap();
+        assert!(adapter.target("interface").is_ok());
+        assert!(adapter.target("synthesizer").is_ok());
+        for role in ["planner", "solver", "critic", "explorer", "reflector"] {
+            assert!(
+                adapter.target(role).is_err(),
+                "cognitive role {role} was mapped to chat"
+            );
+        }
+    }
 
     #[test]
     fn native_metrics_preserve_absence_and_convert_seconds_to_milliseconds() {

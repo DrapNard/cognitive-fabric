@@ -10204,23 +10204,31 @@ physical residency.
 
 Tests: `resource_scheduler::resident::tests::managed_reservation_pins_canonical_catalog_capacity_and_exact_target`,
 `residency::lifecycle::lazy::resident_binding_tests::reused_managed_receipt_requires_the_exact_current_resident_catalog`,
-and `tests/managed_residency.rs::two_managed_loads_release_and_provider_id_reuse_advance_the_exact_cohort_digest`.
+`tests/managed_residency.rs::two_managed_loads_release_and_provider_id_reuse_advance_the_exact_cohort_digest`,
+and `tests/native_lifecycle.rs::ordinary_task_reuses_preloaded_receipt_and_catalog_drift_denies_before_inference`.
 The managed integration verifies two configured model loads, exact per-target
 bindings, durable receipt reuse by a separate release CLI process, and binding
 retention in release evidence. Changed-catalog denial is covered at the
-on-demand receipt validator; a complete ordinary task using a preloaded
-resource-bound receipt remains to be exercised. Validation on this revision:
-`cargo fmt --all -- --check`, `cargo check --all-targets`,
-`RUST_MIN_STACK=16777216 cargo test --all-targets -- --test-threads=1`,
-`cargo clippy --all-targets -- -D warnings`, and `git diff --check` passed.
-The full test run includes existing artifact-, hardware-, and installed-client-
-gated tests that remain ignored unless their external prerequisites are present.
+on-demand receipt validator and now by ordinary task execution after SQLite
+reopen. The new integration reaches a Language Interface clarification outcome
+from a preloaded receipt without another provider load, rejects a changed
+catalog before a second inference dispatch, and releases the receipt after
+reopening the database. It also exposed and fixed preflight passing the
+`/api/v1/models` inventory URL where the catalog requires the `/api/v1` base.
+Native chat adapters now map only `interface` and `synthesizer`; cognitive
+roles cannot be routed through conventional LLM calls by these adapters. This
+integration proves lifecycle wiring and denial ordering, not a completed
+Noesis answer, provider identity, weight identity, or physical memory
+enforcement.
 
 Validation on this revision: `cargo fmt --all -- --check`,
-`cargo check --all-targets`, `cargo test --all-targets`,
+`cargo check --all-targets`,
+`RUST_MIN_STACK=16777216 cargo test --all-targets --quiet -- --test-threads=1`,
 `cargo clippy --all-targets -- -D warnings`, and `git diff --check` pass. The
-all-target run retains its existing ignored artifact-dependent and installed
-client tests; no live provider or physical memory behavior was tested.
+all-target run passed 1,060 library tests and 28 server library tests; the
+repository's artifact-dependent, external-client and hardware-gated tests
+remain ignored when prerequisites are absent. No live provider or physical
+memory behavior was tested.
 
 ## Checkpoint adoption process death and retry — 2026-12-14
 

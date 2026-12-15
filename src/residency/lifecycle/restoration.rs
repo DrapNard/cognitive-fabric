@@ -830,7 +830,7 @@ pub(crate) async fn prepare(
         } else {
             let mut targets = BTreeMap::new();
             let mut receipts = BTreeMap::new();
-            for role in crate::fabric::protocol::ROLES {
+            for role in crate::backend::native::LANGUAGE_ROLES {
                 let (model, _) = cfg.model_settings(role)?;
                 let receipt = original
                     .receipts

@@ -866,14 +866,16 @@ async fn run_internal(
         }
     }
     let mut required = std::collections::BTreeSet::new();
-    required.insert(cfg.model.clone());
-    required.extend(cfg.role_profiles.values().map(|p| p.model.clone()));
+    let language_model = cfg.language_model().ok_or_else(|| {
+        anyhow::anyhow!("Native provider lifecycle requires an explicit language-only model route")
+    })?;
+    required.insert(language_model.to_owned());
     if !required.iter().all(|model| desired.contains_key(model)) {
-        bail!("Approved native models must include every configured default and role model")
+        bail!("Approved native models must include the configured Language Interface model")
     }
     validate_resource_admission_targets(
         cfg.resource_admission.as_ref(),
-        &native_endpoint,
+        &request.api_base,
         &required,
     )?;
     if request.typed_module_worker {
@@ -1120,7 +1122,7 @@ async fn run_internal(
         native_cfg.api_base = request.api_base.clone();
         let mut role_receipts = std::collections::BTreeMap::new();
         let mut targets = std::collections::BTreeMap::new();
-        for role in crate::fabric::protocol::ROLES {
+        for role in crate::backend::native::LANGUAGE_ROLES {
             let (model, _) = cfg.model_settings(role)?;
             let receipt = receipts.get(model).ok_or_else(|| {
                 anyhow::anyhow!("Configured role is absent from approved model set")
@@ -1174,7 +1176,7 @@ async fn run_internal(
                 receipt.instance_id.clone(),
                 factory_authenticate,
             )?);
-            let roles = crate::fabric::protocol::ROLES
+            let roles = crate::backend::native::LANGUAGE_ROLES
                 .iter()
                 .map(|role| ((*role).to_owned(), receipt.clone()))
                 .collect();
@@ -1353,12 +1355,18 @@ fn validate_resource_admission_targets(
         return Ok(());
     };
     for model in models {
-        admission.require_resident_target(crate::backend::InferenceTarget::LocalHttp(
-            crate::backend::ModelTarget {
-                api_base: api_base.to_owned(),
-                model: model.clone(),
-            },
-        ))?;
+        admission
+            .require_resident_target(crate::backend::InferenceTarget::LocalHttp(
+                crate::backend::ModelTarget {
+                    api_base: api_base.to_owned(),
+                    model: model.clone(),
+                },
+            ))
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Native lifecycle resource target {api_base} model {model}: {error}"
+                )
+            })?;
     }
     Ok(())
 }

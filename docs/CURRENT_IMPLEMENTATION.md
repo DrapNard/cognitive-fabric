@@ -12,10 +12,16 @@ configured. The pool still charges static operator declarations for its whole
 lifetime. This records declared accounting only; it does not observe provider
 memory, dynamically resize the pool, or enforce physical GPU limits.
 
-The managed residency suite passes with the new configured load/release path,
-and the resource reservation and stale-catalog validators have focused unit
-coverage. Full ordinary Engine execution with a preloaded resource-bound
-receipt remains the next lifecycle integration case.
+`tests/native_lifecycle.rs::ordinary_task_reuses_preloaded_receipt_and_catalog_drift_denies_before_inference`
+drives a preloaded resource-bound format-3 receipt through an ordinary Engine
+task using a deterministic loopback LM Studio fixture. The task reaches a
+Language Interface clarification response without another provider load; a
+reopened store with a changed resident catalog rejects the next task before
+inference; release then succeeds after reopening SQLite. Native chat adapters
+now expose only `interface` and `synthesizer` targets, preserving the boundary
+that conventional LLM calls cannot serve cognitive roles. The integration
+proves lifecycle wiring and denial ordering, not completed Noesis reasoning,
+provider identity, weight identity, or physical memory enforcement.
 
 ## Automatic verified episodic capture — 2026-12-15
 
