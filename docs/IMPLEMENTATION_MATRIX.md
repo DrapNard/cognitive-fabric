@@ -65,10 +65,16 @@ profile is now accepted for the exact `maze.solve`/Solver contract with its
 trainer revision, role, architecture, split counts, exact update count,
 parameter count and CPU budget pinned; `expert_requirements.rs` covers exact-gap
 creation, profile drift rejection, runner gating, idempotent job creation and
-database reopen. Other generic Noesis role/task-schema mappings and broad
-capability families remain unsupported. The Expert Factory still needs general
-profile dispatch, automated evaluation across profiles and an
-evaluation-informed activation policy.
+database reopen. `tests/maze_solver_evolution_cli.rs` now completes the actual
+seed-24680 8/4/4 CPU workflow from the recorded gap through durable training,
+inactive candidate registration, explicit selection and later Engine execution;
+the trace pins the exact candidate and selection and leaves completion to the
+compiled `maze4x4/v1` verifier. This is lifecycle evidence only; the tiny
+same-runner evaluation is not independent or proof of useful competence. Other
+generic Noesis role/task-schema mappings and broad capability families remain
+unsupported. The Expert Factory still needs general profile dispatch,
+automated evaluation across profiles and an evaluation-informed activation
+policy.
 The waypoint Reflector now has an exact-gap requirement and runner-gated job
 path matching the already-supported waypoint Planner profile; Store and CLI
 regressions cover profile drift, report conversion and persistence. The
@@ -10254,6 +10260,7 @@ The recorded earlier Planner run used runner SHA-256 `557b9a9f4566afed3cf780ad30
 | Select a completed candidate from the gap that requested it | Implemented for the listed Noesis and Praxis profiles | `select_native_candidate_from_gap` requires `model.select`, explicit approval and expected current revision; `Store` revalidates the candidate bundle and exact gap event checksum in the append-only selection transaction. Praxis maze-dispatch integration test selects only from its recorded gap; payload remains `verified=false`, permissions remain absent, and selection still requires a separate load | Selection does not itself load the process or establish competence; the operator must separately load the explicit current pin |
 | Detect a missing waypoint Planner during ordinary task admission | Implemented | Engine records `capability_gap` for exact `waypoint.plan` schema when a valid waypoint task arrives without a matching selected Planner; the fail-closed regression passes that recorded event to the gap preparation API | Automated requirement creation, dataset preparation and training are not launched without operator review; this mechanism is currently specific to the waypoint task contract |
 | Execute the selected gap candidate on a later task | Experimental | `completed_waypoint_planner_job_selects_from_gap_and_executes_later_task` registers a completed fixture job, selects through the recorded gap, loads the current selection, and confirms the following task trace carries the candidate and selection pins under bounded inference and Rust verification | Fixture weights validate wiring only; the actual CPU artifact scored 0/8 held-out routes |
+| Train and run a Maze4x4 Solver from its exact recorded gap | Implemented experimentally | `tests/maze_solver_evolution_cli.rs` prepares seed-24680 8/4/4 inputs, creates the exact `maze.solve` requirement, executes an 8-update CPU job, registers the artifact inactive, selects it from the same gap and runs a later Engine task with exact candidate/selection pins and the compiled verifier | The small same-runner evaluation is not independent and does not establish useful competence or generalization |
 
 The generic format-2 Noesis lifecycle already supports Solver, Critic, Explorer, Planner, and Reflector; this section describes gap-selection coverage for the listed task-specific profiles, not generic role training or automatic expert creation.
 
