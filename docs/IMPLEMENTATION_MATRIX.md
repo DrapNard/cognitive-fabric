@@ -60,10 +60,10 @@ budget; Store and CLI regressions cover prepared-report conversion, exact-gap
 pinning and idempotent runner-gated job creation. Praxis orchestration now has
 the same exact-gap requirement path with its simulator schema, split contract,
 exact update count and CPU profile; an integrated candidate regression checks
-registration, gap selection and Engine reload. Other Noesis roles and broad
-capability families remain unsupported. The Expert Factory still needs general
-profile dispatch, automated evaluation across profiles and an
-evaluation-informed activation policy.
+registration, gap selection and Engine reload. Generic/other Noesis task
+profiles and broad capability families remain unsupported. The Expert Factory
+still needs general profile dispatch, automated evaluation across profiles and
+an evaluation-informed activation policy.
 The waypoint Reflector now has an exact-gap requirement and runner-gated job
 path matching the already-supported waypoint Planner profile; Store and CLI
 regressions cover profile drift, report conversion and persistence. The
@@ -75,7 +75,7 @@ The test uses authored 8/4/4 graph data and validates wiring only; it does not
 measure learned Solver competence.
 
 Verification for the pair-requirement slice: the focused Store regression,
-`tests/training_job_cli.rs` (11 passed), `cargo fmt --all -- --check`,
+`tests/training_job_cli.rs` (13 passed), `cargo fmt --all -- --check`,
 `cargo check --all-targets`, `cargo test --all-targets`, and
 `cargo clippy --all-targets -- -D warnings` pass. Tests use authored fixture
 preparation and job records; no new model-quality evidence was generated.
