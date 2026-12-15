@@ -1691,6 +1691,36 @@ enum NativeCandidateAction {
         #[arg(long, required = true)]
         approve: bool,
     },
+    /// Record a composite graph outcome report and its frozen Moving AI inputs; this never promotes models.
+    RecordGraphOutcomeEvaluation {
+        report: PathBuf,
+        snapshot: PathBuf,
+        map: PathBuf,
+        scenarios: PathBuf,
+        standalone_solver_bundle: PathBuf,
+        pair_solver_bundle: PathBuf,
+        critic_bundle: PathBuf,
+        pair_contract: PathBuf,
+        praxis_bundle: PathBuf,
+        #[arg(long, required = true)]
+        evaluator_binary: PathBuf,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// List immutable composite graph outcome evaluation summaries.
+    GraphOutcomeEvaluations {
+        #[arg(long, default_value_t = 32)]
+        limit: usize,
+    },
+    /// Inspect a graph outcome evaluation and return its exact stored report and inputs.
+    GraphOutcomeEvaluation {
+        id: String,
+    },
+    /// Export the exact immutable graph outcome report to a new private file.
+    ExportGraphOutcomeReport {
+        id: String,
+        output: PathBuf,
+    },
     /// Record a bounded separate Praxis dispatcher report; this never activates a candidate.
     RecordPraxisEvaluation {
         candidate_id: String,
@@ -7324,6 +7354,81 @@ async fn run_cli() -> Result<()> {
                 serde_json::to_value(
                     store.record_native_candidate_evaluation(candidate_id, &bytes)?,
                 )?
+            }
+            NativeCandidateAction::RecordGraphOutcomeEvaluation {
+                report,
+                snapshot,
+                map,
+                scenarios,
+                standalone_solver_bundle,
+                pair_solver_bundle,
+                critic_bundle,
+                pair_contract,
+                praxis_bundle,
+                evaluator_binary,
+                approve,
+            } => {
+                if !approve {
+                    anyhow::bail!("Recording a graph outcome evaluation requires --approve");
+                }
+                use cogfabric::store::graph_outcome_evaluations as graph_outcomes;
+                let report_bytes =
+                    security::read_regular_bytes(report, graph_outcomes::MAX_REPORT_BYTES)?;
+                let snapshot_bytes =
+                    security::read_regular_bytes(snapshot, graph_outcomes::MAX_SNAPSHOT_BYTES)?;
+                let map_bytes =
+                    security::read_regular_bytes(map, graph_outcomes::MAX_SOURCE_BYTES)?;
+                let scenario_bytes =
+                    security::read_regular_bytes(scenarios, graph_outcomes::MAX_SOURCE_BYTES)?;
+                let standalone_solver_bytes = security::read_regular_bytes(
+                    standalone_solver_bundle,
+                    graph_outcomes::MAX_BUNDLE_BYTES,
+                )?;
+                let pair_solver_bytes = security::read_regular_bytes(
+                    pair_solver_bundle,
+                    graph_outcomes::MAX_BUNDLE_BYTES,
+                )?;
+                let critic_bytes =
+                    security::read_regular_bytes(critic_bundle, graph_outcomes::MAX_BUNDLE_BYTES)?;
+                let pair_contract_bytes = security::read_regular_bytes(
+                    pair_contract,
+                    graph_outcomes::MAX_PAIR_CONTRACT_BYTES,
+                )?;
+                let praxis_bytes =
+                    security::read_regular_bytes(praxis_bundle, graph_outcomes::MAX_BUNDLE_BYTES)?;
+                let evaluator_bytes = security::read_regular_bytes(
+                    evaluator_binary,
+                    graph_outcomes::MAX_EVALUATOR_BYTES,
+                )?;
+                serde_json::to_value(store.record_graph_outcome_evaluation(
+                    graph_outcomes::GraphOutcomeEvaluationRecord {
+                        report_bytes: &report_bytes,
+                        snapshot_bytes: &snapshot_bytes,
+                        map_bytes: &map_bytes,
+                        scenario_bytes: &scenario_bytes,
+                        standalone_solver_bundle: &standalone_solver_bytes,
+                        pair_solver_bundle: &pair_solver_bytes,
+                        critic_bundle: &critic_bytes,
+                        pair_contract_bytes: &pair_contract_bytes,
+                        praxis_bundle: &praxis_bytes,
+                        evaluator_binary_bytes: &evaluator_bytes,
+                    },
+                )?)?
+            }
+            NativeCandidateAction::GraphOutcomeEvaluations { limit } => {
+                serde_json::to_value(store.graph_outcome_evaluations(*limit)?)?
+            }
+            NativeCandidateAction::GraphOutcomeEvaluation { id } => {
+                serde_json::to_value(store.graph_outcome_evaluation(id)?)?
+            }
+            NativeCandidateAction::ExportGraphOutcomeReport { id, output: path } => {
+                let evaluation = store.graph_outcome_evaluation(id)?;
+                write_new_private_file(path, &evaluation.report_bytes, 0o400)?;
+                serde_json::to_value(json!({
+                    "id": evaluation.id,
+                    "report_sha256": evaluation.report_sha256,
+                    "output": path,
+                }))?
             }
             NativeCandidateAction::RecordPraxisEvaluation {
                 candidate_id,

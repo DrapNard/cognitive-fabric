@@ -1,0 +1,834 @@
+//! Immutable provenance ledger for composite external graph-path evaluations.
+
+use super::{now, sha256, Store};
+use anyhow::{ensure, Context, Result};
+use cogfabric_jev_model::{
+    decode_jev_artifact_bundle,
+    graph_path_schema::{
+        GraphPathTask, GRAPH_PATH_CANDIDATE_WIDTH, GRAPH_PATH_CRITIC_CANDIDATE_WIDTH,
+        GRAPH_PATH_CRITIC_SCHEMA_ID, GRAPH_PATH_HIDDEN_WIDTH, GRAPH_PATH_MESSAGE_WIDTH,
+        GRAPH_PATH_OBSERVATION_WIDTH, GRAPH_PATH_OUTPUT_WIDTH, GRAPH_PATH_SCHEMA_ID,
+    },
+    modular_noesis::{
+        decode_artifact_bundle, LoadedModularNoesis, ModularNoesisManifest,
+        ModularNoesisPairContract, NoesisMechanism, MODULAR_NOESIS_ARCHITECTURE_ID,
+        MODULAR_NOESIS_ARTIFACT_VERSION,
+    },
+    praxis_graph_dispatch_schema::{ACTION_SCHEMA_ID, OBSERVATION_SCHEMA_ID},
+    CognitiveRole, LoadedJevArtifact,
+};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use uuid::Uuid;
+
+pub const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PAIR_CONTRACT_BYTES: usize = 4096;
+/// Bound the caller-supplied evaluator binary; debug builds include large
+/// embedded Burn artifacts and can exceed 256 MiB.
+pub const MAX_EVALUATOR_BYTES: usize = 384 * 1024 * 1024;
+pub const MAX_RETAINED_MODEL_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CASES: usize = 2_000;
+pub const MAX_BUNDLE_BYTES: usize = MAX_RETAINED_MODEL_BUNDLE_BYTES;
+const TASK_CALL_LIMIT: u8 = 32;
+const TASK_CYCLE_LIMIT: u8 = 64;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GraphOutcomeEvaluation {
+    pub id: String,
+    pub evaluator_id: String,
+    pub evaluator_revision: String,
+    pub evaluator_execution: String,
+    pub evaluator_sha256: String,
+    pub snapshot_sha256: String,
+    pub map_sha256: String,
+    pub scenario_sha256: String,
+    pub standalone_solver_artifact_sha256: String,
+    pub pair_solver_artifact_sha256: String,
+    pub critic_artifact_sha256: String,
+    pub pair_contract_sha256: String,
+    pub praxis_artifact_sha256: String,
+    pub cases: u32,
+    pub solver_only_successes: u32,
+    pub solver_critic_successes: u32,
+    pub praxis_dispatch_successes: u32,
+    pub independent_evaluation: bool,
+    pub report_sha256: String,
+    #[serde(skip_serializing)]
+    pub report_bytes: Vec<u8>,
+    #[serde(skip_serializing)]
+    pub snapshot_bytes: Vec<u8>,
+    #[serde(skip_serializing)]
+    pub map_bytes: Vec<u8>,
+    #[serde(skip_serializing)]
+    pub scenario_bytes: Vec<u8>,
+    #[serde(skip_serializing)]
+    pub pair_contract_bytes: Vec<u8>,
+    #[serde(skip_serializing)]
+    pub standalone_solver_bundle: Vec<u8>,
+    #[serde(skip_serializing)]
+    pub pair_solver_bundle: Vec<u8>,
+    #[serde(skip_serializing)]
+    pub critic_bundle: Vec<u8>,
+    #[serde(skip_serializing)]
+    pub praxis_bundle: Vec<u8>,
+    pub created: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GraphOutcomeEvaluationSummary {
+    pub id: String,
+    pub evaluator_sha256: String,
+    pub snapshot_sha256: String,
+    pub standalone_solver_artifact_sha256: String,
+    pub pair_solver_artifact_sha256: String,
+    pub critic_artifact_sha256: String,
+    pub praxis_artifact_sha256: String,
+    pub cases: u32,
+    pub solver_only_successes: u32,
+    pub solver_critic_successes: u32,
+    pub praxis_dispatch_successes: u32,
+    pub independent_evaluation: bool,
+    pub report_sha256: String,
+    pub created: f64,
+}
+
+pub struct GraphOutcomeEvaluationRecord<'a> {
+    pub report_bytes: &'a [u8],
+    pub snapshot_bytes: &'a [u8],
+    pub map_bytes: &'a [u8],
+    pub scenario_bytes: &'a [u8],
+    pub standalone_solver_bundle: &'a [u8],
+    pub pair_solver_bundle: &'a [u8],
+    pub critic_bundle: &'a [u8],
+    pub pair_contract_bytes: &'a [u8],
+    pub praxis_bundle: &'a [u8],
+    pub evaluator_binary_bytes: &'a [u8],
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvaluationReport {
+    format_version: u16,
+    evaluator_id: String,
+    evaluator_revision: String,
+    evaluator_sha256: String,
+    evaluator_execution: String,
+    snapshot_sha256: String,
+    map_sha256: String,
+    scenario_sha256: String,
+    standalone_solver_artifact_sha256: String,
+    pair_solver_artifact_sha256: String,
+    critic_artifact_sha256: String,
+    pair_contract_sha256: String,
+    praxis_artifact_sha256: String,
+    cases: usize,
+    task_call_limit: u8,
+    task_cycle_limit: u8,
+    solver_only_successes: usize,
+    solver_critic_successes: usize,
+    praxis_dispatch_successes: usize,
+    independent_evaluation: bool,
+    independence_limit: String,
+    elapsed_millis: u128,
+    case_scores: Vec<CaseScore>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaseScore {
+    case_id: String,
+    solver_only: ModeScore,
+    solver_critic: ModeScore,
+    praxis_dispatch: ModeScore,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModeScore {
+    route: String,
+    path: Vec<usize>,
+    reached_goal: bool,
+    legal_path: bool,
+    shortest_path: bool,
+    calls: u8,
+    cycles: u8,
+    critic_requested_revision: Option<bool>,
+    praxis_proposal: Option<String>,
+    praxis_selected: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphOutcomeSnapshot {
+    format_version: u16,
+    generator_id: String,
+    generator_revision: String,
+    split: String,
+    provenance: SnapshotProvenance,
+    cases: Vec<SnapshotCase>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotProvenance {
+    map_filename: String,
+    scenario_filename: String,
+    map_url: String,
+    scenario_url: String,
+    map_sha256: String,
+    scenario_sha256: String,
+    license: String,
+    attribution: String,
+    citation: String,
+    transformation: String,
+    labels: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotCase {
+    case_id: String,
+    scenario_line: u32,
+    task: GraphPathTask,
+}
+
+impl Store {
+    /// Record immutable composite evaluation provenance. The exact report,
+    /// snapshot, source bytes, contract, and artifact bundles are retained;
+    /// the evaluator binary is checked against the report but not stored.
+    pub fn record_graph_outcome_evaluation(
+        &self,
+        record: GraphOutcomeEvaluationRecord<'_>,
+    ) -> Result<GraphOutcomeEvaluation> {
+        crate::security::authorize("human-cli", "model.register")?;
+        validate_record(&record)?;
+        let report: EvaluationReport = serde_json::from_value(crate::strict_json::value(
+            record.report_bytes,
+            MAX_REPORT_BYTES,
+        )?)?;
+        let report_sha256 = sha256(record.report_bytes);
+        let created = now();
+        let id = Uuid::new_v4().to_string();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing: Option<(String, Vec<u8>)> = tx
+            .query_row(
+                "SELECT id,report_bytes FROM noesis_graph_outcome_evaluations WHERE report_sha256=?1",
+                [&report_sha256],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((existing_id, existing_bytes)) = existing {
+            ensure!(
+                existing_bytes.as_slice() == record.report_bytes,
+                "Stored graph outcome report bytes do not match the retry"
+            );
+            tx.commit()?;
+            drop(connection);
+            return self.graph_outcome_evaluation(&existing_id);
+        }
+        tx.execute(
+                "INSERT INTO noesis_graph_outcome_evaluations(id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,task_call_limit,task_cycle_limit,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,0,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
+            params![
+                id,
+                report.evaluator_id,
+                report.evaluator_revision,
+                report.evaluator_execution,
+                report.evaluator_sha256,
+                report.snapshot_sha256,
+                report.map_sha256,
+                report.scenario_sha256,
+                report.standalone_solver_artifact_sha256,
+                report.pair_solver_artifact_sha256,
+                report.critic_artifact_sha256,
+                report.pair_contract_sha256,
+                report.praxis_artifact_sha256,
+                report.cases,
+                report.solver_only_successes,
+                report.solver_critic_successes,
+                report.praxis_dispatch_successes,
+                report.task_call_limit,
+                report.task_cycle_limit,
+                report_sha256,
+                record.report_bytes,
+                record.snapshot_bytes,
+                record.map_bytes,
+                record.scenario_bytes,
+                record.pair_contract_bytes,
+                record.standalone_solver_bundle,
+                record.pair_solver_bundle,
+                record.critic_bundle,
+                record.praxis_bundle,
+                created,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO noesis_graph_outcome_evaluation_events(evaluation_id,kind,payload_json,created) VALUES(?1,'graph_outcome_evaluation_recorded',?2,?3)",
+            params![
+                id,
+                serde_json::to_string(&json!({
+                    "report_sha256": report_sha256,
+                    "snapshot_sha256": report.snapshot_sha256,
+                    "independent_evaluation": false,
+                    "promotion_authority": false,
+                }))?,
+                created,
+            ],
+        )?;
+        tx.commit()?;
+        drop(connection);
+        self.graph_outcome_evaluation(&id)
+    }
+
+    pub fn graph_outcome_evaluation(&self, id: &str) -> Result<GraphOutcomeEvaluation> {
+        let connection = self.lock()?;
+        let evaluation = connection
+            .query_row(
+                "SELECT id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,created FROM noesis_graph_outcome_evaluations WHERE id=?1",
+                [id],
+                |row| {
+                    Ok(GraphOutcomeEvaluation {
+                        id: row.get(0)?,
+                        evaluator_id: row.get(1)?,
+                        evaluator_revision: row.get(2)?,
+                        evaluator_execution: row.get(3)?,
+                        evaluator_sha256: row.get(4)?,
+                        snapshot_sha256: row.get(5)?,
+                        map_sha256: row.get(6)?,
+                        scenario_sha256: row.get(7)?,
+                        standalone_solver_artifact_sha256: row.get(8)?,
+                        pair_solver_artifact_sha256: row.get(9)?,
+                        critic_artifact_sha256: row.get(10)?,
+                        pair_contract_sha256: row.get(11)?,
+                        praxis_artifact_sha256: row.get(12)?,
+                        cases: row.get(13)?,
+                        solver_only_successes: row.get(14)?,
+                        solver_critic_successes: row.get(15)?,
+                        praxis_dispatch_successes: row.get(16)?,
+                        independent_evaluation: row.get(17)?,
+                        report_sha256: row.get(18)?,
+                        report_bytes: row.get(19)?,
+                        snapshot_bytes: row.get(20)?,
+                        map_bytes: row.get(21)?,
+                        scenario_bytes: row.get(22)?,
+                        pair_contract_bytes: row.get(23)?,
+                        standalone_solver_bundle: row.get(24)?,
+                        pair_solver_bundle: row.get(25)?,
+                        critic_bundle: row.get(26)?,
+                        praxis_bundle: row.get(27)?,
+                        created: row.get(28)?,
+                    })
+                },
+            )
+            .context("Unknown graph outcome evaluation")?;
+        validate_stored_evaluation(&evaluation)?;
+        Ok(evaluation)
+    }
+
+    pub fn graph_outcome_evaluations(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<GraphOutcomeEvaluationSummary>> {
+        ensure!(
+            limit > 0 && limit <= 256,
+            "Graph outcome list limit is out of bounds"
+        );
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id,evaluator_sha256,snapshot_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,independent_evaluation,report_sha256,created FROM noesis_graph_outcome_evaluations ORDER BY created DESC,id LIMIT ?1",
+        )?;
+        let summaries = statement
+            .query_map([limit], |row| {
+                Ok(GraphOutcomeEvaluationSummary {
+                    id: row.get(0)?,
+                    evaluator_sha256: row.get(1)?,
+                    snapshot_sha256: row.get(2)?,
+                    standalone_solver_artifact_sha256: row.get(3)?,
+                    pair_solver_artifact_sha256: row.get(4)?,
+                    critic_artifact_sha256: row.get(5)?,
+                    praxis_artifact_sha256: row.get(6)?,
+                    cases: row.get(7)?,
+                    solver_only_successes: row.get(8)?,
+                    solver_critic_successes: row.get(9)?,
+                    praxis_dispatch_successes: row.get(10)?,
+                    independent_evaluation: row.get(11)?,
+                    report_sha256: row.get(12)?,
+                    created: row.get(13)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(summaries)
+    }
+}
+
+fn validate_record(record: &GraphOutcomeEvaluationRecord<'_>) -> Result<()> {
+    ensure!(
+        !record.report_bytes.is_empty()
+            && record.report_bytes.len() <= MAX_REPORT_BYTES
+            && (2..=MAX_SNAPSHOT_BYTES).contains(&record.snapshot_bytes.len())
+            && (1..=MAX_SOURCE_BYTES).contains(&record.map_bytes.len())
+            && (1..=MAX_SOURCE_BYTES).contains(&record.scenario_bytes.len())
+            && (2..=MAX_PAIR_CONTRACT_BYTES).contains(&record.pair_contract_bytes.len())
+            && (1..=MAX_EVALUATOR_BYTES).contains(&record.evaluator_binary_bytes.len()),
+        "Graph outcome evaluation evidence exceeds its byte bounds"
+    );
+    for bundle in [
+        record.standalone_solver_bundle,
+        record.pair_solver_bundle,
+        record.critic_bundle,
+        record.praxis_bundle,
+    ] {
+        ensure!(
+            !bundle.is_empty() && bundle.len() <= MAX_RETAINED_MODEL_BUNDLE_BYTES,
+            "Graph outcome model bundle exceeds its byte bound"
+        );
+    }
+
+    let report: EvaluationReport = serde_json::from_value(crate::strict_json::value(
+        record.report_bytes,
+        MAX_REPORT_BYTES,
+    )?)?;
+    validate_report(&report, record)?;
+    validate_snapshot(&report, record)?;
+    validate_artifacts(&report, record)?;
+    Ok(())
+}
+
+fn validate_report(
+    report: &EvaluationReport,
+    record: &GraphOutcomeEvaluationRecord<'_>,
+) -> Result<()> {
+    ensure!(
+        report.format_version == 1
+            && report.evaluator_id == "jev_lab.noesis_graph_outcome_evaluator"
+            && report.evaluator_revision == "0.1.6"
+            && report.evaluator_execution == "standalone_rust_binary"
+            && report.evaluator_sha256 == sha256(record.evaluator_binary_bytes)
+            && report.snapshot_sha256 == sha256(record.snapshot_bytes)
+            && report.map_sha256 == sha256(record.map_bytes)
+            && report.scenario_sha256 == sha256(record.scenario_bytes)
+            && report.pair_contract_sha256
+                == ModularNoesisPairContract::from_json_bytes(record.pair_contract_bytes)?
+                    .contract_sha256()?
+            && report.task_call_limit == TASK_CALL_LIMIT
+            && report.task_cycle_limit == TASK_CYCLE_LIMIT
+            && !report.independent_evaluation
+            && report.independence_limit.len() <= 2048
+            && report.independence_limit.contains("project-authored")
+            && report
+                .independence_limit
+                .contains("no candidate promotion authority")
+            && report.elapsed_millis <= 300_000
+            && (1..=MAX_CASES).contains(&report.cases)
+            && report.case_scores.len() == report.cases,
+        "Graph outcome report does not match the fixed provenance contract"
+    );
+    let mut ids = BTreeSet::new();
+    let mut totals = [0usize; 3];
+    for case in &report.case_scores {
+        ensure!(
+            !case.case_id.is_empty() && case.case_id.len() <= 96 && ids.insert(&case.case_id),
+            "Graph outcome report contains an invalid or duplicate case ID"
+        );
+        validate_mode(
+            &case.solver_only,
+            "solver_only",
+            None,
+            None,
+            TASK_CALL_LIMIT,
+            TASK_CYCLE_LIMIT,
+        )?;
+        validate_mode(
+            &case.solver_critic,
+            "solver_critic",
+            Some("revision"),
+            None,
+            TASK_CALL_LIMIT,
+            TASK_CYCLE_LIMIT,
+        )?;
+        validate_mode(
+            &case.praxis_dispatch,
+            "praxis_dispatch",
+            None,
+            Some("selected"),
+            TASK_CALL_LIMIT,
+            TASK_CYCLE_LIMIT,
+        )?;
+        totals[0] += usize::from(case.solver_only.shortest_path);
+        totals[1] += usize::from(case.solver_critic.shortest_path);
+        totals[2] += usize::from(case.praxis_dispatch.shortest_path);
+    }
+    ensure!(
+        totals
+            == [
+                report.solver_only_successes,
+                report.solver_critic_successes,
+                report.praxis_dispatch_successes,
+            ],
+        "Graph outcome aggregate scores do not match the cases"
+    );
+    Ok(())
+}
+
+fn validate_mode(
+    score: &ModeScore,
+    route: &str,
+    critic_mode: Option<&str>,
+    praxis_mode: Option<&str>,
+    call_limit: u8,
+    cycle_limit: u8,
+) -> Result<()> {
+    ensure!(
+        score.route == route
+            && !score.path.is_empty()
+            && score.path.len() <= 64
+            && (1..=call_limit).contains(&score.calls)
+            && (1..=cycle_limit).contains(&score.cycles)
+            && match critic_mode {
+                Some(_) => score.critic_requested_revision.is_some(),
+                None => score.critic_requested_revision.is_none(),
+            }
+            && match praxis_mode {
+                Some(_) =>
+                    score
+                        .praxis_proposal
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty())
+                        && score
+                            .praxis_selected
+                            .as_ref()
+                            .is_some_and(|s| !s.is_empty()),
+                None => score.praxis_proposal.is_none() && score.praxis_selected.is_none(),
+            },
+        "Graph outcome route score is outside the fixed resource/schema contract"
+    );
+    Ok(())
+}
+
+fn validate_snapshot(
+    report: &EvaluationReport,
+    record: &GraphOutcomeEvaluationRecord<'_>,
+) -> Result<()> {
+    let snapshot: GraphOutcomeSnapshot = serde_json::from_slice(record.snapshot_bytes)?;
+    ensure!(
+        snapshot.format_version == 1
+            && snapshot.generator_id == "jev_lab.noesis_graph_outcome_snapshot"
+            && snapshot.generator_revision == "1"
+            && snapshot.split == "external_map_scenarios"
+            && snapshot.cases.len() == report.cases
+            && snapshot.provenance.map_sha256 == sha256(record.map_bytes)
+            && snapshot.provenance.scenario_sha256 == sha256(record.scenario_bytes)
+            && snapshot.provenance.map_sha256 == report.map_sha256
+            && snapshot.provenance.scenario_sha256 == report.scenario_sha256
+            && snapshot
+                .provenance
+                .labels
+                .contains("No executor availability")
+            && snapshot
+                .provenance
+                .map_url
+                .starts_with("https://www.movingai.com/benchmarks/room/")
+            && snapshot
+                .provenance
+                .scenario_url
+                .starts_with("https://www.movingai.com/benchmarks/room/")
+            && snapshot.provenance.license == "ODbL-1.0 (Moving AI benchmark page attribution)"
+            && !snapshot.provenance.attribution.is_empty()
+            && !snapshot.provenance.citation.is_empty()
+            && snapshot.provenance.transformation.len() <= 4096
+            && snapshot.provenance.map_filename.ends_with(".map")
+            && snapshot.provenance.scenario_filename.ends_with(".scen"),
+        "Graph outcome snapshot or external source bytes do not match the report"
+    );
+    let mut ids = BTreeMap::new();
+    for case in &snapshot.cases {
+        case.task.validate()?;
+        ensure!(
+            case.scenario_line > 0,
+            "Snapshot scenario line must be positive"
+        );
+        ensure!(
+            ids.insert(case.case_id.as_str(), &case.task).is_none(),
+            "Snapshot has duplicate case IDs"
+        );
+    }
+    for score in &report.case_scores {
+        let task = ids
+            .get(score.case_id.as_str())
+            .context("Report case is absent from snapshot")?;
+        validate_route_score(task, &score.solver_only)?;
+        validate_route_score(task, &score.solver_critic)?;
+        validate_route_score(task, &score.praxis_dispatch)?;
+    }
+    Ok(())
+}
+
+fn validate_route_score(task: &GraphPathTask, score: &ModeScore) -> Result<()> {
+    let distance = shortest_distance(task);
+    let legal = score.path.first() == Some(&task.start)
+        && score.path.iter().all(|node| *node < task.node_ids.len())
+        && score
+            .path
+            .windows(2)
+            .all(|pair| task.edges.contains(&[pair[0], pair[1]]))
+        && score.path.iter().collect::<BTreeSet<_>>().len() == score.path.len();
+    let reached = score.path.last() == Some(&task.goal);
+    let shortest = legal && reached && score.path.len().saturating_sub(1) == distance;
+    ensure!(
+        score.legal_path == legal
+            && score.reached_goal == reached
+            && score.shortest_path == shortest,
+        "Graph outcome route flags do not match the frozen task graph"
+    );
+    Ok(())
+}
+
+fn shortest_distance(task: &GraphPathTask) -> usize {
+    let mut distances = vec![usize::MAX; task.node_ids.len()];
+    let mut queue = VecDeque::from([task.start]);
+    distances[task.start] = 0;
+    while let Some(node) = queue.pop_front() {
+        if node == task.goal {
+            return distances[node];
+        }
+        for [from, to] in &task.edges {
+            if *from == node && distances[*to] == usize::MAX {
+                distances[*to] = distances[node] + 1;
+                queue.push_back(*to);
+            }
+        }
+    }
+    usize::MAX
+}
+
+fn validate_artifacts(
+    report: &EvaluationReport,
+    record: &GraphOutcomeEvaluationRecord<'_>,
+) -> Result<()> {
+    ensure!(
+        report.standalone_solver_artifact_sha256 == sha256(record.standalone_solver_bundle)
+            && report.pair_solver_artifact_sha256 == sha256(record.pair_solver_bundle)
+            && report.critic_artifact_sha256 == sha256(record.critic_bundle)
+            && report.praxis_artifact_sha256 == sha256(record.praxis_bundle),
+        "Graph outcome artifact bytes do not match their report hashes"
+    );
+    let (standalone_manifest, standalone_checkpoint) =
+        decode_artifact_bundle(record.standalone_solver_bundle)?;
+    let (pair_manifest, pair_checkpoint) = decode_artifact_bundle(record.pair_solver_bundle)?;
+    let (critic_manifest, critic_checkpoint) = decode_artifact_bundle(record.critic_bundle)?;
+    let standalone_manifest: ModularNoesisManifest = serde_json::from_slice(&standalone_manifest)?;
+    let pair_manifest: ModularNoesisManifest = serde_json::from_slice(&pair_manifest)?;
+    let critic_manifest: ModularNoesisManifest = serde_json::from_slice(&critic_manifest)?;
+    for (manifest, checkpoint, mechanism, schema, candidate_width) in [
+        (
+            &standalone_manifest,
+            standalone_checkpoint.as_slice(),
+            NoesisMechanism::Solver,
+            GRAPH_PATH_SCHEMA_ID,
+            GRAPH_PATH_CANDIDATE_WIDTH,
+        ),
+        (
+            &pair_manifest,
+            pair_checkpoint.as_slice(),
+            NoesisMechanism::Solver,
+            GRAPH_PATH_SCHEMA_ID,
+            GRAPH_PATH_CANDIDATE_WIDTH,
+        ),
+        (
+            &critic_manifest,
+            critic_checkpoint.as_slice(),
+            NoesisMechanism::Critic,
+            GRAPH_PATH_CRITIC_SCHEMA_ID,
+            GRAPH_PATH_CRITIC_CANDIDATE_WIDTH,
+        ),
+    ] {
+        ensure!(
+            manifest.architecture_id == MODULAR_NOESIS_ARCHITECTURE_ID
+                && manifest.format_version == MODULAR_NOESIS_ARTIFACT_VERSION
+                && manifest.mechanism == mechanism
+                && manifest.task_schema_id.as_deref() == Some(schema)
+                && manifest.observation_width == GRAPH_PATH_OBSERVATION_WIDTH
+                && manifest.candidate_width == candidate_width
+                && manifest.hidden_width == GRAPH_PATH_HIDDEN_WIDTH
+                && manifest.message_width == GRAPH_PATH_MESSAGE_WIDTH
+                && manifest.output_width == GRAPH_PATH_OUTPUT_WIDTH,
+            "Graph outcome Noesis artifact schema does not match the evaluator contract"
+        );
+        LoadedModularNoesis::load_bytes_flex(&serde_json::to_vec(manifest)?, checkpoint)?;
+    }
+    let contract = ModularNoesisPairContract::from_json_bytes(record.pair_contract_bytes)?;
+    contract.validate(&pair_manifest, &critic_manifest)?;
+    ensure!(
+        contract.sender_artifact_sha256 == pair_manifest.checkpoint_sha256
+            && contract.receiver_artifact_sha256 == critic_manifest.checkpoint_sha256,
+        "Graph outcome pair contract does not pin the evaluated pair artifacts"
+    );
+
+    let (praxis_manifest_bytes, praxis_checkpoint) =
+        decode_jev_artifact_bundle(record.praxis_bundle)?;
+    let praxis = LoadedJevArtifact::load_bytes(
+        &praxis_manifest_bytes,
+        &praxis_checkpoint,
+        CognitiveRole::Praxis,
+        cogfabric_jev_model::cpu_device(),
+    )?;
+    ensure!(
+        praxis.manifest.observation_schema_id == OBSERVATION_SCHEMA_ID
+            && praxis.manifest.action_schema_id.as_deref() == Some(ACTION_SCHEMA_ID),
+        "Graph outcome Praxis artifact does not use the graph dispatch schema"
+    );
+    Ok(())
+}
+
+pub fn validate_stored_evaluation(evaluation: &GraphOutcomeEvaluation) -> Result<()> {
+    let report: EvaluationReport = serde_json::from_value(crate::strict_json::value(
+        &evaluation.report_bytes,
+        MAX_REPORT_BYTES,
+    )?)?;
+    ensure!(
+        !evaluation.independent_evaluation
+            && sha256(&evaluation.report_bytes) == evaluation.report_sha256
+            && sha256(&evaluation.snapshot_bytes) == evaluation.snapshot_sha256
+            && sha256(&evaluation.map_bytes) == evaluation.map_sha256
+            && sha256(&evaluation.scenario_bytes) == evaluation.scenario_sha256
+            && report.evaluator_id == evaluation.evaluator_id
+            && report.evaluator_revision == evaluation.evaluator_revision
+            && report.evaluator_execution == evaluation.evaluator_execution
+            && report.evaluator_sha256 == evaluation.evaluator_sha256
+            && report.snapshot_sha256 == evaluation.snapshot_sha256
+            && report.map_sha256 == evaluation.map_sha256
+            && report.scenario_sha256 == evaluation.scenario_sha256
+            && report.standalone_solver_artifact_sha256
+                == evaluation.standalone_solver_artifact_sha256
+            && report.pair_solver_artifact_sha256 == evaluation.pair_solver_artifact_sha256
+            && report.critic_artifact_sha256 == evaluation.critic_artifact_sha256
+            && report.pair_contract_sha256 == evaluation.pair_contract_sha256
+            && report.praxis_artifact_sha256 == evaluation.praxis_artifact_sha256
+            && report.cases == evaluation.cases as usize
+            && report.solver_only_successes == evaluation.solver_only_successes as usize
+            && report.solver_critic_successes == evaluation.solver_critic_successes as usize
+            && report.praxis_dispatch_successes == evaluation.praxis_dispatch_successes as usize
+            && ModularNoesisPairContract::from_json_bytes(&evaluation.pair_contract_bytes)?
+                .contract_sha256()?
+                == evaluation.pair_contract_sha256,
+        "Stored graph outcome evaluation failed integrity verification"
+    );
+    let record = GraphOutcomeEvaluationRecord {
+        report_bytes: &evaluation.report_bytes,
+        snapshot_bytes: &evaluation.snapshot_bytes,
+        map_bytes: &evaluation.map_bytes,
+        scenario_bytes: &evaluation.scenario_bytes,
+        standalone_solver_bundle: &evaluation.standalone_solver_bundle,
+        pair_solver_bundle: &evaluation.pair_solver_bundle,
+        critic_bundle: &evaluation.critic_bundle,
+        pair_contract_bytes: &evaluation.pair_contract_bytes,
+        praxis_bundle: &evaluation.praxis_bundle,
+        evaluator_binary_bytes: &[],
+    };
+    validate_snapshot(&report, &record)?;
+    validate_artifacts(&report, &record)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invalid_record<'a>(report_bytes: &'a [u8]) -> GraphOutcomeEvaluationRecord<'a> {
+        GraphOutcomeEvaluationRecord {
+            report_bytes,
+            snapshot_bytes: b"{}",
+            map_bytes: b"map",
+            scenario_bytes: b"scenarios",
+            standalone_solver_bundle: b"solver",
+            pair_solver_bundle: b"pair-solver",
+            critic_bundle: b"critic",
+            pair_contract_bytes: b"{}",
+            praxis_bundle: b"praxis",
+            evaluator_binary_bytes: b"evaluator",
+        }
+    }
+
+    #[test]
+    fn graph_outcome_record_rejects_duplicate_json_before_persisting() {
+        let store = Store::in_memory().unwrap();
+        let error = store
+            .record_graph_outcome_evaluation(invalid_record(
+                br#"{"format_version":1,"format_version":1}"#,
+            ))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Duplicate JSON object key"),
+            "{error}"
+        );
+        let count: u64 = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM noesis_graph_outcome_evaluations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn graph_outcome_ledger_migrates_from_schema_35() {
+        let root = std::env::temp_dir().join(format!("graph-outcome-ledger-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("store.db");
+        {
+            let store = Store::open(&path).unwrap();
+            let db = store.lock().unwrap();
+            db.execute_batch(
+                "DROP TRIGGER noesis_graph_outcome_evaluation_events_no_delete;
+                 DROP TRIGGER noesis_graph_outcome_evaluation_events_no_update;
+                 DROP TRIGGER noesis_graph_outcome_evaluations_no_delete;
+                 DROP TRIGGER noesis_graph_outcome_evaluations_no_update;
+                 DROP TRIGGER noesis_graph_outcome_evaluations_quota;
+                 DROP INDEX noesis_graph_outcome_evaluation_events_record;
+                 DROP TABLE noesis_graph_outcome_evaluation_events;
+                 DROP INDEX noesis_graph_outcome_evaluations_created;
+                 DROP TABLE noesis_graph_outcome_evaluations;
+                 PRAGMA user_version=35;",
+            )
+            .unwrap();
+        }
+        drop(Store::open(&path).unwrap());
+        let store = Store::open(&path).unwrap();
+        let db = store.lock().unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 36);
+        let triggers: u64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('noesis_graph_outcome_evaluations_no_update','noesis_graph_outcome_evaluations_no_delete','noesis_graph_outcome_evaluation_events_no_update','noesis_graph_outcome_evaluation_events_no_delete')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 4);
+        db.execute(
+                "INSERT INTO noesis_graph_outcome_evaluations(id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,task_call_limit,task_cycle_limit,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,created) VALUES(?1,'jev_lab.noesis_graph_outcome_evaluator','0.1.6','standalone_rust_binary',?2,?2,?2,?2,?2,?2,?2,?2,?2,1,0,0,0,32,64,0,?2,x'7b7d',x'7b7d',x'78',x'78',x'7b7d',x'78',x'78',x'78',x'78',0)",
+            params![Uuid::new_v4().to_string(), "0".repeat(64)],
+        )
+        .unwrap();
+        assert!(db
+            .execute("UPDATE noesis_graph_outcome_evaluations SET cases=2", [],)
+            .is_err());
+        assert!(db
+            .execute("DELETE FROM noesis_graph_outcome_evaluations", [])
+            .is_err());
+        drop(db);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

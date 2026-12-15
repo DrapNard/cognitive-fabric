@@ -15,6 +15,7 @@ use uuid::Uuid;
 mod agent_sessions_migration_tests;
 pub mod expert_requirements;
 pub mod graph_noesis_pairs;
+pub mod graph_outcome_evaluations;
 pub mod native_candidates;
 pub mod noesis_pair_candidates;
 pub mod noesis_pair_sessions;
@@ -63,7 +64,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 35;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 36;
 
 const PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29: &str = r#"
 CREATE TABLE praxis_model_candidate_external_evaluations (
@@ -130,6 +131,67 @@ CREATE TRIGGER praxis_model_candidate_external_evaluation_events_no_update BEFOR
 CREATE TRIGGER praxis_model_candidate_external_evaluation_events_no_delete BEFORE DELETE ON praxis_model_candidate_external_evaluation_events BEGIN
  SELECT RAISE(ABORT,'Praxis external evaluation events are retained'); END;
 PRAGMA user_version=29;
+"#;
+
+const GRAPH_OUTCOME_EVALUATIONS_SCHEMA_V36: &str = r#"
+CREATE TABLE noesis_graph_outcome_evaluations (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ evaluator_id TEXT NOT NULL CHECK(evaluator_id='jev_lab.noesis_graph_outcome_evaluator'),
+ evaluator_revision TEXT NOT NULL CHECK(length(CAST(evaluator_revision AS BLOB)) BETWEEN 1 AND 32),
+ evaluator_execution TEXT NOT NULL CHECK(evaluator_execution='standalone_rust_binary'),
+ evaluator_sha256 TEXT NOT NULL CHECK(length(evaluator_sha256)=64 AND evaluator_sha256 NOT GLOB '*[^0-9a-f]*'),
+ snapshot_sha256 TEXT NOT NULL CHECK(length(snapshot_sha256)=64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'),
+ map_sha256 TEXT NOT NULL CHECK(length(map_sha256)=64 AND map_sha256 NOT GLOB '*[^0-9a-f]*'),
+ scenario_sha256 TEXT NOT NULL CHECK(length(scenario_sha256)=64 AND scenario_sha256 NOT GLOB '*[^0-9a-f]*'),
+ standalone_solver_artifact_sha256 TEXT NOT NULL CHECK(length(standalone_solver_artifact_sha256)=64 AND standalone_solver_artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ pair_solver_artifact_sha256 TEXT NOT NULL CHECK(length(pair_solver_artifact_sha256)=64 AND pair_solver_artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ critic_artifact_sha256 TEXT NOT NULL CHECK(length(critic_artifact_sha256)=64 AND critic_artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ pair_contract_sha256 TEXT NOT NULL CHECK(length(pair_contract_sha256)=64 AND pair_contract_sha256 NOT GLOB '*[^0-9a-f]*'),
+ praxis_artifact_sha256 TEXT NOT NULL CHECK(length(praxis_artifact_sha256)=64 AND praxis_artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+ cases INTEGER NOT NULL CHECK(cases BETWEEN 1 AND 2000),
+ solver_only_successes INTEGER NOT NULL CHECK(solver_only_successes BETWEEN 0 AND cases),
+ solver_critic_successes INTEGER NOT NULL CHECK(solver_critic_successes BETWEEN 0 AND cases),
+ praxis_dispatch_successes INTEGER NOT NULL CHECK(praxis_dispatch_successes BETWEEN 0 AND cases),
+ task_call_limit INTEGER NOT NULL CHECK(task_call_limit=32),
+ task_cycle_limit INTEGER NOT NULL CHECK(task_cycle_limit=64),
+ independent_evaluation INTEGER NOT NULL CHECK(independent_evaluation=0),
+ report_sha256 TEXT NOT NULL CHECK(length(report_sha256)=64 AND report_sha256 NOT GLOB '*[^0-9a-f]*'),
+ report_bytes BLOB NOT NULL CHECK(length(report_bytes) BETWEEN 2 AND 8388608),
+ snapshot_bytes BLOB NOT NULL CHECK(length(snapshot_bytes) BETWEEN 2 AND 16777216),
+ map_bytes BLOB NOT NULL CHECK(length(map_bytes) BETWEEN 1 AND 16777216),
+ scenario_bytes BLOB NOT NULL CHECK(length(scenario_bytes) BETWEEN 1 AND 16777216),
+ pair_contract_bytes BLOB NOT NULL CHECK(length(pair_contract_bytes) BETWEEN 2 AND 4096),
+ standalone_solver_bundle BLOB NOT NULL CHECK(length(standalone_solver_bundle) BETWEEN 1 AND 4194304),
+ pair_solver_bundle BLOB NOT NULL CHECK(length(pair_solver_bundle) BETWEEN 1 AND 4194304),
+ critic_bundle BLOB NOT NULL CHECK(length(critic_bundle) BETWEEN 1 AND 4194304),
+ praxis_bundle BLOB NOT NULL CHECK(length(praxis_bundle) BETWEEN 1 AND 4194304),
+ created REAL NOT NULL,
+ UNIQUE(report_sha256)
+);
+CREATE INDEX noesis_graph_outcome_evaluations_created
+ ON noesis_graph_outcome_evaluations(created DESC,id);
+CREATE TRIGGER noesis_graph_outcome_evaluations_quota BEFORE INSERT ON noesis_graph_outcome_evaluations
+WHEN (SELECT count(*) FROM noesis_graph_outcome_evaluations)>=1024
+ OR (SELECT coalesce(sum(length(report_bytes)+length(snapshot_bytes)+length(map_bytes)+length(scenario_bytes)+length(pair_contract_bytes)+length(standalone_solver_bundle)+length(pair_solver_bundle)+length(critic_bundle)+length(praxis_bundle)),0) FROM noesis_graph_outcome_evaluations)+length(NEW.report_bytes)+length(NEW.snapshot_bytes)+length(NEW.map_bytes)+length(NEW.scenario_bytes)+length(NEW.pair_contract_bytes)+length(NEW.standalone_solver_bundle)+length(NEW.pair_solver_bundle)+length(NEW.critic_bundle)+length(NEW.praxis_bundle)>134217728
+BEGIN SELECT RAISE(ABORT,'Graph outcome evaluation capacity exhausted'); END;
+CREATE TRIGGER noesis_graph_outcome_evaluations_no_update BEFORE UPDATE ON noesis_graph_outcome_evaluations BEGIN
+ SELECT RAISE(ABORT,'Graph outcome evaluations are immutable'); END;
+CREATE TRIGGER noesis_graph_outcome_evaluations_no_delete BEFORE DELETE ON noesis_graph_outcome_evaluations BEGIN
+ SELECT RAISE(ABORT,'Graph outcome evaluations are retained'); END;
+CREATE TABLE noesis_graph_outcome_evaluation_events (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ evaluation_id TEXT NOT NULL REFERENCES noesis_graph_outcome_evaluations(id) ON DELETE RESTRICT,
+ kind TEXT NOT NULL CHECK(kind='graph_outcome_evaluation_recorded'),
+ payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+ created REAL NOT NULL
+);
+CREATE INDEX noesis_graph_outcome_evaluation_events_record
+ ON noesis_graph_outcome_evaluation_events(evaluation_id,id);
+CREATE TRIGGER noesis_graph_outcome_evaluation_events_no_update BEFORE UPDATE ON noesis_graph_outcome_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'Graph outcome evaluation events are append-only'); END;
+CREATE TRIGGER noesis_graph_outcome_evaluation_events_no_delete BEFORE DELETE ON noesis_graph_outcome_evaluation_events BEGIN
+ SELECT RAISE(ABORT,'Graph outcome evaluation events are retained'); END;
+PRAGMA user_version=36;
 "#;
 
 const GRAPH_EXPLORER_EVALUATIONS_SCHEMA_V30: &str = r#"
@@ -1857,6 +1919,22 @@ impl Store {
                 )?;
             }
             tx.pragma_update(None, "user_version", 35)?;
+        }
+        if version < 36 {
+            let schema_objects: (i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('noesis_graph_outcome_evaluations','noesis_graph_outcome_evaluation_events')), (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('noesis_graph_outcome_evaluations_quota','noesis_graph_outcome_evaluations_no_update','noesis_graph_outcome_evaluations_no_delete','noesis_graph_outcome_evaluation_events_no_update','noesis_graph_outcome_evaluation_events_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0) | (2, 5)),
+                "Graph outcome evaluation schema migration is partially applied"
+            );
+            if schema_objects == (0, 0) {
+                tx.execute_batch(GRAPH_OUTCOME_EVALUATIONS_SCHEMA_V36)?;
+            } else {
+                tx.pragma_update(None, "user_version", 36)?;
+            }
         }
         tx.commit()?;
         Ok(Self {
@@ -3622,7 +3700,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 35);
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
         drop(migrated);
         std::fs::remove_file(path).unwrap();
     }

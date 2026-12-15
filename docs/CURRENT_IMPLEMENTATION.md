@@ -49,6 +49,19 @@ Moving AI diagonal costs are not represented in this cardinal-only graph
 contract, and 8×8 crops can change global connectivity. See the implementation
 matrix for snapshot hashes, commands and exact remaining work.
 
+Composite graph outcome reports can now be recorded in an append-only SQLite
+ledger through `native-candidate record-graph-outcome-evaluation`; the ledger
+retains the exact report, snapshot, source map/scenario, pair contract and four
+validated artifact bundles. `graph-outcome-evaluations`,
+`graph-outcome-evaluation`, and `export-graph-outcome-report` inspect and export
+the stored evidence. A disposable-home run recorded the corrected 10-case
+report as `37968516-e42f-4967-9b92-44db9dfa3193` with its exact report digest.
+Store validation rechecks route legality and shortest distance from the stored
+snapshot, artifact schemas and hashes, and report aggregates. The recorder
+checks a caller-supplied evaluator binary against its reported digest but does
+not attest that it executed; reports remain non-independent, and this ledger
+does not link registry candidate IDs or select/promote models.
+
 ## Native waypoint Planner held-out evaluation — 2026-12-15
 
 `research/jev-lab/src/noesis_waypoint_planner_snapshot.rs` generates a
