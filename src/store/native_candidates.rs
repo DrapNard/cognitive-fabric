@@ -1969,7 +1969,32 @@ mod tests {
             max_wall_seconds: 30,
             max_cuda_vram_bytes: 0,
         };
-        let job = store.create_training_job(spec.clone()).unwrap();
+        let gap_task = store
+            .create_task("Find a waypoint Planner for a recorded gap", "standard")
+            .unwrap();
+        store
+            .event(
+                &gap_task,
+                "capability_gap",
+                "praxis",
+                json!({
+                    "missing":["waypoint.plan"],
+                    "task_schema_id":WAYPOINT6X6_PLANNER_SCHEMA_ID
+                }),
+            )
+            .unwrap();
+        let requirement = store
+            .create_expert_requirement_from_gap(&gap_task, spec.clone())
+            .unwrap();
+        let job = store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .unwrap();
+        assert_eq!(
+            job.expert_requirement
+                .as_ref()
+                .map(|pin| pin.requirement_id.as_str()),
+            Some(requirement.id.as_str())
+        );
         let running = store
             .start_training_job_with_runner(&job.id, job.revision, &runner.sha256)
             .unwrap();
@@ -2040,20 +2065,6 @@ mod tests {
         assert_eq!(candidate.capability, "waypoint.plan");
         assert_eq!(candidate.role, "planner");
         assert_eq!(candidate.state, "inactive");
-        let gap_task = store
-            .create_task("Find a waypoint Planner for a recorded gap", "standard")
-            .unwrap();
-        store
-            .event(
-                &gap_task,
-                "capability_gap",
-                "praxis",
-                json!({
-                    "missing":["waypoint.plan"],
-                    "task_schema_id":WAYPOINT6X6_PLANNER_SCHEMA_ID
-                }),
-            )
-            .unwrap();
         let selected = crate::gaps::select_native_candidate_from_gap(
             &store,
             &gap_task,

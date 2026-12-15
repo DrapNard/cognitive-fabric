@@ -6553,7 +6553,9 @@ the durable job remains gated on installation of the exact reviewed trainer.
 Store and CLI regressions reject update-count drift, persist the exact profile,
 and verify runner gating. The preparation data is a synthetic fixture; this
 proves profile and lifecycle wiring, not reflective competence or independent
-quality.
+quality. The Planner Engine lifecycle regression now creates its durable job
+through the exact-gap requirement before candidate registration, selection and
+later execution; it continues to use fixture weights for wiring only.
 
 ## Native selection and rollback history — 2026-12-12
 
