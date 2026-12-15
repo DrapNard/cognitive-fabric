@@ -193,25 +193,31 @@ cancellation, Store traces or process recovery. This work is separate from the
 Maze4x4 schema. Other Noesis roles still do not participate in ordinary Engine
 orchestration.
 
-The composite report now has a dedicated schema-36 provenance ledger because
+The composite report now has a dedicated schema-37 provenance ledger because
 single-candidate and Solver/Critic candidate evaluators cannot represent the
 standalone Solver, pair Solver/Critic, and Praxis artifact set together. The
 ledger retains exact report, snapshot, source map/scenario, pair contract, and
 the four checked artifact bundles; it rechecks graph routes and aggregate
-scores on read. CLI record/list/show/export and the schema 35→36 migration were
-exercised in a disposable home. Report `5342ae0a…438fec06` was recorded under
-`37968516-e42f-4967-9b92-44db9dfa3193`; a changed aggregate was rejected and
-export reproduced the exact report hash. This remains provenance only: the
-caller-supplied evaluator binary is hash checked but not execution-attested,
-candidate IDs are not linked, and no model selection or promotion occurs.
+scores on read. CLI record/list/show/export and migrations from schemas 13 and
+35 were exercised in disposable homes. Report `5342ae0a…438fec06` was recorded
+under `37968516-e42f-4967-9b92-44db9dfa3193`; a changed aggregate was rejected
+and export reproduced the exact report hash. The
+`run-graph-outcome-evaluation` CLI now executes a copied evaluator and exact
+pinned inputs under process limits, then stores a checksummed host-observed
+receipt. A final schema-37 supervised run recorded
+`023efcc4-f81b-4493-9da0-60231249b460` with report digest
+`a68aeaee32fb69eee5b8c70333140fb2470708823acadafc692902231aafeecf` and
+receipt digest `2a831b01a132f6cc4b02da2901f262e14ef2ab1f493372e116855c3303712517`;
+its show readback validated the receipt pins. This remains provenance
+only: process limits are not isolation or attestation, candidate IDs are not
+linked, and no model selection or promotion occurs.
 
-**Next verifiable slice:** run the composite evaluator under the existing
-bounded subprocess supervisor, preserving the exact artifact/snapshot pins
-and writing an execution receipt without treating it as trusted attestation.
-Then add candidate ID/version linkage when the four artifacts can be resolved
-unambiguously from immutable registry entries. Continue to treat the corrected
-6/10, 5/10 and 6/10 measurements as same-project outcomes only; same-runner
-and project-authored reports remain non-independent.
+**Next verifiable slice:** add immutable candidate ID/version linkage when
+each of the four evaluated artifacts can be resolved unambiguously from the
+registry, and reject mismatched or mutable candidate pins. Preserve the
+receipt's provenance-only status. Continue to treat the corrected 6/10, 5/10
+and 6/10 measurements as same-project outcomes only; same-runner and
+project-authored reports remain non-independent.
 The durable pair
 selection/reload path, revision exhaustion, active-task pinning, replacement
 and rollback are covered with fixture artifacts; all calls remain under the

@@ -61,6 +61,15 @@ fn run_bounded_evaluator_process(
     args: &[&str],
     cwd: &Path,
 ) -> Result<BoundedChildOutput> {
+    run_bounded_evaluator_process_with_file_limit(executable, args, cwd, 3 * 1024 * 1024)
+}
+
+fn run_bounded_evaluator_process_with_file_limit(
+    executable: &Path,
+    args: &[&str],
+    cwd: &Path,
+    max_file_size_bytes: usize,
+) -> Result<BoundedChildOutput> {
     let mut command = ProcessCommand::new(executable);
     command
         .args(args)
@@ -72,7 +81,7 @@ fn run_bounded_evaluator_process(
     // Put the child in its own session so timeout cleanup can reap its process
     // group. This is process cleanup, not a filesystem or network sandbox.
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -85,8 +94,8 @@ fn run_bounded_evaluator_process(
                 rlim_max: 1024 * 1024 * 1024,
             };
             let file_size = libc::rlimit {
-                rlim_cur: 3 * 1024 * 1024,
-                rlim_max: 3 * 1024 * 1024,
+                rlim_cur: max_file_size_bytes as libc::rlim_t,
+                rlim_max: max_file_size_bytes as libc::rlim_t,
             };
             let core_size = libc::rlimit {
                 rlim_cur: 0,
@@ -396,6 +405,191 @@ fn run_and_record_praxis_candidate_evaluation(
 
 fn research_snapshot_limit() -> usize {
     64 * 1024
+}
+
+struct GraphOutcomeEvaluationInputs<'a> {
+    snapshot: &'a Path,
+    map: &'a Path,
+    scenarios: &'a Path,
+    standalone_solver_bundle: &'a Path,
+    pair_solver_bundle: &'a Path,
+    critic_bundle: &'a Path,
+    pair_contract: &'a Path,
+    praxis_bundle: &'a Path,
+}
+
+fn run_and_record_graph_outcome_evaluation(
+    store: &Store,
+    inputs: GraphOutcomeEvaluationInputs<'_>,
+    evaluator_binary: &Path,
+    approve: bool,
+) -> Result<serde_json::Value> {
+    let GraphOutcomeEvaluationInputs {
+        snapshot: snapshot_source,
+        map: map_source,
+        scenarios: scenario_source,
+        standalone_solver_bundle: standalone_solver_source,
+        pair_solver_bundle: pair_solver_source,
+        critic_bundle: critic_source,
+        pair_contract: pair_contract_source,
+        praxis_bundle: praxis_source,
+    } = inputs;
+    security::authorize("human-cli", "candidate.evaluate")?;
+    ensure!(
+        approve,
+        "Running and recording graph outcome evaluation requires --approve"
+    );
+    use cogfabric::store::graph_outcome_evaluations as graph_outcomes;
+
+    let snapshot_bytes =
+        security::read_regular_bytes(snapshot_source, graph_outcomes::MAX_SNAPSHOT_BYTES)?;
+    let map_bytes = security::read_regular_bytes(map_source, graph_outcomes::MAX_SOURCE_BYTES)?;
+    let scenario_bytes =
+        security::read_regular_bytes(scenario_source, graph_outcomes::MAX_SOURCE_BYTES)?;
+    let standalone_solver_bytes =
+        security::read_regular_bytes(standalone_solver_source, graph_outcomes::MAX_BUNDLE_BYTES)?;
+    let pair_solver_bytes =
+        security::read_regular_bytes(pair_solver_source, graph_outcomes::MAX_BUNDLE_BYTES)?;
+    let critic_bytes =
+        security::read_regular_bytes(critic_source, graph_outcomes::MAX_BUNDLE_BYTES)?;
+    let pair_contract_bytes = security::read_regular_bytes(
+        pair_contract_source,
+        graph_outcomes::MAX_PAIR_CONTRACT_BYTES,
+    )?;
+    let praxis_bytes =
+        security::read_regular_bytes(praxis_source, graph_outcomes::MAX_BUNDLE_BYTES)?;
+    let evaluator_bytes =
+        security::read_regular_bytes(evaluator_binary, graph_outcomes::MAX_EVALUATOR_BYTES)?;
+
+    let run_path = std::env::temp_dir().join(format!(
+        "cogfabric-graph-outcome-eval-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700).create(&run_path)?;
+    let run_dir = PraxisEvaluationRunDirectory(run_path);
+    let evaluator_copy = run_dir.0.join("evaluator");
+    let snapshot_path = run_dir.0.join("snapshot.json");
+    let map_path = run_dir.0.join("source.map");
+    let scenario_path = run_dir.0.join("source.scen");
+    let standalone_solver_path = run_dir.0.join("standalone-solver.bundle");
+    let pair_solver_path = run_dir.0.join("pair-solver.bundle");
+    let critic_path = run_dir.0.join("critic.bundle");
+    let pair_contract_path = run_dir.0.join("pair-contract.json");
+    let praxis_path = run_dir.0.join("praxis.bundle");
+    let report_path = run_dir.0.join("report.json");
+    for (path, bytes, mode) in [
+        (&evaluator_copy, evaluator_bytes.as_slice(), 0o500),
+        (&snapshot_path, snapshot_bytes.as_slice(), 0o400),
+        (&map_path, map_bytes.as_slice(), 0o400),
+        (&scenario_path, scenario_bytes.as_slice(), 0o400),
+        (
+            &standalone_solver_path,
+            standalone_solver_bytes.as_slice(),
+            0o400,
+        ),
+        (&pair_solver_path, pair_solver_bytes.as_slice(), 0o400),
+        (&critic_path, critic_bytes.as_slice(), 0o400),
+        (&pair_contract_path, pair_contract_bytes.as_slice(), 0o400),
+        (&praxis_path, praxis_bytes.as_slice(), 0o400),
+    ] {
+        write_new_private_file(path, bytes, mode)?;
+    }
+
+    let evaluator_sha256 = format!("{:x}", Sha256::digest(&evaluator_bytes));
+    let snapshot_sha256 = format!("{:x}", Sha256::digest(&snapshot_bytes));
+    let standalone_solver_sha256 = format!("{:x}", Sha256::digest(&standalone_solver_bytes));
+    let pair_solver_sha256 = format!("{:x}", Sha256::digest(&pair_solver_bytes));
+    let critic_sha256 = format!("{:x}", Sha256::digest(&critic_bytes));
+    let pair_contract_sha256 = format!("{:x}", Sha256::digest(&pair_contract_bytes));
+    let praxis_sha256 = format!("{:x}", Sha256::digest(&praxis_bytes));
+    let run = run_bounded_evaluator_process_with_file_limit(
+        &evaluator_copy,
+        &[
+            "evaluate",
+            "--snapshot",
+            snapshot_path.to_str().context("Invalid snapshot path")?,
+            "--snapshot-sha256",
+            &snapshot_sha256,
+            "--solver-bundle",
+            standalone_solver_path
+                .to_str()
+                .context("Invalid standalone Solver bundle path")?,
+            "--solver-sha256",
+            &standalone_solver_sha256,
+            "--pair-solver-bundle",
+            pair_solver_path
+                .to_str()
+                .context("Invalid pair Solver bundle path")?,
+            "--pair-solver-sha256",
+            &pair_solver_sha256,
+            "--critic-bundle",
+            critic_path.to_str().context("Invalid Critic bundle path")?,
+            "--critic-sha256",
+            &critic_sha256,
+            "--pair-contract",
+            pair_contract_path
+                .to_str()
+                .context("Invalid pair contract path")?,
+            "--pair-contract-sha256",
+            &pair_contract_sha256,
+            "--praxis-bundle",
+            praxis_path.to_str().context("Invalid Praxis bundle path")?,
+            "--praxis-sha256",
+            &praxis_sha256,
+            "--report",
+            report_path.to_str().context("Invalid report path")?,
+        ],
+        &run_dir.0,
+        graph_outcomes::MAX_REPORT_BYTES,
+    )?;
+    ensure!(
+        run.status.success(),
+        "Graph outcome evaluator process failed"
+    );
+    let report_bytes =
+        security::read_regular_bytes(&report_path, graph_outcomes::MAX_REPORT_BYTES)?;
+    validate_evaluator_binary_report_binding(&report_bytes, &evaluator_bytes)?;
+    let after_run =
+        security::read_regular_bytes(&evaluator_copy, graph_outcomes::MAX_EVALUATOR_BYTES)?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&after_run)) == evaluator_sha256,
+        "Graph outcome evaluator executable changed during the supervised run"
+    );
+    let receipt = cogfabric::store::native_candidates::NativeEvaluationExecutionReceipt {
+        format_version: 1,
+        supervisor_id: "cogfabric.native_candidate_cli.graph_outcome_evaluator.v1".into(),
+        evaluator_sha256,
+        artifact_sha256: graph_outcomes::composite_artifact_sha256(&report_bytes)?,
+        snapshot_sha256,
+        report_sha256: format!("{:x}", Sha256::digest(&report_bytes)),
+        process_exit_codes: vec![run.status.code().unwrap_or(-1)],
+        timed_out: false,
+        max_process_wall_millis: 30_000,
+        max_cpu_seconds: 30,
+        max_address_space_bytes: 1024 * 1024 * 1024,
+        max_output_bytes_per_stream: MAX_PRAXIS_EVALUATOR_STREAM_BYTES as u32,
+        max_snapshot_bytes: graph_outcomes::MAX_SNAPSHOT_BYTES as u32,
+        max_report_bytes: graph_outcomes::MAX_REPORT_BYTES as u32,
+        observed_wall_millis: u32::try_from(run.elapsed.as_millis())?,
+        stdout_bytes: u32::try_from(run.stdout.len())?,
+        stderr_bytes: u32::try_from(run.stderr.len())?,
+    };
+    Ok(serde_json::to_value(
+        store.record_graph_outcome_evaluation(graph_outcomes::GraphOutcomeEvaluationRecord {
+            report_bytes: &report_bytes,
+            snapshot_bytes: &snapshot_bytes,
+            map_bytes: &map_bytes,
+            scenario_bytes: &scenario_bytes,
+            standalone_solver_bundle: &standalone_solver_bytes,
+            pair_solver_bundle: &pair_solver_bytes,
+            critic_bundle: &critic_bytes,
+            pair_contract_bytes: &pair_contract_bytes,
+            praxis_bundle: &praxis_bytes,
+            evaluator_binary_bytes: &evaluator_bytes,
+            execution_receipt: Some(&receipt),
+        })?,
+    )?)
 }
 
 fn run_and_record_graph_explorer_evaluation(
@@ -1702,6 +1896,22 @@ enum NativeCandidateAction {
         critic_bundle: PathBuf,
         pair_contract: PathBuf,
         praxis_bundle: PathBuf,
+        #[arg(long, required = true)]
+        evaluator_binary: PathBuf,
+        #[arg(long, required = true)]
+        approve: bool,
+    },
+    /// Run the composite graph evaluator under local process limits and record its observed execution receipt.
+    RunGraphOutcomeEvaluation {
+        snapshot: PathBuf,
+        map: PathBuf,
+        scenarios: PathBuf,
+        standalone_solver_bundle: PathBuf,
+        pair_solver_bundle: PathBuf,
+        critic_bundle: PathBuf,
+        pair_contract: PathBuf,
+        praxis_bundle: PathBuf,
+        /// Evaluator executable copied into a private temporary directory before execution.
         #[arg(long, required = true)]
         evaluator_binary: PathBuf,
         #[arg(long, required = true)]
@@ -7412,9 +7622,36 @@ async fn run_cli() -> Result<()> {
                         pair_contract_bytes: &pair_contract_bytes,
                         praxis_bundle: &praxis_bytes,
                         evaluator_binary_bytes: &evaluator_bytes,
+                        execution_receipt: None,
                     },
                 )?)?
             }
+            NativeCandidateAction::RunGraphOutcomeEvaluation {
+                snapshot,
+                map,
+                scenarios,
+                standalone_solver_bundle,
+                pair_solver_bundle,
+                critic_bundle,
+                pair_contract,
+                praxis_bundle,
+                evaluator_binary,
+                approve,
+            } => run_and_record_graph_outcome_evaluation(
+                &store,
+                GraphOutcomeEvaluationInputs {
+                    snapshot,
+                    map,
+                    scenarios,
+                    standalone_solver_bundle,
+                    pair_solver_bundle,
+                    critic_bundle,
+                    pair_contract,
+                    praxis_bundle,
+                },
+                evaluator_binary,
+                *approve,
+            )?,
             NativeCandidateAction::GraphOutcomeEvaluations { limit } => {
                 serde_json::to_value(store.graph_outcome_evaluations(*limit)?)?
             }

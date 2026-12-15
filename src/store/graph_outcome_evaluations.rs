@@ -1,6 +1,6 @@
 //! Immutable provenance ledger for composite external graph-path evaluations.
 
-use super::{now, sha256, Store};
+use super::{native_candidates::NativeEvaluationExecutionReceipt, now, sha256, Store};
 use anyhow::{ensure, Context, Result};
 use cogfabric_jev_model::{
     decode_jev_artifact_bundle,
@@ -76,6 +76,10 @@ pub struct GraphOutcomeEvaluation {
     pub critic_bundle: Vec<u8>,
     #[serde(skip_serializing)]
     pub praxis_bundle: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt: Option<NativeEvaluationExecutionReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt_sha256: Option<String>,
     pub created: f64,
 }
 
@@ -95,6 +99,7 @@ pub struct GraphOutcomeEvaluationSummary {
     pub praxis_dispatch_successes: u32,
     pub independent_evaluation: bool,
     pub report_sha256: String,
+    pub supervised_execution: bool,
     pub created: f64,
 }
 
@@ -109,7 +114,10 @@ pub struct GraphOutcomeEvaluationRecord<'a> {
     pub pair_contract_bytes: &'a [u8],
     pub praxis_bundle: &'a [u8],
     pub evaluator_binary_bytes: &'a [u8],
+    pub execution_receipt: Option<&'a NativeEvaluationExecutionReceipt>,
 }
+
+type ExistingEvaluation = (String, Vec<u8>, Option<String>, Option<String>);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,28 +221,43 @@ impl Store {
             MAX_REPORT_BYTES,
         )?)?;
         let report_sha256 = sha256(record.report_bytes);
+        let execution_receipt_json = record
+            .execution_receipt
+            .map(serde_json::to_string)
+            .transpose()?;
+        let execution_receipt_sha256 = record
+            .execution_receipt
+            .map(|receipt| serde_json::to_vec(receipt).map(|bytes| sha256(&bytes)))
+            .transpose()?;
         let created = now();
         let id = Uuid::new_v4().to_string();
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing: Option<(String, Vec<u8>)> = tx
+        let existing: Option<ExistingEvaluation> = tx
             .query_row(
-                "SELECT id,report_bytes FROM noesis_graph_outcome_evaluations WHERE report_sha256=?1",
+                "SELECT id,report_bytes,execution_receipt_json,execution_receipt_sha256 FROM noesis_graph_outcome_evaluations WHERE report_sha256=?1",
                 [&report_sha256],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        if let Some((existing_id, existing_bytes)) = existing {
+        if let Some((existing_id, existing_bytes, existing_receipt, existing_receipt_sha256)) =
+            existing
+        {
             ensure!(
                 existing_bytes.as_slice() == record.report_bytes,
                 "Stored graph outcome report bytes do not match the retry"
+            );
+            ensure!(
+                existing_receipt == execution_receipt_json
+                    && existing_receipt_sha256 == execution_receipt_sha256,
+                "Stored graph outcome report already has different execution provenance"
             );
             tx.commit()?;
             drop(connection);
             return self.graph_outcome_evaluation(&existing_id);
         }
         tx.execute(
-                "INSERT INTO noesis_graph_outcome_evaluations(id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,task_call_limit,task_cycle_limit,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,0,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
+                "INSERT INTO noesis_graph_outcome_evaluations(id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,task_call_limit,task_cycle_limit,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,created,execution_receipt_json,execution_receipt_sha256) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,0,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32)",
             params![
                 id,
                 report.evaluator_id,
@@ -266,6 +289,8 @@ impl Store {
                 record.critic_bundle,
                 record.praxis_bundle,
                 created,
+                execution_receipt_json,
+                execution_receipt_sha256,
             ],
         )?;
         tx.execute(
@@ -277,6 +302,8 @@ impl Store {
                     "snapshot_sha256": report.snapshot_sha256,
                     "independent_evaluation": false,
                     "promotion_authority": false,
+                    "supervised_execution": record.execution_receipt.is_some(),
+                    "execution_receipt_sha256": execution_receipt_sha256.as_deref(),
                 }))?,
                 created,
             ],
@@ -290,9 +317,19 @@ impl Store {
         let connection = self.lock()?;
         let evaluation = connection
             .query_row(
-                "SELECT id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,created FROM noesis_graph_outcome_evaluations WHERE id=?1",
+                "SELECT id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,execution_receipt_json,execution_receipt_sha256,created FROM noesis_graph_outcome_evaluations WHERE id=?1",
                 [id],
                 |row| {
+                    let receipt_json: Option<String> = row.get(28)?;
+                    let receipt = receipt_json
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(|error| rusqlite::Error::FromSqlConversionFailure(
+                            28,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        ))?;
                     Ok(GraphOutcomeEvaluation {
                         id: row.get(0)?,
                         evaluator_id: row.get(1)?,
@@ -322,7 +359,9 @@ impl Store {
                         pair_solver_bundle: row.get(25)?,
                         critic_bundle: row.get(26)?,
                         praxis_bundle: row.get(27)?,
-                        created: row.get(28)?,
+                        execution_receipt: receipt,
+                        execution_receipt_sha256: row.get(29)?,
+                        created: row.get(30)?,
                     })
                 },
             )
@@ -341,7 +380,7 @@ impl Store {
         );
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT id,evaluator_sha256,snapshot_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,independent_evaluation,report_sha256,created FROM noesis_graph_outcome_evaluations ORDER BY created DESC,id LIMIT ?1",
+            "SELECT id,evaluator_sha256,snapshot_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,independent_evaluation,report_sha256,execution_receipt_json IS NOT NULL,created FROM noesis_graph_outcome_evaluations ORDER BY created DESC,id LIMIT ?1",
         )?;
         let summaries = statement
             .query_map([limit], |row| {
@@ -359,7 +398,8 @@ impl Store {
                     praxis_dispatch_successes: row.get(10)?,
                     independent_evaluation: row.get(11)?,
                     report_sha256: row.get(12)?,
-                    created: row.get(13)?,
+                    supervised_execution: row.get(13)?,
+                    created: row.get(14)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -397,6 +437,61 @@ fn validate_record(record: &GraphOutcomeEvaluationRecord<'_>) -> Result<()> {
     validate_report(&report, record)?;
     validate_snapshot(&report, record)?;
     validate_artifacts(&report, record)?;
+    if let Some(receipt) = record.execution_receipt {
+        validate_execution_receipt(&report, record.report_bytes, record.snapshot_bytes, receipt)?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct CompositeArtifactPins<'a> {
+    standalone_solver_artifact_sha256: &'a str,
+    pair_solver_artifact_sha256: &'a str,
+    critic_artifact_sha256: &'a str,
+    pair_contract_sha256: &'a str,
+    praxis_artifact_sha256: &'a str,
+}
+
+/// Hash the canonical ordered artifact-pin record used by a supervised receipt.
+pub fn composite_artifact_sha256(report_bytes: &[u8]) -> Result<String> {
+    let report: EvaluationReport =
+        serde_json::from_value(crate::strict_json::value(report_bytes, MAX_REPORT_BYTES)?)?;
+    let pins = CompositeArtifactPins {
+        standalone_solver_artifact_sha256: &report.standalone_solver_artifact_sha256,
+        pair_solver_artifact_sha256: &report.pair_solver_artifact_sha256,
+        critic_artifact_sha256: &report.critic_artifact_sha256,
+        pair_contract_sha256: &report.pair_contract_sha256,
+        praxis_artifact_sha256: &report.praxis_artifact_sha256,
+    };
+    Ok(sha256(&serde_json::to_vec(&pins)?))
+}
+
+fn validate_execution_receipt(
+    report: &EvaluationReport,
+    report_bytes: &[u8],
+    snapshot_bytes: &[u8],
+    receipt: &NativeEvaluationExecutionReceipt,
+) -> Result<()> {
+    ensure!(
+        receipt.format_version == 1
+            && receipt.supervisor_id == "cogfabric.native_candidate_cli.graph_outcome_evaluator.v1"
+            && receipt.evaluator_sha256 == report.evaluator_sha256
+            && receipt.artifact_sha256 == composite_artifact_sha256(report_bytes)?
+            && receipt.snapshot_sha256 == sha256(snapshot_bytes)
+            && receipt.report_sha256 == sha256(report_bytes)
+            && receipt.process_exit_codes == [0]
+            && !receipt.timed_out
+            && receipt.max_process_wall_millis == 30_000
+            && receipt.max_cpu_seconds == 30
+            && receipt.max_address_space_bytes == 1024 * 1024 * 1024
+            && receipt.max_output_bytes_per_stream == 64 * 1024
+            && receipt.max_snapshot_bytes == MAX_SNAPSHOT_BYTES as u32
+            && receipt.max_report_bytes == MAX_REPORT_BYTES as u32
+            && receipt.observed_wall_millis <= receipt.max_process_wall_millis
+            && receipt.stdout_bytes <= receipt.max_output_bytes_per_stream
+            && receipt.stderr_bytes <= receipt.max_output_bytes_per_stream,
+        "Graph outcome evaluator execution receipt does not match the fixed supervisor contract"
+    );
     Ok(())
 }
 
@@ -730,15 +825,64 @@ pub fn validate_stored_evaluation(evaluation: &GraphOutcomeEvaluation) -> Result
         pair_contract_bytes: &evaluation.pair_contract_bytes,
         praxis_bundle: &evaluation.praxis_bundle,
         evaluator_binary_bytes: &[],
+        execution_receipt: evaluation.execution_receipt.as_ref(),
     };
     validate_snapshot(&report, &record)?;
     validate_artifacts(&report, &record)?;
+    ensure!(
+        evaluation.execution_receipt.is_some() == evaluation.execution_receipt_sha256.is_some(),
+        "Stored graph outcome execution receipt hash is incomplete"
+    );
+    if let (Some(receipt), Some(receipt_sha256)) = (
+        &evaluation.execution_receipt,
+        &evaluation.execution_receipt_sha256,
+    ) {
+        ensure!(
+            sha256(&serde_json::to_vec(receipt)?) == *receipt_sha256,
+            "Stored graph outcome execution receipt checksum mismatch"
+        );
+        validate_execution_receipt(
+            &report,
+            &evaluation.report_bytes,
+            &evaluation.snapshot_bytes,
+            receipt,
+        )?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn execution_report_fixture() -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "format_version": 1,
+            "evaluator_id": "jev_lab.noesis_graph_outcome_evaluator",
+            "evaluator_revision": "0.1.6",
+            "evaluator_sha256": "1".repeat(64),
+            "evaluator_execution": "standalone_rust_binary",
+            "snapshot_sha256": "2".repeat(64),
+            "map_sha256": "3".repeat(64),
+            "scenario_sha256": "4".repeat(64),
+            "standalone_solver_artifact_sha256": "5".repeat(64),
+            "pair_solver_artifact_sha256": "6".repeat(64),
+            "critic_artifact_sha256": "7".repeat(64),
+            "pair_contract_sha256": "8".repeat(64),
+            "praxis_artifact_sha256": "9".repeat(64),
+            "cases": 1,
+            "task_call_limit": 32,
+            "task_cycle_limit": 64,
+            "solver_only_successes": 0,
+            "solver_critic_successes": 0,
+            "praxis_dispatch_successes": 0,
+            "independent_evaluation": false,
+            "independence_limit": "project-authored; no candidate promotion authority",
+            "elapsed_millis": 1,
+            "case_scores": [],
+        }))
+        .unwrap()
+    }
 
     fn invalid_record<'a>(report_bytes: &'a [u8]) -> GraphOutcomeEvaluationRecord<'a> {
         GraphOutcomeEvaluationRecord {
@@ -752,6 +896,7 @@ mod tests {
             pair_contract_bytes: b"{}",
             praxis_bundle: b"praxis",
             evaluator_binary_bytes: b"evaluator",
+            execution_receipt: None,
         }
     }
 
@@ -777,6 +922,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn execution_receipt_binds_the_exact_report_snapshot_artifacts_and_exit() {
+        let report_bytes = execution_report_fixture();
+        let report: EvaluationReport = serde_json::from_slice(&report_bytes).unwrap();
+        let snapshot_bytes = b"frozen snapshot";
+        let receipt = NativeEvaluationExecutionReceipt {
+            format_version: 1,
+            supervisor_id: "cogfabric.native_candidate_cli.graph_outcome_evaluator.v1".into(),
+            evaluator_sha256: report.evaluator_sha256.clone(),
+            artifact_sha256: composite_artifact_sha256(&report_bytes).unwrap(),
+            snapshot_sha256: sha256(snapshot_bytes),
+            report_sha256: sha256(&report_bytes),
+            process_exit_codes: vec![0],
+            timed_out: false,
+            max_process_wall_millis: 30_000,
+            max_cpu_seconds: 30,
+            max_address_space_bytes: 1024 * 1024 * 1024,
+            max_output_bytes_per_stream: 64 * 1024,
+            max_snapshot_bytes: MAX_SNAPSHOT_BYTES as u32,
+            max_report_bytes: MAX_REPORT_BYTES as u32,
+            observed_wall_millis: 10,
+            stdout_bytes: 1,
+            stderr_bytes: 0,
+        };
+        assert!(
+            validate_execution_receipt(&report, &report_bytes, snapshot_bytes, &receipt,).is_ok()
+        );
+
+        let mut tampered = receipt.clone();
+        tampered.process_exit_codes = vec![1];
+        assert!(
+            validate_execution_receipt(&report, &report_bytes, snapshot_bytes, &tampered,).is_err()
+        );
+
+        let mut tampered = receipt;
+        tampered.artifact_sha256 = "a".repeat(64);
+        assert!(
+            validate_execution_receipt(&report, &report_bytes, snapshot_bytes, &tampered,).is_err()
+        );
     }
 
     #[test]
@@ -807,15 +993,15 @@ mod tests {
         let version: i64 = db
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 36);
+        assert_eq!(version, super::super::CURRENT_SCHEMA_VERSION);
         let triggers: u64 = db
             .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('noesis_graph_outcome_evaluations_no_update','noesis_graph_outcome_evaluations_no_delete','noesis_graph_outcome_evaluation_events_no_update','noesis_graph_outcome_evaluation_events_no_delete')",
+                "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('noesis_graph_outcome_evaluations_receipt_pair','noesis_graph_outcome_evaluations_receipt_quota','noesis_graph_outcome_evaluations_no_update','noesis_graph_outcome_evaluations_no_delete','noesis_graph_outcome_evaluation_events_no_update','noesis_graph_outcome_evaluation_events_no_delete')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(triggers, 4);
+        assert_eq!(triggers, 6);
         db.execute(
                 "INSERT INTO noesis_graph_outcome_evaluations(id,evaluator_id,evaluator_revision,evaluator_execution,evaluator_sha256,snapshot_sha256,map_sha256,scenario_sha256,standalone_solver_artifact_sha256,pair_solver_artifact_sha256,critic_artifact_sha256,pair_contract_sha256,praxis_artifact_sha256,cases,solver_only_successes,solver_critic_successes,praxis_dispatch_successes,task_call_limit,task_cycle_limit,independent_evaluation,report_sha256,report_bytes,snapshot_bytes,map_bytes,scenario_bytes,pair_contract_bytes,standalone_solver_bundle,pair_solver_bundle,critic_bundle,praxis_bundle,created) VALUES(?1,'jev_lab.noesis_graph_outcome_evaluator','0.1.6','standalone_rust_binary',?2,?2,?2,?2,?2,?2,?2,?2,?2,1,0,0,0,32,64,0,?2,x'7b7d',x'7b7d',x'78',x'78',x'7b7d',x'78',x'78',x'78',x'78',0)",
             params![Uuid::new_v4().to_string(), "0".repeat(64)],

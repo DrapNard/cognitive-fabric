@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 36;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 37;
 
 const PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29: &str = r#"
 CREATE TABLE praxis_model_candidate_external_evaluations (
@@ -1934,6 +1934,32 @@ impl Store {
                 tx.execute_batch(GRAPH_OUTCOME_EVALUATIONS_SCHEMA_V36)?;
             } else {
                 tx.pragma_update(None, "user_version", 36)?;
+            }
+        }
+        if version < 37 {
+            let (receipt_columns, receipt_trigger): (i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM pragma_table_info('noesis_graph_outcome_evaluations') WHERE name IN ('execution_receipt_json','execution_receipt_sha256')), (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('noesis_graph_outcome_evaluations_receipt_pair','noesis_graph_outcome_evaluations_receipt_quota'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            anyhow::ensure!(
+                matches!((receipt_columns, receipt_trigger), (0, 0) | (2, 2)),
+                "Graph outcome execution receipt migration is partially applied (columns={receipt_columns}, triggers={receipt_trigger})"
+            );
+            if receipt_columns == 0 {
+                tx.execute_batch(
+                    "ALTER TABLE noesis_graph_outcome_evaluations ADD COLUMN execution_receipt_json TEXT CHECK(execution_receipt_json IS NULL OR length(CAST(execution_receipt_json AS BLOB)) BETWEEN 2 AND 8192);
+                     ALTER TABLE noesis_graph_outcome_evaluations ADD COLUMN execution_receipt_sha256 TEXT CHECK(execution_receipt_sha256 IS NULL OR (length(execution_receipt_sha256)=64 AND execution_receipt_sha256 NOT GLOB '*[^0-9a-f]*'));
+                     CREATE TRIGGER noesis_graph_outcome_evaluations_receipt_pair BEFORE INSERT ON noesis_graph_outcome_evaluations
+                     WHEN (NEW.execution_receipt_json IS NULL) != (NEW.execution_receipt_sha256 IS NULL)
+                     BEGIN SELECT RAISE(ABORT,'Graph outcome execution receipt hash is incomplete'); END;
+                     CREATE TRIGGER noesis_graph_outcome_evaluations_receipt_quota BEFORE INSERT ON noesis_graph_outcome_evaluations
+                     WHEN (SELECT coalesce(sum(length(execution_receipt_json)),0) FROM noesis_graph_outcome_evaluations)+length(NEW.execution_receipt_json)>8388608
+                     BEGIN SELECT RAISE(ABORT,'Graph outcome execution receipt capacity exhausted'); END;
+                     PRAGMA user_version=37;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 37)?;
             }
         }
         tx.commit()?;

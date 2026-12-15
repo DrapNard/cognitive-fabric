@@ -52,14 +52,22 @@ matrix for snapshot hashes, commands and exact remaining work.
 Composite graph outcome reports can now be recorded in an append-only SQLite
 ledger through `native-candidate record-graph-outcome-evaluation`; the ledger
 retains the exact report, snapshot, source map/scenario, pair contract and four
-validated artifact bundles. `graph-outcome-evaluations`,
+validated artifact bundles. `native-candidate run-graph-outcome-evaluation`
+also runs the supplied evaluator copy under 30-second wall and CPU limits,
+1-GiB address-space cap, 64-KiB stdout/stderr bounds and an 8-MiB report-file
+limit, then records a receipt tied to the exact report, snapshot, evaluator and
+composite artifact pins. `graph-outcome-evaluations`,
 `graph-outcome-evaluation`, and `export-graph-outcome-report` inspect and export
 the stored evidence. A disposable-home run recorded the corrected 10-case
-report as `37968516-e42f-4967-9b92-44db9dfa3193` with its exact report digest.
-Store validation rechecks route legality and shortest distance from the stored
-snapshot, artifact schemas and hashes, and report aggregates. The recorder
-checks a caller-supplied evaluator binary against its reported digest but does
-not attest that it executed; reports remain non-independent, and this ledger
+report as `37968516-e42f-4967-9b92-44db9dfa3193`; the schema-37 supervised
+run recorded `023efcc4-f81b-4493-9da0-60231249b460` with
+report digest `a68aeaee32fb69eee5b8c70333140fb2470708823acadafc692902231aafeecf`
+and receipt digest `2a831b01a132f6cc4b02da2901f262e14ef2ab1f493372e116855c3303712517`.
+Store validation rechecks route legality and
+shortest distance from the stored snapshot, artifact schemas and hashes,
+report aggregates, receipt checksum, and receipt-to-report/snapshot/evaluator/
+artifact bindings. The receipt is host-observed provenance, not attestation or
+a filesystem/network sandbox; reports remain non-independent, and this ledger
 does not link registry candidate IDs or select/promote models.
 
 ## Native waypoint Planner held-out evaluation — 2026-12-15
