@@ -90,6 +90,40 @@ fn verifier_runner(repository: &Path) -> PathBuf {
     PathBuf::from(metadata["target_directory"].as_str().unwrap()).join("debug/noesis_graph_path")
 }
 
+fn verifier_evaluator(repository: &Path) -> PathBuf {
+    let manifest = repository.join("research/jev-lab/Cargo.toml");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = Command::new(&cargo)
+        .args(["build", "--manifest-path"])
+        .arg(&manifest)
+        .args(["--bin", "noesis_graph_verifier_evaluator"])
+        .current_dir(repository)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "Verifier evaluator build failed:\n{}\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let metadata = Command::new(cargo)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .current_dir(repository)
+        .output()
+        .unwrap();
+    assert!(metadata.status.success());
+    let metadata: Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    PathBuf::from(metadata["target_directory"].as_str().unwrap())
+        .join("debug/noesis_graph_verifier_evaluator")
+}
+
 fn run_runner(runner: &Path, args: &[&str]) -> std::process::Output {
     Command::new(runner)
         .args(args)
@@ -260,6 +294,48 @@ async fn graph_verifier_trains_registers_selects_and_runs_as_advice() {
         &["native-candidate", "register", job_id],
     ));
     assert_eq!(candidate["state"], "inactive");
+    let evaluator = verifier_evaluator(&repository);
+    let snapshot_path = home.path().join("verifier-held-out-snapshot.json");
+    let snapshot = run_runner(
+        &evaluator,
+        &[
+            "create-snapshot",
+            "--seed",
+            "71235",
+            "--cases",
+            "30",
+            "--output",
+            snapshot_path.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        snapshot.status.success(),
+        "snapshot generation failed: {}",
+        String::from_utf8_lossy(&snapshot.stderr)
+    );
+    let independent_evaluation = success(run_cli(
+        home.path(),
+        &[
+            "native-candidate",
+            "run-verifier-evaluation",
+            candidate["id"].as_str().unwrap(),
+            snapshot_path.to_str().unwrap(),
+            "--evaluator-binary",
+            evaluator.to_str().unwrap(),
+            "--approve",
+        ],
+    ));
+    assert_eq!(
+        independent_evaluation["evaluator_id"],
+        "jev_lab.noesis_graph_verifier_evaluator"
+    );
+    assert_eq!(
+        independent_evaluation["metric_name"],
+        "verifier_route_assessment_accuracy"
+    );
+    assert_eq!(independent_evaluation["cases"], 30);
+    assert_eq!(independent_evaluation["independent_evaluation"], false);
+    assert!(independent_evaluation["execution_receipt"].is_object());
     let selected = success(run_cli(
         home.path(),
         &[

@@ -11,14 +11,21 @@ under the task's call, cycle, wall-time and resource limits. Its three-class
 prediction is recorded as untrusted advice and cannot change the route or
 replace the compiled shortest-path checker.
 
+A separate evaluator binary now creates a fresh frozen graph snapshot without
+embedding expected labels, derives route assessments with its own BFS checker,
+and records a bounded execution receipt and report in the append-only candidate
+evaluation ledger. This is separate-process held-out evidence, not independent
+semantic or data-source evaluation, and it is not neural safety evidence.
+
 Evidence: `tests/noesis_graph_verifier_lifecycle_cli.rs` passed a real seed
 24680, 8/4/4-graph, one-epoch CPU training job through durable registration,
 gap selection and native Engine inference. The 16-example same-runner held-out
-accuracy was 0.25, below the one-third uniform-class rate; evaluation is not
-independent and does not demonstrate useful competence. This remains an
-experimental graph-specific role, not a general-purpose Verifier. The compiled
-Rust criterion remains the only acceptance authority. See the implementation
-matrix for exact boundaries and outstanding lifecycle work.
+accuracy was 0.25, below the one-third uniform-class rate. The separate
+evaluator lifecycle passes on a fresh 30-case snapshot, but its result is not
+an independent evaluation and does not demonstrate useful competence. This
+remains an experimental graph-specific role, not a general-purpose Verifier.
+The compiled Rust criterion remains the only acceptance authority. See the
+implementation matrix for exact boundaries and outstanding lifecycle work.
 
 ## Ordered-waypoint Planner task contract — 2026-12-14
 

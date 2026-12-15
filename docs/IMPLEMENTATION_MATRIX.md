@@ -12,13 +12,20 @@ Serve load the selected graph role; Engine runs Verifier inference within the
 task call/cycle/resource budget and records candidate, selection, artifact,
 input and output hashes. Neural advice is marked untrusted and cannot alter the
 route or grant authority. The compiled shortest-path checker still runs and
-alone determines acceptance.
+alone determines acceptance. A separate bounded evaluator binary now creates
+fresh input-only held-out graph snapshots, derives labels with an independently
+implemented BFS route checker, and appends its report and host-observed process
+receipt to a role-specific immutable Store ledger. The evaluator runs separately
+from training and uses new inputs, but it is explicitly not considered
+independent semantic or data-source evaluation, and it is not neural safety
+evidence.
 
 | Requirement | Status | Evidence | Remaining work |
 | --- | --- | --- | --- |
 | Bind an exact graph route, role, schema and advisory output | Implemented | `GraphPathTask::verifier_input`, the `Verifier` manifest contract and candidate schema checks pin ordered/repeated route input and three output classes; malformed role/schema/dimensions are rejected | This schema is only for bounded directed graph paths, not a general Verifier |
-| Prepare, train and resume a native Verifier artifact | Experimental | `research/jev-lab/src/bin/noesis_graph_path.rs --role verifier` trains autodiff cross-entropy over shortest, longer-valid and invalid proposals; checkpoint and split identity are pinned; a CPU run completed 8 updates | The 16-example same-runner held-out score was 0.25, below the one-third uniform-class rate; evaluation is not independent and competence is unproven |
-| Complete durable training, inactive registration and gap selection | Implemented experimentally | `tests/noesis_graph_verifier_lifecycle_cli.rs` completes a real 8/4/4-graph job, registers its artifact inactive, selects it only from the exact `path.assess` gap and confirms selection grants no permissions | Broader automated Expert Factory dispatch and independent evaluation remain incomplete |
+| Prepare, train and resume a native Verifier artifact | Experimental | `research/jev-lab/src/bin/noesis_graph_path.rs --role verifier` trains autodiff cross-entropy over shortest, longer-valid and invalid proposals; checkpoint and split identity are pinned; a CPU run completed 8 updates | The 16-example same-runner held-out score was 0.25, below the one-third uniform-class rate; useful competence is unproven |
+| Evaluate a Verifier artifact in a supervised separate process | Experimental | `noesis_graph_verifier_evaluator` consumes a frozen input-only snapshot; the evaluator derives invalid/non-shortest/shortest labels from graph edges and BFS, and the CLI records report, hashes and bounded execution receipt in an append-only Verifier-specific ledger; lifecycle regression evaluates 30 new cases | Evaluation is not independent semantic or data-source evidence, and is not a neural safety evaluation |
+| Complete durable training, inactive registration and gap selection | Implemented experimentally | `tests/noesis_graph_verifier_lifecycle_cli.rs` completes a real 8/4/4-graph job, separately evaluates the registered artifact, selects it only from the exact `path.assess` gap and confirms selection grants no permissions | Broader automated Expert Factory dispatch remains incomplete |
 | Run a selected Verifier in native Engine execution | Experimental | The lifecycle test loads the selected real artifact with a graph Solver; `native_graph_path_verifier_advice` records the advice and the `compiled_criterion/v1` event still controls acceptance; task call/cycle assertions pass | No useful learned competence is demonstrated; other Noesis tasks and general Verifier roles are not covered |
 
 Relevant files: `crates/cogfabric-jev-model/src/modular_noesis.rs`,
@@ -26,6 +33,8 @@ Relevant files: `crates/cogfabric-jev-model/src/modular_noesis.rs`,
 `src/security.rs`, `src/gaps.rs`, `src/store/training_jobs.rs`,
 `src/store/expert_requirements.rs`, `src/store/native_candidates.rs`,
 `research/jev-lab/src/bin/noesis_graph_path.rs`, and
+`research/jev-lab/src/noesis_graph_verifier_snapshot.rs`,
+`research/jev-lab/src/bin/noesis_graph_verifier_evaluator.rs`, and
 `tests/noesis_graph_verifier_lifecycle_cli.rs`.
 
 ## Praxis graph-path dispatch contract — 2026-12-14
