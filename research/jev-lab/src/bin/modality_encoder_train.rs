@@ -20,7 +20,7 @@ use std::{
 };
 
 const TRAINER_ID: &str = "jev_lab.modality_encoder";
-const TRAINER_REVISION: &str = "0.2.0";
+const TRAINER_REVISION: &str = "0.3.0";
 const CHECKPOINT_MAGIC: &[u8; 8] = b"CGFENC01";
 const MAX_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -45,6 +45,14 @@ struct Args {
     steps: usize,
     #[arg(long, default_value_t = 16)]
     output_width: usize,
+    #[arg(long, default_value_t = 32)]
+    embedding_width: usize,
+    #[arg(long, default_value_t = 64)]
+    hidden_width: usize,
+    #[arg(long, default_value_t = 256)]
+    sequence_window: usize,
+    #[arg(long, default_value_t = 1)]
+    micro_batch_size: usize,
     #[arg(long, default_value_t = 0.001)]
     learning_rate: f64,
     #[arg(long, default_value_t = 1)]
@@ -89,6 +97,10 @@ struct TrainingReport {
     dataset_sha256: String,
     checkpoint_sha256: String,
     output_width: usize,
+    embedding_width: usize,
+    hidden_width: usize,
+    sequence_window: usize,
+    micro_batch_size: usize,
     parameter_count: usize,
     learned_competence_claimed: bool,
     loss_start: f64,
@@ -116,6 +128,10 @@ struct CheckpointHeader {
     modality: String,
     dataset_sha256: String,
     output_width: usize,
+    embedding_width: usize,
+    hidden_width: usize,
+    sequence_window: usize,
+    micro_batch_size: usize,
     seed: u64,
     learning_rate_bits: u64,
     planned_updates: usize,
@@ -137,6 +153,10 @@ fn main() -> Result<()> {
     ensure!(
         dataset.schema_version == 1 && !dataset.examples.is_empty() && dataset.examples.len() <= 64,
         "Unsupported or empty modality encoder dataset"
+    );
+    ensure!(
+        dataset.examples.iter().all(|row| row.payload.len() <= 8192),
+        "Training examples must be chunked to at most 8192 ordered bytes"
     );
     ensure!(
         args.steps > 0 && args.steps <= 10_000,
@@ -187,13 +207,17 @@ fn main() -> Result<()> {
     };
     let data_sha256 = format!("{:x}", Sha256::digest(&dataset_bytes));
     let config = ModalityEncoderTrainingConfig {
-            artifact_id: args.artifact_id.clone(),
-            modality: args.modality.clone(),
-            output_width: args.output_width,
-            updates: args.steps,
-            learning_rate: args.learning_rate,
-            seed: args.seed,
-        };
+        artifact_id: args.artifact_id.clone(),
+        modality: args.modality.clone(),
+        output_width: args.output_width,
+        embedding_width: args.embedding_width,
+        hidden_width: args.hidden_width,
+        max_sequence_length: args.sequence_window,
+        micro_batch_size: args.micro_batch_size,
+        updates: args.steps,
+        learning_rate: args.learning_rate,
+        seed: args.seed,
+    };
     let mut resume_checkpoint = None;
     let resumed_from_updates = if let Some(path) = &args.resume_state {
         let checkpoint_bytes = read_bounded(path, MAX_CHECKPOINT_BYTES)?;
@@ -206,6 +230,10 @@ fn main() -> Result<()> {
                 && header.modality == args.modality
                 && header.dataset_sha256 == data_sha256
                 && header.output_width == args.output_width
+                && header.embedding_width == args.embedding_width
+                && header.hidden_width == args.hidden_width
+                && header.sequence_window == args.sequence_window
+                && header.micro_batch_size == args.micro_batch_size
                 && header.seed == args.seed
                 && header.learning_rate_bits == args.learning_rate.to_bits()
                 && header.completed_updates <= header.planned_updates
@@ -231,6 +259,10 @@ fn main() -> Result<()> {
                 modality: args.modality.clone(),
                 dataset_sha256: data_sha256.clone(),
                 output_width: args.output_width,
+                embedding_width: args.embedding_width,
+                hidden_width: args.hidden_width,
+                sequence_window: args.sequence_window,
+                micro_batch_size: args.micro_batch_size,
                 seed: args.seed,
                 learning_rate_bits: args.learning_rate.to_bits(),
                 planned_updates: args.steps,
@@ -259,6 +291,10 @@ fn main() -> Result<()> {
             modality: args.modality.clone(),
             dataset_sha256: data_sha256.clone(),
             output_width: args.output_width,
+            embedding_width: args.embedding_width,
+            hidden_width: args.hidden_width,
+            sequence_window: args.sequence_window,
+            micro_batch_size: args.micro_batch_size,
             seed: args.seed,
             learning_rate_bits: args.learning_rate.to_bits(),
             planned_updates: args.steps,
@@ -339,6 +375,10 @@ fn main() -> Result<()> {
         dataset_sha256: data_sha256,
         checkpoint_sha256: manifest.checkpoint_sha256.clone(),
         output_width: manifest.output_width,
+        embedding_width: manifest.embedding_width,
+        hidden_width: manifest.hidden_width,
+        sequence_window: manifest.max_sequence_length,
+        micro_batch_size: args.micro_batch_size,
         parameter_count: manifest.parameter_count,
         learned_competence_claimed: false,
         loss_start: metrics.loss_start,
@@ -447,6 +487,10 @@ mod tests {
             artifact_id: "test.encoder.resume.v1".into(),
             modality: "source_code".into(),
             output_width: 2,
+            embedding_width: 8,
+            hidden_width: 16,
+            max_sequence_length: 16,
+            micro_batch_size: 1,
             updates,
             learning_rate: 0.01,
             seed: 7,
@@ -513,6 +557,10 @@ mod tests {
             modality: "source_code".into(),
             dataset_sha256: "a".repeat(64),
             output_width: 2,
+            embedding_width: 8,
+            hidden_width: 16,
+            sequence_window: 16,
+            micro_batch_size: 1,
             seed: 4,
             learning_rate_bits: 0.01f64.to_bits(),
             planned_updates: 2,

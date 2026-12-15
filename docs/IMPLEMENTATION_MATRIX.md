@@ -1,5 +1,17 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## RTX 3060 native developer-agent training readiness — 2026-12-15
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Order-aware modality encoder with trainable/checkpointed CPU/CUDA pipeline | Partial | `crates/cogfabric-jev-model/src/modality_encoder.rs` adds versioned byte-LSTM artifacts while retaining v1 histogram loading; `research/jev-lab/src/bin/modality_encoder_train.rs` supports optimizer resume, held-out rows, bounded windows/microbatches, CPU and Burn CUDA | Encoder objective is latent regression and the current dataset contract is not repository episodes; GPU execution and durable source retention are unverified |
+| Native decoder training, checkpoint recovery and held-out evaluation | Implemented experimentally | `research/jev-lab/src/bin/native_decoder.rs` supports CPU/CUDA, immutable artifacts, resumable optimizer state and a separate evaluation JSONL | No repository-level split enforcement or shared developer-episode objective |
+| Praxis and Noesis staged training | Implemented experimentally | `praxis_orchestration` and `noesis_roles` retain pinned dataset identities and resumable optimizer checkpoints; Noesis role trainer remains procedural maze-specific | Neither trainer consumes developer-agent episodes, and neither participates in end-to-end joint gradients |
+| Joint developer-agent learning over repository context, completion, patches, tool choice and tool feedback | Not implemented | Existing native input/runtime routes modalities without LLM translation; component models and checkpoint formats exist independently | Common episode schema, repository-disjoint preparation, shared joint optimizer/checkpoint, cross-component losses, feedback trajectories and integrated held-out evaluator |
+| Mixed precision and hard GPU-memory ceiling | Not implemented | CUDA feature selects Burn's CUDA backend; current commands expose model widths, sequence windows and microbatch limits | No AMP policy or allocator-enforced VRAM limit; keep CUDA runs small and monitor externally until implemented |
+
+Minimal component checks passed during this change: order-aware encoder and legacy artifact tests, encoder checkpoint-resume fixture, and native candidate startup integration. No training campaign, CUDA run, full suite, or cache cleanup was performed. Existing stage commands are documented in `research/jev-lab/NATIVE_DEVELOPER_TRAINING.md`; they are not represented as a joint developer-agent training pipeline.
+
 ## Modality-aware native session inputs — 2026-12-15
 
 | Requirement | Status | Evidence | Remaining work |
