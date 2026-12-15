@@ -446,6 +446,99 @@ fn cli_creates_a_gap_bound_praxis_orchestration_requirement_from_preparation() {
 }
 
 #[test]
+fn cli_creates_a_gap_bound_waypoint_reflector_requirement_from_preparation() {
+    let home = std::env::temp_dir().join(format!(
+        "cgf-waypoint-reflector-requirement-cli-{}",
+        Uuid::new_v4()
+    ));
+    fs::create_dir(&home).unwrap();
+    let store = cogfabric::store::Store::open(&home.join("fabric.sqlite3")).unwrap();
+    let task = store
+        .create_task("Revise a route through ordered waypoints", "standard")
+        .unwrap();
+    store
+        .event(
+            &task,
+            "capability_gap",
+            "praxis",
+            serde_json::json!({"missing":["waypoint.reflect"]}),
+        )
+        .unwrap();
+    drop(store);
+
+    let report = home.join("waypoint-reflector-preparation.json");
+    fs::write(
+        &report,
+        serde_json::json!({
+            "format_version":1,
+            "experiment":"jev_noesis_waypoint_reflector_dataset_preparation_v1",
+            "trainer_id":"jev_lab.noesis_waypoint_reflector",
+            "trainer_revision":"0.1.0",
+            "architecture_id":"jev.arche.modular_noesis/v2",
+            "architecture_revision":"2",
+            "task_schema_id":"jev.noesis.grid36-waypoint-reflector/v1",
+            "role":"reflector",
+            "capability":"waypoint.reflect",
+            "seed":17,
+            "train_mazes":16,
+            "validation_mazes":8,
+            "test_mazes":8,
+            "epochs":1,
+            "learning_rate":0.001,
+            "optimizer_updates":64,
+            "max_optimizer_updates":64,
+            "parameter_count":16564,
+            "dataset":{
+                "seed":17,
+                "train_mazes":16,
+                "validation_mazes":8,
+                "test_mazes":8,
+                "train_sha256":"a".repeat(64),
+                "validation_sha256":"b".repeat(64),
+                "test_sha256":"c".repeat(64),
+                "dataset_sha256":"d".repeat(64)
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let requirement = require_success(run(
+        &home,
+        &[
+            "training-job",
+            "create-requirement-from-gap",
+            &task,
+            report.to_str().unwrap(),
+            "--capability",
+            "waypoint.reflect",
+            "--source",
+            "authored-fixture",
+            "--license",
+            "CC0",
+        ],
+    ));
+    assert_eq!(requirement["capability"], "waypoint.reflect");
+    assert_eq!(requirement["spec"]["role"], "reflector");
+    assert_eq!(
+        requirement["spec"]["trainer_id"],
+        "jev_lab.noesis_waypoint_reflector"
+    );
+    assert_eq!(requirement["spec"]["max_updates"], 64);
+    let no_runner = run(
+        &home,
+        &[
+            "training-job",
+            "create-from-gap",
+            requirement["id"].as_str().unwrap(),
+        ],
+    );
+    assert!(!no_runner.status.success());
+    assert!(String::from_utf8_lossy(&no_runner.stderr).contains("trainer is not installed"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn cli_persists_a_graph_dispatch_requirement_and_requires_its_exact_runner() {
     let home = std::env::temp_dir().join(format!(
         "cgf-praxis-graph-dispatch-requirement-cli-{}",

@@ -6542,6 +6542,19 @@ conversion and missing-runner refusal are also covered. The synthetic training
 fixture and same-runner metric do not measure useful orchestration competence
 or independent quality.
 
+## Gap-bound waypoint Reflector training requirements — 2026-12-15
+
+The immutable Expert Requirement path now covers the separate
+`waypoint.reflect` profile alongside Planner. Its profile pins the Reflector
+trainer and architecture revisions, exact grid36 Reflector schema, episode
+split contract, four updates per training maze, parameter count and CPU-only
+budget. A requirement can be created only from the matching recorded gap, and
+the durable job remains gated on installation of the exact reviewed trainer.
+Store and CLI regressions reject update-count drift, persist the exact profile,
+and verify runner gating. The preparation data is a synthetic fixture; this
+proves profile and lifecycle wiring, not reflective competence or independent
+quality.
+
 ## Native selection and rollback history — 2026-12-12
 
 Schema 17 adds append-only selection pins for exact native candidate ID,

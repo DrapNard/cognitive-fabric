@@ -718,6 +718,37 @@ mod tests {
         }
     }
 
+    fn waypoint_reflector_spec() -> TrainingJobSpec {
+        TrainingJobSpec {
+            format_version: 2,
+            capability: "waypoint.reflect".into(),
+            role: "reflector".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID.into(),
+            trainer_revision: NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisWaypointReflect {
+                train_mazes: 16,
+                validation_mazes: 8,
+                test_mazes: 8,
+                learning_rate_micros: 1_000,
+                task_schema_id: NOESIS_WAYPOINT_REFLECTOR_SCHEMA_ID.into(),
+            }),
+            dataset_sha256: sha256(b"waypoint Reflector requirement dataset"),
+            train_split_sha256: sha256(b"waypoint Reflector requirement train"),
+            validation_split_sha256: sha256(b"waypoint Reflector requirement validation"),
+            test_split_sha256: sha256(b"waypoint Reflector requirement test"),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed: 17,
+            max_epochs: 1,
+            max_updates: 64,
+            max_trainable_parameters: NOESIS_WAYPOINT_REFLECTOR_PARAMETER_COUNT,
+            max_wall_seconds: 3600,
+            max_cuda_vram_bytes: 0,
+        }
+    }
+
     #[test]
     fn requirement_and_training_job_remain_pinned_to_exact_gap_across_reopen() {
         let root =
@@ -1183,6 +1214,59 @@ mod tests {
         assert!(matches!(
             job.spec.trainer_config,
             Some(TrainingJobConfig::NoesisWaypointPlan { .. })
+        ));
+        std::fs::remove_dir_all(runner_root).unwrap();
+    }
+
+    #[test]
+    fn waypoint_reflector_requirement_requires_its_exact_gap_and_schema() {
+        let store = Store::in_memory().unwrap();
+        let runner_root = std::env::temp_dir().join(format!(
+            "waypoint-reflector-requirement-runner-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        store
+            .register_training_runner(
+                NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID,
+                NOESIS_WAYPOINT_REFLECTOR_TRAINER_REVISION,
+                b"\x7fELF-waypoint-reflector-requirement-fixture",
+                &runner_root,
+            )
+            .unwrap();
+        let task = store
+            .create_task("Revise a route through ordered waypoints", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                serde_json::json!({"missing":["waypoint.reflect"]}),
+            )
+            .unwrap();
+        let mut bad = waypoint_reflector_spec();
+        bad.max_updates = 16;
+        assert!(store
+            .create_expert_requirement_from_gap(&task, bad)
+            .is_err());
+
+        let spec = waypoint_reflector_spec();
+        let requirement = store
+            .create_expert_requirement_from_gap(&task, spec.clone())
+            .unwrap();
+        assert_eq!(requirement.capability, "waypoint.reflect");
+        assert_eq!(requirement.spec.role, "reflector");
+        let job = store
+            .create_training_job_from_expert_requirement(&requirement.id)
+            .unwrap();
+        assert_eq!(job.spec.capability, "waypoint.reflect");
+        assert!(matches!(
+            job.spec.trainer_config,
+            Some(TrainingJobConfig::NoesisWaypointReflect { .. })
         ));
         std::fs::remove_dir_all(runner_root).unwrap();
     }
