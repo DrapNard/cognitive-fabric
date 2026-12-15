@@ -414,7 +414,7 @@ async fn real_waypoint_roles_train_from_gap_requirements_and_execute_with_exact_
     let candidates = BTreeMap::from([
         (
             NoesisMechanism::Planner,
-            (planner, planner_bundle, Some(planner_pin)),
+            (planner, planner_bundle, Some(planner_pin.clone())),
         ),
         (
             NoesisMechanism::Reflector,
@@ -493,6 +493,15 @@ async fn real_waypoint_roles_train_from_gap_requirements_and_execute_with_exact_
     assert!(ask_result["cycles"].as_u64().unwrap() <= 16);
     let ask_trace = store.task(ask_result["task_id"].as_str().unwrap()).unwrap();
     let ask_events = ask_trace["events"].as_array().unwrap();
+    let ask_planner_pin = ask_events
+        .iter()
+        .find(|event| event["kind"] == "native_waypoint_task_pin")
+        .expect("Ask must pin the selected trained Planner");
+    assert_eq!(
+        ask_planner_pin["payload"]["candidate_id"],
+        planner_candidate["id"]
+    );
+    assert_eq!(ask_planner_pin["payload"]["selection_id"], planner_pin.id);
     let ask_advice = ask_events
         .iter()
         .find(|event| event["kind"] == "native_waypoint_reflector_advice")
@@ -565,6 +574,18 @@ async fn real_waypoint_roles_train_from_gap_requirements_and_execute_with_exact_
         .task(served_result["task_id"].as_str().unwrap())
         .unwrap();
     let served_events = served_trace["events"].as_array().unwrap();
+    let served_planner_pin = served_events
+        .iter()
+        .find(|event| event["kind"] == "native_waypoint_task_pin")
+        .expect("Serve must pin the selected trained Planner");
+    assert_eq!(
+        served_planner_pin["payload"]["candidate_id"],
+        planner_candidate["id"]
+    );
+    assert_eq!(
+        served_planner_pin["payload"]["selection_id"],
+        planner_pin.id
+    );
     let served_advice = served_events
         .iter()
         .find(|event| event["kind"] == "native_waypoint_reflector_advice")
