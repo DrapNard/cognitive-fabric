@@ -22,6 +22,25 @@ failure. Episode-to-lesson creation still requires an operator-authored typed
 proposal, explicit review and separate publication; general task-time search
 and lesson extraction remain absent.
 
+## External native graph-path outcome evaluation — 2026-12-15
+
+The research lab can import bounded Moving AI `.map`/`.map.scen` inputs into a
+graph-path snapshot and separately compare native Solver-only, Solver/Critic,
+and Praxis-selected routes. Reports bind map/scenario, snapshot, evaluator,
+artifact and pair-contract hashes, count per-route calls/cycles, and use a
+compiled Rust path checker. Praxis availability and route-choice conditions
+are explicitly CGF-authored because Moving AI supplies only map topology and
+scenario endpoints. A local `8room_000` import produced 10 graph cases.
+
+The evaluator has passed CPU fixture coverage but has not yet been run against
+retained trained graph artifacts. Its evaluation is project-authored and
+reports `independent_evaluation=false`; it grants no promotion authority.
+The harness directly invokes native artifacts and does not exercise Engine
+scheduling, cancellation, Store traces or process recovery.
+Moving AI diagonal costs are not represented in this cardinal-only graph
+contract, and 8×8 crops can change global connectivity. See the implementation
+matrix for snapshot hashes, commands and exact remaining work.
+
 ## Native waypoint Planner held-out evaluation — 2026-12-15
 
 `research/jev-lab/src/noesis_waypoint_planner_snapshot.rs` generates a

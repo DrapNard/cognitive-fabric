@@ -27,6 +27,8 @@ use std::{
 
 pub mod experiment;
 pub mod noesis_graph_explorer_snapshot;
+pub mod noesis_graph_outcome_evaluation;
+pub mod noesis_graph_outcome_snapshot;
 pub mod noesis_graph_verifier_snapshot;
 pub mod noesis_maze_snapshot;
 pub mod noesis_pair_evaluation;

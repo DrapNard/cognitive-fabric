@@ -1,6 +1,6 @@
 # Cognitive Fabric v1.0 implementation queue
 
-Last reviewed against `develop/v1.0` on 2026-12-14. This queue
+Last reviewed against `develop/v1.0` on 2026-12-15. This queue
 prioritizes verifiable work toward the complete architecture; it does not narrow
 the canonical scope in [ARCHITECTURE.md](ARCHITECTURE.md). Status details and
 older evidence remain in [IMPLEMENTATION_MATRIX.md](IMPLEMENTATION_MATRIX.md).
@@ -47,7 +47,9 @@ would leave no executor budget. Solver, pair, masked-route, skip and
 low-budget-bypass regressions pass. A Store/Engine lifecycle integration
 selects the exact graph dispatcher, loads its current selection, reloads a
 replacement, rolls back, and checks pins on subsequent tasks with fixture
-artifacts. Independent evaluation remains absent.
+artifacts. A separate external graph-path outcome evaluator now exists and is
+fixture-tested; evaluation against retained trained graph candidates remains
+to be run.
 
 The graph-path schema now has a distinct Critic proposal input contract, and
 `research/jev-lab/src/bin/noesis_graph_critic.rs` trains/reloads a separate
@@ -158,16 +160,31 @@ documents the simplified `W`-as-blocked mapping, and skips locally unreachable
 cropped cases. This audit is not an independent evaluator or domain review;
 dispatcher labels and availability remain CGF-authored.
 
-**Next verifiable slice:** add a graph-specific outcome evaluator over
-externally sourced map/scenario inputs. Compare Solver-only, Solver/Critic,
-and dispatcher-selected execution under identical task budgets, and verify
-every answer with the compiled shortest-path checker. Keep executor
-availability and route-choice rules explicitly CGF-authored; Moving AI does
-not provide those labels. The evaluator should be separate from the dispatcher
-trainer and report source hashes, task/resource outcomes and provenance
-without granting promotion authority. Keep this work separate from the
-Maze4x4 schema. Same-runner agreement is not independent outcome evaluation.
-Other Noesis roles still do not participate in ordinary Engine orchestration.
+The separate graph-path outcome evaluator is now present in
+`research/jev-lab/src/noesis_graph_outcome_evaluation.rs` with an external
+Moving AI map/scenario snapshot contract in
+`research/jev-lab/src/noesis_graph_outcome_snapshot.rs`. It compares
+Solver-only, Solver/Critic and Praxis-selected execution with the same per-route
+32-call/64-cycle ceilings, charges Praxis dispatch to its route's budget, and
+checks each result with a compiled BFS/edge/path verifier. It pins the source,
+snapshot, model bundles, pair contract and evaluator binary hashes in a report.
+Moving AI supplies only map topology and endpoints; route availability and
+choice remain CGF-authored. CPU fixture coverage passes, and a real
+`8room_000` import produced 10 graph cases (snapshot SHA-256
+`043bd25fe1b76a8015b295f6ef4a516467a24b9ba04a19dc4ca1c7c32d4113d2`). The
+evaluator sets `independent_evaluation=false`, does not approve candidates, and
+has not yet been run against retained trained graph artifacts. It invokes the
+native artifacts directly and does not exercise Engine scheduling,
+cancellation, Store traces or process recovery. This work is separate from the
+Maze4x4 schema. Other Noesis roles still do not participate in ordinary Engine
+orchestration.
+
+**Next verifiable slice:** run the new evaluator against an exact retained
+graph Solver, graph Solver/Critic pair and graph Praxis artifact on a frozen
+external snapshot; record real call/cycle outcomes and preserve its
+non-promotion status. Then seek a reviewer outside the implementation path for
+the snapshot transformation and evaluator contract. Same-runner and
+project-authored reports remain non-independent.
 The durable pair
 selection/reload path, revision exhaustion, active-task pinning, replacement
 and rollback are covered with fixture artifacts; all calls remain under the

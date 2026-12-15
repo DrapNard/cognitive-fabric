@@ -10390,3 +10390,18 @@ CLI startup loading, and Planner → Reflector → independent-verifier executio
 That end-to-end task exhausted its budget after the checker rejected an
 incomplete route, so the run verifies lifecycle integration but not model
 competence. Build caches were removed after verification.
+
+## External graph-path outcome evaluation — Partial / Experimental, 2026-12-15
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Import externally sourced map/scenario topology into the native graph task contract | Experimental | `research/jev-lab/src/noesis_graph_outcome_snapshot.rs` and `src/bin/noesis_graph_outcome_snapshot.rs` parse bounded Moving AI `.map`/`.map.scen` inputs, require matching map references and dimensions, crop accepted endpoint pairs into 8×8 cardinal-move graphs (≤64 nodes/256 directed edges), skip blocked/disconnected/out-of-crop cases, and pin the uncompressed source hashes, archive URLs, ODbL attribution, citation and transformation. No route or executor labels are imported. A real `8room_000` import produced 10 cases; snapshot SHA-256 `043bd25fe1b76a8015b295f6ef4a516467a24b9ba04a19dc4ca1c7c32d4113d2` | Crop semantics discard Moving AI diagonal costs and simplify terrain symbols (`W` blocked); local paths can differ from global map routes; source URL/origin is a declared provenance claim |
+| Compare graph Solver-only, Solver/Critic and Praxis-selected execution | Experimental | `research/jev-lab/src/noesis_graph_outcome_evaluation.rs` and `src/bin/noesis_graph_outcome_evaluator.rs` require exact graph Solver/Critic schemas, a validated bidirectional pair contract and exact Praxis graph-dispatch schema; execute all three modes under per-route 32-call/64-cycle ceilings, charge dispatch against its mode budget, and report route/resource outcomes with snapshot, source, artifact, pair-contract and evaluator hashes | The standalone harness directly invokes native artifacts; it does not exercise Engine scheduling, cancellation, Store traces or process recovery. It is project-authored and explicitly reports `independent_evaluation=false`; it has not yet been run against retained trained graph artifacts or recorded in the native candidate evaluation ledger |
+| Verify each returned route independently of learned logits | Implemented experimentally | Evaluator's compiled BFS distance and directed-edge/simple-path checker determine legal, reached-goal and shortest-path results; CPU fixture test executes all three modes and checks resource bounds and hash bindings | This is deterministic verification in the same project trust domain, not an independent evaluator or neural-safety review; no candidate promotion authority is present |
+
+Validation for this slice: research-lab `cargo fmt --all -- --check`, `cargo check
+--all-targets`, `cargo test --all-targets` (26 library tests and all binary and
+integration targets passed), and `cargo clippy --all-targets -- -D warnings`
+passed. The focused real-input import used local `8room_000` map/scenario
+files. Outcome evaluation used ephemeral CPU fixture artifacts; no learned
+quality result is claimed.
