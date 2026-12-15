@@ -733,7 +733,7 @@ fn resolve_candidate_pins(
         praxis: resolve_candidate_pin(
             db,
             "praxis",
-            "maze.executor.dispatch.v1",
+            "path.executor.dispatch.v1",
             &report.praxis_artifact_sha256,
         )?,
     };
@@ -764,7 +764,7 @@ fn validate_candidate_pin_values(
         (
             pins.praxis.as_ref(),
             "praxis",
-            "maze.executor.dispatch.v1",
+            "path.executor.dispatch.v1",
             praxis_sha256,
         ),
     ] {
@@ -1306,7 +1306,7 @@ mod tests {
         let praxis_id = insert_candidate_fixture(
             &db,
             "praxis",
-            "maze.executor.dispatch.v1",
+            "path.executor.dispatch.v1",
             1,
             &report.praxis_artifact_sha256,
         );
@@ -1316,6 +1316,17 @@ mod tests {
         assert_eq!(pins.standalone_solver.unwrap().candidate_id, standalone_id);
         assert_eq!(pins.pair_solver.unwrap().candidate_id, pair_solver_id);
         assert_eq!(pins.critic.unwrap().candidate_id, critic_id);
+        assert_eq!(pins.praxis.unwrap().candidate_id, praxis_id);
+
+        let legacy_praxis_id = insert_candidate_fixture(
+            &db,
+            "praxis",
+            "maze.executor.dispatch.v1",
+            1,
+            &report.praxis_artifact_sha256,
+        );
+        assert_ne!(legacy_praxis_id, praxis_id);
+        let pins = resolve_candidate_pins(&db, &report).unwrap().unwrap();
         assert_eq!(pins.praxis.unwrap().candidate_id, praxis_id);
 
         let ambiguous_id = insert_candidate_fixture(
@@ -1330,6 +1341,24 @@ mod tests {
         assert_eq!(pins.count(), 3);
         assert!(pins.standalone_solver.is_none());
         assert_eq!(pins.pair_solver.unwrap().candidate_id, pair_solver_id);
+    }
+
+    #[test]
+    fn graph_dispatch_registry_link_uses_the_graph_path_capability() {
+        let store = Store::in_memory().unwrap();
+        let db = store.lock().unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        let report: EvaluationReport = serde_json::from_slice(&execution_report_fixture()).unwrap();
+        insert_candidate_fixture(
+            &db,
+            "praxis",
+            "maze.executor.dispatch.v1",
+            1,
+            &report.praxis_artifact_sha256,
+        );
+
+        let pins = resolve_candidate_pins(&db, &report).unwrap();
+        assert!(pins.is_none());
     }
 
     #[test]

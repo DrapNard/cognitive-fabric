@@ -68,9 +68,29 @@ shortest distance from the stored snapshot, artifact schemas and hashes,
 report aggregates, receipt checksum, and receipt-to-report/snapshot/evaluator/
 artifact bindings. It also stores role-specific candidate ID/version pins only
 when report artifact digest, capability and role resolve to one immutable
-registry row; ambiguous or absent matches remain unlinked. The receipt is
-host-observed provenance, not attestation or a filesystem/network sandbox;
-reports remain non-independent, and this ledger never selects/promotes models.
+registry row; the graph Praxis slot uses `path.executor.dispatch.v1`, while
+the distinct maze dispatcher capability is not treated as equivalent.
+Ambiguous or absent matches remain unlinked. The receipt is host-observed
+provenance, not attestation or a filesystem/network sandbox; reports remain
+non-independent, and this ledger never selects/promotes models.
+
+A later supervised run in one disposable registry home verified all four
+links through the real CLI path: standalone Solver v2
+`c48bef3a-9635-4262-aa72-0e9fe6967e8f`, pair Solver v1
+`0958c203-1c83-45d8-8e9e-3d946bb3edb0`, Critic v1
+`6a5a54b9-3c7d-454a-a2cf-2d8764a70bbd`, and graph Praxis v1
+`65944970-66a4-4b83-a0a2-b0a672a16a19`. The run used 10 frozen Moving AI
+cases, persisted evaluation `9380c0db-c8d7-4536-a589-0d33b616cf7e`, and
+returned the same four ID/version pins from both `show` and `list` after
+reopening the database. Its report digest is
+`50adadf782898e2c34194853352750cbcce0466745b22c1acc53f0f28e988b6c` and its
+candidate-pin digest is
+`fa39a07004d193fc69f82d9fff83f6425dbde7b88e22b0aaae6de6905fc4d3f8`. A
+separate corrupted-copy check made `show` reject a changed pin checksum.
+Solver-only, pair and Praxis route success were 6/10, 5/10 and 6/10; the
+standalone Solver and Praxis training jobs scored 4/4 and 1/4 on their own
+same-runner held-out splits. These project-authored measurements do not show
+independent competence.
 
 ## Native waypoint Planner held-out evaluation — 2026-12-15
 
