@@ -247,12 +247,148 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
     } else {
         None
     };
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = fs::remove_dir_all(&home);
     let response = response.expect("approved Jev pair service should complete graph inference");
     assert_eq!(response["status"], "unverified");
     assert_eq!(response["verified"], false);
     assert_eq!(response["calls"], 2);
     assert_eq!(response["state"]["cycle"], 1);
+
+    let sessions_url = format!("{base}/v1/jev/praxis-noesis-sessions");
+    let session_body = json!({"schema_version":1,"entity_ids":["task-a","task-b"]});
+    let unauthorized = client
+        .post(&sessions_url)
+        .json(&session_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let created = client
+        .post(&sessions_url)
+        .bearer_auth(key)
+        .json(&session_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+    let created: Value = created.json().await.unwrap();
+    let session_id = created["session"]["id"].as_str().unwrap();
+    assert_eq!(created["session"]["status"], "active");
+    assert_eq!(created["session"]["cycle"], 0);
+
+    let step_url = format!("{sessions_url}/{session_id}/step");
+    let step_body = json!({
+        "schema_version":1,
+        "expected_revision":0,
+        "praxis_observation":[0.1,0.2,0.3],
+        "noesis_observations":[0.2,0.3,0.4,-0.1],
+        "attention_mask":[1,1,1,1]
+    });
+    let stepped = client
+        .post(&step_url)
+        .bearer_auth(key)
+        .json(&step_body)
+        .send()
+        .await
+        .unwrap();
+    let stepped_status = stepped.status();
+    let stepped_body = stepped.text().await.unwrap();
+    assert_eq!(stepped_status, reqwest::StatusCode::OK, "{stepped_body}");
+    let stepped: Value = serde_json::from_str(&stepped_body).unwrap();
+    assert_eq!(stepped["result"]["state"]["cycle"], 1);
+    assert_eq!(stepped["result"]["session_revision"], 2);
+    let inspected = client
+        .get(format!("{sessions_url}/{session_id}"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap();
+    let inspected: Value = inspected.json().await.unwrap();
+    assert_eq!(inspected["session"]["steps"], 1);
+    assert_eq!(inspected["session"]["status"], "active");
+
+    let failed_session = client
+        .post(&sessions_url)
+        .bearer_auth(key)
+        .json(&session_body)
+        .send()
+        .await
+        .unwrap();
+    let failed_session: Value = failed_session.json().await.unwrap();
+    let failed_id = failed_session["session"]["id"].as_str().unwrap();
+    let failed_step = client
+        .post(format!("{sessions_url}/{failed_id}/step"))
+        .bearer_auth(key)
+        .json(&json!({
+            "schema_version":1,
+            "expected_revision":0,
+            "praxis_observation":[0.1,0.2,0.3],
+            "noesis_observations":[0.1],
+            "attention_mask":[1,1,1,1]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed_step.status(), reqwest::StatusCode::CONFLICT);
+    let interrupted = client
+        .get(format!("{sessions_url}/{failed_id}"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap();
+    let interrupted: Value = interrupted.json().await.unwrap();
+    assert_eq!(interrupted["session"]["status"], "interrupted");
+    assert_eq!(interrupted["session"]["revision"], 1);
+    let unconfirmed = client
+        .post(format!("{sessions_url}/{failed_id}/recover"))
+        .bearer_auth(key)
+        .json(&json!({
+            "schema_version":1,
+            "expected_revision":1,
+            "operator_confirm_no_external_effects":false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unconfirmed.status(), reqwest::StatusCode::BAD_REQUEST);
+    let recovered = client
+        .post(format!("{sessions_url}/{failed_id}/recover"))
+        .bearer_auth(key)
+        .json(&json!({
+            "schema_version":1,
+            "expected_revision":1,
+            "operator_confirm_no_external_effects":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), reqwest::StatusCode::OK);
+    let recovered: Value = recovered.json().await.unwrap();
+    assert_eq!(recovered["session"]["status"], "active");
+    assert_eq!(recovered["session"]["revision"], 2);
+
+    let closed = client
+        .post(format!("{sessions_url}/{failed_id}/close"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), reqwest::StatusCode::OK);
+    let after_close = client
+        .post(format!("{sessions_url}/{failed_id}/step"))
+        .bearer_auth(key)
+        .json(&json!({
+            "schema_version":1,
+            "expected_revision":2,
+            "praxis_observation":[0.1,0.2,0.3],
+            "noesis_observations":[0.2,0.3,0.4,-0.1],
+            "attention_mask":[1,1,1,1]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_close.status(), reqwest::StatusCode::CONFLICT);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&home);
 }

@@ -568,16 +568,24 @@ bidirectional messages. A reopened Store resumes from the committed state
 without provider calls. Cancellation preserves the last completed checkpoint
 and marks the session interrupted; recovery requires explicit operator
 confirmation that no external effect occurred. The Engine integration also
-closes a session and verifies stale worker fencing.
+closes a session and verifies stale worker fencing. Authenticated server routes
+now create, inspect, step, recover and close these sessions. The step accepts
+bounded per-entity Noesis observations and a relation mask, uses the loaded
+artifact and selection pins, and runs under server admission, Engine local
+concurrency, and configured native resource admission. An Engine claim guard
+interrupts an uncommitted revision if the caller drops the future; HTTP
+disconnect and server shutdown signal cancellation while the owned task waits
+for both native workers before releasing the cycle's lease.
 
-**Next verifiable slice:** expose the durable native pair lifecycle through the
-CLI and authenticated server, then integrate its one-cycle execution with the
-existing task resource lease and process supervision. Define automatic orphan
-recovery ownership so operator confirmation cannot race a live worker, and
-verify limits under server admission, cancellation, restart and concurrent
-requests. Keep declared host-memory accounting distinct from measured or
-enforced physical memory. This is a local experimental cognitive path; it does
-not make conventional provider-backed Noesis calls permissible.
+**Next verifiable slice:** expose this lifecycle through CLI commands, then add
+cross-process session ownership so a crashed runner can be distinguished from
+a live one before recovery. Test configured resource-pool accounting,
+disconnect/shutdown cancellation, concurrent server processes and crash/reopen
+recovery. Current HTTP recovery serializes against steps in the same server
+process, but a bearer token does not establish process liveness or actor-level
+ownership across processes. Keep declared host-memory accounting distinct from
+measured or enforced physical memory. This is a local experimental cognitive
+path; it does not make conventional provider-backed Noesis calls permissible.
 
 Evidence to advance: `src/resource_scheduler/{resident,admission,configured}.rs`,
 `src/residency/managed.rs`, `src/residency/lifecycle.rs`, `src/gpu/`,

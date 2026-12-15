@@ -11,15 +11,24 @@ resume from the last committed checkpoint without provider calls. Cancellation
 keeps that checkpoint and marks the session interrupted; explicit recovery
 increments the fence, and close is persisted.
 
-The focused Store, Engine reopen/cancel/recover, schema migration,
-configuration-restoration and strict Clippy checks passed. The full root
-`cargo test --all-targets` run aborted when
-`benchmarking::tests::workflow_checks_are_explicit_and_never_attest_held_out_review`
-overflowed its test-thread stack. The disposable Cargo build cache was cleared
-after the run. The lifecycle has no CLI/server endpoint or integration with
-task resource leases and process supervision yet; recovery still depends on an
-operator asserting that no external effect occurred. This is wiring evidence,
-not evidence of trained cognitive competence.
+The Store migration and Engine reopen/cancel/recover checks passed. The full
+root suite also passed with
+`RUST_MIN_STACK=16777216 cargo test --all-targets --quiet -- --test-threads=1`:
+1,063 library tests passed, 4 were ignored, and all enabled integration targets
+passed. `cargo fmt --all -- --check`, `cargo check --all-targets` and strict
+all-target Clippy passed. The default-stack parallel run had overflowed in
+`benchmarking::tests::workflow_checks_are_explicit_and_never_attest_held_out_review`;
+the larger-stack serial invocation is verified. Authenticated server routes
+now create, inspect, step, recover
+and close the coupled session. Graph-shaped Noesis observations and a relation
+mask preserve multi-entity state. A revision-aware Engine guard marks a claim
+interrupted if its future is dropped; the server runs steps in an owned task so
+disconnect and shutdown signal bounded cancellation and wait for native workers
+before their resource lease is released. Configured native resource admission
+and the local concurrency semaphore are applied by the Engine cycle. This is
+still experimental wiring evidence, not evidence of trained cognitive
+competence. Recovery is an explicit bearer-authorized operator assertion; the
+server lock does not prove process ownership across multiple server processes.
 
 ## Managed receipt resident-catalog binding — 2026-12-15
 

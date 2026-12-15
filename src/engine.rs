@@ -22,6 +22,46 @@ struct ExperimentalJevModel {
     native_selection: Option<NativeSelectionIdentity>,
 }
 
+struct ExperimentalJevGraphInput {
+    praxis_observation: Vec<f32>,
+    noesis_observations: Vec<f32>,
+    entity_ids: Vec<String>,
+    attention_mask: Vec<u8>,
+    state: cogfabric_jev_model::PersistentCognitiveState,
+}
+
+struct ExperimentalJevPairSessionClaimGuard<'a> {
+    store: &'a Store,
+    session_id: &'a str,
+    revision: u32,
+    armed: bool,
+}
+
+impl<'a> ExperimentalJevPairSessionClaimGuard<'a> {
+    fn new(store: &'a Store, session_id: &'a str, revision: u32) -> Self {
+        Self {
+            store,
+            session_id,
+            revision,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ExperimentalJevPairSessionClaimGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .store
+                .interrupt_jev_pair_session(self.session_id, self.revision);
+        }
+    }
+}
+
 fn experimental_jev_role_pin(
     model: &ExperimentalJevModel,
 ) -> crate::store::jev_pair_sessions::JevRolePin {
@@ -249,6 +289,10 @@ pub struct ExperimentalJevPairOutcome {
 pub struct ExperimentalJevGraphPairOutcome {
     pub format_version: u16,
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_revision: Option<u32>,
     pub state: cogfabric_jev_model::PersistentCognitiveState,
     pub praxis: cogfabric_jev_model::CognitiveOutput,
     pub noesis_entities: Vec<cogfabric_jev_model::CognitiveOutput>,
@@ -4506,9 +4550,10 @@ impl Engine {
         session_id: &str,
         expected_revision: u32,
         praxis_observation: Vec<f32>,
-        noesis_observation: Vec<f32>,
+        noesis_observations: Vec<f32>,
+        attention_mask: Vec<u8>,
         cancel: F,
-    ) -> Result<ExperimentalJevPairOutcome>
+    ) -> Result<ExperimentalJevGraphPairOutcome>
     where
         F: std::future::Future<Output = ()> + Send,
     {
@@ -4521,11 +4566,17 @@ impl Engine {
         let claimed =
             self.store
                 .claim_jev_pair_session(session_id, expected_revision, &identity)?;
+        let mut claim_guard =
+            ExperimentalJevPairSessionClaimGuard::new(&self.store, session_id, claimed.revision);
         let inference = self
-            .infer_experimental_jev_pair_pinned(
-                praxis_observation,
-                noesis_observation,
-                claimed.state.clone(),
+            .infer_jev_graph_pair_pinned(
+                ExperimentalJevGraphInput {
+                    praxis_observation,
+                    noesis_observations,
+                    entity_ids: claimed.state.entity_ids.clone(),
+                    attention_mask,
+                    state: claimed.state.clone(),
+                },
                 Some(&identity),
                 Some((session_id, claimed.revision)),
                 cancel,
@@ -4533,25 +4584,16 @@ impl Engine {
             .await;
         let mut outcome = match inference {
             Ok(outcome) => outcome,
-            Err(error) => {
-                let _ = self
-                    .store
-                    .interrupt_jev_pair_session(session_id, claimed.revision);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
         let completed = match self
             .store
             .finish_jev_pair_session_step(&claimed, outcome.state.clone())
         {
             Ok(session) => session,
-            Err(error) => {
-                let _ = self
-                    .store
-                    .interrupt_jev_pair_session(session_id, claimed.revision);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
+        claim_guard.disarm();
         outcome.session_id = Some(completed.id.clone());
         outcome.session_revision = Some(completed.revision);
         self.store.event(
@@ -4876,6 +4918,38 @@ impl Engine {
     where
         F: std::future::Future<Output = ()> + Send,
     {
+        self.infer_jev_graph_pair_pinned(
+            ExperimentalJevGraphInput {
+                praxis_observation,
+                noesis_observations,
+                entity_ids,
+                attention_mask,
+                state,
+            },
+            None,
+            None,
+            cancel,
+        )
+        .await
+    }
+
+    async fn infer_jev_graph_pair_pinned<F>(
+        &self,
+        input: ExperimentalJevGraphInput,
+        expected_identity: Option<&crate::store::jev_pair_sessions::JevPairIdentity>,
+        session: Option<(&str, u32)>,
+        cancel: F,
+    ) -> Result<ExperimentalJevGraphPairOutcome>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        let ExperimentalJevGraphInput {
+            praxis_observation,
+            noesis_observations,
+            entity_ids,
+            attention_mask,
+            state,
+        } = input;
         self.cfg.validate()?;
         if self.cfg.max_calls < 2 || self.cfg.max_cycles == 0 {
             bail!("Praxis-Noesis graph cycle exceeds configured call or cycle limits")
@@ -4899,6 +4973,16 @@ impl Engine {
                     .clone(),
             )
         };
+        if let Some(expected) = expected_identity {
+            let loaded_identity = crate::store::jev_pair_sessions::JevPairIdentity {
+                praxis: experimental_jev_role_pin(&praxis),
+                noesis: experimental_jev_role_pin(&noesis),
+            };
+            anyhow::ensure!(
+                expected == &loaded_identity,
+                "Loaded Jev pair changed after the session was claimed"
+            );
+        }
         state.validate(&praxis.model, &noesis.model)?;
         if state.cycle >= self.cfg.max_cycles as u64 {
             bail!("Praxis-Noesis recurrent session exhausted its cycle budget")
@@ -4962,6 +5046,7 @@ impl Engine {
                 "cycle_limit":1,
                 "provider_calls":0,
                 "llm_slots_used":0,
+                "session_id":session.map(|(id, _)| id),
                 "verified":false,
             }),
         )?;
@@ -5031,6 +5116,8 @@ impl Engine {
                 "parallel_roles":true,
                 "communication":"previous-cycle bidirectional messages; per-entity Noesis state",
                 "entity_count":entity_count,
+                "session_id":session.map(|(id, _)| id),
+                "session_revision":session.map(|(_, revision)| revision),
                 "external_effect":false,
             }),
         )?;
@@ -5159,6 +5246,8 @@ impl Engine {
         Ok(ExperimentalJevGraphPairOutcome {
             format_version: 1,
             task_id: task,
+            session_id: session.map(|(id, _)| id.to_owned()),
+            session_revision: session.map(|(_, revision)| revision),
             state: next_state,
             praxis: praxis_output,
             noesis_entities: noesis_outputs,
@@ -12717,6 +12806,7 @@ mod execution_settings_tests {
                 0,
                 vec![0.1; 8],
                 vec![-0.2; 6],
+                vec![1],
                 std::future::pending::<()>(),
             )
             .await
@@ -12740,6 +12830,7 @@ mod execution_settings_tests {
                 durable_first.session_revision.unwrap(),
                 vec![0.1; 8],
                 vec![-0.2; 6],
+                vec![1],
                 std::future::pending::<()>(),
             )
             .await
@@ -12786,12 +12877,68 @@ mod execution_settings_tests {
         {
             assert!((persisted - returned).abs() < 1e-7);
         }
+
+        let dropped_session = resumed_engine
+            .create_experimental_jev_pair_session(vec!["drop-root".into()])
+            .unwrap();
+        let held_slot = resumed_engine
+            .experimental_jev_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let step_engine = resumed_engine.clone();
+        let dropped_id = dropped_session.id.clone();
+        let dropped_step = tokio::spawn(async move {
+            step_engine
+                .step_experimental_jev_pair_session(
+                    &dropped_id,
+                    0,
+                    vec![0.1; 8],
+                    vec![-0.2; 6],
+                    vec![1],
+                    std::future::pending::<()>(),
+                )
+                .await
+        });
+        for _ in 0..100 {
+            if reopened
+                .inspect_jev_pair_session(&dropped_session.id)
+                .is_ok_and(|session| session.status == "running")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            reopened
+                .inspect_jev_pair_session(&dropped_session.id)
+                .unwrap()
+                .status,
+            "running"
+        );
+        dropped_step.abort();
+        assert!(dropped_step.await.unwrap_err().is_cancelled());
+        drop(held_slot);
+        let dropped_checkpoint = reopened
+            .inspect_jev_pair_session(&dropped_session.id)
+            .unwrap();
+        assert_eq!(dropped_checkpoint.status, "interrupted");
+        assert_eq!(dropped_checkpoint.revision, 1);
+        reopened
+            .recover_jev_pair_session(&dropped_session.id, dropped_checkpoint.revision, true)
+            .unwrap();
+        reopened
+            .close_jev_pair_session(&dropped_session.id)
+            .unwrap();
+
         assert!(resumed_engine
             .step_experimental_jev_pair_session(
                 &session.id,
                 durable_second.session_revision.unwrap(),
                 vec![0.1; 8],
                 vec![-0.2; 6],
+                vec![1],
                 std::future::ready(()),
             )
             .await

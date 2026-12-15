@@ -203,6 +203,26 @@ impl Server {
                 "/v1/jev/noesis-pair-sessions/{id}/close",
                 post(close_noesis_pair_session),
             )
+            .route(
+                "/v1/jev/praxis-noesis-sessions",
+                post(create_experimental_jev_pair_session),
+            )
+            .route(
+                "/v1/jev/praxis-noesis-sessions/{id}",
+                get(inspect_experimental_jev_pair_session),
+            )
+            .route(
+                "/v1/jev/praxis-noesis-sessions/{id}/step",
+                post(step_experimental_jev_pair_session),
+            )
+            .route(
+                "/v1/jev/praxis-noesis-sessions/{id}/recover",
+                post(recover_experimental_jev_pair_session),
+            )
+            .route(
+                "/v1/jev/praxis-noesis-sessions/{id}/close",
+                post(close_experimental_jev_pair_session),
+            )
             .route("/v1/jev/noesis-sessions", post(create_noesis_session))
             .route(
                 "/v1/jev/noesis-sessions/{id}/step",
@@ -307,6 +327,31 @@ struct NoesisPairSessionStepRequest {
     attention_mask: Vec<u8>,
     max_steps: usize,
     halt_threshold: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExperimentalJevPairSessionCreateRequest {
+    schema_version: u16,
+    entity_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExperimentalJevPairSessionStepRequest {
+    schema_version: u16,
+    expected_revision: u32,
+    praxis_observation: Vec<f32>,
+    noesis_observations: Vec<f32>,
+    attention_mask: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExperimentalJevPairSessionRecoverRequest {
+    schema_version: u16,
+    expected_revision: u32,
+    operator_confirm_no_external_effects: bool,
 }
 
 /// One bounded structured-input Praxis decision using the operator-pinned
@@ -1660,6 +1705,214 @@ async fn close_noesis_pair_session(
         Err(_) => error(
             StatusCode::CONFLICT,
             "Noesis pair session cannot be closed in its current state",
+        ),
+    }
+}
+
+async fn create_experimental_jev_pair_session(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 16 * 1024).and_then(|value| {
+        Ok(serde_json::from_value::<
+            ExperimentalJevPairSessionCreateRequest,
+        >(value)?)
+    }) {
+        Ok(request)
+            if request.schema_version == 1
+                && !request.entity_ids.is_empty()
+                && request.entity_ids.len() <= 64
+                && request.entity_ids.iter().all(|id| {
+                    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+                }) =>
+        {
+            request
+        }
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid Praxis-Noesis session request",
+            )
+        }
+    };
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    match server
+        .engine
+        .create_experimental_jev_pair_session(request.entity_ids)
+    {
+        Ok(session) => (
+            StatusCode::CREATED,
+            Json(json!({"schema_version":1,"session":session})),
+        )
+            .into_response(),
+        Err(_) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Unable to create a session for the loaded Praxis-Noesis pair",
+        ),
+    }
+}
+
+async fn inspect_experimental_jev_pair_session(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+) -> Response {
+    match server.engine.store.inspect_jev_pair_session(&id) {
+        Ok(session) => Json(json!({"schema_version":1,"session":session})).into_response(),
+        Err(_) => error(
+            StatusCode::NOT_FOUND,
+            "Praxis-Noesis session is unavailable",
+        ),
+    }
+}
+
+async fn step_experimental_jev_pair_session(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 64 * 1024).and_then(|value| {
+        Ok(serde_json::from_value::<
+            ExperimentalJevPairSessionStepRequest,
+        >(value)?)
+    }) {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid Praxis-Noesis session step",
+            )
+        }
+    };
+    let permit = match server.admission.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server request capacity exhausted",
+            )
+        }
+    };
+    let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
+    let _disconnect_signal = TaskDisconnectSignal(Some(disconnect_tx));
+    let engine = server.engine.clone();
+    let lifecycle = server.native_model_lifecycle.clone();
+    let stopped = stop_signal(&server);
+    let execution = tokio::spawn(async move {
+        let _permit = permit;
+        let _lifecycle = lifecycle.lock_owned().await;
+        engine
+            .step_experimental_jev_pair_session(
+                &id,
+                request.expected_revision,
+                request.praxis_observation,
+                request.noesis_observations,
+                request.attention_mask,
+                async move {
+                    tokio::select! {
+                        _ = disconnect_rx => (),
+                        _ = stopped => (),
+                    }
+                },
+            )
+            .await
+    });
+    match execution.await {
+        Ok(Ok(outcome)) => Json(json!({"schema_version":1,"result":outcome})).into_response(),
+        Ok(Err(_)) => error(
+            StatusCode::CONFLICT,
+            "Praxis-Noesis session step failed, was cancelled, or became stale",
+        ),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Praxis-Noesis session worker failed",
+        ),
+    }
+}
+
+async fn recover_experimental_jev_pair_session(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 4096).and_then(|value| {
+        Ok(serde_json::from_value::<
+            ExperimentalJevPairSessionRecoverRequest,
+        >(value)?)
+    }) {
+        Ok(request)
+            if request.schema_version == 1 && request.operator_confirm_no_external_effects =>
+        {
+            request
+        }
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Recovery requires explicit confirmation that no external effects occurred",
+            )
+        }
+    };
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    match server.engine.store.recover_jev_pair_session(
+        &id,
+        request.expected_revision,
+        request.operator_confirm_no_external_effects,
+    ) {
+        Ok(()) => match server.engine.store.inspect_jev_pair_session(&id) {
+            Ok(session) => Json(json!({"schema_version":1,"session":session})).into_response(),
+            Err(_) => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Recovered session could not be inspected",
+            ),
+        },
+        Err(_) => error(
+            StatusCode::CONFLICT,
+            "Praxis-Noesis session is not recoverable at that revision",
+        ),
+    }
+}
+
+async fn close_experimental_jev_pair_session(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+) -> Response {
+    match server.engine.store.close_jev_pair_session(&id) {
+        Ok(()) => Json(json!({"schema_version":1,"id":id,"status":"closed"})).into_response(),
+        Err(_) => error(
+            StatusCode::CONFLICT,
+            "Praxis-Noesis session cannot be closed in its current state",
         ),
     }
 }

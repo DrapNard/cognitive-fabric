@@ -10532,17 +10532,19 @@ Engine integration, or neural-safety evidence.
 | Requirement | Status | Evidence | Remaining work |
 | --- | --- | --- | --- |
 | Persist an exact coupled native session identity | Implemented experimentally | Schema 39 and `src/store/jev_pair_sessions.rs` pin the loaded Praxis and Noesis model IDs, full bundle/checkpoint hashes, and optional candidate plus selection revision/action; validation rejects malformed or drifting pins | Session creation is available through Engine only; no CLI or server endpoint |
-| Claim and commit one bounded recurrent cycle atomically | Implemented experimentally | Immediate SQLite claim increments a revision fence; completion validates the exact next cycle, entity IDs and latent dimensions, and commits both role states plus both message directions in one transaction. Store tests cover single-writer claims, stale worker denial, exact-pin drift, atomic persistence and v38 migration | Existing task resource leases/process supervision are not attached to the session cycle |
-| Resume and recover safely | Partial | Engine integration creates a session, persists a cycle, drops and reopens Engine/Store, resumes from exact loaded artifacts, then exercises cancellation, explicit recovery and close. Interrupted sessions retain the last committed checkpoint; recovery increments the revision fence | Recovery relies on operator confirmation that no external effect occurred; no automatic supervisor ownership/lease proves the old worker is gone |
-| Enforce independent policy for the session lifecycle | Implemented experimentally | `jev.cognitive.session.{create,step,close,recover}` grants are individually authorized for `human-cli`; the cognitive path uses local native inference and does not authorize conventional provider calls | No CLI/server route or authenticated actor-scoped session grant; do not treat this as general Noesis workflow support |
+| Claim and commit one bounded recurrent cycle atomically | Implemented experimentally | Immediate SQLite claim increments a revision fence; completion validates the exact next cycle, entity IDs and latent dimensions, and commits both role states plus both message directions in one transaction. Store tests cover single-writer claims, stale worker denial, exact-pin drift, atomic persistence and v38 migration. The session calls the variable-entity graph inference path with a bounded observation matrix and relation mask | Candidate skill hot-swap migration is not supported; active sessions remain pinned to their original artifacts |
+| Resume and recover safely | Partial | Engine integration creates a session, persists graph cycles, drops and reopens Engine/Store, resumes from exact loaded artifacts, and exercises cancel, explicit recovery and close. Engine claim RAII interrupts a dropped future. HTTP execution is owned past disconnect, receives cancellation, and waits for native workers before lease release | Cross-process owner leases/crash reconciliation remain absent; recovery is an explicit operator assertion, and the same-server mutex cannot prove another server process is stopped |
+| Expose the durable lifecycle through the server | Implemented experimentally | `crates/cogfabric-server/src/lib.rs` adds authenticated create/inspect/step/recover/close routes with strict JSON, content type and body bounds, request admission, loaded artifact pins, and same-process lifecycle serialization. `crates/cogfabric-server/tests/native_candidate_startup.rs::approved_experimental_jev_pair_starts_and_serves_native_graph_inference` covers unauthorized create, a real two-entity native graph cycle, persistence/readback, interrupted failure, refusal without recovery confirmation, approved recovery, close and stale-step denial | Bearer authentication is a shared server key, not actor/session ownership; API route coverage is one CPU fixture path and does not prove trained competence or cross-process recovery safety |
+| Enforce independent policy and resource admission | Implemented experimentally | `jev.cognitive.session.{create,step,close,recover}` is authorized for `human-cli`; only local native inference runs, with two Engine slots and an optional configured resource reservation; conventional provider calls and external tools are not invoked | Session-specific configured-pool accounting has not been exercised; no measured physical GPU/VRAM cap; no general Noesis workflow integration |
 
-Focused validation on 2026-12-15 passed: `cargo fmt --all -- --check`,
-`cargo test --lib store::jev_pair_sessions::tests` (2 tests),
-`cargo test --lib experimental_jev_pair_runs_shared_artifacts_and_carries_bidirectional_state`
-(1 test), `cargo test --test restore_configuration` (1 test), and
-`cargo clippy --all-targets -- -D warnings`. The full `cargo test --all-targets`
-run did not pass: `benchmarking::tests::workflow_checks_are_explicit_and_never_attest_held_out_review`
-overflowed its test-thread stack and aborted the library test process. This run
-does not establish that the remaining targets passed. `cargo clean` then removed
-the 54.9-GiB local `target` build cache; source files and retained model
-artifacts were not removed.
+Validation on 2026-12-15: `cargo fmt --all -- --check`,
+`cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings`, and
+`RUST_MIN_STACK=16777216 cargo test --all-targets --quiet -- --test-threads=1`
+all passed on this source. The root library suite reports 1,063 passed and 4
+ignored; every enabled binary, CLI, integration and server target passed. Focused
+session tests also passed: Store lifecycle/migration (2 tests), Engine
+reopen/cancel/drop-future fencing (1 test), and authenticated server startup
+lifecycle (1 test). An earlier default-stack full-suite run overflowed in
+`benchmarking::tests::workflow_checks_are_explicit_and_never_attest_held_out_review`;
+the larger-stack serial command is the verified full-suite invocation for this
+workspace.

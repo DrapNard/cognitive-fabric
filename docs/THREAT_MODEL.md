@@ -201,6 +201,28 @@ custom callbacks remain trusted host code. These local receipts and source hashe
 do not attest physical provider ownership, termination, weights, GPU limits or
 authenticity against a same-owner database/source edit.
 
+## Durable native Praxis–Noesis session API
+
+The paired session API accepts only bounded typed observations, entity IDs and
+a binary relation mask. It has no provider, shell, filesystem, network or tool
+dispatch path. The Engine pins both exact loaded artifacts and selection
+revisions, claims one SQLite revision, applies its local concurrency gate and
+optional configured resource reservation, and commits both recurrent states
+and messages together. Server steps run in an owned task: client disconnect or
+server shutdown requests cancellation, and native workers are joined before the
+resource lease is released. An Engine claim guard marks a dropped/uncommitted
+step interrupted, while revision fencing prevents its stale result from
+overwriting a later recovery.
+
+The HTTP routes use the server's shared bearer key and strict bounded JSON.
+That key is a local operator credential, not tenant or per-session actor
+identity. Recovery requires the caller to confirm that the previous step had
+no external effects and the server serializes it against its own active step
+requests. This mutex does not establish process ownership across two server
+processes sharing one database, and a hard process crash can leave a session in
+`running`; cross-process liveness and automatic crash recovery remain open.
+Native proposals remain unverified and carry no authority to perform actions.
+
 ## Read-only native restoration inspection
 
 The operator supplies the original policy; model text cannot choose new receipt
