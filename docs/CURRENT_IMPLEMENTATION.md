@@ -23,6 +23,15 @@ that conventional LLM calls cannot serve cognitive roles. The integration
 proves lifecycle wiring and denial ordering, not completed Noesis reasoning,
 provider identity, weight identity, or physical memory enforcement.
 
+Configured resident pool recovery is separately exercised by
+`resource_scheduler::resident::tests::configured_pool_reopen_and_restoration_probe_charge_residents_once`.
+It records a completed working reservation, drops the pool, reopens SQLite,
+passes the restoration probe, and constructs a replacement pool. The resident
+base remains 60 host / 65 device units across pools; a 20 / 20 working
+reservation raises the total to 80 / 85 and completion returns it to 60 / 65.
+This verifies declared pool arithmetic and restart wiring, not a physical
+provider allocation or a full interrupted Engine continuation.
+
 ## Automatic verified episodic capture — 2026-12-15
 
 The Engine now best-effort captures a hash-only episode after a task completes

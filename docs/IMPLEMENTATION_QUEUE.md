@@ -548,14 +548,19 @@ enforcement, model-load cost and process-isolated inference remain
 unestablished. Durable Noesis/Praxis training profiles are currently CPU-only
 and bounded by host process limits.
 
-**Next verifiable slice:** reconcile resident reservation snapshots with pool
-startup and recovery without double-charging static allocations. The ordinary
-task lifecycle now reuses a format-3 receipt, denies a changed catalog before
-inference, and releases the receipt after database reopen. That integration
-reaches a Language Interface clarification response; successful Noesis task
-completion still requires the separate native cognitive execution path. Keep
-declarations distinct from measured provider or physical memory; do not
-present observation as enforcement.
+Configured pool restart and restoration-probe coverage now verifies that the
+resident base is initialized once per replacement pool and working allocations
+are added and released against that same base. The ordinary task lifecycle also
+reuses a format-3 receipt, denies a changed catalog before inference, and
+releases the receipt after database reopen. That Engine task reaches a Language
+Interface clarification response; successful Noesis task completion still
+requires the separate native cognitive execution path.
+
+**Next verifiable slice:** exercise a resource-bound configured pool through an
+actual interrupted Engine continuation, checking that the original
+`resource_history`, restored pool snapshot, and next task admission retain one
+resident base and one working allocation. Keep declarations distinct from
+measured provider or physical memory; do not present observation as enforcement.
 
 Evidence to advance: `src/resource_scheduler/{resident,admission,configured}.rs`,
 `src/residency/managed.rs`, `src/residency/lifecycle.rs`, `src/gpu/`,

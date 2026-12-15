@@ -315,6 +315,119 @@ async fn cancelled_request_release_never_releases_resident_capacity_and_audits_i
     );
     assert_eq!(event["payload"]["residency_attested"], false);
 }
+
+#[tokio::test]
+async fn configured_pool_reopen_and_restoration_probe_charge_residents_once() {
+    let root =
+        std::env::temp_dir().join(format!("fabric-resident-restart-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let db_path = root.join("state.db");
+    let store = Arc::new(Store::open(&db_path).unwrap());
+    let configuration = Configuration {
+        settings: settings(),
+        allocation: allocation(1, 20, 20),
+        residents: vec![resident()],
+        working_profiles: Vec::new(),
+        gpu_observation: None,
+    };
+    let resident_allocation = allocation(0, 60, 65);
+    let pool = ResourcePool::configured(store.clone(), &configuration).unwrap();
+    let initial = pool.snapshot().unwrap();
+    let original_pool_id = initial.pool_id.clone();
+    let catalog_sha256 = initial.resident_catalog_sha256.clone();
+    assert_eq!(initial.allocated, resident_allocation);
+    assert_eq!(initial.resident_allocated, resident_allocation);
+    assert_eq!(initial.working_allocated, Allocation::default());
+
+    let first_task = task(&pool);
+    let first_gate = Gate::new();
+    let first_backend = pool
+        .wrap_configured_backend("human-cli", first_gate.clone(), &configuration)
+        .unwrap();
+    let first_call = call(first_backend, first_task.clone());
+    tokio::time::timeout(Duration::from_secs(3), first_gate.changed.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        pool.snapshot().unwrap().allocated,
+        allocation(1, 80, 85),
+        "the working allocation is charged on top of the one resident base"
+    );
+    first_gate.finish.add_permits(1);
+    first_call.await.unwrap().unwrap();
+    assert_eq!(pool.snapshot().unwrap().allocated, resident_allocation);
+    let first_trace = store.task(&first_task).unwrap();
+    let first_intent = first_trace["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "resource_intent")
+        .unwrap();
+    assert_eq!(first_intent["payload"]["pool_id"], original_pool_id);
+    assert_eq!(
+        first_intent["payload"]["resident_allocated"],
+        serde_json::to_value(resident_allocation).unwrap()
+    );
+    assert_eq!(
+        first_intent["payload"]["resident_catalog_sha256"],
+        catalog_sha256
+    );
+
+    drop(pool);
+    drop(store);
+    let reopened = Arc::new(Store::open(&db_path).unwrap());
+    let probe = ResourcePool::probe_restoration(&reopened, &first_task, &configuration).unwrap();
+    drop(probe);
+    let recovered_pool = ResourcePool::configured(reopened.clone(), &configuration).unwrap();
+    let recovered = recovered_pool.snapshot().unwrap();
+    assert_ne!(recovered.pool_id, original_pool_id);
+    assert_eq!(recovered.resident_catalog_sha256, catalog_sha256);
+    assert_eq!(recovered.allocated, resident_allocation);
+    assert_eq!(recovered.resident_allocated, resident_allocation);
+    assert_eq!(recovered.working_allocated, Allocation::default());
+
+    let second_task = task(&recovered_pool);
+    let second_gate = Gate::new();
+    let second_backend = recovered_pool
+        .wrap_configured_backend("human-cli", second_gate.clone(), &configuration)
+        .unwrap();
+    let second_call = call(second_backend, second_task.clone());
+    tokio::time::timeout(Duration::from_secs(3), second_gate.changed.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered_pool.snapshot().unwrap().allocated,
+        allocation(1, 80, 85),
+        "recovered admission charges the configured working allocation once"
+    );
+    second_gate.finish.add_permits(1);
+    second_call.await.unwrap().unwrap();
+    let recovered_trace = reopened.task(&second_task).unwrap();
+    let recovered_intent = recovered_trace["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "resource_intent")
+        .unwrap();
+    assert_eq!(recovered_intent["payload"]["pool_id"], recovered.pool_id);
+    assert_eq!(
+        recovered_intent["payload"]["resident_allocated"],
+        serde_json::to_value(resident_allocation).unwrap()
+    );
+    assert_eq!(
+        recovered_intent["payload"]["resident_catalog_sha256"],
+        catalog_sha256
+    );
+    assert_eq!(
+        recovered_pool.snapshot().unwrap().allocated,
+        resident_allocation
+    );
+
+    drop(recovered_pool);
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn catalog_and_consumer_permutations_keep_live_identity_but_changed_contents_do_not() {
     let store = Arc::new(Store::in_memory().unwrap());

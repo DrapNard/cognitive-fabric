@@ -10230,6 +10230,27 @@ repository's artifact-dependent, external-client and hardware-gated tests
 remain ignored when prerequisites are absent. No live provider or physical
 memory behavior was tested.
 
+## Configured resident pool restart accounting — 2026-12-15
+
+**Implemented for configured pool restart and restoration probing; Partial for
+full Engine continuation.**
+`resource_scheduler::resident::tests::configured_pool_reopen_and_restoration_probe_charge_residents_once`
+creates a persistent configured pool with one 60-host/65-device resident
+declaration, completes a 20/20 working reservation, drops the pool and Store,
+reopens SQLite, performs the read-only restoration probe, and constructs a new
+pool. It verifies the new pool ID with the same catalog digest and static
+resident base, then runs a second working reservation and confirms the
+snapshot returns to the resident base after completion. The resource intent
+records the resident allocation and digest separately from the working
+allocation. This catches accidental carry-over or double charging across pool
+instances. It does not execute continuation admission or attest physical
+provider memory.
+
+Validation for this slice: all nine resident unit tests passed, including the
+restart regression; `cargo fmt --all -- --check`,
+`cargo clippy --all-targets -- -D warnings`, and `git diff --check` passed. The
+full all-target test suite was not rerun for this test-only addition.
+
 ## Checkpoint adoption process death and retry — 2026-12-14
 
 `src/store/training_jobs.rs` adds a test-only barrier after the content-addressed
