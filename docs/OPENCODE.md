@@ -418,3 +418,40 @@ Native-only mode currently supports bounded structured tasks and limited client
 tool routes. It does not yet provide general OpenCode tool planning or prove
 compatibility with an arbitrary agentic workflow. No tests, live inference, or
 model-loading operations were run for this launcher change.
+
+## Native cognitive pipeline mode
+
+Set `COGFABRIC_NATIVE_PIPELINE=1` to launch OpenCode against pinned Praxis and
+Noesis artifacts, modality encoders, and the native byte decoder. Supply
+`COGFABRIC_NATIVE_PRAXIS_ARTIFACT`, `COGFABRIC_NATIVE_NOESIS_ARTIFACT`,
+`COGFABRIC_NATIVE_DECODER_ARTIFACT`, and newline-separated
+`COGFABRIC_NATIVE_ENCODER_ARTIFACTS` entries in `MODALITY=PATH` form. Include
+the modalities the client can send, such as `tokens`, `source_code`, and
+`structured_tool_result`. `COGFABRIC_NATIVE_DEVICE=cpu|cuda` selects the
+server-pinned execution device; CUDA also uses `COGFABRIC_NATIVE_CUDA_DEVICE`.
+
+The launcher skips provider discovery, model residency checks, and inference
+diagnostics in this mode. The server requires the native artifact set, maps
+otherwise plain OpenAI-compatible text messages to the native `tokens` encoder,
+and routes code and correlated tool results directly to their modality
+encoders. It streams generated content and schema-valid `tool_calls`; OpenCode
+executes permitted tools and returns their results for the next native session
+turn. The server rejects provider-only task routes and never falls back to an
+external LLM when a native artifact, encoder, schema, or generation step is
+unavailable.
+
+The artifacts and tool permissions are operator supplied. A successful
+structural smoke proves route interoperability, not semantic competence of the
+encoders, Praxis/Noesis weights, or decoder. See the bounded preparation,
+training, checkpoint-resume, and held-out evaluation commands in
+[`research/jev-lab/NATIVE_TRAINING.md`](../research/jev-lab/NATIVE_TRAINING.md).
+
+Installed-client status: the opt-in OpenCode 2.2.1 run now passes against the
+native-only server with the configured upstream endpoint unreachable. OpenCode
+received a schema-valid `fixture_lookup` tool call, executed the MCP tool,
+returned its correlated result, and completed another native generation. The
+same run cancelled a second active stream with SIGINT. There were no upstream
+LLM calls. Native automatic tool selection skips OpenCode's internal `skill` and
+`execute` tools; explicitly selected tools remain available. The fixture proves
+protocol and lifecycle integration only, not learned tool-selection or language
+competence.

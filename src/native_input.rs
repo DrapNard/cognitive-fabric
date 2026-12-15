@@ -189,6 +189,11 @@ pub trait ModalityEncoder: Send + Sync {
     fn has_learned_parameters(&self) -> bool {
         false
     }
+    /// Conservative model-weight bytes used for configured native device
+    /// admission. Structural adapters report zero.
+    fn estimated_runtime_bytes(&self) -> u64 {
+        0
+    }
     fn encode_batch(
         &self,
         inputs: &[NativeInput],
@@ -317,6 +322,54 @@ impl EncoderRegistry {
             .map_err(|_| anyhow::anyhow!("Native encoder registry lock poisoned"))?
             .insert((modality, encoder.output_width()), (encoder, generation));
         Ok(())
+    }
+
+    /// Estimate the unique encoder weight footprint for a session batch on
+    /// the selected CUDA device. CPU execution reports no device allocation.
+    pub fn estimate_device_memory_bytes(
+        &self,
+        inputs: &[NativeInput],
+        entity_ids: &[String],
+        praxis_width: usize,
+        noesis_width: usize,
+        device: ExecutionDevice,
+    ) -> Result<u64> {
+        if device == ExecutionDevice::Cpu {
+            return Ok(0);
+        }
+        let registry = self
+            .encoders
+            .read()
+            .map_err(|_| anyhow::anyhow!("Native encoder registry lock poisoned"))?;
+        let mut keys = std::collections::BTreeSet::new();
+        let mut total = 0u64;
+        for input in inputs {
+            let width = match &input.target {
+                Target::Praxis => praxis_width,
+                Target::Noesis { entity_id } => {
+                    ensure!(
+                        entity_ids.iter().any(|id| id == entity_id),
+                        "Native input targets an unknown Noesis entity"
+                    );
+                    noesis_width
+                }
+            };
+            let key = (input.modality, width);
+            if !keys.insert(key) {
+                continue;
+            }
+            let encoder = registry
+                .get(&(input.modality, Some(width)))
+                .or_else(|| registry.get(&(input.modality, None)))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No native encoder is registered for {}",
+                        input.modality.as_str()
+                    )
+                })?;
+            total = total.saturating_add(encoder.0.estimated_runtime_bytes());
+        }
+        Ok(total)
     }
 
     pub fn encode_batch(

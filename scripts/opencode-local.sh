@@ -35,6 +35,13 @@ KV_GPU="${COGFABRIC_OPENCODE_KV_GPU:-false}"
 NATIVE_POLICY="${COGFABRIC_NATIVE_POLICY:-}"
 NATIVE_APPROVED="${COGFABRIC_NATIVE_ACTIVATION_APPROVED:-0}"
 NATIVE_KEY_APPROVED="${COGFABRIC_NATIVE_MODEL_KEY_EVIDENCE_APPROVED:-0}"
+NATIVE_PRAXIS_ARTIFACT="${COGFABRIC_NATIVE_PRAXIS_ARTIFACT:-}"
+NATIVE_NOESIS_ARTIFACT="${COGFABRIC_NATIVE_NOESIS_ARTIFACT:-}"
+NATIVE_DECODER_ARTIFACT="${COGFABRIC_NATIVE_DECODER_ARTIFACT:-}"
+NATIVE_ENCODER_ARTIFACTS="${COGFABRIC_NATIVE_ENCODER_ARTIFACTS:-}"
+NATIVE_DEVICE="${COGFABRIC_NATIVE_DEVICE:-cpu}"
+NATIVE_CUDA_DEVICE="${COGFABRIC_NATIVE_CUDA_DEVICE:-0}"
+NATIVE_PIPELINE_MODE="${COGFABRIC_NATIVE_PIPELINE:-0}"
 
 # LM Studio's REST load endpoint does not accept a prediction-slot count.
 # The approved on-demand policy can use the provider's `lms load --parallel`
@@ -53,11 +60,41 @@ die() {
     exit 1
 }
 
+validate_native_pipeline_artifacts() {
+    [[ -n "$NATIVE_PRAXIS_ARTIFACT" && -n "$NATIVE_NOESIS_ARTIFACT" && -n "$NATIVE_DECODER_ARTIFACT" && -n "$NATIVE_ENCODER_ARTIFACTS" ]] \
+        || die 'Native pipeline mode requires COGFABRIC_NATIVE_PRAXIS_ARTIFACT, COGFABRIC_NATIVE_NOESIS_ARTIFACT, COGFABRIC_NATIVE_DECODER_ARTIFACT and newline-separated COGFABRIC_NATIVE_ENCODER_ARTIFACTS.'
+    for artifact in "$NATIVE_PRAXIS_ARTIFACT" "$NATIVE_NOESIS_ARTIFACT" "$NATIVE_DECODER_ARTIFACT"; do
+        [[ -f "$artifact" && ! -L "$artifact" ]] || die 'Native pipeline artifact paths must be regular, non-symlink files.'
+    done
+    case "$NATIVE_DEVICE" in
+        cpu|cuda) ;;
+        *) die 'COGFABRIC_NATIVE_DEVICE must be cpu or cuda.' ;;
+    esac
+    [[ "$NATIVE_CUDA_DEVICE" =~ ^[0-9]+$ ]] && (( NATIVE_CUDA_DEVICE <= 255 )) \
+        || die 'COGFABRIC_NATIVE_CUDA_DEVICE must be an integer from 0 to 255.'
+    local encoder_artifact_count=0 encoder_entry encoder_modality encoder_path
+    while IFS= read -r encoder_entry; do
+        [[ -n "$encoder_entry" ]] || continue
+        [[ "$encoder_entry" == *=* ]] || die 'Each native encoder entry must be MODALITY=PATH.'
+        encoder_modality="${encoder_entry%%=*}"
+        encoder_path="${encoder_entry#*=}"
+        case "$encoder_modality" in
+            source_code|tokens|ast|intermediate_representation|graph|structured_tool_result|compiler_diagnostics|patch|binary) ;;
+            *) die 'Native encoder modality is not supported.' ;;
+        esac
+        [[ -f "$encoder_path" && ! -L "$encoder_path" ]] || die 'Native encoder artifact paths must be regular, non-symlink files.'
+        ((encoder_artifact_count += 1))
+    done <<< "$NATIVE_ENCODER_ARTIFACTS"
+    (( encoder_artifact_count > 0 )) || die 'Native pipeline mode requires at least one native encoder artifact.'
+}
+
 [[ "$AUTO_LOAD" == 0 || "$AUTO_LOAD" == 1 ]] || die 'COGFABRIC_OPENCODE_AUTO_LOAD must be 0 or 1.'
 [[ "$KV_GPU" == true || "$KV_GPU" == false ]] || die 'COGFABRIC_OPENCODE_KV_GPU must be true or false.'
 [[ "$NATIVE_APPROVED" == 0 || "$NATIVE_APPROVED" == 1 ]] || die 'COGFABRIC_NATIVE_ACTIVATION_APPROVED must be 0 or 1.'
 [[ "$NATIVE_KEY_APPROVED" == 0 || "$NATIVE_KEY_APPROVED" == 1 ]] || die 'COGFABRIC_NATIVE_MODEL_KEY_EVIDENCE_APPROVED must be 0 or 1.'
+[[ "$NATIVE_PIPELINE_MODE" == 0 || "$NATIVE_PIPELINE_MODE" == 1 ]] || die 'COGFABRIC_NATIVE_PIPELINE must be 0 or 1.'
 if [[ -n "$NATIVE_POLICY" ]]; then
+    [[ "$NATIVE_PIPELINE_MODE" != 1 ]] || die 'Native pipeline mode cannot be combined with native lifecycle activation.'
     [[ "$NATIVE_APPROVED" == 1 && "$NATIVE_KEY_APPROVED" == 1 ]] || die 'On-demand native activation requires both explicit activation and model-key evidence approval.'
     [[ -f "$NATIVE_POLICY" && ! -L "$NATIVE_POLICY" ]] || die 'The native lifecycle policy must be a regular, non-symlink file.'
 elif [[ "$NATIVE_APPROVED" == 1 || "$NATIVE_KEY_APPROVED" == 1 ]]; then
@@ -218,7 +255,10 @@ jq -e '.backend == "openai-local" and (.max_tokens | type == "number" and . >= 1
 configured_api_base="$(jq -r '.api_base // empty' "$TMP_DIR/config.json")"
 configured_model="$(jq -r '.model // empty' "$TMP_DIR/config.json")"
 native_only_client="$(jq -r '.native_only_client // false' "$TMP_DIR/config.json")"
-if [[ "$native_only_client" == true ]]; then
+if [[ "$NATIVE_PIPELINE_MODE" == 1 ]]; then
+    validate_native_pipeline_artifacts
+    printf 'Native pipeline mode: pinned Praxis-Noesis, modality encoders and byte decoder handle OpenCode chat/tool turns with no upstream inference probe.\n'
+elif [[ "$native_only_client" == true ]]; then
     configured_model="$(jq -r '.role_profiles.language.model // empty' "$TMP_DIR/config.json")"
     [[ -n "$configured_model" ]] || die 'Native-only client mode requires a configured language model.'
     if [[ -n "$NATIVE_POLICY" ]]; then
@@ -227,7 +267,7 @@ if [[ "$native_only_client" == true ]]; then
     fi
     printf 'Native-only client mode: reasoning-model calls are disabled; supported structured tasks use the typed worker.\n'
 fi
-if [[ -z "$NATIVE_POLICY" ]]; then
+if [[ -z "$NATIVE_POLICY" && "$NATIVE_PIPELINE_MODE" != 1 ]]; then
 native_authority="$(jq -r '.api_base | try capture("^http://(?<authority>[^/]+)/(?:api/)?v1/?$").authority catch empty' "$TMP_DIR/config.json" 2>/dev/null || true)"
 if [[ -n "$native_authority" ]]; then
     native_api_base="http://${native_authority}/api/v1"
@@ -286,13 +326,11 @@ else
 fi
 
 diagnostics_args=(--home "$CF_HOME" --json diagnostics)
-if [[ -z "$NATIVE_POLICY" ]]; then
+if [[ -z "$NATIVE_POLICY" && "$NATIVE_PIPELINE_MODE" != 1 ]]; then
     diagnostics_args+=(--probe-inference)
-fi
-if ! timeout 20 "$CF_BIN" "${diagnostics_args[@]}" >"$TMP_DIR/diagnostics.json" 2>"$CHECK_LOG"; then
-    die "The configured upstream inference service did not pass diagnostics. Start the inference server, then retry. Automatic loading requires the native LM Studio API. See docs/OPENCODE.md and the private diagnostic log: $CHECK_LOG"
-fi
-if [[ -z "$NATIVE_POLICY" ]]; then
+    if ! timeout 20 "$CF_BIN" "${diagnostics_args[@]}" >"$TMP_DIR/diagnostics.json" 2>"$CHECK_LOG"; then
+        die "The configured upstream inference service did not pass diagnostics. Start the inference server, then retry. Automatic loading requires the native LM Studio API. See docs/OPENCODE.md and the private diagnostic log: $CHECK_LOG"
+    fi
     if [[ "$native_only_client" == true ]]; then
         jq -e --arg model "$configured_model" '.inference_discovery.status == "responded" and (.inference_discovery.advertised_models | index($model) != null)' \
             "$TMP_DIR/diagnostics.json" >/dev/null 2>&1 \
@@ -341,8 +379,25 @@ elif [[ "$http_status" == 000 || -z "$http_status" ]]; then
     server_args=(--home "$CF_HOME" --bind 127.0.0.1:8234)
     if [[ -n "$NATIVE_POLICY" ]]; then
         server_args+=(--native-lifecycle-policy "$NATIVE_POLICY" --approve-native-lifecycle --activate-client-native-models --allow-client-model-key-evidence)
-    elif [[ "$native_only_client" == true ]]; then
+    elif [[ "$native_only_client" == true && "$NATIVE_PIPELINE_MODE" != 1 ]]; then
         server_args+=(--typed-module-worker)
+    fi
+    if [[ "$NATIVE_PIPELINE_MODE" == 1 ]]; then
+        server_args+=(
+            --native-pipeline-only
+            --experimental-jev-artifact "praxis=$NATIVE_PRAXIS_ARTIFACT"
+            --experimental-jev-artifact "noesis=$NATIVE_NOESIS_ARTIFACT"
+            --approve-experimental-jev-artifacts
+            --native-decoder-artifact "$NATIVE_DECODER_ARTIFACT"
+            --approve-native-decoder-artifact
+            --native-device "$NATIVE_DEVICE"
+            --approve-native-encoder-artifacts
+        )
+        [[ "$NATIVE_DEVICE" != cuda ]] || server_args+=(--cuda-device "$NATIVE_CUDA_DEVICE")
+        while IFS= read -r encoder_entry; do
+            [[ -n "$encoder_entry" ]] || continue
+            server_args+=(--native-encoder-artifact "$encoder_entry")
+        done <<< "$NATIVE_ENCODER_ARTIFACTS"
     fi
     "$SERVER_BIN" "${server_args[@]}" >"$SERVER_LOG" 2>&1 &
     SERVER_PID=$!

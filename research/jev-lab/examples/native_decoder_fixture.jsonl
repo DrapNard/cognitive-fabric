@@ -1,0 +1,4 @@
+{"conditioning":[0.25,0.75],"target_utf8":"A"}
+{"conditioning":[0.75,0.25],"target_utf8":"B"}
+{"conditioning":[-0.25,0.5],"target_utf8":"C"}
+{"conditioning":[0.5,-0.25],"target_utf8":"D"}

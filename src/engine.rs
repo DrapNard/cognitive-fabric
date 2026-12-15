@@ -18,6 +18,7 @@ use std::{path::Path, sync::Arc, time::Instant};
 struct ExperimentalJevModel {
     model: Arc<cogfabric_jev_model::LoadedJevArtifact>,
     artifact_sha256: String,
+    execution_device: crate::native_input::ExecutionDevice,
     native_candidate: Option<(String, u32)>,
     native_capability: Option<String>,
     native_selection: Option<NativeSelectionIdentity>,
@@ -35,15 +36,22 @@ struct ExperimentalJevPairSessionClaimGuard<'a> {
     store: &'a Store,
     session_id: &'a str,
     revision: u32,
+    _runtime_lease: Option<crate::recovery::ExecutionLease>,
     armed: bool,
 }
 
 impl<'a> ExperimentalJevPairSessionClaimGuard<'a> {
-    fn new(store: &'a Store, session_id: &'a str, revision: u32) -> Self {
+    fn new(
+        store: &'a Store,
+        session_id: &'a str,
+        revision: u32,
+        runtime_lease: Option<crate::recovery::ExecutionLease>,
+    ) -> Self {
         Self {
             store,
             session_id,
             revision,
+            _runtime_lease: runtime_lease,
             armed: true,
         }
     }
@@ -512,6 +520,27 @@ fn own_native_graph_inference<T: Send + 'static>(
 }
 
 impl Engine {
+    fn jev_runtime_device(
+        device: crate::native_input::ExecutionDevice,
+    ) -> Result<cogfabric_jev_model::RuntimeDevice> {
+        match device {
+            crate::native_input::ExecutionDevice::Cpu => {
+                Ok(cogfabric_jev_model::RuntimeDevice::flex())
+            }
+            crate::native_input::ExecutionDevice::Cuda(index) => {
+                #[cfg(feature = "jev-cuda")]
+                {
+                    Ok(cogfabric_jev_model::RuntimeDevice::cuda(index as usize))
+                }
+                #[cfg(not(feature = "jev-cuda"))]
+                {
+                    let _ = index;
+                    bail!("CUDA Jev execution requires building cogfabric with --features jev-cuda")
+                }
+            }
+        }
+    }
+
     /// Register a replaceable native encoder for one modality. The extension
     /// may wrap an immutable trainable artifact; its identity is preserved in
     /// receipts and cache keys.
@@ -554,9 +583,24 @@ impl Engine {
     /// enables structured Jev inference; it does not grant tool permissions or
     /// mark model proposals as verified.
     pub fn with_jev_artifacts(
+        self,
+        artifact_paths: std::collections::BTreeMap<crate::jev::Role, std::path::PathBuf>,
+        human_approve: bool,
+    ) -> Result<Self> {
+        self.with_jev_artifacts_on_device(
+            artifact_paths,
+            human_approve,
+            crate::native_input::ExecutionDevice::Cpu,
+        )
+    }
+
+    /// Load the pinned Praxis/Noesis pair onto the same explicit device used
+    /// by the server's modality encoders and native decoder.
+    pub fn with_jev_artifacts_on_device(
         mut self,
         artifact_paths: std::collections::BTreeMap<crate::jev::Role, std::path::PathBuf>,
         human_approve: bool,
+        execution_device: crate::native_input::ExecutionDevice,
     ) -> Result<Self> {
         crate::security::authorize("human-cli", "model.select")?;
         if !human_approve {
@@ -589,7 +633,7 @@ impl Engine {
                 &manifest_bytes,
                 &checkpoint_bytes,
                 expected_role,
-                cogfabric_jev_model::cpu_device(),
+                Self::jev_runtime_device(execution_device)?,
             )?;
             if model.manifest.format_version != cogfabric_jev_model::ARTIFACT_FORMAT_VERSION
                 || model.manifest.training_steps == 0
@@ -608,6 +652,7 @@ impl Engine {
                     ExperimentalJevModel {
                         model: Arc::new(model),
                         artifact_sha256,
+                        execution_device,
                         native_candidate: None,
                         native_capability: None,
                         native_selection: None,
@@ -731,6 +776,7 @@ impl Engine {
             ExperimentalJevModel {
                 model: Arc::new(model),
                 artifact_sha256: candidate.artifact_sha256.clone(),
+                execution_device: crate::native_input::ExecutionDevice::Cpu,
                 native_candidate: Some((candidate.id, candidate.version)),
                 native_capability: Some(candidate.capability),
                 native_selection: selection.as_ref().map(NativeSelectionIdentity::from),
@@ -4215,6 +4261,7 @@ impl Engine {
             ExperimentalJevModel {
                 model: Arc::new(model),
                 artifact_sha256: artifact_sha256.clone(),
+                execution_device: crate::native_input::ExecutionDevice::Cpu,
                 native_candidate: Some((candidate.id.clone(), candidate.version)),
                 native_capability: Some(capability.to_owned()),
                 native_selection: Some(NativeSelectionIdentity::from(&selection)),
@@ -4585,19 +4632,64 @@ impl Engine {
     where
         F: std::future::Future<Output = ()> + Send,
     {
+        let _session_ownership = self.acquire_native_session_execution_lease()?;
         let session = self.store.inspect_jev_pair_session(session_id)?;
         anyhow::ensure!(
             session.revision == expected_revision && session.status == "active",
             "Native session input references a stale session revision"
         );
         let (praxis, noesis) = self.loaded_experimental_jev_pair()?;
-        let encoded = self.native_input_encoders.encode_session_inputs(
-            &inputs,
-            &session.state.entity_ids,
-            praxis.model.manifest.observation_width,
-            noesis.model.manifest.observation_width,
-            device,
-        )?;
+        anyhow::ensure!(
+            praxis.execution_device == device && noesis.execution_device == device,
+            "Native input device must match the pinned Praxis and Noesis artifacts"
+        );
+        let praxis_width = praxis.model.manifest.observation_width;
+        let noesis_width = noesis.model.manifest.observation_width;
+        let entity_ids = session.state.entity_ids.clone();
+        let source_bytes = inputs.iter().fold(0usize, |total, input| {
+            total.saturating_add(input.payload.len())
+        });
+        let encoded_width = inputs
+            .iter()
+            .map(|input| match &input.target {
+                crate::native_input::Target::Praxis => praxis_width,
+                crate::native_input::Target::Noesis { .. } => noesis_width,
+            })
+            .fold(0usize, |total, width| total.saturating_add(width));
+        let encoder_working_bytes = source_bytes.saturating_mul(2).saturating_add(
+            encoded_width
+                .saturating_mul(std::mem::size_of::<f32>())
+                .saturating_mul(2),
+        );
+        let encoder_device_bytes = self
+            .native_input_encoders
+            .estimate_device_memory_bytes(&inputs, &entity_ids, praxis_width, noesis_width, device)?
+            .saturating_add(encoded_width.saturating_mul(std::mem::size_of::<f32>()) as u64);
+        let registry = self.native_input_encoders.clone();
+        let encode_inputs = inputs;
+        let encode_entities = entity_ids.clone();
+        let encoded = self
+            .run_native_auxiliary(
+                "Native modality encoding",
+                crate::resource_scheduler::Allocation {
+                    compute_slots: 1,
+                    host_memory_bytes: encoder_working_bytes as u64,
+                    device_memory_bytes: encoder_device_bytes,
+                },
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        registry.encode_session_inputs(
+                            &encode_inputs,
+                            &encode_entities,
+                            praxis_width,
+                            noesis_width,
+                            device,
+                        )
+                    })
+                    .await?
+                },
+            )
+            .await?;
         self.store
             .validate_jev_native_encoder_pins(session_id, &encoded.encoded_inputs)?;
         let mut durable_records = encoded
@@ -4768,8 +4860,17 @@ impl Engine {
         expected_revision: u32,
         records: &[crate::store::native_session_data::NativeSessionDataRecord],
     ) -> Result<u32> {
+        let _runtime_lease = self.acquire_native_session_execution_lease()?;
         self.store
             .retain_jev_native_outputs(session_id, expected_revision, records)
+    }
+
+    /// Hold cross-process shared runtime ownership for a complete native
+    /// session operation. Recovery requires the exclusive form of this lease.
+    pub fn acquire_native_session_execution_lease(
+        &self,
+    ) -> Result<crate::store::jev_pair_sessions::NativeSessionRuntimeLease> {
+        self.store.acquire_native_session_runtime_lease()
     }
 
     /// Read bounded durable source/output records for a native session.
@@ -4812,11 +4913,19 @@ impl Engine {
             praxis: experimental_jev_role_pin(&praxis),
             noesis: experimental_jev_role_pin(&noesis),
         };
+        // Keep a shared runtime lease for the full native claim. Recovery takes
+        // the exclusive form, so a second server cannot revive a session while
+        // this process still owns an inference worker. flock releases on crash.
+        let runtime_lease = self.store.execution_lease()?;
         let claimed =
             self.store
                 .claim_jev_pair_session(session_id, expected_revision, &identity)?;
-        let mut claim_guard =
-            ExperimentalJevPairSessionClaimGuard::new(&self.store, session_id, claimed.revision);
+        let mut claim_guard = ExperimentalJevPairSessionClaimGuard::new(
+            &self.store,
+            session_id,
+            claimed.revision,
+            runtime_lease,
+        );
         let inference = self
             .infer_jev_graph_pair_pinned(
                 ExperimentalJevGraphInput {
@@ -4965,12 +5074,16 @@ impl Engine {
         let estimated_bytes = parameters
             .saturating_mul(std::mem::size_of::<f32>())
             .saturating_mul(2);
+        let estimated_device_bytes = match praxis.execution_device {
+            crate::native_input::ExecutionDevice::Cpu => 0,
+            crate::native_input::ExecutionDevice::Cuda(_) => estimated_bytes as u64,
+        };
         let pool = self.configured_resource_pool()?;
         let resource = if let Some(pool) = pool.as_ref() {
             let allocation = crate::resource_scheduler::Allocation {
                 compute_slots: 2,
                 host_memory_bytes: estimated_bytes as u64,
-                device_memory_bytes: 0,
+                device_memory_bytes: estimated_device_bytes,
             };
             tokio::select! {
                 biased;
@@ -4992,6 +5105,8 @@ impl Engine {
                 "roles":["praxis","noesis"],
                 "compute_slots":2,
                 "estimated_host_bytes":estimated_bytes,
+                "estimated_device_bytes":estimated_device_bytes,
+                "execution_device":praxis.execution_device,
                 "configured_pool":pool.is_some(),
                 "input_sha256":input_digest,
                 "admitted":true,
@@ -5319,12 +5434,16 @@ impl Engine {
             .saturating_mul(std::mem::size_of::<f32>())
             .saturating_mul(2)
             .saturating_add(activation_bytes.saturating_mul(3));
+        let estimated_device_bytes = match praxis.execution_device {
+            crate::native_input::ExecutionDevice::Cpu => 0,
+            crate::native_input::ExecutionDevice::Cuda(_) => estimated_bytes as u64,
+        };
         let pool = self.configured_resource_pool()?;
         let resource = if let Some(pool) = pool.as_ref() {
             let allocation = crate::resource_scheduler::Allocation {
                 compute_slots: 2,
                 host_memory_bytes: estimated_bytes as u64,
-                device_memory_bytes: 0,
+                device_memory_bytes: estimated_device_bytes,
             };
             tokio::select! {
                 biased;
@@ -5737,6 +5856,83 @@ impl Engine {
         *retained = Some(pool.clone());
         Ok(Some(pool))
     }
+
+    /// Run one local native encoder/decoder stage under the same configured
+    /// resource pool used by cognitive inference. The stage is a bounded,
+    /// provider-free task and creates an auditable reservation when a pool is
+    /// configured. A dispatched lease is quarantined if this future is dropped.
+    pub async fn run_native_auxiliary<T, F>(
+        &self,
+        operation: &'static str,
+        allocation: crate::resource_scheduler::Allocation,
+        work: F,
+    ) -> Result<T>
+    where
+        T: Send,
+        F: std::future::Future<Output = Result<T>> + Send,
+    {
+        crate::security::authorize("human-cli", "jev.cognitive.session.step")?;
+        anyhow::ensure!(
+            !operation.is_empty()
+                && operation.len() <= 96
+                && !operation.chars().any(char::is_control),
+            "Native auxiliary operation label is invalid"
+        );
+        let task = self.store.create_task(operation, "fast")?;
+        let pool = self.configured_resource_pool()?;
+        self.store.event(
+            &task,
+            "execution_settings",
+            "runtime",
+            json!({
+                "format_version":1,
+                "execution":"native_auxiliary/v1",
+                "operation":operation,
+                "compute_slots":allocation.compute_slots,
+                "host_memory_bytes":allocation.host_memory_bytes,
+                "device_memory_bytes":allocation.device_memory_bytes,
+                "resource_pool_configured":pool.is_some(),
+                "provider_calls":0,
+                "llm_slots_used":0,
+            }),
+        )?;
+        let lease = if let Some(pool) = pool.as_ref() {
+            match pool.acquire_native_jev(&task, allocation).await {
+                Ok(lease) => Some(lease),
+                Err(error) => {
+                    self.store.finish_task(
+                        &task,
+                        "failed",
+                        "Native auxiliary resource admission denied",
+                    )?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(lease) = lease.as_ref() {
+            if let Err(error) = lease.dispatch() {
+                self.store.finish_task(
+                    &task,
+                    "failed",
+                    "Native auxiliary resource dispatch denied",
+                )?;
+                return Err(error);
+            }
+        }
+        let result = work.await;
+        if let Some(lease) = lease {
+            lease.release()?;
+        }
+        let (status, answer) = match &result {
+            Ok(_) => ("completed", "Native auxiliary operation completed"),
+            Err(_) => ("failed", "Native auxiliary operation failed"),
+        };
+        self.store.finish_task(&task, status, answer)?;
+        result
+    }
+
     /// Install a trusted scheduler for future tasks; cloned engines retain theirs.
     pub fn with_subtask_scheduler(
         mut self,
@@ -9119,6 +9315,83 @@ mod tests {
             working_profiles: vec![],
             gpu_observation: None,
         }
+    }
+
+    #[tokio::test]
+    async fn native_auxiliary_execution_records_and_enforces_device_allocation() {
+        use crate::resource_scheduler::Allocation;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let mut resources = graph_resource_configuration(1_000);
+        resources.settings.capacity.device_memory_bytes = 64 * 1024;
+        resources.allocation.device_memory_bytes = 32 * 1024;
+        let engine = Engine::new(
+            Config {
+                resource_admission: Some(resources),
+                ..Config::default()
+            },
+            store.clone(),
+        );
+        let pool = engine.configured_resource_pool().unwrap().unwrap();
+        let result = engine
+            .run_native_auxiliary(
+                "native decoder accounting test",
+                Allocation {
+                    compute_slots: 1,
+                    host_memory_bytes: 4096,
+                    device_memory_bytes: 8192,
+                },
+                async { Ok("decoded") },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, "decoded");
+        assert!(pool.snapshot().unwrap().reservations.is_empty());
+        let (completed_id, completed_status): (String, String) = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id,status FROM tasks ORDER BY created DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(completed_status, "completed");
+        let events = store.task(&completed_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let settings = events
+            .iter()
+            .find(|event| event["kind"] == "execution_settings")
+            .unwrap();
+        assert_eq!(settings["payload"]["execution"], "native_auxiliary/v1");
+        assert_eq!(settings["payload"]["device_memory_bytes"], 8192);
+        assert_eq!(settings["payload"]["provider_calls"], 0);
+
+        let denied = engine
+            .run_native_auxiliary(
+                "native decoder resource denial test",
+                Allocation {
+                    compute_slots: 1,
+                    host_memory_bytes: 4096,
+                    device_memory_bytes: 128 * 1024,
+                },
+                async { Ok(()) },
+            )
+            .await;
+        assert!(denied.is_err());
+        assert!(pool.snapshot().unwrap().reservations.is_empty());
+        let denied_status: String = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status FROM tasks ORDER BY created DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(denied_status, "failed");
     }
 
     fn graph_engine_with_config(store: Arc<Store>, config: Config) -> Engine {

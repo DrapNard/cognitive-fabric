@@ -81,6 +81,10 @@ impl ModalityEncoder for TrainedModalityEncoderAdapter {
         true
     }
 
+    fn estimated_runtime_bytes(&self) -> u64 {
+        (self.manifest.parameter_count as u64).saturating_mul(std::mem::size_of::<f32>() as u64)
+    }
+
     fn encode_batch(
         &self,
         inputs: &[NativeInput],

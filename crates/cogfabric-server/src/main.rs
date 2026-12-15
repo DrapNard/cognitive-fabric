@@ -111,6 +111,9 @@ struct Args {
     /// Native encoder/decoder execution device; CPU is the default.
     #[arg(long, value_enum, default_value = "cpu")]
     native_device: NativeDeviceArg,
+    /// Disable every external language provider route and require direct native inputs.
+    #[arg(long, requires_all = ["experimental_jev_artifact", "approve_experimental_jev_artifacts", "native_decoder_artifact", "approve_native_decoder_artifact", "native_encoder_artifact", "approve_native_encoder_artifacts"], conflicts_with = "native_lifecycle_policy")]
+    native_pipeline_only: bool,
     /// CUDA device index used when `--native-device cuda` is selected.
     #[arg(long, default_value_t = 0)]
     cuda_device: u32,
@@ -186,6 +189,7 @@ async fn main() -> Result<()> {
             || !args.native_encoder_artifact.is_empty()
             || args.approve_native_encoder_artifacts
             || args.native_device == NativeDeviceArg::Cuda
+            || args.native_pipeline_only
             || args.cuda_device != 0
             || args.typed_module_worker
         {
@@ -269,6 +273,13 @@ async fn main() -> Result<()> {
         anyhow::bail!(
             "Native encoder loading requires one or more modality bundles and explicit approval"
         )
+    }
+    if args.native_pipeline_only
+        && (args.experimental_jev_artifact.len() != 2
+            || args.native_decoder_artifact.is_none()
+            || args.native_encoder_artifact.is_empty())
+    {
+        anyhow::bail!("Native pipeline-only mode requires exactly one approved Praxis-Noesis pair, a decoder, and at least one approved modality encoder")
     }
     if args.native_device == NativeDeviceArg::Cuda && args.cuda_device > 255 {
         anyhow::bail!("CUDA device index exceeds its supported bound")
@@ -435,7 +446,11 @@ async fn main() -> Result<()> {
         engine
     } else {
         let artifacts = parse_experimental_jev_artifacts(&args.experimental_jev_artifact)?;
-        engine.with_jev_artifacts(artifacts, args.approve_experimental_jev_artifacts)?
+        engine.with_jev_artifacts_on_device(
+            artifacts,
+            args.approve_experimental_jev_artifacts,
+            execution_device,
+        )?
     };
     let mut engine = engine;
     let mut configured_modalities = std::collections::BTreeSet::new();
@@ -505,6 +520,7 @@ async fn main() -> Result<()> {
     };
     let server = cogfabric_server::Server::new(agent, engine, &token)?
         .with_native_decoder(native_decoder, execution_device)
+        .with_native_pipeline_only(args.native_pipeline_only)
         .with_native_noesis_reload(
             args.allow_native_noesis_reload,
             args.approve_native_noesis_candidates,

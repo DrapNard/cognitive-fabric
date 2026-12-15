@@ -57,6 +57,13 @@ pub struct JevPairSession {
     pub status: String,
 }
 
+/// Shared cross-process runtime ownership held while a native session request
+/// runs. Exclusive recovery cannot proceed until this guard is dropped.
+#[must_use = "keep the native session lease alive until request processing is complete"]
+pub struct NativeSessionRuntimeLease {
+    _runtime_lease: Option<crate::recovery::ExecutionLease>,
+}
+
 type SessionRow = (String, String, u32, u32, u32, String);
 
 fn now() -> Result<f64> {
@@ -151,6 +158,15 @@ pub fn validate_pair_state(
 }
 
 impl Store {
+    /// Acquire shared runtime ownership for a complete native session request.
+    /// Persistent Stores use an OS flock that is released if the process exits.
+    pub fn acquire_native_session_runtime_lease(&self) -> Result<NativeSessionRuntimeLease> {
+        crate::security::authorize("human-cli", "jev.cognitive.session.step")?;
+        Ok(NativeSessionRuntimeLease {
+            _runtime_lease: self.execution_lease()?,
+        })
+    }
+
     pub fn inspect_jev_pair_session(&self, id: &str) -> Result<JevPairSession> {
         crate::security::authorize("human-cli", "model.select")?;
         Uuid::parse_str(id)?;
@@ -342,6 +358,19 @@ impl Store {
         if !operator_confirm_no_external_effects {
             bail!("Interrupted Jev pair session requires explicit operator approval")
         }
+        // Persistent native workers hold a shared runtime lease until their
+        // claim guard drops. Exclusive recovery therefore proves no server
+        // process using this database still owns a native inference claim.
+        // In-memory stores have no cross-process workers or lease path.
+        let _exclusive_runtime_lease = self
+            .runtime_lock
+            .as_deref()
+            .map(|path| {
+                crate::recovery::ExecutionLease::acquire(path, true).map_err(|error| {
+                    error.context("Cannot recover a native session while a runtime worker is live")
+                })
+            })
+            .transpose()?;
         let changed = self.lock()?.execute(
             "UPDATE jev_pair_sessions SET status='active',revision=revision+1,updated=?3 WHERE id=?1 AND revision=?2 AND status IN ('running','interrupted')",
             params![id, revision, now()?],
@@ -368,6 +397,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::native_session_data::{NativeSessionDataKind, NativeSessionDataRecord};
 
     fn identity() -> JevPairIdentity {
         JevPairIdentity {
@@ -489,6 +519,133 @@ mod tests {
             .interrupt_jev_pair_session(&created.id, 5)
             .unwrap();
         drop(after_reopen);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn session_lease_child_holds_runtime_lock() {
+        let Ok(database) = std::env::var("CGF_SESSION_LEASE_CHILD_DB") else {
+            return;
+        };
+        let ready = std::env::var("CGF_SESSION_LEASE_CHILD_READY").unwrap();
+        let session_id = std::env::var("CGF_SESSION_LEASE_CHILD_SESSION").unwrap();
+        let revision = std::env::var("CGF_SESSION_LEASE_CHILD_REVISION")
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let store = Store::open(std::path::Path::new(&database)).unwrap();
+        let _lease = store.execution_lease().unwrap().unwrap();
+        let session = store.inspect_jev_pair_session(&session_id).unwrap();
+        store
+            .claim_jev_pair_session(&session_id, revision, &session.identity)
+            .unwrap();
+        std::fs::write(ready, b"ready").unwrap();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crashed_owner_releases_cross_process_lease_and_preserves_checkpoint_for_recovery() {
+        use std::{
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+
+        let root = std::env::temp_dir().join(format!("jev-pair-crash-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let database = root.join("state.sqlite3");
+        let ready = root.join("child.ready");
+        let store = Store::open(&database).unwrap();
+        let identity = identity();
+        let created = store
+            .create_jev_pair_session(identity.clone(), state(&identity, 0))
+            .unwrap();
+        let first_claim = store
+            .claim_jev_pair_session(&created.id, 0, &identity)
+            .unwrap();
+        let mut next = state(&identity, 1);
+        next.praxis_to_noesis = vec![0.25, -0.5];
+        let committed = store
+            .finish_jev_pair_session_step(&first_claim, next.clone())
+            .unwrap();
+        let generation = NativeSessionDataRecord {
+            sequence: u8::MAX.into(),
+            kind: NativeSessionDataKind::Generation,
+            record_id: "generation-1".into(),
+            media_type: "text/plain".into(),
+            metadata: serde_json::json!({"decoder_id":"native.decoder.fixture"}),
+            payload: b"committed decoder output".to_vec(),
+            representation: vec![0.5, -0.25],
+        };
+        store
+            .retain_jev_native_outputs(&created.id, committed.revision, &[generation])
+            .unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::jev_pair_sessions::tests::session_lease_child_holds_runtime_lock",
+                "--nocapture",
+            ])
+            .env("CGF_SESSION_LEASE_CHILD_DB", &database)
+            .env("CGF_SESSION_LEASE_CHILD_READY", &ready)
+            .env("CGF_SESSION_LEASE_CHILD_SESSION", &created.id)
+            .env(
+                "CGF_SESSION_LEASE_CHILD_REVISION",
+                committed.revision.to_string(),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "child did not acquire its runtime lease");
+        let running_revision = committed.revision + 1;
+        assert!(store
+            .claim_jev_pair_session(&created.id, committed.revision, &identity)
+            .is_err());
+        assert!(store
+            .recover_jev_pair_session(&created.id, running_revision, true)
+            .is_err());
+        assert_eq!(
+            store.inspect_jev_pair_session(&created.id).unwrap().status,
+            "running"
+        );
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        store
+            .recover_jev_pair_session(&created.id, running_revision, true)
+            .unwrap();
+        let recovered = store.inspect_jev_pair_session(&created.id).unwrap();
+        assert_eq!(recovered.status, "active");
+        assert_eq!(recovered.revision, running_revision + 1);
+        assert_eq!(recovered.state.cycle, next.cycle);
+        assert_eq!(recovered.state.praxis_latent, next.praxis_latent);
+        assert_eq!(recovered.state.noesis_latent, next.noesis_latent);
+        assert_eq!(recovered.state.praxis_to_noesis, next.praxis_to_noesis);
+        assert_eq!(recovered.state.noesis_to_praxis, next.noesis_to_praxis);
+        let outputs = store
+            .list_jev_native_session_data(&created.id, committed.cycle, 8)
+            .unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].payload, b"committed decoder output".to_vec());
+        assert!(store
+            .finish_jev_pair_session_step(
+                &JevPairSession {
+                    status: "running".into(),
+                    revision: running_revision,
+                    ..committed
+                },
+                state(&identity, 2),
+            )
+            .is_err());
+
+        drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 

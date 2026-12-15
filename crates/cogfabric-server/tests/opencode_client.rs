@@ -315,7 +315,8 @@ async fn installed_opencode_v2_executes_read_edit_read_against_the_api() {
         .collect();
     assert!(
         !tool_requests.is_empty(),
-        "OpenCode must send tool requests"
+        "OpenCode must send tool requests; stdout: {output}; stderr: {errors}; observed toolsets: {:?}",
+        requests.iter().map(|request| request.tools.iter().map(|tool| tool.function.name.clone()).collect::<Vec<_>>()).collect::<Vec<_>>()
     );
     assert!(
         tool_requests

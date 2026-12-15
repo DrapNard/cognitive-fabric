@@ -10588,3 +10588,21 @@ fixture used one-step CPU-trained encoder bundles and a minimal decoder
 artifact; it demonstrates integration only. CUDA selection is
 wired but was not run on GPU hardware. No full workspace suite was run for this
 feature pass.
+
+## Native pipeline production-readiness refresh — Partial, 2026-12-15
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Cross-process durable session ownership and crash recovery | Implemented experimentally | `src/store/jev_pair_sessions.rs` uses per-session OS file locks for active ownership and exclusive recovery. A child-process test proves a live owner blocks a second claim/recovery, process death releases ownership, and explicit recovery retains checkpoint and generation records. The HTTP fixture's second server receives 409 during ownership and resumes persisted state after release | Filesystem lock semantics are local-host only; no distributed ownership protocol or actor-level authorization |
+| Device selection and native auxiliary resource accounting | Implemented experimentally | CPU and CUDA API fixture runs load Praxis/Noesis, encoder and decoder; `src/engine.rs` routes auxiliary inference through configured resource admission and records memory estimates. CUDA test passed on an RTX 3060. A focused test verifies allocation accounting and denial above the configured budget | Estimates do not track physical peak VRAM or model-cache residency. If no admission pool is configured, capacity is not enforced |
+| Reproducible encoder/decoder dataset, training, resume and evaluation workflow | Implemented experimentally | `research/jev-lab/NATIVE_TRAINING.md`, `native_dataset_prepare.rs`, `modality_encoder_train.rs`, and `native_decoder.rs` provide seeded duplicate-checked splits, CPU/CUDA commands, identity-checked optimizer resume, held-out metrics and artifact output. Minimal CPU and CUDA train/resume/eval smokes passed | Small fixtures validate plumbing only. Dataset curation, larger campaigns, semantic held-out evaluation and independent review remain research work |
+| Installed OpenCode native-only tool interoperability | Implemented experimentally | Opt-in OpenCode 2.2.1 run used an unreachable upstream provider, executed a schema-valid `fixture_lookup` MCP call, resumed from the correlated result, and completed native streamed output. A second client run was cancelled with SIGINT while streaming. The server excludes internal `skill`/`execute` functions from inferred native tool selection. No LLM fallback occurred | This verifies protocol and lifecycle behavior with a tiny fixture, not learned tool selection or language competence; validate with operator-pinned artifacts and real permitted tools |
+
+Focused checks for this refresh: Store child-process recovery test passed; native
+resource-admission accounting test passed; CPU and CUDA end-to-end native
+pipeline fixtures passed; trainer agents ran one-step train/resume/held-out
+smokes on both devices. The installed OpenCode 2.2.1 opt-in test passed with
+MCP execution, correlated continuation, zero upstream fallback, and client
+cancellation. No full workspace suite was run and no build cache was cleaned.
+See `docs/OPENCODE.md` and `research/jev-lab/NATIVE_TRAINING.md` for operator
+commands and limitations.

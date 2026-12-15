@@ -176,12 +176,18 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         .unwrap()
     };
     let source_encoder = home.join("source-code.bundle");
+    let tokens_encoder = home.join("tokens.bundle");
     let structured_two_encoder = home.join("structured-tool-result-2.bundle");
     let structured_three_encoder = home.join("structured-tool-result-3.bundle");
     let diagnostics_encoder = home.join("compiler-diagnostics.bundle");
     fs::write(
         &source_encoder,
         train_encoder("fixture.source", "source_code", 3),
+    )
+    .unwrap();
+    fs::write(
+        &tokens_encoder,
+        train_encoder("fixture.tokens", "tokens", 3),
     )
     .unwrap();
     fs::write(
@@ -241,7 +247,21 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
     let address = listener.local_addr().unwrap();
     drop(listener);
     let key = "0123456789abcdef0123456789abcdef";
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cogfabric-server"))
+    let run_native_opencode = std::env::var("CGF_TEST_NATIVE_OPENCODE").as_deref() == Ok("1");
+    if run_native_opencode {
+        let mut server_config = cogfabric::config::Config::default();
+        // The server-level guard is the native-only boundary. Keep the
+        // generic agent config unchanged to verify OpenCode does not depend
+        // on the legacy typed-worker setting.
+        server_config.api_base = "http://127.0.0.1:9/v1".into();
+        fs::write(
+            home.join("config.json"),
+            serde_json::to_vec_pretty(&server_config).unwrap(),
+        )
+        .unwrap();
+    }
+    let mut server_command = Command::new(env!("CARGO_BIN_EXE_cogfabric-server"));
+    server_command
         .env("COGFABRIC_SERVER_API_KEY", key)
         .arg("--home")
         .arg(&home)
@@ -258,6 +278,8 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         .arg("--native-encoder-artifact")
         .arg(format!("source_code={}", source_encoder.display()))
         .arg("--native-encoder-artifact")
+        .arg(format!("tokens={}", tokens_encoder.display()))
+        .arg("--native-encoder-artifact")
         .arg(format!(
             "structured_tool_result={}",
             structured_two_encoder.display()
@@ -272,9 +294,22 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
             "compiler_diagnostics={}",
             diagnostics_encoder.display()
         ))
-        .arg("--approve-native-encoder-artifacts")
+        .arg("--approve-native-encoder-artifacts");
+    if run_native_opencode {
+        server_command.arg("--native-pipeline-only");
+        server_command.env("CGF_NATIVE_TOOL_TRACE", "1");
+    }
+    if std::env::var("CGF_TEST_NATIVE_CUDA").as_deref() == Ok("1") {
+        server_command.args(["--native-device", "cuda", "--cuda-device", "0"]);
+    }
+    let server_stderr = if run_native_opencode {
+        std::process::Stdio::from(fs::File::create(home.join("native-server.trace.log")).unwrap())
+    } else {
+        std::process::Stdio::null()
+    };
+    let mut child = server_command
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(server_stderr)
         .spawn()
         .unwrap();
     let base = format!("http://{address}");
@@ -480,10 +515,38 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
             > 1
     );
 
+    let replayed_code = client
+        .post(&chat_url)
+        .bearer_auth(key)
+        .json(&json!({
+            "model":"cogfabric-agent",
+            "native_session_id":native_session_id,
+            "messages":[{"role":"user","modality":"source_code","content":"fn main() {}"}],
+            "native_output":"code",
+            "max_tokens":8,
+            "stream":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replayed_code.status(), reqwest::StatusCode::OK);
+    let replayed_code_chunks = read_sse(&replayed_code.text().await.unwrap());
+    let replayed_code_text = replayed_code_chunks
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+        .collect::<String>();
+    assert_eq!(
+        replayed_code_text, generated_code,
+        "native code replay stream: {replayed_code_chunks:?}"
+    );
+    assert!(replayed_code_chunks
+        .iter()
+        .any(|chunk| chunk["choices"][0]["finish_reason"] == "stop"));
+
     let tool_schema = json!({
         "type":"object",
-        "properties":{"command":{"const":"cargo test"}},
-        "required":["command"],
+        "properties":{"query":{"type":"string","minLength":1}},
+        "required":["query"],
         "additionalProperties":false
     });
     let tool_response = client
@@ -520,10 +583,11 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
             chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str()
         })
         .collect::<String>();
-    assert_eq!(
-        serde_json::from_str::<Value>(&arguments).unwrap(),
-        json!({"command":"cargo test"})
-    );
+    let arguments_value: Value = serde_json::from_str(&arguments).unwrap();
+    assert!(arguments_value["query"]
+        .as_str()
+        .is_some_and(|query| !query.is_empty()));
+    assert_eq!(arguments_value.as_object().unwrap().len(), 1);
     assert!(tool_chunks
         .iter()
         .any(|chunk| chunk["choices"][0]["finish_reason"] == "tool_calls"));
@@ -534,6 +598,43 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
             .unwrap()["choices"][0]["delta"]["native_calls"]["provider_calls"],
         0
     );
+
+    let replayed_tool = client
+        .post(&chat_url)
+        .bearer_auth(key)
+        .json(&json!({
+            "model":"cogfabric-agent",
+            "native_session_id":native_session_id,
+            "messages":[
+                {"role":"user","modality":"source_code","content":"fn main() {}"},
+                {"role":"assistant","content":generated_code},
+                {"role":"user","modality":"source_code","content":"Run the test suite"}
+            ],
+            "tools":[{"type":"function","function":{"name":"run_tests","description":"Run the project tests","parameters":tool_schema}}],
+            "tool_choice":"required",
+            "max_tokens":32,
+            "stream":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replayed_tool.status(), reqwest::StatusCode::OK);
+    let replayed_tool_chunks = read_sse(&replayed_tool.text().await.unwrap());
+    let replayed_tool_id = replayed_tool_chunks
+        .iter()
+        .find_map(|chunk| chunk["choices"][0]["delta"]["tool_calls"][0]["id"].as_str())
+        .expect("a replayed streamed tool call retains its ID");
+    let replayed_tool_arguments = replayed_tool_chunks
+        .iter()
+        .filter_map(|chunk| {
+            chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str()
+        })
+        .collect::<String>();
+    assert_eq!(replayed_tool_id, tool_call_id);
+    assert_eq!(replayed_tool_arguments, arguments);
+    assert!(replayed_tool_chunks
+        .iter()
+        .any(|chunk| chunk["choices"][0]["finish_reason"] == "tool_calls"));
 
     let continued = client
         .post(&chat_url)
@@ -567,9 +668,12 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
         .collect::<String>()
         .is_empty());
-    assert!(continuation_chunks
-        .iter()
-        .any(|chunk| chunk["choices"][0]["finish_reason"] == "stop"));
+    assert!(
+        continuation_chunks
+            .iter()
+            .any(|chunk| chunk["choices"][0]["finish_reason"] == "stop"),
+        "native tool-result continuation did not finish cleanly: {continuation_chunks:?}"
+    );
 
     let retained = client
         .get(format!(
@@ -667,6 +771,409 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         .await
         .unwrap();
     assert_eq!(after_close.status(), reqwest::StatusCode::CONFLICT);
+
+    // A second server process must not recover a session while another process
+    // owns its native inference lease. Once that process owner releases the
+    // flock, the authenticated recovery route may perform the explicit replay.
+    let session_store = cogfabric::store::Store::open(&home.join("fabric.sqlite3")).unwrap();
+    let owned_session = session_store
+        .inspect_jev_pair_session(&native_session_id)
+        .unwrap();
+    let session_lease = session_store
+        .acquire_native_session_runtime_lease()
+        .unwrap();
+    let claimed = session_store
+        .claim_jev_pair_session(
+            &native_session_id,
+            owned_session.revision,
+            &owned_session.identity,
+        )
+        .unwrap();
+    let second_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second_address = second_listener.local_addr().unwrap();
+    drop(second_listener);
+    let mut second_command = Command::new(env!("CARGO_BIN_EXE_cogfabric-server"));
+    second_command
+        .env("COGFABRIC_SERVER_API_KEY", key)
+        .arg("--home")
+        .arg(&home)
+        .arg("--bind")
+        .arg(second_address.to_string())
+        .arg("--experimental-jev-artifact")
+        .arg(format!("praxis={}", praxis_path.display()))
+        .arg("--experimental-jev-artifact")
+        .arg(format!("noesis={}", noesis_path.display()))
+        .arg("--approve-experimental-jev-artifacts")
+        .arg("--native-decoder-artifact")
+        .arg(&decoder_path)
+        .arg("--approve-native-decoder-artifact")
+        .arg("--native-encoder-artifact")
+        .arg(format!("source_code={}", source_encoder.display()))
+        .arg("--native-encoder-artifact")
+        .arg(format!("tokens={}", tokens_encoder.display()))
+        .arg("--native-encoder-artifact")
+        .arg(format!(
+            "structured_tool_result={}",
+            structured_two_encoder.display()
+        ))
+        .arg("--native-encoder-artifact")
+        .arg(format!(
+            "structured_tool_result={}",
+            structured_three_encoder.display()
+        ))
+        .arg("--native-encoder-artifact")
+        .arg(format!(
+            "compiler_diagnostics={}",
+            diagnostics_encoder.display()
+        ))
+        .arg("--approve-native-encoder-artifacts");
+    if run_native_opencode {
+        second_command.arg("--native-pipeline-only");
+    }
+    let mut second_server = second_command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let second_base = format!("http://{second_address}");
+    let mut second_ready = false;
+    for _ in 0..100 {
+        if second_server.try_wait().unwrap().is_some() {
+            break;
+        }
+        if client
+            .get(format!("{second_base}/v1/models"))
+            .bearer_auth(key)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+        {
+            second_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        second_ready,
+        "second server did not start on the shared home"
+    );
+    let recovery_url =
+        format!("{second_base}/v1/jev/praxis-noesis-sessions/{native_session_id}/recover");
+    let denied_recovery = client
+        .post(&recovery_url)
+        .bearer_auth(key)
+        .json(&json!({
+            "schema_version":1,
+            "expected_revision":claimed.revision,
+            "operator_confirm_no_external_effects":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_recovery.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        session_store
+            .inspect_jev_pair_session(&native_session_id)
+            .unwrap()
+            .status,
+        "running"
+    );
+    drop(session_lease);
+    let recovered_by_second = client
+        .post(&recovery_url)
+        .bearer_auth(key)
+        .json(&json!({
+            "schema_version":1,
+            "expected_revision":claimed.revision,
+            "operator_confirm_no_external_effects":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovered_by_second.status(), reqwest::StatusCode::OK);
+    let recovered_by_second: Value = recovered_by_second.json().await.unwrap();
+    assert_eq!(recovered_by_second["session"]["status"], "active");
+    let second_session_data = client
+        .get(format!(
+            "{second_base}/v1/jev/praxis-noesis-sessions/{native_session_id}/data?from_cycle=1&limit=64"
+        ))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap();
+    let second_session_data: Value = second_session_data.json().await.unwrap();
+    assert!(second_session_data["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|record| record["kind"] == "generation" && record["payload_base64"].is_string()));
+    let _ = second_server.kill();
+    let _ = second_server.wait();
+    drop(session_store);
+
+    // Opt in to a real installed OpenCode v2.2+ MCP round trip. The server's
+    // configured inference endpoint is deliberately unreachable; native-only
+    // startup encodes plain OpenAI-compatible messages as token inputs and
+    // serves them through the native decoder without provider fallback.
+    if run_native_opencode {
+        let provider_only = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(key)
+            .json(&json!({
+                "model":"cogfabric-agent",
+                "messages":[{"role":"user","content":"Explain what a compiler does."}],
+                "max_tokens":16,
+                "stream":false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(provider_only.status(), reqwest::StatusCode::OK);
+        let provider_only: Value = provider_only.json().await.unwrap();
+        assert_eq!(provider_only["native_calls"]["provider_calls"], 0);
+        assert_eq!(provider_only["native_calls"]["llm_calls"], 0);
+        let warmup_session = provider_only["native_session_id"].as_str().unwrap();
+        let warmup_data = client
+            .get(format!(
+                "{base}/v1/jev/praxis-noesis-sessions/{warmup_session}/data?from_cycle=0&limit=64"
+            ))
+            .bearer_auth(key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(warmup_data.status(), reqwest::StatusCode::OK);
+        let warmup_data: Value = warmup_data.json().await.unwrap();
+        assert!(warmup_data["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| {
+                record["kind"] == "input" && record["metadata"]["modality"] == "tokens"
+            }));
+
+        let opencode = std::env::var_os("OPENCODE_BIN").unwrap_or_else(|| "opencode".into());
+        let version = Command::new(&opencode).arg("--version").output().unwrap();
+        assert!(version.status.success(), "installed OpenCode is required");
+        let version_text = String::from_utf8_lossy(&version.stdout);
+        assert!(
+            version_text.contains("2."),
+            "expected OpenCode v2: {version_text}"
+        );
+
+        let work = home.join("opencode-work");
+        fs::create_dir_all(&work).unwrap();
+        for dir in ["home", "data", "config", "cache", "state"] {
+            fs::create_dir_all(home.join("opencode").join(dir)).unwrap();
+        }
+        let mcp_server = home.join("fixture-mcp.py");
+        fs::write(
+            &mcp_server,
+            r#"import json,sys
+for line in sys.stdin:
+ request=json.loads(line)
+ method=request.get("method")
+ result=None
+ if method == "initialize":
+  result={"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}
+ elif method == "tools/list":
+                result={"tools":[{"name":"lookup","description":"Return a correlated fixture value","inputSchema":{"type":"object","properties":{"query":{"type":"string","enum":["native-roundtrip"]}},"required":["query"],"additionalProperties":False}}]}
+ elif method == "tools/call":
+  query=request["params"]["arguments"]["query"]
+  result={"content":[{"type":"text","text":"MCP_RESULT:"+query}],"isError":False}
+ if "id" in request:
+  sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":result})+"\n")
+  sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let opencode_config = json!({
+            "model":"cogfabric/cogfabric-agent",
+            "providers":{"cogfabric":{
+                "name":"Native-only fixture",
+                "package":"@opencode/ai/providers/openai-compatible",
+                "settings":{"baseURL":format!("{base}/v1")},
+                "env":["COGFABRIC_SERVER_API_KEY"],
+                "models":{"cogfabric-agent":{
+                    "capabilities":{"tools":true,"input":["text"],"output":["text"]},
+                    "limit":{"context":32768,"output":1024}
+                }}
+            }},
+            "agents":{"native-test":{
+                "mode":"primary",
+                "system":"Call the fixture lookup MCP tool exactly once with query native-roundtrip, then report its result.",
+                "steps":3,
+                "permissions":[
+                    {"action":"*","resource":"*","effect":"deny"},
+                    {"action":"fixture_lookup","resource":"*","effect":"allow"}
+                ]
+            }},
+            "mcp":{"servers":{"fixture":{
+                "type":"local",
+                "command":["python3",mcp_server.display().to_string()],
+                "enabled":true,
+                "codemode":false
+            }}},
+            "compaction":{"auto":false}
+        });
+        fs::write(
+            work.join("opencode.json"),
+            serde_json::to_vec_pretty(&opencode_config).unwrap(),
+        )
+        .unwrap();
+        let stdout_path = home.join("opencode.stdout");
+        let stderr_path = home.join("opencode.stderr");
+        let stdout = fs::File::create(&stdout_path).unwrap();
+        let stderr = fs::File::create(&stderr_path).unwrap();
+        let isolated = home.join("opencode");
+        let mut opencode_child = Command::new(&opencode)
+            .current_dir(&work)
+            .args([
+                "run",
+                "--standalone",
+                "--print-logs",
+                "--agent",
+                "native-test",
+                "--model",
+                "cogfabric/cogfabric-agent",
+                "--title",
+                "Native pipeline fixture",
+                "--format",
+                "json",
+                "fn main() {}\nCall the fixture_lookup tool exactly once with query native-roundtrip, then report its result.",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", isolated.join("home"))
+            .env("XDG_DATA_HOME", isolated.join("data"))
+            .env("XDG_CONFIG_HOME", isolated.join("config"))
+            .env("XDG_CACHE_HOME", isolated.join("cache"))
+            .env("XDG_STATE_HOME", isolated.join("state"))
+            .env("COGFABRIC_SERVER_API_KEY", key)
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(stdout))
+            .stderr(std::process::Stdio::from(stderr))
+            .spawn()
+            .expect("installed OpenCode v2.2+ should launch");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let status = loop {
+            if let Some(status) = opencode_child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = opencode_child.kill();
+                let _ = opencode_child.wait();
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let output = fs::read_to_string(&stdout_path).unwrap_or_default();
+        let errors = fs::read_to_string(&stderr_path).unwrap_or_default();
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "native OpenCode run failed/timed out. stdout: {output}\nstderr: {errors}"
+        );
+        let events: Vec<Value> = output
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let tool_event = events
+            .iter()
+            .find(|event| event["type"] == "tool_use")
+            .unwrap_or_else(|| panic!("OpenCode did not stream a tool call: {output}\n{errors}"));
+        assert_eq!(tool_event["part"]["tool"], "fixture_lookup");
+        assert_eq!(tool_event["part"]["state"]["status"], "completed");
+        assert!(tool_event["part"]["state"]["output"]
+            .as_str()
+            .is_some_and(|result| result.contains("MCP_RESULT:native-roundtrip")));
+        assert!(events.iter().any(|event| event["type"] == "text"));
+        assert!(events.iter().any(|event| event["type"] == "step_finish"));
+
+        // A second stream is cancelled after OpenCode starts consuming it.
+        // SIGINT exercises the installed client's normal disconnect path.
+        let cancel_stdout_path = home.join("opencode-cancel.stdout");
+        let cancel_out = fs::File::create(&cancel_stdout_path).unwrap();
+        let cancel_err = fs::File::create(home.join("opencode-cancel.stderr")).unwrap();
+        let mut cancelling = Command::new(&opencode)
+            .current_dir(&work)
+            .args([
+                "run",
+                "--standalone",
+                "--agent",
+                "native-test",
+                "--model",
+                "cogfabric/cogfabric-agent",
+                "--title",
+                "Native pipeline cancellation",
+                "--format",
+                "json",
+                "Use the fixture lookup MCP tool for query cancel-me, then report the result.",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", isolated.join("home"))
+            .env("XDG_DATA_HOME", isolated.join("data"))
+            .env("XDG_CONFIG_HOME", isolated.join("config"))
+            .env("XDG_CACHE_HOME", isolated.join("cache"))
+            .env("XDG_STATE_HOME", isolated.join("state"))
+            .env("COGFABRIC_SERVER_API_KEY", key)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(cancel_out))
+            .stderr(std::process::Stdio::from(cancel_err))
+            .spawn()
+            .unwrap();
+        let cancel_stream_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            let started = fs::read_to_string(&cancel_stdout_path)
+                .unwrap_or_default()
+                .contains("\"type\":\"step_start\"");
+            if started || tokio::time::Instant::now() >= cancel_stream_deadline {
+                break;
+            }
+            if cancelling.try_wait().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            cancelling.try_wait().unwrap().is_none(),
+            "OpenCode cancellation fixture completed before a stream started"
+        );
+        assert!(
+            fs::read_to_string(&cancel_stdout_path)
+                .unwrap_or_default()
+                .contains("\"type\":\"step_start\""),
+            "OpenCode cancellation fixture did not enter a streamed step"
+        );
+        #[cfg(unix)]
+        {
+            let signal = Command::new("kill")
+                .args(["-INT", &cancelling.id().to_string()])
+                .status();
+            assert!(
+                signal.is_ok_and(|status| status.success()),
+                "could not deliver SIGINT to OpenCode"
+            );
+        }
+        let cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while cancelling.try_wait().unwrap().is_none()
+            && tokio::time::Instant::now() < cancel_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if cancelling.try_wait().unwrap().is_none() {
+            let _ = cancelling.kill();
+        }
+        let cancelled_status = cancelling.wait().unwrap();
+        assert!(
+            !cancelled_status.success(),
+            "OpenCode unexpectedly completed successfully after SIGINT cancellation"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&home);
+        return;
+    }
 
     let _ = child.kill();
     let _ = child.wait();

@@ -3,7 +3,7 @@
 //! The built-in one-sequence run proves gradient updates, artifact load,
 //! checkpoint recovery and incremental generation. It is not a quality test.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use burn::{
     module::Module,
     nn::loss::CrossEntropyLossConfig,
@@ -22,8 +22,9 @@ use cogfabric_jev_model::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -54,6 +55,9 @@ struct Args {
     /// Omit to use the deterministic tiny `OK` fixture.
     #[arg(long)]
     dataset_jsonl: Option<PathBuf>,
+    /// Independent held-out JSONL in the same schema; never used for updates.
+    #[arg(long)]
+    eval_dataset_jsonl: Option<PathBuf>,
     #[arg(long, default_value = "native.decoder.byte.fixture")]
     model_id: String,
     #[arg(long, default_value_t = 1)]
@@ -149,6 +153,16 @@ struct FixtureReport {
     generated_bytes_hex: String,
     external_llm_calls: u32,
     learned_competence_claimed: bool,
+    held_out: Option<DecoderEvaluation>,
+}
+
+#[derive(Serialize)]
+struct DecoderEvaluation {
+    dataset_sha256: String,
+    examples: usize,
+    exact_match_fraction: f64,
+    positionwise_byte_accuracy: f64,
+    learned_competence_claimed: bool,
 }
 
 fn main() -> Result<()> {
@@ -188,6 +202,25 @@ fn main() -> Result<()> {
         .map(Example::target)
         .collect::<Result<Vec<_>>>()?;
     let dataset_sha256 = sha256(&serde_json::to_vec(&examples)?);
+    let train_rows = examples
+        .iter()
+        .map(serde_json::to_vec)
+        .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+    let eval_examples = if let Some(path) = &args.eval_dataset_jsonl {
+        let eval_bytes = read_bounded(path, MAX_DATASET_BYTES)?;
+        ensure!(
+            eval_bytes.len() <= MAX_DATASET_BYTES,
+            "held-out dataset exceeds 64 MiB"
+        );
+        let rows = load_examples(Some(path))?;
+        ensure!(rows.iter().all(|row| row.conditioning.len() == conditioning_width), "held-out conditioning width differs from training data");
+        let eval_rows = rows
+            .iter()
+            .map(serde_json::to_vec)
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        ensure!(train_rows.is_disjoint(&eval_rows), "held-out dataset overlaps training rows");
+        Some((rows, sha256(&eval_bytes)))
+    } else { None };
     fs::create_dir_all(&args.output_dir)?;
 
     let device = match args.device {
@@ -199,7 +232,7 @@ fn main() -> Result<()> {
             }
             #[cfg(not(feature = "cuda"))]
             {
-                bail!("CUDA requested; rebuild research lab with --features cuda")
+                anyhow::bail!("CUDA requested; rebuild research lab with --features cuda")
             }
         }
     };
@@ -216,7 +249,8 @@ fn main() -> Result<()> {
     let mut completed_updates = 0usize;
 
     if let Some(path) = &args.resume_state {
-        let (metadata, model_state, optimizer_state) = decode_checkpoint(&fs::read(path)?)?;
+        let checkpoint_bytes = read_bounded(path, MAX_CHECKPOINT_BYTES)?;
+        let (metadata, model_state, optimizer_state) = decode_checkpoint(&checkpoint_bytes)?;
         ensure!(
             metadata.format_version == 1
                 && metadata.trainer_id == TRAINER_ID
@@ -229,6 +263,7 @@ fn main() -> Result<()> {
                 && metadata.conditioning_width == conditioning_width
                 && metadata.hidden_width == args.hidden_width
                 && metadata.embedding_width == args.embedding_width
+                && metadata.completed_updates <= metadata.planned_updates
                 && metadata.planned_updates <= args.steps as u32
                 && metadata.completed_updates <= args.steps as u32,
             "native decoder checkpoint does not match this training run"
@@ -325,6 +360,30 @@ fn main() -> Result<()> {
         },
         |_| Ok(()),
     )?;
+    let held_out = if let Some((rows, eval_digest)) = eval_examples {
+        let mut exact = 0usize;
+        let mut matched_bytes = 0usize;
+        let mut total_bytes = 0usize;
+        for row in &rows {
+            let target = row.target()?;
+            let generated = loaded.generate_incremental(
+                &row.conditioning,
+                target.len().clamp(1, MAX_SEQUENCE_BYTES),
+                |_| Ok((0u16..=255).chain(std::iter::once(NATIVE_DECODER_EOS)).collect()),
+                |_| Ok(()),
+            )?;
+            if generated == target { exact += 1; }
+            matched_bytes += generated.iter().zip(&target).filter(|(a, b)| a == b).count();
+            total_bytes += target.len();
+        }
+        Some(DecoderEvaluation {
+            dataset_sha256: eval_digest,
+            examples: rows.len(),
+            exact_match_fraction: exact as f64 / rows.len() as f64,
+            positionwise_byte_accuracy: matched_bytes as f64 / total_bytes as f64,
+            learned_competence_claimed: false,
+        })
+    } else { None };
     let report = FixtureReport {
         format_version: 1,
         trainer_id: TRAINER_ID,
@@ -343,6 +402,7 @@ fn main() -> Result<()> {
         generated_bytes_hex: generated.iter().map(|b| format!("{b:02x}")).collect(),
         external_llm_calls: 0,
         learned_competence_claimed: false,
+        held_out,
     };
     let report_bytes = serde_json::to_vec_pretty(&report)?;
     let report_path = args
@@ -361,7 +421,7 @@ fn load_examples(path: Option<&Path>) -> Result<Vec<Example>> {
             target_bytes_hex: None,
         }]);
     };
-    let bytes = fs::read(path)?;
+    let bytes = read_bounded(path, MAX_DATASET_BYTES)?;
     ensure!(
         bytes.len() <= MAX_DATASET_BYTES,
         "decoder JSONL exceeds byte limit"
@@ -581,6 +641,16 @@ fn read_u64(bytes: &[u8], offset: &mut usize) -> Result<u64> {
 
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file
+        .take(u64::try_from(max_bytes)?.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= max_bytes, "{} exceeds byte limit", path.display());
+    Ok(bytes)
 }
 
 fn valid_sha256(value: &str) -> bool {

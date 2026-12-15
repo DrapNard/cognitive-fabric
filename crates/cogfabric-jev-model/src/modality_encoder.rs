@@ -312,7 +312,27 @@ fn hex_digest(bytes: &[u8]) -> String {
 pub mod training {
     //! Minimal deterministic training fixture for validating the full artifact path.
     use super::*;
-    use burn::optim::{AdamConfig, GradientsParams};
+    use burn::{
+        optim::{AdamConfig, GradientsParams},
+        store::ModuleRecord,
+        tensor::Bytes,
+    };
+
+    /// Opaque-to-callers training state required for exact optimizer recovery.
+    /// The CLI wraps these Burn records in an identity-checked, checksummed
+    /// envelope before writing them to disk.
+    #[derive(Clone, Debug)]
+    pub struct EncoderTrainingCheckpoint {
+        pub completed_updates: usize,
+        pub model_state: Vec<u8>,
+        pub optimizer_state: Vec<u8>,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct EncoderTrainingMetrics {
+        pub loss_start: f64,
+        pub loss_end: f64,
+    }
 
     /// Train one modality-specific projection against caller supplied feature
     /// vectors and target latents. This is an infrastructure primitive, not a
@@ -333,6 +353,21 @@ pub mod training {
         targets: &[Vec<f32>],
         device: Device,
     ) -> Result<Vec<u8>> {
+        let (bundle, _, _) = train_checkpointed(config, examples, targets, device, None, None)?;
+        Ok(bundle)
+    }
+
+    /// Train to the configured update count and emit a recoverable model plus
+    /// Adam state after every update. Dataset inputs and update bounds are the
+    /// same as `train_fixture`; callers own durable identity and atomic writes.
+    pub fn train_checkpointed(
+        config: ModalityEncoderTrainingConfig,
+        examples: &[Vec<u8>],
+        targets: &[Vec<f32>],
+        device: Device,
+        resume: Option<EncoderTrainingCheckpoint>,
+        mut save_checkpoint: Option<&mut dyn FnMut(&EncoderTrainingCheckpoint) -> Result<()>>,
+    ) -> Result<(Vec<u8>, EncoderTrainingCheckpoint, EncoderTrainingMetrics)> {
         ensure!(
             !examples.is_empty()
                 && examples.len() <= 64
@@ -382,26 +417,55 @@ pub mod training {
         );
         let mut model = ByteHistogramProjection::new(config.output_width, &device, config.seed)?;
         let mut optimizer = AdamConfig::new().init();
-        for _ in 0..config.updates {
+        let mut completed_updates = 0;
+        if let Some(checkpoint) = resume {
+            ensure!(
+                checkpoint.completed_updates <= config.updates,
+                "Encoder checkpoint is beyond the requested update count"
+            );
+            model = model.try_load_record(ModuleRecord::from_bytes(Bytes::from_bytes_vec(
+                checkpoint.model_state,
+            ))?)?;
+            optimizer = optimizer.from_bytes(Bytes::from_bytes_vec(checkpoint.optimizer_state))?;
+            completed_updates = checkpoint.completed_updates;
+        }
+        let mut metrics = EncoderTrainingMetrics::default();
+        for update in completed_updates..config.updates {
             let prediction = model.forward(feature_tensor.clone())?;
             let diff = prediction - target_tensor.clone();
             let loss = (diff.clone() * diff).mean();
-            ensure!(
-                loss.clone().into_scalar::<f32>().is_finite(),
-                "Non-finite modality encoder loss"
-            );
+            let loss_value = loss.clone().into_scalar::<f32>() as f64;
+            ensure!(loss_value.is_finite(), "Non-finite modality encoder loss");
+            if update == completed_updates {
+                metrics.loss_start = loss_value;
+            }
+            metrics.loss_end = loss_value;
             let gradients = GradientsParams::from_grads(loss.backward(), &model);
             model = optimizer.step(config.learning_rate, model, gradients);
+            if let Some(save_checkpoint) = save_checkpoint.as_deref_mut() {
+                let checkpoint = EncoderTrainingCheckpoint {
+                    completed_updates: update + 1,
+                    model_state: model.clone().into_record().into_bytes()?.to_vec(),
+                    optimizer_state: optimizer.clone().into_bytes()?.to_vec(),
+                };
+                save_checkpoint(&checkpoint)?;
+            }
         }
+        let checkpoint = EncoderTrainingCheckpoint {
+            completed_updates: config.updates,
+            model_state: model.clone().into_record().into_bytes()?.to_vec(),
+            optimizer_state: optimizer.clone().into_bytes()?.to_vec(),
+        };
         let data_digest = hex_digest(&serde_json::to_vec(&(examples, targets))?);
-        encode_artifact_bundle(
+        let bundle = encode_artifact_bundle(
             config.artifact_id,
             config.modality,
             &model,
             config.updates as u64,
             config.seed,
             data_digest,
-        )
+        )?;
+        Ok((bundle, checkpoint, metrics))
     }
 }
 
