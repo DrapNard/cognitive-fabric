@@ -26,6 +26,8 @@ use std::{
     about = "Run trained shared-architecture Jev models on structured inputs"
 )]
 struct Args {
+    #[arg(long, global = true)]
+    home: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -68,6 +70,47 @@ enum Command {
         #[arg(long)]
         state_out: Option<PathBuf>,
     },
+    /// Create a durable checkpoint for an explicitly approved local Praxis/Noesis pair.
+    SessionCreate {
+        #[arg(long)]
+        praxis_manifest: PathBuf,
+        #[arg(long)]
+        noesis_manifest: PathBuf,
+        #[arg(long = "entity-id", required = true)]
+        entity_ids: Vec<String>,
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Inspect one durable Praxis/Noesis session and its exact artifact pins.
+    SessionInspect { id: String },
+    /// Execute and persist one graph-shaped Praxis/Noesis cycle.
+    SessionStep {
+        id: String,
+        #[arg(long)]
+        expected_revision: u32,
+        #[arg(long)]
+        praxis_manifest: PathBuf,
+        #[arg(long)]
+        noesis_manifest: PathBuf,
+        #[arg(long)]
+        praxis_observation: PathBuf,
+        #[arg(long)]
+        noesis_observations: PathBuf,
+        #[arg(long)]
+        attention_mask: PathBuf,
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Recover an interrupted session after explicitly confirming its cycle had no external effects.
+    SessionRecover {
+        id: String,
+        #[arg(long)]
+        expected_revision: u32,
+        #[arg(long)]
+        confirm_no_external_effects: bool,
+    },
+    /// Close an active durable Praxis/Noesis session.
+    SessionClose { id: String },
 }
 
 #[derive(Serialize)]
@@ -91,7 +134,8 @@ async fn main() {
 }
 
 async fn run() -> Result<()> {
-    match Args::parse().command {
+    let Args { home, command } = Args::parse();
+    match command {
         Command::Run {
             praxis_manifest,
             noesis_manifest,
@@ -208,8 +252,121 @@ async fn run() -> Result<()> {
                 serde_json::to_string_pretty(&CliGraphOutput { result, state_out })?
             );
         }
+        Command::SessionCreate {
+            praxis_manifest,
+            noesis_manifest,
+            entity_ids,
+            approve,
+        } => {
+            require_artifact_approval(approve)?;
+            let (cfg, store) = open_session_store(home)?;
+            let mut artifacts = std::collections::BTreeMap::new();
+            artifacts.insert(Role::Praxis, praxis_manifest);
+            artifacts.insert(Role::Noesis, noesis_manifest);
+            let engine =
+                Engine::new(cfg, store).with_experimental_jev_artifacts(artifacts, true)?;
+            let session = engine.create_experimental_jev_pair_session(entity_ids)?;
+            println!("{}", serde_json::to_string_pretty(&session)?);
+        }
+        Command::SessionInspect { id } => {
+            let (_, store) = open_session_store(home)?;
+            let session = store.inspect_jev_pair_session(&id)?;
+            println!("{}", serde_json::to_string_pretty(&session)?);
+        }
+        Command::SessionStep {
+            id,
+            expected_revision,
+            praxis_manifest,
+            noesis_manifest,
+            praxis_observation,
+            noesis_observations,
+            attention_mask,
+            approve,
+        } => {
+            require_artifact_approval(approve)?;
+            let (cfg, store) = open_session_store(home)?;
+            let session = store.inspect_jev_pair_session(&id)?;
+            let praxis = load_artifact(&praxis_manifest, CognitiveRole::Praxis)?;
+            let noesis = load_artifact(&noesis_manifest, CognitiveRole::Noesis)?;
+            let praxis_observation =
+                read_vector(&praxis_observation, praxis.manifest.observation_width)?;
+            let entity_count = session.state.entity_ids.len();
+            let noesis_observations = read_float_values(
+                &noesis_observations,
+                entity_count * noesis.manifest.observation_width,
+            )?;
+            anyhow::ensure!(
+                noesis_observations.len() == entity_count * noesis.manifest.observation_width,
+                "Noesis observation matrix has invalid dimensions"
+            );
+            let attention_mask: Vec<u8> = read_json_array(&attention_mask, 1024 * 1024)?;
+            anyhow::ensure!(
+                attention_mask.len() == entity_count * entity_count
+                    && attention_mask.iter().all(|value| *value <= 1)
+                    && (0..entity_count)
+                        .all(|entity| attention_mask[entity * entity_count + entity] == 1),
+                "Attention mask has invalid dimensions or diagonal"
+            );
+            let mut artifacts = std::collections::BTreeMap::new();
+            artifacts.insert(Role::Praxis, praxis_manifest);
+            artifacts.insert(Role::Noesis, noesis_manifest);
+            let engine =
+                Engine::new(cfg, store).with_experimental_jev_artifacts(artifacts, true)?;
+            let cancel = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            let result = engine
+                .step_experimental_jev_pair_session(
+                    &id,
+                    expected_revision,
+                    praxis_observation,
+                    noesis_observations,
+                    attention_mask,
+                    cancel,
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::SessionRecover {
+            id,
+            expected_revision,
+            confirm_no_external_effects,
+        } => {
+            anyhow::ensure!(
+                confirm_no_external_effects,
+                "Session recovery requires --confirm-no-external-effects"
+            );
+            let (_, store) = open_session_store(home)?;
+            store.recover_jev_pair_session(&id, expected_revision, true)?;
+            let session = store.inspect_jev_pair_session(&id)?;
+            println!("{}", serde_json::to_string_pretty(&session)?);
+        }
+        Command::SessionClose { id } => {
+            let (_, store) = open_session_store(home)?;
+            store.close_jev_pair_session(&id)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({"id":id,"status":"closed"}))?
+            );
+        }
     }
     Ok(())
+}
+
+fn require_artifact_approval(approve: bool) -> Result<()> {
+    anyhow::ensure!(
+        approve,
+        "Loading native Praxis/Noesis artifacts requires --approve"
+    );
+    Ok(())
+}
+
+fn open_session_store(home: Option<PathBuf>) -> Result<(Config, Arc<Store>)> {
+    let cfg = Config::load(home, None)?;
+    cfg.prepare()?;
+    let store = Arc::new(Store::open_with_limit(&cfg.db(), cfg.max_database_bytes)?);
+    store::bootstrap(&store)?;
+    Ok((cfg, store))
 }
 
 fn load_artifact(path: &Path, role: CognitiveRole) -> Result<LoadedJevArtifact> {

@@ -9,10 +9,16 @@ allow one active cycle; successful completion atomically stores both recurrent
 states and both directions of peer messaging. Engine can reopen the Store and
 resume from the last committed checkpoint without provider calls. Cancellation
 keeps that checkpoint and marks the session interrupted; explicit recovery
-increments the fence, and close is persisted.
+increments the fence, and close is persisted. `cogfabric-jev` now exposes the
+same local lifecycle as durable `session-create`, `session-inspect`,
+`session-step`, `session-recover`, and `session-close` commands. Create/step
+require exact Praxis and Noesis manifests plus explicit `--approve`; step
+accepts bounded vector/matrix JSON files and calls the same Engine path as the
+server. Existing stateless `run` and `run-graph` commands retain their
+caller-supplied snapshot behavior.
 
 The Store migration and Engine reopen/cancel/recover checks passed. The full
-root suite also passed with
+root suite passed with
 `RUST_MIN_STACK=16777216 cargo test --all-targets --quiet -- --test-threads=1`:
 1,063 library tests passed, 4 were ignored, and all enabled integration targets
 passed. `cargo fmt --all -- --check`, `cargo check --all-targets` and strict
@@ -27,7 +33,9 @@ disconnect and shutdown signal bounded cancellation and wait for native workers
 before their resource lease is released. Configured native resource admission
 and the local concurrency semaphore are applied by the Engine cycle. This is
 still experimental wiring evidence, not evidence of trained cognitive
-competence. Recovery is an explicit bearer-authorized operator assertion; the
+competence. The CLI fixture integration test and current-source all-target
+check, strict Clippy and serial all-target suite passed. Recovery is an
+explicit bearer-authorized operator assertion; the
 server lock does not prove process ownership across multiple server processes.
 
 ## Managed receipt resident-catalog binding — 2026-12-15

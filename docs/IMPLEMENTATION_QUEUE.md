@@ -577,15 +577,15 @@ interrupts an uncommitted revision if the caller drops the future; HTTP
 disconnect and server shutdown signal cancellation while the owned task waits
 for both native workers before releasing the cycle's lease.
 
-**Next verifiable slice:** expose this lifecycle through CLI commands, then add
-cross-process session ownership so a crashed runner can be distinguished from
-a live one before recovery. Test configured resource-pool accounting,
-disconnect/shutdown cancellation, concurrent server processes and crash/reopen
-recovery. Current HTTP recovery serializes against steps in the same server
-process, but a bearer token does not establish process liveness or actor-level
-ownership across processes. Keep declared host-memory accounting distinct from
-measured or enforced physical memory. This is a local experimental cognitive
-path; it does not make conventional provider-backed Noesis calls permissible.
+**Next verifiable slice:** add cross-process session ownership so a crashed
+runner can be distinguished from a live one before recovery. Test configured
+resource-pool accounting, disconnect/shutdown cancellation, concurrent server
+processes and crash/reopen recovery. Current HTTP recovery serializes against
+steps in the same server process, but a bearer token does not establish process
+liveness or actor-level ownership across processes. Keep declared host-memory
+accounting distinct from measured or enforced physical memory. This is a local
+experimental cognitive path; it does not make conventional provider-backed
+Noesis calls permissible.
 
 Evidence to advance: `src/resource_scheduler/{resident,admission,configured}.rs`,
 `src/residency/managed.rs`, `src/residency/lifecycle.rs`, `src/gpu/`,

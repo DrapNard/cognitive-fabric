@@ -10531,20 +10531,23 @@ Engine integration, or neural-safety evidence.
 
 | Requirement | Status | Evidence | Remaining work |
 | --- | --- | --- | --- |
-| Persist an exact coupled native session identity | Implemented experimentally | Schema 39 and `src/store/jev_pair_sessions.rs` pin the loaded Praxis and Noesis model IDs, full bundle/checkpoint hashes, and optional candidate plus selection revision/action; validation rejects malformed or drifting pins | Session creation is available through Engine only; no CLI or server endpoint |
+| Persist an exact coupled native session identity | Implemented experimentally | Schema 39 and `src/store/jev_pair_sessions.rs` pin the loaded Praxis and Noesis model IDs, full bundle/checkpoint hashes, and optional candidate plus selection revision/action; validation rejects malformed or drifting pins | Active sessions remain pinned to their original artifacts; no artifact-state migration |
 | Claim and commit one bounded recurrent cycle atomically | Implemented experimentally | Immediate SQLite claim increments a revision fence; completion validates the exact next cycle, entity IDs and latent dimensions, and commits both role states plus both message directions in one transaction. Store tests cover single-writer claims, stale worker denial, exact-pin drift, atomic persistence and v38 migration. The session calls the variable-entity graph inference path with a bounded observation matrix and relation mask | Candidate skill hot-swap migration is not supported; active sessions remain pinned to their original artifacts |
 | Resume and recover safely | Partial | Engine integration creates a session, persists graph cycles, drops and reopens Engine/Store, resumes from exact loaded artifacts, and exercises cancel, explicit recovery and close. Engine claim RAII interrupts a dropped future. HTTP execution is owned past disconnect, receives cancellation, and waits for native workers before lease release | Cross-process owner leases/crash reconciliation remain absent; recovery is an explicit operator assertion, and the same-server mutex cannot prove another server process is stopped |
 | Expose the durable lifecycle through the server | Implemented experimentally | `crates/cogfabric-server/src/lib.rs` adds authenticated create/inspect/step/recover/close routes with strict JSON, content type and body bounds, request admission, loaded artifact pins, and same-process lifecycle serialization. `crates/cogfabric-server/tests/native_candidate_startup.rs::approved_experimental_jev_pair_starts_and_serves_native_graph_inference` covers unauthorized create, a real two-entity native graph cycle, persistence/readback, interrupted failure, refusal without recovery confirmation, approved recovery, close and stale-step denial | Bearer authentication is a shared server key, not actor/session ownership; API route coverage is one CPU fixture path and does not prove trained competence or cross-process recovery safety |
+| Expose the durable lifecycle through the native CLI | Implemented experimentally | `src/bin/cogfabric-jev.rs` adds `session-create`, `session-inspect`, `session-step`, `session-recover`, and `session-close`; loading exact Praxis/Noesis manifests for create/step requires explicit `--approve`. `tests/jev_durable_session_cli.rs` creates fixture artifacts, refuses implicit approval, runs one graph cycle through persistent SQLite, reads the checkpoint back and closes it | CLI recovery and crash-restart flows rely on Store/Engine primitives; no cross-process liveness lease or artifact migration |
 | Enforce independent policy and resource admission | Implemented experimentally | `jev.cognitive.session.{create,step,close,recover}` is authorized for `human-cli`; only local native inference runs, with two Engine slots and an optional configured resource reservation; conventional provider calls and external tools are not invoked | Session-specific configured-pool accounting has not been exercised; no measured physical GPU/VRAM cap; no general Noesis workflow integration |
 
-Validation on 2026-12-15: `cargo fmt --all -- --check`,
-`cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings`, and
+Validation on 2026-12-15 after the CLI addition:
+`cargo fmt --all -- --check`, `cargo check --all-targets`,
+`cargo clippy --all-targets -- -D warnings`, and
 `RUST_MIN_STACK=16777216 cargo test --all-targets --quiet -- --test-threads=1`
-all passed on this source. The root library suite reports 1,063 passed and 4
-ignored; every enabled binary, CLI, integration and server target passed. Focused
-session tests also passed: Store lifecycle/migration (2 tests), Engine
-reopen/cancel/drop-future fencing (1 test), and authenticated server startup
-lifecycle (1 test). An earlier default-stack full-suite run overflowed in
+passed; the root library suite reports 1,063 passed and 4 ignored, and all
+enabled targets passed. The CLI's focused end-to-end fixture test also passed.
+Focused session tests passed: Store lifecycle/migration (2
+tests), Engine reopen/cancel/drop-future fencing (1 test), and authenticated
+server startup lifecycle (1 test). An earlier default-stack full-suite run
+overflowed in
 `benchmarking::tests::workflow_checks_are_explicit_and_never_attest_held_out_review`;
 the larger-stack serial command is the verified full-suite invocation for this
 workspace.
