@@ -7,25 +7,32 @@ older evidence remain in [IMPLEMENTATION_MATRIX.md](IMPLEMENTATION_MATRIX.md).
 
 ## Priority 0 — Complete modality-aware native inputs and encoder lifecycle
 
-**Status: Partial / Experimental.** `src/native_input.rs` defines byte-preserving
-inputs for code, tokens, ASTs, IR, graphs, structured tool results, compiler
-diagnostics, patches and binary payloads. Versioned provenance remains beside
-each in-memory representation. The authenticated native pair-session route sends
-these vectors directly into native Praxis/Noesis graph generation; an OpenCode-
-shaped tool result reaches Noesis without a provider call. The registry batches
-by modality and width, reuses digest/version/generation-keyed encodings, and
-lets a custom modality encoder declare CPU or CUDA execution and whether it has
-pinned learned parameters. The shipped structural byte-hash encoder is CPU-only
-and untrained.
+**Status: Partial / Experimental.** `src/native_input.rs` accepts source code,
+tokens, ASTs, IR, graphs, structured tool results, compiler diagnostics, patches
+and binary payloads without routing through the Language Interface. Trained,
+versioned modality encoder bundles load by exact modality and observation width;
+the runtime batches inputs, caches content-addressed encodings, pins artifact
+revisions per session, and retains bounded source bytes, provenance and latent
+representations in SQLite. CPU training/inference and CUDA device selection are
+implemented. The checked-in histogram-projection encoder is intentionally a
+small trainable baseline, not a syntax-aware representation, and physical CUDA
+execution has not been validated.
 
-Next verifiable work: add immutable encoder artifact manifests/loading and a
-reproducible modality-specific training/checkpoint pipeline; persist bounded
-original input payloads with provenance and encoded-representation identity in
-the native session ledger; exercise cache invalidation and real CPU/GPU backends;
-connect an OpenCode adapter that forwards tool outputs automatically. Keep raw
-inputs untrusted, do not place binary contents in ordinary audit events, and do
-not treat structural fixture success as learned competence. No general native
-language decoder is supplied by this slice.
+The paired session conditions a trainable byte decoder on Praxis/Noesis latent
+states and encoded observations. It supports streamed UTF-8 text/code, JSON
+schema constraints and schema-constrained tool proposals; durable decoder state
+resumes after correlated client tool results. The authenticated
+OpenAI-compatible `cogfabric-agent` route selects native processing for tools,
+code and direct modality inputs, makes no external LLM call, and has no silent
+provider fallback. The client remains responsible for executing proposed tools.
+
+The one-step CPU training fixtures, checkpoint/artifact loading, targeted
+regressions and same-session source → streamed code → constrained tool call →
+tool result → continued generation test establish plumbing and recovery only.
+Model competence, semantic preservation by byte-histogram encoders, physical
+GPU behavior, and live OpenCode-client interoperability remain unestablished.
+The optional Language Interface remains available for natural-language
+interpretation and presentation; it is not required on this native route.
 
 ## Priority 1 — Connect Praxis executive routing to ordinary Engine tasks
 

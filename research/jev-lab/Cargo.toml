@@ -14,7 +14,7 @@ cuda = ["burn/cuda", "cogfabric-jev-model/cuda"]
 [dependencies]
 anyhow = "1"
 burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "optim", "store"] }
-cogfabric-jev-model = { path = "../../crates/cogfabric-jev-model", default-features = false }
+cogfabric-jev-model = { path = "../../crates/cogfabric-jev-model", default-features = false, features = ["training"] }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 rand_chacha = "0.3.1"

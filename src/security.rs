@@ -306,6 +306,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "jev.noesis.session.step"
                 | "jev.noesis.session.close"
                 | "jev.cognitive.session.create"
+                | "jev.cognitive.session.inspect"
                 | "jev.cognitive.session.step"
                 | "jev.cognitive.session.close"
                 | "jev.cognitive.session.recover"

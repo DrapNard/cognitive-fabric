@@ -8,21 +8,23 @@ description = "Loopback OpenAI-compatible transport over the Cognitive Fabric co
 [features]
 default = []
 nvml-gpu = ["cogfabric/nvml-gpu"]
+jev-cuda = ["cogfabric/jev-cuda"]
 
 [dependencies]
 cogfabric = { path = "../.." }
 anyhow = "1"
 base64 = "0.22"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+regex = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
-cogfabric-jev-model = { path = "../cogfabric-jev-model" }
+cogfabric-jev-model = { path = "../cogfabric-jev-model", features = ["training"] }

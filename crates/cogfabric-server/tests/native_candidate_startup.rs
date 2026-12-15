@@ -140,6 +140,13 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         checkpoint_bytes, cpu_device, ArtifactManifest, CognitiveRole, LoadedJevArtifact,
         NoesisModel, PersistentCognitiveState, PraxisModel,
     };
+    use cogfabric_jev_model::{
+        modality_encoder::training::{
+            train_fixture as train_encoder_fixture, ModalityEncoderTrainingConfig,
+        },
+        native_decoder::{encode_native_decoder_artifact, NativeByteDecoder},
+        RuntimeDevice,
+    };
     use serde_json::{json, Value};
     use std::{fs, net::TcpListener};
 
@@ -152,6 +159,46 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
     let praxis_path = home.join("praxis.manifest.json");
     let noesis_path = home.join("noesis.manifest.json");
     let device = cpu_device();
+    let train_encoder = |artifact: &str, modality: &str, width: usize| {
+        train_encoder_fixture(
+            ModalityEncoderTrainingConfig {
+                artifact_id: artifact.into(),
+                modality: modality.into(),
+                output_width: width,
+                updates: 1,
+                learning_rate: 0.01,
+                seed: 1,
+            },
+            &[b"fixture input one".to_vec(), b"fixture input two".to_vec()],
+            &[vec![0.1; width], vec![-0.1; width]],
+            RuntimeDevice::flex().autodiff(),
+        )
+        .unwrap()
+    };
+    let source_encoder = home.join("source-code.bundle");
+    let structured_two_encoder = home.join("structured-tool-result-2.bundle");
+    let structured_three_encoder = home.join("structured-tool-result-3.bundle");
+    let diagnostics_encoder = home.join("compiler-diagnostics.bundle");
+    fs::write(
+        &source_encoder,
+        train_encoder("fixture.source", "source_code", 3),
+    )
+    .unwrap();
+    fs::write(
+        &structured_two_encoder,
+        train_encoder("fixture.tool.2", "structured_tool_result", 2),
+    )
+    .unwrap();
+    fs::write(
+        &structured_three_encoder,
+        train_encoder("fixture.tool.3", "structured_tool_result", 3),
+    )
+    .unwrap();
+    fs::write(
+        &diagnostics_encoder,
+        train_encoder("fixture.diagnostics", "compiler_diagnostics", 2),
+    )
+    .unwrap();
     let praxis = PraxisModel::new(3, 8, 4, 3, &device).unwrap();
     let noesis = NoesisModel::new(2, 8, 4, &device).unwrap();
     let praxis_bytes = checkpoint_bytes(&praxis).unwrap();
@@ -160,6 +207,12 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         ArtifactManifest::for_praxis("praxis.server-fixture.v1", &praxis, 1, &praxis_bytes);
     let noesis_manifest =
         ArtifactManifest::for_noesis("noesis.server-fixture.v1", &noesis, 1, &noesis_bytes);
+    let decoder_path = home.join("native-decoder.manifest.json");
+    let decoder = NativeByteDecoder::new(21, 8, 4, &device).unwrap();
+    let (decoder_manifest, decoder_checkpoint) =
+        encode_native_decoder_artifact("native.decoder.server-fixture", 1, 1, &decoder).unwrap();
+    fs::write(&decoder_path, decoder_manifest).unwrap();
+    fs::write(decoder_path.with_extension("bpk"), decoder_checkpoint).unwrap();
     fs::write(&praxis_path, praxis_manifest.to_json_bytes().unwrap()).unwrap();
     fs::write(praxis_path.with_extension("bpk"), &praxis_bytes).unwrap();
     fs::write(&noesis_path, noesis_manifest.to_json_bytes().unwrap()).unwrap();
@@ -199,6 +252,27 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         .arg("--experimental-jev-artifact")
         .arg(format!("noesis={}", noesis_path.display()))
         .arg("--approve-experimental-jev-artifacts")
+        .arg("--native-decoder-artifact")
+        .arg(&decoder_path)
+        .arg("--approve-native-decoder-artifact")
+        .arg("--native-encoder-artifact")
+        .arg(format!("source_code={}", source_encoder.display()))
+        .arg("--native-encoder-artifact")
+        .arg(format!(
+            "structured_tool_result={}",
+            structured_two_encoder.display()
+        ))
+        .arg("--native-encoder-artifact")
+        .arg(format!(
+            "structured_tool_result={}",
+            structured_three_encoder.display()
+        ))
+        .arg("--native-encoder-artifact")
+        .arg(format!(
+            "compiler_diagnostics={}",
+            diagnostics_encoder.display()
+        ))
+        .arg("--approve-native-encoder-artifacts")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -341,7 +415,7 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
     assert_eq!(native_result["result"]["result"]["state"]["cycle"], 1);
     assert_eq!(native_result["result"]["provider_calls"], 0);
     assert_eq!(native_result["result"]["llm_calls"], 0);
-    assert_eq!(native_result["result"]["learned_encoder"], false);
+    assert_eq!(native_result["result"]["learned_encoder"], true);
     assert_eq!(
         native_result["result"]["inputs"][1]["modality"],
         "structured_tool_result"
@@ -350,6 +424,167 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         native_result["result"]["inputs"][1]["provenance"]["tool_call_id"],
         "call_abc"
     );
+
+    let chat_url = format!("{base}/v1/chat/completions");
+    let read_sse = |text: &str| {
+        text.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .collect::<Vec<_>>()
+    };
+    let code_stream = client
+        .post(&chat_url)
+        .bearer_auth(key)
+        .json(&json!({
+            "model":"cogfabric-agent",
+            "messages":[{"role":"user","modality":"source_code","content":"fn main() {}"}],
+            "native_output":"code",
+            "max_tokens":8,
+            "stream":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(code_stream.status(), reqwest::StatusCode::OK);
+    let code_chunks = read_sse(&code_stream.text().await.unwrap());
+    assert!(
+        !code_chunks.iter().any(|chunk| chunk["error"].is_object()),
+        "native source-code generation stream errored: {code_chunks:?}"
+    );
+    let native_session_id = code_chunks
+        .iter()
+        .find_map(|chunk| chunk["choices"][0]["delta"]["native_session_id"].as_str())
+        .expect("native SSE exposes its durable session ID")
+        .to_owned();
+    assert_eq!(
+        code_chunks
+            .iter()
+            .find(|chunk| chunk["choices"][0]["delta"]["native_calls"].is_object())
+            .unwrap()["choices"][0]["delta"]["native_calls"]["llm_calls"],
+        0
+    );
+    let generated_code = code_chunks
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+        .collect::<String>();
+    assert!(
+        !generated_code.is_empty(),
+        "native decoder streamed code bytes"
+    );
+    assert!(
+        code_chunks
+            .iter()
+            .filter(|chunk| chunk["choices"][0]["delta"]["content"].is_string())
+            .count()
+            > 1
+    );
+
+    let tool_schema = json!({
+        "type":"object",
+        "properties":{"command":{"const":"cargo test"}},
+        "required":["command"],
+        "additionalProperties":false
+    });
+    let tool_response = client
+        .post(&chat_url)
+        .bearer_auth(key)
+        .json(&json!({
+            "model":"cogfabric-agent",
+            "native_session_id":native_session_id,
+            "messages":[
+                {"role":"user","modality":"source_code","content":"fn main() {}"},
+                {"role":"assistant","content":generated_code},
+                {"role":"user","modality":"source_code","content":"Run the test suite"}
+            ],
+            "tools":[{"type":"function","function":{"name":"run_tests","description":"Run the project tests","parameters":tool_schema}}],
+            "tool_choice":"required",
+            "max_tokens":32,
+            "stream":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tool_response.status(), reqwest::StatusCode::OK);
+    let tool_chunks = read_sse(&tool_response.text().await.unwrap());
+    let tool_call_id = tool_chunks
+        .iter()
+        .find_map(|chunk| chunk["choices"][0]["delta"]["tool_calls"][0]["id"].as_str())
+        .unwrap_or_else(|| {
+            panic!("native decoder streams an OpenAI tool-call identity: {tool_chunks:?}")
+        })
+        .to_owned();
+    let arguments = tool_chunks
+        .iter()
+        .filter_map(|chunk| {
+            chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str()
+        })
+        .collect::<String>();
+    assert_eq!(
+        serde_json::from_str::<Value>(&arguments).unwrap(),
+        json!({"command":"cargo test"})
+    );
+    assert!(tool_chunks
+        .iter()
+        .any(|chunk| chunk["choices"][0]["finish_reason"] == "tool_calls"));
+    assert_eq!(
+        tool_chunks
+            .iter()
+            .find(|chunk| chunk["choices"][0]["delta"]["native_calls"].is_object())
+            .unwrap()["choices"][0]["delta"]["native_calls"]["provider_calls"],
+        0
+    );
+
+    let continued = client
+        .post(&chat_url)
+        .bearer_auth(key)
+        .json(&json!({
+            "model":"cogfabric-agent",
+            "native_session_id":native_session_id,
+            "messages":[
+                {"role":"user","modality":"source_code","content":"fn main() {}"},
+                {"role":"assistant","content":generated_code},
+                {"role":"user","modality":"source_code","content":"Run the test suite"},
+                {"role":"assistant","content":null,"tool_calls":[{"id":tool_call_id,"type":"function","function":{"name":"run_tests","arguments":arguments}}]},
+                {"role":"tool","tool_call_id":tool_call_id,"content":"{\"exit_code\":0,\"stdout\":\"tests passed\"}"}
+            ],
+            "max_tokens":8,
+            "stream":true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(continued.status(), reqwest::StatusCode::OK);
+    let continuation_chunks = read_sse(&continued.text().await.unwrap());
+    assert!(
+        continuation_chunks
+            .iter()
+            .any(|chunk| chunk["choices"][0]["delta"]["native_calls"]["llm_calls"] == 0),
+        "native tool-result continuation did not start: {continuation_chunks:?}"
+    );
+    assert!(!continuation_chunks
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+        .collect::<String>()
+        .is_empty());
+    assert!(continuation_chunks
+        .iter()
+        .any(|chunk| chunk["choices"][0]["finish_reason"] == "stop"));
+
+    let retained = client
+        .get(format!(
+            "{sessions_url}/{native_session_id}/data?from_cycle=1&limit=64"
+        ))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap();
+    let retained: Value = retained.json().await.unwrap();
+    assert!(retained["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|record| record["metadata"]["provenance"]["tool_call_id"] == tool_call_id));
 
     let failed_session = client
         .post(&sessions_url)

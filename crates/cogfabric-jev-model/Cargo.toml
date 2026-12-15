@@ -10,6 +10,7 @@ description = "Shared trainable Jev model architectures and native inference"
 default = ["flex"]
 flex = ["burn/flex"]
 cuda = ["burn/cuda"]
+training = ["burn/optim"]
 
 [dependencies]
 anyhow = "1"

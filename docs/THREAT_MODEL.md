@@ -1583,3 +1583,22 @@ exits a fresh CLI validates and adopts its exact checkpoint before resuming the
 pinned trainer. These tests cover manual retry only. They do not contain
 descendants that deliberately close the lease or create a new session, provide
 automatic service restart, or enforce physical filesystem/GPU isolation.
+
+## Native modality input and generation
+
+Native source bytes and modality provenance are retained in a bounded,
+append-only SQLite session table. Payloads, encoder representations and decoder
+outputs are untrusted data; they do not carry tool permissions or policy
+authority. Encoder and decoder artifacts are hash/version checked and pinned to
+their sessions. Missing artifacts or generation/schema failures stop the native
+request without provider fallback. Generated tool calls are proposals returned
+to the client; the client executes them and sends back a correlated result, which
+is validated against the durable session and encoded as native input.
+
+The current server uses a shared bearer key and local SQLite, not actor-level or
+cross-process session ownership. Session payloads are subject to configured byte
+quotas and immutable storage triggers, but remain readable to authorized server
+operators. Neither model outputs nor modality encodings are trusted for
+verification, permission decisions, or claims of semantic competence. GPU
+device selection is implemented; physical GPU execution and resource enforcement
+remain unverified for this path.

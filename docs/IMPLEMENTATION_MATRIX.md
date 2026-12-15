@@ -10567,3 +10567,24 @@ overflowed in
 `benchmarking::tests::workflow_checks_are_explicit_and_never_attest_held_out_review`;
 the larger-stack serial command is the verified full-suite invocation for this
 workspace.
+
+## Modality-aware native generation pipeline — Partial / Experimental, 2026-12-15
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Train, version, load and batch modality-specific encoders | Implemented experimentally | `crates/cogfabric-jev-model/src/modality_encoder.rs`, `src/native_input_adapter.rs`, and `research/jev-lab/src/bin/modality_encoder_train.rs` define a Burn byte-histogram projection, immutable hash-checked bundles, modality/width-specific runtime loading, CPU/CUDA device selection, and configurable bounded training. CPU artifact reload/inference and fixture training tests pass | Histogram features are not syntax/semantic encoders; CUDA hardware execution is unverified; additional modality-specific architectures and held-out evaluations are research work |
+| Preserve original data and exact encoder pins | Implemented experimentally | Schema 40 `jev_native_session_data` stores bounded source bytes, provenance, encoded vectors, cognitive outputs, decoder outputs and tool results with immutable rows, integrity checks, quota triggers and `(modality, output_width)` encoder pins | Retention is local SQLite under the shared server bearer-key boundary; cross-process session ownership and actor-level authorization are not provided |
+| Generate conditioned text/code and constrained structured output | Implemented experimentally | `native_decoder.rs` and `research/jev-lab/src/bin/native_decoder.rs` provide a trainable autoregressive byte model, exact Praxis/Noesis conditioning manifest, incremental callbacks, UTF-8 masking, JSON/schema-constrained output, version-pinned recurrent state, and identity-checked optimizer checkpoint resume | Minimal fixtures and structural constraints establish execution, not useful language/code generation quality; full JSON Schema semantics are intentionally unsupported |
+| Continue a durable session through OpenAI-compatible tools | Implemented experimentally | `crates/cogfabric-server/src/lib.rs` routes `cogfabric-agent` code, explicit modality inputs, declared tools and correlated tool results directly through encoders, native Jev and decoder. `native_candidate_startup.rs::approved_experimental_jev_pair_starts_and_serves_native_graph_inference` exercises source code → streamed code → streamed schema-valid tool call → correlated result → continued output; counters report zero provider/LLM calls | Tool execution stays with the client. A live installed OpenCode-client interoperability run and cross-process session recovery are not covered by this fixture |
+| Keep the LLM optional with no silent native fallback | Implemented experimentally | Native route selection is explicit for `cogfabric-native` and automatic for source code, tool requests/results, direct modality content or a pinned native session. Missing decoder/encoder artifacts and native errors fail visibly; ordinary plain-language requests can still use the Language Interface | The model training/evaluation evidence is limited to bounded CPU wiring smoke tests; no learned competence is claimed |
+
+Focused validation on 2026-12-15: `cargo test -p cogfabric --lib native_input::tests`
+(6 passed), durable native data and schema 39→40 Store migration tests (1 each), modality encoder tests
+with the `training` feature (2 passed), native decoder tests with the `training`
+feature (3 passed), and the native server startup/pipeline test (1 passed).
+The minimal trainer smokes trained and reloaded a CPU modality encoder and
+resumed a decoder checkpoint from one to three updates. The final pipeline
+fixture used one-step CPU-trained encoder bundles and a minimal decoder
+artifact; it demonstrates integration only. CUDA selection is
+wired but was not run on GPU hardware. No full workspace suite was run for this
+feature pass.

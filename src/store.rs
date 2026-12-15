@@ -18,6 +18,7 @@ pub mod graph_noesis_pairs;
 pub mod graph_outcome_evaluations;
 pub mod jev_pair_sessions;
 pub mod native_candidates;
+pub mod native_session_data;
 pub mod noesis_pair_candidates;
 pub mod noesis_pair_sessions;
 pub mod noesis_sessions;
@@ -65,7 +66,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 39;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 40;
 
 const JEV_PAIR_SESSIONS_SCHEMA_V39: &str = r#"
 CREATE TABLE jev_pair_sessions (
@@ -2028,6 +2029,52 @@ impl Store {
                 tx.pragma_update(None, "user_version", 39)?;
             }
         }
+        if version < 40 {
+            let schema_objects: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='jev_native_session_data'), (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('jev_native_session_data_session_cycle','jev_native_session_data_tool_call')), (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('jev_native_session_data_quota','jev_native_session_data_no_update','jev_native_session_data_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0) | (1, 2, 3)),
+                "Native session data migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE jev_native_session_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT NOT NULL REFERENCES jev_pair_sessions(id) ON DELETE RESTRICT,
+                        cycle INTEGER NOT NULL CHECK(cycle BETWEEN 1 AND 4096),
+                        sequence INTEGER NOT NULL CHECK(sequence BETWEEN 0 AND 255),
+                        kind TEXT NOT NULL CHECK(kind IN ('input','cognitive_output','generation','tool_result')),
+                        record_id TEXT NOT NULL CHECK(length(CAST(record_id AS BLOB)) BETWEEN 1 AND 128),
+                        correlation_id TEXT CHECK(correlation_id IS NULL OR length(CAST(correlation_id AS BLOB)) BETWEEN 1 AND 128),
+                        media_type TEXT NOT NULL CHECK(length(CAST(media_type AS BLOB)) BETWEEN 1 AND 128),
+                        metadata_json TEXT NOT NULL CHECK(length(CAST(metadata_json AS BLOB)) BETWEEN 2 AND 16384),
+                        payload BLOB NOT NULL CHECK(length(payload) BETWEEN 1 AND 262144),
+                        representation BLOB NOT NULL CHECK(length(representation) BETWEEN 0 AND 16384 AND length(representation)%4=0),
+                        payload_sha256 TEXT NOT NULL CHECK(length(payload_sha256)=64 AND payload_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        created REAL NOT NULL,
+                        UNIQUE(session_id,cycle,kind,record_id)
+                    );
+                    CREATE INDEX jev_native_session_data_session_cycle ON jev_native_session_data(session_id,cycle,id);
+                    CREATE UNIQUE INDEX jev_native_session_data_tool_call ON jev_native_session_data(correlation_id) WHERE kind='generation' AND correlation_id IS NOT NULL;
+                    CREATE TRIGGER jev_native_session_data_quota BEFORE INSERT ON jev_native_session_data
+                    WHEN (SELECT count(*) FROM jev_native_session_data)>=65536
+                      OR (SELECT coalesce(sum(length(payload)+length(representation)+length(metadata_json)),0) FROM jev_native_session_data)+length(NEW.payload)+length(NEW.representation)+length(NEW.metadata_json)>67108864
+                    BEGIN SELECT RAISE(ABORT,'Native session data capacity exhausted'); END;
+                    CREATE TRIGGER jev_native_session_data_no_update BEFORE UPDATE ON jev_native_session_data BEGIN
+                      SELECT RAISE(ABORT,'Native session data is immutable');
+                    END;
+                    CREATE TRIGGER jev_native_session_data_no_delete BEFORE DELETE ON jev_native_session_data BEGIN
+                      SELECT RAISE(ABORT,'Native session data is retained');
+                    END;
+                    PRAGMA user_version=40;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 40)?;
+            }
+        }
         tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
@@ -3976,6 +4023,45 @@ mod tests {
             .unwrap();
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
         assert_eq!((table_count, trigger_count), (2, 2));
+        assert!(db
+            .query_row("SELECT 1 FROM tasks WHERE id=?1", [&task], |_| Ok(()))
+            .is_ok());
+        drop(db);
+        drop(migrated);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_thirty_nine_migrates_durable_native_session_data() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        let task = store
+            .create_task("preserve schema 39 state", "standard")
+            .unwrap();
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch(
+                "DROP TABLE jev_native_session_data;
+                 PRAGMA user_version=39;",
+            )
+            .unwrap();
+        }
+        drop(store);
+
+        let migrated = Store::open(&path).unwrap();
+        let db = migrated.lock().unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let (table_count, index_count, trigger_count): (i64, i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='jev_native_session_data'), (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('jev_native_session_data_session_cycle','jev_native_session_data_tool_call')), (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('jev_native_session_data_quota','jev_native_session_data_no_update','jev_native_session_data_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert_eq!((table_count, index_count, trigger_count), (1, 2, 3));
         assert!(db
             .query_row("SELECT 1 FROM tasks WHERE id=?1", [&task], |_| Ok(()))
             .is_ok());

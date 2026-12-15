@@ -6989,3 +6989,23 @@ focused tests pass. `research/jev-lab` formatting, the four
 real-Praxis server smoke passes when supplied the retained candidate home; it
 uses a fixture Solver and ends with an independent rejection. Other ignored
 artifact-dependent and installed-client tests remain unverified.
+
+## Native modality input and generation — Partial / Experimental, 2026-12-15
+
+Native pair sessions now accept heterogeneous byte-preserving inputs through
+modality-specific trained encoder artifacts and retain sources, provenance,
+encoded observations, cognitive outputs, decoder outputs and tool results in
+bounded immutable SQLite records. A trainable byte decoder conditions on both
+Jev latent states and current encoded observations; its version-pinned recurrent
+state resumes after tool feedback. The OpenAI-compatible API routes code, direct
+modality payloads, declared tool calls and correlated tool results directly to
+this path. A CPU fixture streams code, a schema-valid tool call, and a
+post-result continuation with zero provider/LLM calls. Native errors do not fall
+back to an external provider.
+
+This verifies architecture and runtime integration only. The encoder currently
+uses a trainable byte-histogram projection, and both encoder/decoder smoke
+artifacts are minimal; no semantic encoder quality or language/code competence
+is claimed. CPU integration passed; physical CUDA execution and a live
+OpenCode-client run remain unverified. See the focused evidence and detailed
+limits in [IMPLEMENTATION_MATRIX.md](IMPLEMENTATION_MATRIX.md#modality-aware-native-generation-pipeline--partial--experimental-2026-12-15).

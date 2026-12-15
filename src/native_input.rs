@@ -17,7 +17,7 @@ pub const MAX_NATIVE_INPUTS_PER_BATCH: usize = 64;
 pub const MAX_NATIVE_BATCH_BYTES: usize = 2 * 1024 * 1024;
 const CACHE_CAPACITY: usize = 512;
 type RegisteredEncoder = (Arc<dyn ModalityEncoder>, u64);
-type EncoderMap = BTreeMap<Modality, RegisteredEncoder>;
+type EncoderMap = BTreeMap<(Modality, Option<usize>), RegisteredEncoder>;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -179,6 +179,11 @@ pub struct EncodedInput {
 pub trait ModalityEncoder: Send + Sync {
     fn modality(&self) -> Modality;
     fn identity(&self) -> (&str, &str);
+    /// `Some(width)` pins a trained artifact to an exact cognitive-role width.
+    /// `None` is reserved for explicitly installed width-adaptive fixtures.
+    fn output_width(&self) -> Option<usize> {
+        None
+    }
     /// True only when this encoder wraps pinned learned parameters. Structural
     /// feature adapters and fixture encoders use the default `false`.
     fn has_learned_parameters(&self) -> bool {
@@ -296,6 +301,12 @@ impl EncoderRegistry {
             valid_text_id(id, 128) && valid_text_id(revision, 64),
             "Invalid encoder identity"
         );
+        if let Some(width) = encoder.output_width() {
+            ensure!(
+                (1..=4096).contains(&width),
+                "Invalid encoder artifact output width"
+            );
+        }
         let generation = self
             .next_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -304,7 +315,7 @@ impl EncoderRegistry {
         self.encoders
             .write()
             .map_err(|_| anyhow::anyhow!("Native encoder registry lock poisoned"))?
-            .insert(modality, (encoder, generation));
+            .insert((modality, encoder.output_width()), (encoder, generation));
         Ok(())
     }
 
@@ -344,11 +355,13 @@ impl EncoderRegistry {
         }
         let mut outputs: Vec<Option<EncodedInput>> = vec![None; inputs.len()];
         for ((modality, width), group) in groups {
-            let (encoder, encoder_generation) = self
+            let registry = self
                 .encoders
                 .read()
-                .map_err(|_| anyhow::anyhow!("Native encoder registry lock poisoned"))?
-                .get(&modality)
+                .map_err(|_| anyhow::anyhow!("Native encoder registry lock poisoned"))?;
+            let (encoder, encoder_generation) = registry
+                .get(&(modality, Some(width)))
+                .or_else(|| registry.get(&(modality, None)))
                 .cloned()
                 .ok_or_else(|| {
                     anyhow::anyhow!("No native encoder is registered for {}", modality.as_str())
@@ -538,7 +551,10 @@ impl EncoderRegistry {
             .into_iter()
             .map(|value| value.ok_or_else(|| anyhow::anyhow!("Native encoder omitted an input")))
             .collect::<Result<_>>()?;
-        let mut praxis = Vec::new();
+        // Untargeted roles receive neutral observations and continue from
+        // their persisted recurrent state; one input need not be duplicated
+        // across every cognitive entity.
+        let mut praxis = vec![0.0f32; praxis_width];
         let mut praxis_count = 0usize;
         let mut noesis = vec![vec![0.0f32; noesis_width]; entity_ids.len()];
         let mut noesis_counts = vec![0usize; entity_ids.len()];
@@ -584,8 +600,8 @@ impl EncoderRegistry {
             });
         }
         ensure!(
-            praxis_count > 0 && noesis_counts.iter().all(|count| *count > 0),
-            "Praxis and every Noesis entity require at least one native input"
+            praxis_count > 0 || noesis_counts.iter().any(|count| *count > 0),
+            "Native session input batch has no routed observations"
         );
         Ok(EncodedSessionInputs {
             praxis_observation: praxis,
@@ -635,6 +651,38 @@ fn cache_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct WidthEncoder {
+        width: usize,
+        name: String,
+    }
+
+    impl ModalityEncoder for WidthEncoder {
+        fn modality(&self) -> Modality {
+            Modality::SourceCode
+        }
+
+        fn identity(&self) -> (&str, &str) {
+            (&self.name, "test-v1")
+        }
+
+        fn output_width(&self) -> Option<usize> {
+            Some(self.width)
+        }
+
+        fn encode_batch(
+            &self,
+            inputs: &[NativeInput],
+            output_width: usize,
+            device: ExecutionDevice,
+        ) -> Result<Vec<Vec<f32>>> {
+            ensure!(device == ExecutionDevice::Cpu && output_width == self.width);
+            Ok(inputs
+                .iter()
+                .map(|_| vec![self.width as f32; self.width])
+                .collect())
+        }
+    }
 
     fn input(id: &str, modality: Modality, target: Target, payload: &[u8]) -> NativeInput {
         NativeInput::new(
@@ -718,6 +766,73 @@ mod tests {
             .unwrap();
         assert!(!replacement[0].cache_hit);
         assert!(replacement[0].encoder_generation > first[0].encoder_generation);
+    }
+
+    #[test]
+    fn empty_runtime_registry_rejects_missing_trained_encoder_without_hash_fallback() {
+        let registry = EncoderRegistry::default();
+        let source = input(
+            "code",
+            Modality::SourceCode,
+            Target::Praxis,
+            b"fn main() {}",
+        );
+        let error = registry
+            .encode_batch(&[source], 8, ExecutionDevice::Cpu)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("No native encoder is registered"));
+    }
+
+    #[test]
+    fn a_single_modality_input_routes_only_to_its_targeted_native_role() {
+        let registry = EncoderRegistry::with_structural_fallbacks();
+        let entities = vec!["solver".to_owned(), "critic".to_owned()];
+        let input = input(
+            "tool-result",
+            Modality::StructuredToolResult,
+            Target::Noesis {
+                entity_id: "solver".into(),
+            },
+            b"{\"ok\":true}",
+        );
+        let encoded = registry
+            .encode_session_inputs(&[input], &entities, 8, 8, ExecutionDevice::Cpu)
+            .unwrap();
+        assert_eq!(encoded.praxis_observation, vec![0.0; 8]);
+        assert!(encoded.noesis_observations[..8]
+            .iter()
+            .any(|value| *value != 0.0));
+        assert_eq!(encoded.noesis_observations[8..], [0.0; 8]);
+    }
+
+    #[test]
+    fn registry_selects_distinct_artifacts_for_role_specific_widths() {
+        let registry = EncoderRegistry::default();
+        registry
+            .register(Arc::new(WidthEncoder {
+                width: 3,
+                name: "source-code-3".into(),
+            }))
+            .unwrap();
+        registry
+            .register(Arc::new(WidthEncoder {
+                width: 5,
+                name: "source-code-5".into(),
+            }))
+            .unwrap();
+        let source = input("src", Modality::SourceCode, Target::Praxis, b"fn main() {}");
+        let width_three = registry
+            .encode_batch(std::slice::from_ref(&source), 3, ExecutionDevice::Cpu)
+            .unwrap();
+        let width_five = registry
+            .encode_batch(std::slice::from_ref(&source), 5, ExecutionDevice::Cpu)
+            .unwrap();
+        assert_eq!(width_three[0].encoder_id, "source-code-3");
+        assert_eq!(width_five[0].encoder_id, "source-code-5");
+        assert_eq!(width_three[0].representation.len(), 3);
+        assert_eq!(width_five[0].representation.len(), 5);
     }
 
     #[test]

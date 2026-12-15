@@ -2,7 +2,7 @@
 mod listener;
 use axum::{
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{
@@ -29,6 +29,7 @@ use std::{
 use tokio::sync::{mpsc, watch, Semaphore};
 
 pub const MODEL: &str = "cogfabric-agent";
+pub const NATIVE_MODEL: &str = "cogfabric-native";
 #[derive(Clone)]
 pub struct Server {
     agent: AgentRuntime,
@@ -38,6 +39,8 @@ pub struct Server {
     requests: Arc<Semaphore>,
     stop: Arc<watch::Sender<bool>>,
     native_model_lifecycle: Arc<tokio::sync::Mutex<()>>,
+    native_decoder: Option<Arc<cogfabric::jev_model::native_decoder::LoadedNativeDecoder>>,
+    native_execution_device: cogfabric::native_input::ExecutionDevice,
     allow_native_noesis_reload: bool,
     allow_native_praxis_reload: bool,
 }
@@ -146,9 +149,23 @@ impl Server {
             requests: Arc::new(Semaphore::new(16)),
             stop: Arc::new(watch::channel(false).0),
             native_model_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+            native_decoder: None,
+            native_execution_device: cogfabric::native_input::ExecutionDevice::Cpu,
             allow_native_noesis_reload: false,
             allow_native_praxis_reload: false,
         })
+    }
+
+    /// Pin an explicitly approved local native byte decoder for the
+    /// OpenAI-compatible `cogfabric-native` route. There is no provider fallback.
+    pub fn with_native_decoder(
+        mut self,
+        decoder: Option<Arc<cogfabric::jev_model::native_decoder::LoadedNativeDecoder>>,
+        execution_device: cogfabric::native_input::ExecutionDevice,
+    ) -> Self {
+        self.native_decoder = decoder;
+        self.native_execution_device = execution_device;
+        self
     }
 
     pub fn with_native_noesis_reload(
@@ -212,6 +229,10 @@ impl Server {
                 get(inspect_experimental_jev_pair_session),
             )
             .route(
+                "/v1/jev/praxis-noesis-sessions/{id}/data",
+                get(read_experimental_jev_pair_session_data),
+            )
+            .route(
                 "/v1/jev/praxis-noesis-sessions/{id}/step",
                 post(step_experimental_jev_pair_session),
             )
@@ -255,7 +276,7 @@ impl Server {
                 post(close_praxis_session),
             )
             .fallback(|| async { error(StatusCode::NOT_FOUND, "Unknown API route") })
-            .layer(DefaultBodyLimit::max(512 * 1024))
+            .layer(DefaultBodyLimit::max(3 * 1024 * 1024))
             .layer(middleware::from_fn_with_state(self.clone(), authorize))
             .with_state(self)
     }
@@ -527,6 +548,7 @@ async fn authorize(State(server): State<Server>, request: Request, next: Next) -
 async fn models() -> Json<Value> {
     let models = [
         MODEL,
+        NATIVE_MODEL,
         "cogfabric-fast",
         "cogfabric-standard",
         "cogfabric-deep",
@@ -1805,6 +1827,53 @@ async fn inspect_experimental_jev_pair_session(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeSessionDataQuery {
+    #[serde(default)]
+    from_cycle: u32,
+    #[serde(default = "native_data_default_limit")]
+    limit: usize,
+}
+
+fn native_data_default_limit() -> usize {
+    128
+}
+
+async fn read_experimental_jev_pair_session_data(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    Query(query): Query<NativeSessionDataQuery>,
+) -> Response {
+    if !(1..=1024).contains(&query.limit) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Native session data page size exceeds limits",
+        );
+    }
+    match server
+        .engine
+        .read_native_session_data(&id, query.from_cycle, query.limit)
+    {
+        Ok(records) => {
+            let data = records.into_iter().map(|record| json!({
+                "session_id":record.session_id,
+                "cycle":record.cycle,
+                "sequence":record.sequence,
+                "kind":record.kind,
+                "record_id":record.record_id,
+                "media_type":record.media_type,
+                "metadata":record.metadata,
+                "payload_base64":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &record.payload),
+                "representation":record.representation,
+                "payload_sha256":record.payload_sha256,
+            })).collect::<Vec<_>>();
+            Json(json!({"schema_version":1,"records":data})).into_response()
+        }
+        Err(_) => error(StatusCode::NOT_FOUND, "Native session data is unavailable"),
+    }
+}
+
 async fn step_experimental_jev_pair_session(
     State(server): State<Server>,
     Path(id): Path<String>,
@@ -1896,7 +1965,7 @@ async fn step_experimental_jev_pair_native_input_session(
             "Expected application/json",
         );
     }
-    let request = match cogfabric::strict_json::value(&bytes, 512 * 1024).and_then(|value| {
+    let request = match cogfabric::strict_json::value(&bytes, 3 * 1024 * 1024).and_then(|value| {
         Ok(serde_json::from_value::<
             ExperimentalJevPairNativeInputRequest,
         >(value)?)
@@ -2348,6 +2417,10 @@ struct ChatRequest {
     /// Optional immutable project context for one-goal Engine aliases only.
     #[serde(default)]
     cgf_project: Option<String>,
+    /// Durable native session returned by `cogfabric-native`. Supplying this
+    /// on `cogfabric-agent` selects native processing for correlated results.
+    #[serde(default, alias = "cgf_native_session_id")]
+    native_session_id: Option<String>,
     messages: Vec<Value>,
     #[serde(default)]
     tools: Vec<Tool>,
@@ -2357,6 +2430,11 @@ struct ChatRequest {
     stream: bool,
     #[serde(default)]
     stream_options: Option<Value>,
+    #[serde(default)]
+    response_format: Option<Value>,
+    /// Native output mode extension: `text`, `code`, `structured`, or `patch`.
+    #[serde(default)]
+    native_output: Option<String>,
     #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
@@ -2372,7 +2450,80 @@ struct ChatRequest {
     #[serde(default)]
     store: Option<bool>,
 }
-fn normalize(raw: ChatRequest) -> anyhow::Result<(String, Turn, bool, bool, Option<String>)> {
+#[derive(Clone)]
+struct NativeChatInput {
+    input_id: String,
+    modality: cogfabric::native_input::Modality,
+    payload: Vec<u8>,
+    source_id: String,
+    tool_call_id: Option<String>,
+    media_type: String,
+}
+
+#[derive(Clone)]
+struct NativeOutputConstraint {
+    mode: String,
+    schema: Option<Value>,
+}
+
+type NormalizedChat = (
+    String,
+    Turn,
+    bool,
+    bool,
+    Option<String>,
+    Option<String>,
+    Vec<NativeChatInput>,
+    NativeOutputConstraint,
+);
+
+fn native_output_constraint(
+    native_output: Option<String>,
+    response_format: Option<Value>,
+) -> anyhow::Result<NativeOutputConstraint> {
+    let mut mode = native_output.unwrap_or_else(|| "text".into());
+    let mut schema = None;
+    if let Some(format) = response_format {
+        match format.get("type").and_then(Value::as_str) {
+            Some("text") if format.as_object().is_some_and(|object| object.len() == 1) => {
+                mode = "text".into()
+            }
+            Some("json_object") if format.as_object().is_some_and(|object| object.len() == 1) => {
+                mode = "structured".into()
+            }
+            Some("json_schema") => {
+                let inner = format
+                    .get("json_schema")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid response_format schema"))?;
+                if inner.keys().any(|key| {
+                    !matches!(key.as_str(), "name" | "description" | "strict" | "schema")
+                }) || !inner
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty() && name.len() <= 64)
+                    || inner.get("strict").is_some_and(|value| !value.is_boolean())
+                {
+                    anyhow::bail!("Invalid response_format schema metadata")
+                }
+                let value = inner
+                    .get("schema")
+                    .filter(|value| value.is_object())
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("response_format requires an object schema"))?;
+                mode = "structured".into();
+                schema = Some(value);
+            }
+            _ => anyhow::bail!("Unsupported response_format"),
+        }
+    }
+    if !matches!(mode.as_str(), "text" | "code" | "structured" | "patch") {
+        anyhow::bail!("Unsupported native output mode")
+    }
+    Ok(NativeOutputConstraint { mode, schema })
+}
+
+fn normalize(raw: ChatRequest) -> anyhow::Result<NormalizedChat> {
     if raw.store == Some(true)
         || raw.n.is_some_and(|n| n != 1)
         || (raw.max_tokens.is_some() && raw.max_completion_tokens.is_some())
@@ -2396,24 +2547,177 @@ fn normalize(raw: ChatRequest) -> anyhow::Result<(String, Turn, bool, bool, Opti
         cogfabric::projects::Selection::parse(reference)?;
     }
     let mut messages = Vec::new();
-    for mut m in raw.messages {
+    let mut native_inputs = Vec::new();
+    let explicitly_native = !raw.tools.is_empty()
+        || raw.native_output.is_some()
+        || raw.response_format.is_some()
+        || raw.messages.iter().any(|message| {
+            message.get("modality").is_some()
+                || message.get("role").and_then(Value::as_str) == Some("tool")
+                || message
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(looks_like_code)
+        });
+    let native_route =
+        raw.model == NATIVE_MODEL || raw.native_session_id.is_some() || explicitly_native;
+    for (message_index, mut m) in raw.messages.into_iter().enumerate() {
+        let role = m
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Invalid message role"))?
+            .to_owned();
+        let message_modality = m
+            .as_object_mut()
+            .and_then(|object| object.remove("modality"))
+            .map(serde_json::from_value::<cogfabric::native_input::Modality>)
+            .transpose()?;
         if m.get("tool_calls").is_some_and(Value::is_null) {
             m.as_object_mut()
                 .ok_or_else(|| anyhow::anyhow!("Invalid message"))?
                 .remove("tool_calls");
         }
-        if let Some(parts) = m.get("content").and_then(Value::as_array) {
-            let mut text = String::new();
-            for part in parts {
-                if !part.as_object().is_some_and(|object| object.len() == 2)
-                    || part["type"] != "text"
-                    || part["text"].as_str().is_none()
-                {
-                    anyhow::bail!("Only text conversation content is supported")
+        let mut native_parts = Vec::<(
+            Option<String>,
+            cogfabric::native_input::Modality,
+            Vec<u8>,
+            String,
+        )>::new();
+        if let Some(content) = m.get("content").cloned() {
+            if let Some(text) = content.as_str() {
+                let is_tool = role == "tool";
+                if (native_route && role != "assistant") || is_tool || message_modality.is_some() {
+                    let modality = if is_tool {
+                        cogfabric::native_input::Modality::StructuredToolResult
+                    } else {
+                        message_modality.unwrap_or(if looks_like_code(text) {
+                            cogfabric::native_input::Modality::SourceCode
+                        } else {
+                            cogfabric::native_input::Modality::Tokens
+                        })
+                    };
+                    native_parts.push((
+                        None,
+                        modality,
+                        text.as_bytes().to_vec(),
+                        match modality {
+                            cogfabric::native_input::Modality::StructuredToolResult => {
+                                "application/json"
+                            }
+                            cogfabric::native_input::Modality::Binary => "application/octet-stream",
+                            _ => "text/plain",
+                        }
+                        .to_owned(),
+                    ));
                 }
-                text.push_str(part["text"].as_str().unwrap());
+            } else if let Some(parts) = content.as_array() {
+                let mut text = String::new();
+                for part in parts {
+                    if part.as_object().is_some_and(|object| object.len() == 2)
+                        && part["type"] == "text"
+                        && part["text"].as_str().is_some()
+                    {
+                        let value = part["text"].as_str().unwrap();
+                        text.push_str(value);
+                        if (native_route && role != "assistant") || message_modality.is_some() {
+                            let modality = if role == "tool" {
+                                cogfabric::native_input::Modality::StructuredToolResult
+                            } else {
+                                message_modality.unwrap_or(if looks_like_code(value) {
+                                    cogfabric::native_input::Modality::SourceCode
+                                } else {
+                                    cogfabric::native_input::Modality::Tokens
+                                })
+                            };
+                            native_parts.push((
+                                None,
+                                modality,
+                                value.as_bytes().to_vec(),
+                                if role == "tool" {
+                                    "application/json"
+                                } else {
+                                    "text/plain"
+                                }
+                                .to_owned(),
+                            ));
+                        }
+                    } else if part.as_object().is_some_and(|object| {
+                        object.contains_key("type")
+                            && object.contains_key("modality")
+                            && object.contains_key("payload_base64")
+                            && object.keys().all(|key| {
+                                matches!(
+                                    key.as_str(),
+                                    "type"
+                                        | "modality"
+                                        | "payload_base64"
+                                        | "input_id"
+                                        | "media_type"
+                                )
+                            })
+                    }) && part["type"] == "native_input"
+                        && part["modality"].is_string()
+                        && part["payload_base64"].is_string()
+                        && (part.get("input_id").is_none() || part["input_id"].is_string())
+                    {
+                        let modality: cogfabric::native_input::Modality =
+                            serde_json::from_value(part["modality"].clone())?;
+                        let payload = base64::Engine::decode(
+                            &base64::engine::general_purpose::STANDARD,
+                            part["payload_base64"].as_str().unwrap().as_bytes(),
+                        )?;
+                        let input_id = part
+                            .get("input_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let media_type = part
+                            .get("media_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("application/octet-stream")
+                            .to_owned();
+                        native_parts.push((input_id, modality, payload, media_type));
+                        text.push_str("[native input]");
+                    } else {
+                        anyhow::bail!("Unsupported conversation content part")
+                    }
+                }
+                m["content"] = json!(text);
+            } else if native_route {
+                let bytes = serde_json::to_vec(&content)?;
+                let text = serde_json::to_string(&content)?;
+                native_parts.push((
+                    None,
+                    message_modality
+                        .unwrap_or(cogfabric::native_input::Modality::StructuredToolResult),
+                    bytes,
+                    "application/json".into(),
+                ));
+                m["content"] = json!(text);
             }
-            m["content"] = json!(text);
+        } else if !role.starts_with("assistant") {
+            anyhow::bail!("Message content is required")
+        }
+        if role == "tool" && !native_route {
+            anyhow::bail!(
+                "Tool results require a native_session_id; no language-model fallback is available"
+            )
+        }
+        for (part_index, (input_id, modality, payload, media_type)) in
+            native_parts.into_iter().enumerate()
+        {
+            let tool_call_id = m
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            native_inputs.push(NativeChatInput {
+                input_id: input_id
+                    .unwrap_or_else(|| format!("message-{message_index}-part-{part_index}")),
+                modality,
+                payload,
+                source_id: format!("message-{message_index}"),
+                tool_call_id,
+                media_type,
+            });
         }
         messages.push(
             serde_json::from_value::<Message>(m)
@@ -2431,13 +2735,34 @@ fn normalize(raw: ChatRequest) -> anyhow::Result<(String, Turn, bool, bool, Opti
         parallel_tool_calls: raw.parallel_tool_calls,
     };
     request.validate()?;
+    let output_constraint = native_output_constraint(raw.native_output, raw.response_format)?;
+    if native_route {
+        for tool in &request.tools {
+            validate_schema_definition(&tool.function.parameters, 0)?;
+        }
+        if let Some(schema) = &output_constraint.schema {
+            validate_schema_definition(schema, 0)?;
+        }
+    }
     Ok((
         raw.model,
         request,
         raw.stream,
         usage && raw.stream,
         raw.cgf_project,
+        raw.native_session_id,
+        native_inputs,
+        output_constraint,
     ))
+}
+fn looks_like_code(text: &str) -> bool {
+    let value = text.trim_start();
+    value.contains("```")
+        || [
+            "fn ", "pub fn ", "use ", "struct ", "enum ", "impl ", "def ", "class ", "import ",
+        ]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
 }
 fn timestamp() -> u64 {
     SystemTime::now()
@@ -2536,6 +2861,1109 @@ fn validate_collective_request(request: &Turn) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct NativeStream {
+    tx: mpsc::Sender<String>,
+    id: String,
+    created: u64,
+    model: String,
+    tool_call_id: Option<String>,
+    tool_name: Option<String>,
+    first_tool_delta: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl NativeStream {
+    fn send_delta(&self, delta: Value) -> anyhow::Result<()> {
+        let chunk = json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [{"index":0,"delta":delta,"finish_reason":Value::Null}]
+        });
+        self.tx.blocking_send(chunk.to_string())?;
+        Ok(())
+    }
+
+    fn send_bytes(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        if let (Some(call_id), Some(name)) = (&self.tool_call_id, &self.tool_name) {
+            let args = std::str::from_utf8(bytes)?;
+            if self
+                .first_tool_delta
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                self.send_delta(json!({"tool_calls":[{"index":0,"id":call_id,"type":"function","function":{"name":name,"arguments":args}}]}))
+            } else {
+                self.send_delta(json!({"tool_calls":[{"index":0,"function":{"arguments":args}}]}))
+            }
+        } else {
+            let content = std::str::from_utf8(bytes)?;
+            self.send_delta(json!({"content":content}))
+        }
+    }
+}
+
+fn schema_accepts(schema: &Value, value: &Value) -> bool {
+    schema_accepts_bounded(schema, value, 0)
+}
+
+fn schema_accepts_bounded(schema: &Value, value: &Value, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let Some(schema_object) = schema.as_object() else {
+        return false;
+    };
+    const SUPPORTED: &[&str] = &[
+        "type",
+        "enum",
+        "const",
+        "properties",
+        "required",
+        "additionalProperties",
+        "items",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "description",
+        "title",
+    ];
+    if schema_object
+        .keys()
+        .any(|key| !SUPPORTED.contains(&key.as_str()))
+    {
+        return false;
+    }
+    if schema
+        .get("const")
+        .is_some_and(|constant| constant != value)
+    {
+        return false;
+    }
+    if let Some(kind) = schema.get("type").and_then(Value::as_str) {
+        let matches = match kind {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "number" => value.is_number(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            _ => false,
+        };
+        if !matches {
+            return false;
+        }
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        if !values.contains(value) {
+            return false;
+        }
+    }
+    if let Some(string) = value.as_str() {
+        let length = string.chars().count() as u64;
+        if schema
+            .get("minLength")
+            .and_then(Value::as_u64)
+            .is_some_and(|min| length < min)
+            || schema
+                .get("maxLength")
+                .and_then(Value::as_u64)
+                .is_some_and(|max| length > max)
+        {
+            return false;
+        }
+        if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
+            if pattern.len() > 1024 {
+                return false;
+            }
+            let Ok(compiled) = regex::Regex::new(pattern) else {
+                return false;
+            };
+            if !compiled.is_match(string) {
+                return false;
+            }
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        if schema
+            .get("minimum")
+            .and_then(Value::as_f64)
+            .is_some_and(|min| number < min)
+            || schema
+                .get("maximum")
+                .and_then(Value::as_f64)
+                .is_some_and(|max| number > max)
+            || schema
+                .get("exclusiveMinimum")
+                .and_then(Value::as_f64)
+                .is_some_and(|min| number <= min)
+            || schema
+                .get("exclusiveMaximum")
+                .and_then(Value::as_f64)
+                .is_some_and(|max| number >= max)
+        {
+            return false;
+        }
+    }
+    if let Some(object) = value.as_object() {
+        if schema
+            .get("minProperties")
+            .and_then(Value::as_u64)
+            .is_some_and(|min| object.len() < min as usize)
+            || schema
+                .get("maxProperties")
+                .and_then(Value::as_u64)
+                .is_some_and(|max| object.len() > max as usize)
+        {
+            return false;
+        }
+        let properties = schema.get("properties").and_then(Value::as_object);
+        if schema.get("additionalProperties") == Some(&Value::Bool(false))
+            && properties
+                .is_some_and(|properties| object.keys().any(|key| !properties.contains_key(key)))
+        {
+            return false;
+        }
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            if required
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|key| !object.contains_key(key))
+            {
+                return false;
+            }
+        }
+        if let Some(properties) = properties {
+            for (key, child) in object {
+                if let Some(rule) = properties.get(key) {
+                    if !schema_accepts_bounded(rule, child, depth + 1) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if let Some(additional) = schema
+            .get("additionalProperties")
+            .filter(|schema| schema.is_object())
+        {
+            for (key, child) in object {
+                if properties.is_none_or(|properties| !properties.contains_key(key))
+                    && !schema_accepts_bounded(additional, child, depth + 1)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(array) = value.as_array() {
+        if schema
+            .get("minItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|min| array.len() < min as usize)
+            || schema
+                .get("maxItems")
+                .and_then(Value::as_u64)
+                .is_some_and(|max| array.len() > max as usize)
+        {
+            return false;
+        }
+        if let Some(item_schema) = schema.get("items") {
+            if array
+                .iter()
+                .any(|item| !schema_accepts_bounded(item_schema, item, depth + 1))
+            {
+                return false;
+            }
+        }
+    }
+    for (keyword, expected) in [("allOf", 1usize), ("anyOf", 0usize), ("oneOf", 2usize)] {
+        if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+            if branches.iter().any(|branch| !branch.is_object()) {
+                return false;
+            }
+            let matched = branches
+                .iter()
+                .filter(|branch| schema_accepts_bounded(branch, value, depth + 1))
+                .count();
+            let valid = match expected {
+                1 => matched == branches.len(),
+                0 => matched > 0,
+                _ => matched == 1,
+            };
+            if !valid {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn utf8_next_bytes(prefix: &[u8], allow_eos: bool) -> Vec<u16> {
+    match std::str::from_utf8(prefix) {
+        Ok(_) => {
+            let mut allowed = (0u16..=0x7f).collect::<Vec<_>>();
+            allowed.extend(0xc2..=0xf4);
+            if allow_eos && !prefix.is_empty() {
+                allowed.push(cogfabric::jev_model::native_decoder::NATIVE_DECODER_EOS);
+            }
+            allowed
+        }
+        Err(error) if error.error_len().is_none() => {
+            let valid = error.valid_up_to();
+            let tail = &prefix[valid..];
+            if tail.is_empty() {
+                return Vec::new();
+            }
+            let lead = tail[0];
+            let expected = match lead {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return Vec::new(),
+            };
+            if tail.len() >= expected {
+                return Vec::new();
+            }
+            if tail.len() == 1 {
+                match lead {
+                    0xe0 => (0xa0u16..=0xbf).collect(),
+                    0xed => (0x80u16..=0x9f).collect(),
+                    0xf0 => (0x90u16..=0xbf).collect(),
+                    0xf4 => (0x80u16..=0x8f).collect(),
+                    _ => (0x80u16..=0xbf).collect(),
+                }
+            } else {
+                (0x80u16..=0xbf).collect()
+            }
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+fn validate_schema_definition(schema: &Value, depth: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(depth <= 16, "Native output schema nesting exceeds limits");
+    let object = schema
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("Native output schema must be an object"))?;
+    const SUPPORTED: &[&str] = &[
+        "type",
+        "enum",
+        "const",
+        "properties",
+        "required",
+        "additionalProperties",
+        "items",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minItems",
+        "maxItems",
+        "minProperties",
+        "maxProperties",
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "description",
+        "title",
+    ];
+    anyhow::ensure!(
+        object.keys().all(|key| SUPPORTED.contains(&key.as_str())),
+        "Native output schema contains an unsupported keyword"
+    );
+    if let Some(kind) = schema.get("type") {
+        anyhow::ensure!(
+            kind.as_str().is_some_and(|kind| matches!(
+                kind,
+                "object" | "array" | "string" | "integer" | "number" | "boolean" | "null"
+            )),
+            "Native output schema type is unsupported"
+        );
+    }
+    if let Some(values) = schema.get("enum") {
+        anyhow::ensure!(
+            values
+                .as_array()
+                .is_some_and(|values| !values.is_empty() && values.len() <= 64),
+            "Native output enum is outside its bounds"
+        );
+    }
+    if let Some(pattern) = schema.get("pattern") {
+        let pattern = pattern
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Native output pattern must be text"))?;
+        anyhow::ensure!(
+            pattern.len() <= 1024,
+            "Native output pattern exceeds its bound"
+        );
+        regex::Regex::new(pattern)?;
+    }
+    for (key, value) in object {
+        if matches!(
+            key.as_str(),
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties"
+        ) {
+            anyhow::ensure!(
+                value.as_u64().is_some_and(|number| number <= 1_000_000),
+                "Native output schema bound is invalid"
+            );
+        }
+        if matches!(
+            key.as_str(),
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
+        ) {
+            anyhow::ensure!(
+                value.as_f64().is_some_and(f64::is_finite),
+                "Native output numeric bound is invalid"
+            );
+        }
+    }
+    if let Some(required) = schema.get("required") {
+        anyhow::ensure!(required.as_array().is_some_and(|entries| entries.len() <= 128 && entries.iter().all(Value::is_string)), "Native output required fields are invalid");
+    }
+    if let Some(properties) = schema.get("properties") {
+        let properties = properties
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("Native output properties must be an object"))?;
+        anyhow::ensure!(
+            properties.len() <= 128,
+            "Native output schema has too many properties"
+        );
+        for child in properties.values() {
+            validate_schema_definition(child, depth + 1)?;
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        validate_schema_definition(items, depth + 1)?;
+    }
+    if let Some(additional) = schema.get("additionalProperties") {
+        anyhow::ensure!(
+            additional.is_boolean() || additional.is_object(),
+            "Native additionalProperties must be boolean or schema"
+        );
+        if additional.is_object() {
+            validate_schema_definition(additional, depth + 1)?;
+        }
+    }
+    for key in ["oneOf", "anyOf", "allOf"] {
+        if let Some(branches) = schema.get(key) {
+            let branches = branches
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("Native schema alternatives must be an array"))?;
+            anyhow::ensure!(
+                !branches.is_empty() && branches.len() <= 16,
+                "Native schema alternatives exceed limits"
+            );
+            for branch in branches {
+                validate_schema_definition(branch, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn schema_value_candidates(schema: &Value, depth: usize) -> Vec<Value> {
+    if depth > 16 {
+        return Vec::new();
+    }
+    if let Some(value) = schema.get("const") {
+        return vec![value.clone()];
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        return values.clone();
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+                return vec![json!({})];
+            };
+            let required = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut candidates = vec![serde_json::Map::new()];
+            for name in required.iter().filter_map(Value::as_str) {
+                let Some(child_schema) = properties.get(name) else {
+                    return Vec::new();
+                };
+                let choices = schema_value_candidates(child_schema, depth + 1);
+                if choices.is_empty() {
+                    return Vec::new();
+                }
+                let mut next = Vec::new();
+                for object in &candidates {
+                    for child in &choices {
+                        if next.len() >= 64 {
+                            break;
+                        }
+                        let mut object = object.clone();
+                        object.insert(name.to_owned(), child.clone());
+                        next.push(object);
+                    }
+                }
+                candidates = next;
+            }
+            candidates.into_iter().map(Value::Object).collect()
+        }
+        Some("array") if schema.get("minItems").and_then(Value::as_u64).unwrap_or(0) == 0 => {
+            vec![json!([])]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn schema_byte_candidates(schema: &Value) -> Vec<Vec<u8>> {
+    schema_value_candidates(schema, 0)
+        .into_iter()
+        .filter(|value| schema_accepts(schema, value))
+        .filter_map(|value| serde_json::to_vec(&value).ok())
+        .take(64)
+        .collect()
+}
+
+async fn run_native_chat(
+    server: &Server,
+    request: &Turn,
+    inputs: Vec<NativeChatInput>,
+    requested_session_id: Option<String>,
+    output_constraint: NativeOutputConstraint,
+    stream: Option<NativeStream>,
+) -> anyhow::Result<Value> {
+    let decoder = server.native_decoder.clone().ok_or_else(|| {
+        anyhow::anyhow!("Native decoder is not loaded; no provider fallback is permitted")
+    })?;
+    let decoder_manifest = decoder.manifest.clone();
+    anyhow::ensure!(
+        request.temperature.is_none_or(|value| value == 0.0),
+        "Native byte decoder uses deterministic greedy inference and does not accept temperature"
+    );
+    let latest_role = request
+        .messages
+        .last()
+        .map(|message| message.role.as_str())
+        .unwrap_or_default();
+    let choice_forces_tool = request.tool_choice.as_ref().is_some_and(|choice| {
+        choice == "required"
+            || choice
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .is_some()
+    });
+    let tool_mode = !request.tools.is_empty()
+        && request
+            .tool_choice
+            .as_ref()
+            .is_none_or(|choice| choice != "none")
+        && (choice_forces_tool || latest_role != "tool");
+    let selected_tool = if tool_mode {
+        let name = request
+            .tool_choice
+            .as_ref()
+            .and_then(|choice| {
+                choice
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+            })
+            .and_then(Value::as_str)
+            .or_else(|| {
+                request
+                    .tools
+                    .first()
+                    .map(|tool| tool.function.name.as_str())
+            })
+            .ok_or_else(|| anyhow::anyhow!("Native tool choice has no selectable function"))?;
+        Some(
+            request
+                .tools
+                .iter()
+                .find(|tool| tool.function.name == name)
+                .ok_or_else(|| anyhow::anyhow!("Selected tool is not declared"))?
+                .clone(),
+        )
+    } else {
+        None
+    };
+
+    let request_tool_results = request
+        .messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .collect::<Vec<_>>();
+    let derived_session_id = request_tool_results
+        .first()
+        .map(|message| {
+            let id = message.tool_call_id.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("Native tool result has no correlated call identity")
+            })?;
+            server.engine.find_native_session_for_tool_call(id)
+        })
+        .transpose()?;
+    if let (Some(explicit), Some(derived)) =
+        (requested_session_id.as_ref(), derived_session_id.as_ref())
+    {
+        anyhow::ensure!(
+            explicit == derived,
+            "Tool-call identity is bound to another native session"
+        );
+    }
+    let requested_session_id = requested_session_id.or(derived_session_id);
+    if request_tool_results.len() > 1 {
+        for result in request_tool_results.iter().skip(1) {
+            let id = result.tool_call_id.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("Native tool result has no correlated call identity")
+            })?;
+            anyhow::ensure!(
+                server.engine.find_native_session_for_tool_call(id)?
+                    == requested_session_id.as_deref().unwrap_or_default(),
+                "Tool results belong to different native sessions"
+            );
+        }
+    }
+    let session = if let Some(id) = requested_session_id {
+        server.engine.store.inspect_jev_pair_session(&id)?
+    } else {
+        server
+            .engine
+            .create_experimental_jev_pair_session(vec!["root".into()])?
+    };
+    anyhow::ensure!(
+        session.status == "active" && session.cycle < 64,
+        "Native chat session is inactive or exhausted"
+    );
+    let prior_data = server
+        .engine
+        .read_native_session_data(&session.id, 0, 1024)?;
+    let existing = prior_data
+        .iter()
+        .map(|record| (record.record_id.as_str(), record.payload_sha256.as_str()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let has_generation_for_current_cycle = prior_data.iter().any(|record| {
+        record.cycle == session.cycle
+            && record.kind
+                == cogfabric::store::native_session_data::NativeSessionDataKind::Generation
+    });
+    let pending_cycle = session.cycle > 0
+        && !has_generation_for_current_cycle
+        && prior_data.iter().any(|record| {
+            record.cycle == session.cycle && record.metadata["internal"] == "encoded_observation"
+        });
+    let target_cycle = if pending_cycle {
+        session.cycle
+    } else {
+        session.cycle.saturating_add(1)
+    };
+    for tool_result in &request_tool_results {
+        let call_id = tool_result
+            .tool_call_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Native tool result has no correlated call identity"))?;
+        anyhow::ensure!(
+            prior_data.iter().any(|record| record.kind
+                == cogfabric::store::native_session_data::NativeSessionDataKind::Generation
+                && record.metadata["tool_call_id"] == call_id),
+            "Native tool result does not match a generated call in this session"
+        );
+    }
+
+    let mut native_inputs = Vec::new();
+    let mut total_bytes = 0usize;
+    for item in inputs {
+        let digest = format!("{:x}", sha2::Sha256::digest(&item.payload));
+        if let Some(saved) = existing.get(item.input_id.as_str()) {
+            anyhow::ensure!(
+                *saved == digest.as_str(),
+                "Native input history changed after the session accepted it"
+            );
+            continue;
+        }
+        total_bytes = total_bytes
+            .checked_add(item.payload.len())
+            .ok_or_else(|| anyhow::anyhow!("Native chat input size overflow"))?;
+        anyhow::ensure!(
+            native_inputs.len() < cogfabric::native_input::MAX_NATIVE_INPUTS_PER_BATCH
+                && total_bytes <= cogfabric::native_input::MAX_NATIVE_BATCH_BYTES,
+            "Native chat input batch exceeds limits"
+        );
+        let is_tool = item.tool_call_id.is_some();
+        native_inputs.push(cogfabric::native_input::NativeInput::new(
+            item.input_id,
+            item.modality,
+            if is_tool {
+                cogfabric::native_input::Target::Noesis {
+                    entity_id: "root".into(),
+                }
+            } else {
+                cogfabric::native_input::Target::Praxis
+            },
+            cogfabric::native_input::Provenance {
+                source: "opencode".into(),
+                source_id: Some(item.source_id),
+                tool_call_id: item.tool_call_id,
+                media_type: Some(item.media_type),
+            },
+            item.payload,
+        )?);
+    }
+    if let Some(tool) = &selected_tool {
+        let catalog = serde_json::to_vec(
+            &json!({"name":tool.function.name,"description":tool.function.description,"parameters":tool.function.parameters}),
+        )?;
+        native_inputs.push(cogfabric::native_input::NativeInput::new(
+            format!("tool-schema-cycle-{target_cycle}"),
+            cogfabric::native_input::Modality::StructuredToolResult,
+            cogfabric::native_input::Target::Praxis,
+            cogfabric::native_input::Provenance {
+                source: "opencode".into(),
+                source_id: Some("tool-schema".into()),
+                tool_call_id: None,
+                media_type: Some("application/json".into()),
+            },
+            catalog,
+        )?);
+    }
+    if let Some(schema) = &output_constraint.schema {
+        native_inputs.push(cogfabric::native_input::NativeInput::new(
+            format!("output-schema-cycle-{target_cycle}"),
+            cogfabric::native_input::Modality::StructuredToolResult,
+            cogfabric::native_input::Target::Praxis,
+            cogfabric::native_input::Provenance {
+                source: "opencode".into(),
+                source_id: Some("response-schema".into()),
+                tool_call_id: None,
+                media_type: Some("application/schema+json".into()),
+            },
+            serde_json::to_vec(schema)?,
+        )?);
+    }
+    let mut filtered_inputs = Vec::new();
+    let mut total_bytes = 0usize;
+    for input in native_inputs.drain(..) {
+        let digest = format!("{:x}", sha2::Sha256::digest(&input.payload));
+        if let Some(saved) = existing.get(input.input_id.as_str()) {
+            anyhow::ensure!(
+                *saved == digest.as_str(),
+                "Native input history changed after the session accepted it"
+            );
+            continue;
+        }
+        total_bytes = total_bytes
+            .checked_add(input.payload.len())
+            .ok_or_else(|| anyhow::anyhow!("Native chat input size overflow"))?;
+        filtered_inputs.push(input);
+    }
+    anyhow::ensure!(
+        filtered_inputs.len() <= cogfabric::native_input::MAX_NATIVE_INPUTS_PER_BATCH
+            && total_bytes <= cogfabric::native_input::MAX_NATIVE_BATCH_BYTES,
+        "Native chat input batch exceeds limits"
+    );
+    if !filtered_inputs.is_empty() && pending_cycle {
+        anyhow::bail!(
+            "A native session has an unfinished cycle; retry it without adding new messages"
+        )
+    }
+    if filtered_inputs.is_empty() && has_generation_for_current_cycle {
+        let saved = prior_data
+            .iter()
+            .rev()
+            .find(|record| {
+                record.cycle == session.cycle
+                    && record.kind
+                        == cogfabric::store::native_session_data::NativeSessionDataKind::Generation
+            })
+            .ok_or_else(|| anyhow::anyhow!("Completed native generation record is missing"))?;
+        let saved_calls = saved.metadata.get("tool_call_id").and_then(Value::as_str);
+        let completion = if let Some(call_id) = saved_calls {
+            let tool_name = saved
+                .metadata
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("Stored native tool call has no name"))?;
+            let tool = request
+                .tools
+                .iter()
+                .find(|tool| tool.function.name == tool_name)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Stored native tool call is not in this request's tool catalog")
+                })?;
+            let arguments: Value = cogfabric::strict_json::value(&saved.payload, 32 * 1024)?;
+            anyhow::ensure!(
+                schema_accepts(&tool.function.parameters, &arguments),
+                "Stored native tool call no longer matches the declared schema"
+            );
+            cogfabric::agent::Completion {
+                content: None,
+                tool_calls: vec![cogfabric::agent::ToolCall {
+                    id: call_id.into(),
+                    kind: "function".into(),
+                    function: cogfabric::agent::FunctionCall {
+                        name: tool_name.into(),
+                        arguments: serde_json::to_string(&arguments)?,
+                    },
+                }],
+                model: NATIVE_MODEL.into(),
+                finish_reason: "tool_calls".into(),
+                input_tokens: None,
+                output_tokens: Some(saved.payload.len() as u64),
+            }
+        } else {
+            let content = String::from_utf8(saved.payload.clone())?;
+            cogfabric::agent::Completion {
+                content: Some(content),
+                tool_calls: Vec::new(),
+                model: NATIVE_MODEL.into(),
+                finish_reason: "stop".into(),
+                input_tokens: None,
+                output_tokens: Some(saved.payload.len() as u64),
+            }
+        };
+        let result = cogfabric::agent::TurnResult {
+            task_id: session.id.clone(),
+            completion,
+        };
+        let mut value = response(result, NATIVE_MODEL);
+        value["native_session_id"] = json!(session.id);
+        value["native_calls"] = json!({"provider_calls":0,"llm_calls":0});
+        return Ok(value);
+    }
+    let (state, praxis_observation, noesis_observations, committed_revision, current_cycle) =
+        if pending_cycle {
+            anyhow::ensure!(
+                filtered_inputs.is_empty(),
+                "Cannot append inputs while resuming a native decoder cycle"
+            );
+            let current = prior_data
+                .iter()
+                .filter(|record| {
+                    record.cycle == session.cycle
+                        && record.metadata["internal"] == "encoded_observation"
+                })
+                .collect::<Vec<_>>();
+            let praxis = current
+                .iter()
+                .find(|record| record.metadata["target"]["role"] == "praxis")
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Persisted Praxis observation for retry is missing")
+                })?
+                .representation
+                .clone();
+            let mut noesis = Vec::new();
+            for entity in &session.state.entity_ids {
+                let observation = current
+                    .iter()
+                    .find(|record| {
+                        record.metadata["target"]["role"] == "noesis"
+                            && record.metadata["target"]["entity_id"] == entity.as_str()
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Persisted Noesis observation for retry is missing")
+                    })?;
+                noesis.extend_from_slice(&observation.representation);
+            }
+            (
+                session.state.clone(),
+                praxis,
+                noesis,
+                session.revision,
+                session.cycle,
+            )
+        } else {
+            anyhow::ensure!(
+                !filtered_inputs.is_empty(),
+                "Native chat turn contains no new modality input"
+            );
+            let cancel_stream = stream.as_ref().map(|stream| stream.tx.clone());
+            let engine = server.engine.clone();
+            let lifecycle = server.native_model_lifecycle.clone();
+            let stop = server.stop.subscribe();
+            let outcome = {
+                let _lifecycle = lifecycle.lock().await;
+                engine.step_experimental_jev_pair_native_inputs(
+                &session.id,
+                session.revision,
+                filtered_inputs,
+                vec![1; session.state.entity_ids.len() * session.state.entity_ids.len()],
+                server.native_execution_device,
+                async move {
+                    let mut stopped = stop;
+                    if *stopped.borrow() { return; }
+                    if let Some(tx) = cancel_stream {
+                        tokio::select! { _ = tx.closed() => (), _ = stopped.changed() => () }
+                    } else { let _ = stopped.changed().await; }
+                },
+            ).await?
+            };
+            anyhow::ensure!(
+                outcome.provider_calls == 0 && outcome.llm_calls == 0,
+                "Native route unexpectedly invoked an external language provider"
+            );
+            let revision = outcome
+                .result
+                .session_revision
+                .ok_or_else(|| anyhow::anyhow!("Native cycle did not return a durable revision"))?;
+            let current_cycle = outcome.result.state.cycle as u32;
+            (
+                outcome.result.state,
+                outcome.praxis_observation,
+                outcome.noesis_observations,
+                revision,
+                current_cycle,
+            )
+        };
+    let conditioning = state
+        .praxis_latent
+        .iter()
+        .chain(&state.noesis_latent)
+        .chain(&praxis_observation)
+        .chain(&noesis_observations)
+        .copied()
+        .collect::<Vec<_>>();
+    anyhow::ensure!(
+        conditioning.len() == decoder.manifest.conditioning_width,
+        "Native decoder conditioning schema does not match this Jev pair and encoded inputs"
+    );
+    let prior_state = prior_data
+        .iter()
+        .rev()
+        .find(|record| {
+            record.kind == cogfabric::store::native_session_data::NativeSessionDataKind::Generation
+        })
+        .and_then(|record| {
+            record
+                .metadata
+                .get("decoder_state_base64")
+                .and_then(Value::as_str)
+        })
+        .map(|encoded| {
+            base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                encoded.as_bytes(),
+            )
+        })
+        .transpose()?
+        .map(|bytes| cogfabric::jev_model::native_decoder::NativeDecoderState::from_bytes(&bytes))
+        .transpose()?;
+    let max_output_bytes = request
+        .max_tokens
+        .unwrap_or(128)
+        .saturating_mul(4)
+        .clamp(1, 16 * 1024);
+    let mut stream = stream;
+    let selected_call_id = if tool_mode {
+        let compact_session = session.id.replace('-', "");
+        Some(format!("call_{}_{}", compact_session, current_cycle))
+    } else {
+        None
+    };
+    if let Some(stream) = stream.as_mut() {
+        stream.tool_call_id = selected_call_id.clone();
+        stream.tool_name = selected_tool
+            .as_ref()
+            .map(|tool| tool.function.name.clone());
+        let start = json!({
+            "id":stream.id,
+            "object":"chat.completion.chunk",
+            "created":stream.created,
+            "model":stream.model,
+            "choices":[{"index":0,"delta":{"role":"assistant","native_session_id":session.id,"native_calls":{"provider_calls":0,"llm_calls":0}},"finish_reason":Value::Null}]
+        });
+        stream.tx.send(start.to_string()).await?;
+    }
+    let selected_tool_for_decode = selected_tool.clone();
+    let output_constraint_for_decode = output_constraint.clone();
+    let constrained_candidates = selected_tool_for_decode
+        .as_ref()
+        .map(|tool| schema_byte_candidates(&tool.function.parameters))
+        .or_else(|| {
+            output_constraint_for_decode
+                .schema
+                .as_ref()
+                .map(schema_byte_candidates)
+        })
+        .unwrap_or_default();
+    let stream_for_worker = stream.clone();
+    let generation = tokio::task::spawn_blocking(move || {
+        let mut pending_utf8 = Vec::new();
+        decoder.generate_with_state(
+            &conditioning,
+            prior_state,
+            max_output_bytes,
+            |prefix| {
+                if !tool_mode && output_constraint_for_decode.mode != "structured" {
+                    let mut allowed = utf8_next_bytes(prefix, true);
+                    if prefix.len() + 1 >= max_output_bytes {
+                        allowed.retain(|token| {
+                            *token == cogfabric::jev_model::native_decoder::NATIVE_DECODER_EOS
+                                || *token <= 0x7f
+                        });
+                    }
+                    return Ok(allowed);
+                }
+                if !constrained_candidates.is_empty() {
+                    let mut allowed = std::collections::BTreeSet::new();
+                    for candidate in &constrained_candidates {
+                        if candidate.starts_with(prefix) {
+                            if candidate.len() == prefix.len() {
+                                allowed.insert(
+                                    cogfabric::jev_model::native_decoder::NATIVE_DECODER_EOS,
+                                );
+                            } else {
+                                allowed.insert(u16::from(candidate[prefix.len()]));
+                            }
+                        }
+                    }
+                    return Ok(allowed.into_iter().collect());
+                }
+                let mut allowed = b"{}[],:\"\\/0123456789.-+eEtruefalsnul \t\r\n"
+                    .iter()
+                    .map(|value| u16::from(*value))
+                    .collect::<Vec<_>>();
+                if let Ok(value) = serde_json::from_slice::<Value>(prefix) {
+                    let valid = if let Some(tool) = &selected_tool_for_decode {
+                        value.is_object() && schema_accepts(&tool.function.parameters, &value)
+                    } else {
+                        output_constraint_for_decode
+                            .schema
+                            .as_ref()
+                            .is_none_or(|schema| schema_accepts(schema, &value))
+                    };
+                    if valid {
+                        allowed.push(cogfabric::jev_model::native_decoder::NATIVE_DECODER_EOS);
+                    }
+                }
+                Ok(allowed)
+            },
+            |chunk| {
+                if let Some(stream) = &stream_for_worker {
+                    pending_utf8.extend_from_slice(chunk);
+                    match std::str::from_utf8(&pending_utf8) {
+                        Ok(text) => {
+                            if !text.is_empty() {
+                                stream.send_bytes(pending_utf8.as_slice())?;
+                                pending_utf8.clear();
+                            }
+                        }
+                        Err(error) if error.error_len().is_none() => {
+                            let valid = error.valid_up_to();
+                            if valid > 0 {
+                                stream.send_bytes(&pending_utf8[..valid])?;
+                                pending_utf8.drain(..valid);
+                            }
+                        }
+                        Err(error) => {
+                            return Err(anyhow::anyhow!(
+                                "Native decoder emitted invalid UTF-8 at byte {}",
+                                error.valid_up_to()
+                            ))
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+    })
+    .await??;
+    let (generated, decoder_state) = generation;
+    let mut calls = Vec::new();
+    let content = if let Some(tool) = selected_tool {
+        let arguments: Value = cogfabric::strict_json::value(&generated, 32 * 1024)?;
+        anyhow::ensure!(
+            arguments.is_object() && schema_accepts(&tool.function.parameters, &arguments),
+            "Native decoder output does not satisfy the selected tool schema"
+        );
+        let call_id = selected_call_id
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Native tool call ID is missing"))?;
+        calls.push(cogfabric::agent::ToolCall {
+            id: call_id.clone(),
+            kind: "function".into(),
+            function: cogfabric::agent::FunctionCall {
+                name: tool.function.name.clone(),
+                arguments: serde_json::to_string(&arguments)?,
+            },
+        });
+        None
+    } else {
+        let text = String::from_utf8(generated.clone())?;
+        if output_constraint.mode == "structured" {
+            let value: Value = cogfabric::strict_json::value(&generated, 32 * 1024)?;
+            anyhow::ensure!(
+                output_constraint
+                    .schema
+                    .as_ref()
+                    .is_none_or(|schema| schema_accepts(schema, &value)),
+                "Native decoder output does not satisfy the requested response schema"
+            );
+            Some(serde_json::to_string(&value)?)
+        } else {
+            Some(text)
+        }
+    };
+    let state_bytes = decoder_state.to_bytes()?;
+    let generation_id = format!("generation-{}", current_cycle);
+    let metadata = json!({
+        "model_id": decoder_manifest.model_id,
+        "artifact_revision": decoder_manifest.artifact_revision,
+        "artifact_sha256": decoder_manifest.checkpoint_sha256,
+        "conditioning_schema": decoder_manifest.conditioning_schema,
+        "output_mode": output_constraint.mode,
+        "decoder_state_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &state_bytes),
+        "tool_call_id": calls.first().map(|call| call.id.clone()),
+        "tool_name": calls.first().map(|call| call.function.name.clone()),
+    });
+    let record = cogfabric::store::native_session_data::NativeSessionDataRecord {
+        sequence: u8::MAX.into(),
+        kind: cogfabric::store::native_session_data::NativeSessionDataKind::Generation,
+        record_id: generation_id,
+        media_type: if calls.is_empty() {
+            "text/plain".into()
+        } else {
+            "application/json".into()
+        },
+        metadata,
+        payload: generated.clone(),
+        representation: decoder_state.hidden_state.clone(),
+    };
+    server
+        .engine
+        .retain_native_session_outputs(&session.id, committed_revision, &[record])?;
+    let completion = cogfabric::agent::Completion {
+        content,
+        tool_calls: calls,
+        model: NATIVE_MODEL.into(),
+        finish_reason: if tool_mode {
+            "tool_calls".into()
+        } else {
+            "stop".into()
+        },
+        input_tokens: None,
+        output_tokens: Some(generated.len() as u64),
+    };
+    let result = cogfabric::agent::TurnResult {
+        task_id: session.id.clone(),
+        completion,
+    };
+    let mut value = response(result, NATIVE_MODEL);
+    value["native_session_id"] = json!(session.id);
+    value["native_calls"] = json!({"provider_calls":0,"llm_calls":0});
+    Ok(value)
+}
+
 async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) -> Response {
     if !headers
         .get("content-type")
@@ -2547,7 +3975,7 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
             "Expected application/json",
         );
     }
-    let raw = match cogfabric::strict_json::value(&bytes, 512 * 1024)
+    let raw = match cogfabric::strict_json::value(&bytes, 3 * 1024 * 1024)
         .and_then(|value| Ok(serde_json::from_value::<ChatRequest>(value)?))
     {
         Ok(v) => v,
@@ -2559,7 +3987,16 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
         }
     };
     let parallel = raw.parallel_tool_calls.unwrap_or(true);
-    let (model, request, stream, include_usage, project_ref) = match normalize(raw) {
+    let (
+        model,
+        request,
+        stream,
+        include_usage,
+        project_ref,
+        native_session_id,
+        native_inputs,
+        output_constraint,
+    ) = match normalize(raw) {
         Ok(v) => v,
         Err(_) => {
             return error(
@@ -2568,8 +4005,11 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
             )
         }
     };
+    let native_route =
+        model == NATIVE_MODEL || native_session_id.is_some() || !native_inputs.is_empty();
     if ![
         MODEL,
+        NATIVE_MODEL,
         "cogfabric-fast",
         "cogfabric-standard",
         "cogfabric-deep",
@@ -2579,26 +4019,42 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
     {
         return error(StatusCode::NOT_FOUND, "Unknown served model");
     }
-    if model == MODEL && server.agent.validate(&request).is_err() {
+    if model == MODEL && !native_route && server.agent.validate(&request).is_err() {
         return error(
             StatusCode::BAD_REQUEST,
             "Request exceeds core admission limits",
         );
     }
-    if model == MODEL && request.validate_language_interface_only().is_err() {
+    if model == MODEL && !native_route && request.validate_language_interface_only().is_err() {
         return error(
             StatusCode::BAD_REQUEST,
             "cogfabric-agent accepts plain-text conversations only; tool selection and cognitive continuations are disabled",
         );
     }
-    if model == MODEL && project_ref.is_some() {
+    if (model == MODEL || native_route) && project_ref.is_some() {
         return error(
             StatusCode::BAD_REQUEST,
             "cgf_project is supported only by one-goal collective Engine aliases",
         );
     }
-    if model != MODEL && validate_collective_request(&request).is_err() {
+    if model != MODEL
+        && model != NATIVE_MODEL
+        && !native_route
+        && validate_collective_request(&request).is_err()
+    {
         return error(StatusCode::BAD_REQUEST,"Collective models accept one user goal with operator-configured budgets; use cogfabric-agent for conversations and tools");
+    }
+    if native_route && server.native_decoder.is_none() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Native model artifacts are unavailable; external LLM fallback is disabled",
+        );
+    }
+    if native_route && native_inputs.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Native chat request contains no direct modality inputs",
+        );
     }
     if let Some(reference) = project_ref.as_deref() {
         if server.engine.store.project_profile(reference).is_err() {
@@ -2619,6 +4075,12 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
     };
     if !stream {
         let _permit = permit;
+        if native_route {
+            return match run_native_chat(&server, &request, native_inputs, native_session_id, output_constraint, None).await {
+                Ok(value) if parallel || value["choices"][0]["message"]["tool_calls"].as_array().is_none_or(|calls| calls.len() <= 1) => Json(value).into_response(),
+                _ => error(StatusCode::BAD_GATEWAY, "Native cognitive generation failed validation; external LLM fallback is disabled"),
+            };
+        }
         return match execute(&server, &model, request, project_ref, std::future::pending()).await {
             Ok(r) if parallel || r.completion.tool_calls.len() <= 1 => {
                 Json(response(r, &model)).into_response()
@@ -2632,6 +4094,43 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
     let (tx, rx) = mpsc::channel::<String>(4);
     tokio::spawn(async move {
         let _permit = permit;
+        if native_route {
+            let id = format!("chatcmpl-native-{}", timestamp());
+            let created = timestamp();
+            let native_stream = NativeStream {
+                tx: tx.clone(),
+                id: id.clone(),
+                created,
+                model: model.clone(),
+                tool_call_id: None,
+                tool_name: None,
+                first_tool_delta: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            };
+            let result = run_native_chat(
+                &server,
+                &request,
+                native_inputs,
+                native_session_id,
+                output_constraint,
+                Some(native_stream),
+            )
+            .await;
+            match result {
+                Ok(value) => {
+                    let finish = value["choices"][0]["finish_reason"].clone();
+                    let completion = json!({"id":id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+                    let _ = tx.send(completion.to_string()).await;
+                    if include_usage {
+                        let _ = tx.send(json!({"id":id,"object":"chat.completion.chunk","created":created,"model":model,"choices":[],"usage":value["usage"]}).to_string()).await;
+                    }
+                }
+                Err(_) => {
+                    let _ = tx.send(json!({"error":{"message":"Native cognitive generation failed validation; external LLM fallback is disabled","type":"server_error"}}).to_string()).await;
+                }
+            }
+            let _ = tx.send("[DONE]".into()).await;
+            return;
+        }
         let result = execute(&server, &model, request, project_ref, tx.closed()).await;
         let produce = async {
             match result {

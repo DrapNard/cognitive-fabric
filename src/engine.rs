@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::Digest;
 #[cfg(test)]
 use std::time::Duration;
 use std::{path::Path, sync::Arc, time::Instant};
@@ -308,6 +309,10 @@ pub struct NativeJevInputOutcome {
     pub format_version: u16,
     pub result: ExperimentalJevGraphPairOutcome,
     pub inputs: Vec<crate::native_input::InputReceipt>,
+    /// Current-cycle modality encodings, retained for exact native decoder
+    /// conditioning. These vectors never pass through a language provider.
+    pub praxis_observation: Vec<f32>,
+    pub noesis_observations: Vec<f32>,
     pub provider_calls: u32,
     pub llm_calls: u32,
     pub learned_encoder: bool,
@@ -4593,6 +4598,91 @@ impl Engine {
             noesis.model.manifest.observation_width,
             device,
         )?;
+        self.store
+            .validate_jev_native_encoder_pins(session_id, &encoded.encoded_inputs)?;
+        let mut durable_records = encoded
+            .encoded_inputs
+            .iter()
+            .enumerate()
+            .map(|(sequence, input)| Ok(crate::store::native_session_data::NativeSessionDataRecord {
+                sequence: sequence as u16,
+                kind: if input.original.modality
+                    == crate::native_input::Modality::StructuredToolResult
+                    && input.original.provenance.tool_call_id.is_some()
+                {
+                    crate::store::native_session_data::NativeSessionDataKind::ToolResult
+                } else {
+                    crate::store::native_session_data::NativeSessionDataKind::Input
+                },
+                record_id: input.original.input_id.clone(),
+                media_type: input
+                    .original
+                    .provenance
+                    .media_type
+                    .clone()
+                    .unwrap_or_else(|| input.original.modality.as_str().to_string()),
+                metadata: serde_json::json!({
+                    "schema_version": input.original.schema_version,
+                    "modality": input.original.modality,
+                    "target": input.original.target,
+                    "provenance": input.original.provenance,
+                    "encoder_id": input.encoder_id,
+                    "encoder_revision": input.encoder_revision,
+                    "encoder_output_width": input.representation.len(),
+                    "encoder_generation": input.encoder_generation,
+                    "encoder_has_learned_parameters": input.encoder_has_learned_parameters,
+                    "execution_device": input.execution_device,
+                    "representation_sha256": hex::encode(sha2::Sha256::digest(serde_json::to_vec(&input.representation)?)),
+                    "cache_hit": input.cache_hit
+                }),
+                payload: input.original.payload.clone(),
+                representation: input.representation.clone(),
+            }))
+            .collect::<Result<Vec<_>>>()?;
+        let aggregate_record = |sequence: usize,
+                                record_id: String,
+                                target: serde_json::Value,
+                                representation: Vec<f32>| {
+            let payload = representation
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect::<Vec<_>>();
+            crate::store::native_session_data::NativeSessionDataRecord {
+                sequence: sequence as u16,
+                kind: crate::store::native_session_data::NativeSessionDataKind::Input,
+                record_id,
+                media_type: "application/vnd.cgf.f32le".into(),
+                metadata: serde_json::json!({
+                    "internal":"encoded_observation",
+                    "target":target,
+                    "width":representation.len()
+                }),
+                payload,
+                representation,
+            }
+        };
+        durable_records.push(aggregate_record(
+            durable_records.len(),
+            "__native_observation_praxis__".into(),
+            serde_json::json!({"role":"praxis"}),
+            encoded.praxis_observation.clone(),
+        ));
+        let noesis_width = noesis.model.manifest.observation_width;
+        for (entity_id, observation) in session
+            .state
+            .entity_ids
+            .iter()
+            .zip(encoded.noesis_observations.chunks(noesis_width))
+        {
+            durable_records.push(aggregate_record(
+                durable_records.len(),
+                format!("__native_observation_noesis_{entity_id}__"),
+                serde_json::json!({"role":"noesis","entity_id":entity_id}),
+                observation.to_vec(),
+            ));
+        }
+        self.store
+            .retain_jev_native_inputs(session_id, expected_revision, &durable_records)?;
         let native_encoder = encoded
             .receipts
             .iter()
@@ -4607,6 +4697,54 @@ impl Engine {
                 cancel,
             )
             .await?;
+        let mut cognitive_outputs = Vec::with_capacity(result.noesis_entities.len() + 1);
+        cognitive_outputs.push(crate::store::native_session_data::NativeSessionDataRecord {
+            sequence: 0,
+            kind: crate::store::native_session_data::NativeSessionDataKind::CognitiveOutput,
+            record_id: format!("__native_cognitive_praxis_cycle_{}__", result.state.cycle),
+            media_type: "application/vnd.cgf.cognitive-output+json".into(),
+            metadata: serde_json::json!({
+                "role":"praxis",
+                "model_id":session.identity.praxis.model_id,
+                "artifact_sha256":session.identity.praxis.checkpoint_sha256,
+                "verified":false,
+                "cycle":result.state.cycle
+            }),
+            payload: serde_json::to_vec(&result.praxis)?,
+            representation: result.praxis.latent.clone(),
+        });
+        for (index, (entity_id, output)) in session
+            .state
+            .entity_ids
+            .iter()
+            .zip(&result.noesis_entities)
+            .enumerate()
+        {
+            cognitive_outputs.push(crate::store::native_session_data::NativeSessionDataRecord {
+                sequence: u16::try_from(index + 1)?,
+                kind: crate::store::native_session_data::NativeSessionDataKind::CognitiveOutput,
+                record_id: format!(
+                    "__native_cognitive_noesis_{entity_id}_cycle_{}__",
+                    result.state.cycle
+                ),
+                media_type: "application/vnd.cgf.cognitive-output+json".into(),
+                metadata: serde_json::json!({
+                    "role":"noesis",
+                    "entity_id":entity_id,
+                    "model_id":session.identity.noesis.model_id,
+                    "artifact_sha256":session.identity.noesis.checkpoint_sha256,
+                    "verified":false,
+                    "cycle":result.state.cycle
+                }),
+                payload: serde_json::to_vec(output)?,
+                representation: output.latent.clone(),
+            });
+        }
+        let session_revision = result
+            .session_revision
+            .ok_or_else(|| anyhow::anyhow!("Native session cycle did not return a revision"))?;
+        self.store
+            .retain_jev_native_outputs(session_id, session_revision, &cognitive_outputs)?;
         // Keep the byte-preserving input envelopes alive until native inference
         // and checkpoint publication have both completed.
         let _retained_source_envelopes = encoded.encoded_inputs;
@@ -4614,10 +4752,42 @@ impl Engine {
             format_version: 1,
             result,
             inputs: encoded.receipts,
+            praxis_observation: encoded.praxis_observation,
+            noesis_observations: encoded.noesis_observations,
             provider_calls: 0,
             llm_calls: 0,
             learned_encoder: native_encoder,
         })
+    }
+
+    /// Retain native decoder output or correlated tool results against the
+    /// already committed cycle of a durable native session.
+    pub fn retain_native_session_outputs(
+        &self,
+        session_id: &str,
+        expected_revision: u32,
+        records: &[crate::store::native_session_data::NativeSessionDataRecord],
+    ) -> Result<u32> {
+        self.store
+            .retain_jev_native_outputs(session_id, expected_revision, records)
+    }
+
+    /// Read bounded durable source/output records for a native session.
+    pub fn read_native_session_data(
+        &self,
+        session_id: &str,
+        from_cycle: u32,
+        limit: usize,
+    ) -> Result<Vec<crate::store::native_session_data::StoredNativeSessionData>> {
+        self.store
+            .list_jev_native_session_data(session_id, from_cycle, limit)
+    }
+
+    /// Resolve a correlated OpenAI tool result to its unique active native
+    /// session. This lets clients resume from standard tool-call IDs alone.
+    pub fn find_native_session_for_tool_call(&self, tool_call_id: &str) -> Result<String> {
+        self.store
+            .find_jev_native_session_for_tool_call(tool_call_id)
     }
 
     /// Execute and atomically persist one bounded local Praxis–Noesis cycle.
@@ -5404,9 +5574,10 @@ impl Engine {
             modular_noesis_models: None,
             modular_noesis_pair: None,
             experimental_jev_slots: Arc::new(tokio::sync::Semaphore::new(1)),
-            native_input_encoders: Arc::new(
-                crate::native_input::EncoderRegistry::with_structural_fallbacks(),
-            ),
+            // Native generation requires an explicit, immutable learned
+            // modality encoder registration. Structural test encoders are
+            // opt-in and never silently substitute at runtime.
+            native_input_encoders: Arc::new(crate::native_input::EncoderRegistry::default()),
             #[cfg(test)]
             graph_inference_test_gate: None,
             #[cfg(test)]

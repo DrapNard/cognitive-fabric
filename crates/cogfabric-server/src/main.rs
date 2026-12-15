@@ -2,6 +2,35 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use cogfabric::{agent::AgentRuntime, config::Config, engine::Engine, store::Store};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum, PartialEq, Eq)]
+enum NativeDeviceArg {
+    Cpu,
+    Cuda,
+}
+
+fn runtime_device(
+    device: cogfabric::native_input::ExecutionDevice,
+) -> Result<cogfabric::jev_model::RuntimeDevice> {
+    match device {
+        cogfabric::native_input::ExecutionDevice::Cpu => {
+            Ok(cogfabric::jev_model::RuntimeDevice::flex())
+        }
+        cogfabric::native_input::ExecutionDevice::Cuda(index) => {
+            #[cfg(feature = "jev-cuda")]
+            {
+                Ok(cogfabric::jev_model::RuntimeDevice::cuda(index as usize))
+            }
+            #[cfg(not(feature = "jev-cuda"))]
+            {
+                let _ = index;
+                anyhow::bail!(
+                    "CUDA execution requires building cogfabric-server with --features jev-cuda"
+                )
+            }
+        }
+    }
+}
 #[derive(Parser)]
 #[command(about = "Loopback OpenAI-compatible server built on the Cognitive Fabric core")]
 struct Args {
@@ -67,6 +96,24 @@ struct Args {
     /// Explicitly approve the experimental Praxis/Noesis artifact pair for this process.
     #[arg(long, requires = "experimental_jev_artifact")]
     approve_experimental_jev_artifacts: bool,
+    /// Load a versioned native byte decoder manifest; checkpoint is the same path with `.bpk`.
+    #[arg(long, requires = "approve_native_decoder_artifact")]
+    native_decoder_artifact: Option<PathBuf>,
+    /// Explicitly approve loading the pinned native decoder for OpenAI-compatible native sessions.
+    #[arg(long, requires = "native_decoder_artifact")]
+    approve_native_decoder_artifact: bool,
+    /// Load immutable modality encoder bundles as MODALITY=PATH (repeatable).
+    #[arg(long = "native-encoder-artifact", action = clap::ArgAction::Append, requires = "approve_native_encoder_artifacts")]
+    native_encoder_artifact: Vec<String>,
+    /// Explicitly approve the pinned modality encoder bundles.
+    #[arg(long, requires = "native_encoder_artifact")]
+    approve_native_encoder_artifacts: bool,
+    /// Native encoder/decoder execution device; CPU is the default.
+    #[arg(long, value_enum, default_value = "cpu")]
+    native_device: NativeDeviceArg,
+    /// CUDA device index used when `--native-device cuda` is selected.
+    #[arg(long, default_value_t = 0)]
+    cuda_device: u32,
     #[command(subcommand)]
     worker: Option<Worker>,
 }
@@ -134,6 +181,12 @@ async fn main() -> Result<()> {
             || args.approve_native_praxis_candidates
             || !args.experimental_jev_artifact.is_empty()
             || args.approve_experimental_jev_artifacts
+            || args.native_decoder_artifact.is_some()
+            || args.approve_native_decoder_artifact
+            || !args.native_encoder_artifact.is_empty()
+            || args.approve_native_encoder_artifacts
+            || args.native_device == NativeDeviceArg::Cuda
+            || args.cuda_device != 0
             || args.typed_module_worker
         {
             anyhow::bail!("Policy options are not valid for worker commands")
@@ -202,6 +255,39 @@ async fn main() -> Result<()> {
     if args.experimental_jev_artifact.is_empty() == args.approve_experimental_jev_artifacts {
         anyhow::bail!("Experimental Jev artifact loading requires explicit operator approval")
     }
+    if args.native_decoder_artifact.is_some() != args.approve_native_decoder_artifact {
+        anyhow::bail!(
+            "Native decoder loading requires an artifact path and explicit operator approval"
+        )
+    }
+    if args.native_decoder_artifact.is_some() && args.experimental_jev_artifact.len() != 2 {
+        anyhow::bail!(
+            "Native decoder serving requires an explicitly approved Praxis-Noesis artifact pair"
+        )
+    }
+    if args.native_encoder_artifact.is_empty() == args.approve_native_encoder_artifacts {
+        anyhow::bail!(
+            "Native encoder loading requires one or more modality bundles and explicit approval"
+        )
+    }
+    if args.native_device == NativeDeviceArg::Cuda && args.cuda_device > 255 {
+        anyhow::bail!("CUDA device index exceeds its supported bound")
+    }
+    let execution_device = match args.native_device {
+        NativeDeviceArg::Cpu => cogfabric::native_input::ExecutionDevice::Cpu,
+        NativeDeviceArg::Cuda => {
+            #[cfg(feature = "jev-cuda")]
+            {
+                cogfabric::native_input::ExecutionDevice::Cuda(args.cuda_device)
+            }
+            #[cfg(not(feature = "jev-cuda"))]
+            {
+                anyhow::bail!(
+                    "CUDA execution requires building cogfabric-server with --features jev-cuda"
+                )
+            }
+        }
+    };
     // Read and validate reviewed policy before configuration or runtime state
     // is loaded. HTTP requests cannot replace this pinned policy.
     let native_lifecycle = args
@@ -351,6 +437,50 @@ async fn main() -> Result<()> {
         let artifacts = parse_experimental_jev_artifacts(&args.experimental_jev_artifact)?;
         engine.with_jev_artifacts(artifacts, args.approve_experimental_jev_artifacts)?
     };
+    let mut engine = engine;
+    let mut configured_modalities = std::collections::BTreeSet::new();
+    for selection in &args.native_encoder_artifact {
+        let (modality, path) = selection
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("Native encoder must use MODALITY=PATH"))?;
+        let modality: cogfabric::native_input::Modality =
+            serde_json::from_value(serde_json::Value::String(modality.to_owned()))?;
+        let bundle = cogfabric::security::read_regular_bytes(
+            std::path::Path::new(path),
+            16 * 1024 * 1024 + 16 * 1024 + 64,
+        )?;
+        let manifest = cogfabric::jev_model::modality_encoder::inspect_bundle(&bundle)?;
+        anyhow::ensure!(
+            configured_modalities.insert((modality, manifest.output_width)),
+            "Only one native encoder can be pinned per modality and observation width"
+        );
+        let encoder = cogfabric::native_input_adapter::TrainedModalityEncoderAdapter::from_bundle(
+            bundle, modality,
+        )?;
+        engine = engine.with_native_modality_encoder(Arc::new(encoder))?;
+    }
+    let native_decoder = args
+        .native_decoder_artifact
+        .as_ref()
+        .map(|manifest_path| {
+            let manifest = cogfabric::security::read_regular_bytes(
+                manifest_path,
+                cogfabric::jev_model::native_decoder::MAX_NATIVE_DECODER_MANIFEST_BYTES,
+            )?;
+            let checkpoint_path = manifest_path.with_extension("bpk");
+            let checkpoint = cogfabric::security::read_regular_bytes(
+                &checkpoint_path,
+                cogfabric::jev_model::MAX_ARTIFACT_BYTES,
+            )?;
+            Ok::<_, anyhow::Error>(Arc::new(
+                cogfabric::jev_model::native_decoder::LoadedNativeDecoder::load_bytes(
+                    &manifest,
+                    &checkpoint,
+                    runtime_device(execution_device)?,
+                )?,
+            ))
+        })
+        .transpose()?;
     let engine = if args.typed_module_worker {
         engine.with_builtin_module_worker()?
     } else {
@@ -374,6 +504,7 @@ async fn main() -> Result<()> {
         agent
     };
     let server = cogfabric_server::Server::new(agent, engine, &token)?
+        .with_native_decoder(native_decoder, execution_device)
         .with_native_noesis_reload(
             args.allow_native_noesis_reload,
             args.approve_native_noesis_candidates,
