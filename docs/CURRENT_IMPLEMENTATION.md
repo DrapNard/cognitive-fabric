@@ -255,8 +255,16 @@ bundles. One `cogfabric ask --mode deep` task loaded both selected candidates,
 recorded their artifact and selection pins, invoked Planner and Reflector under
 task-scoped policy, and ran the independent Rust verifier. It ended `exhausted`
 with an invalid incomplete route; this confirms lifecycle wiring, not useful
-learned behavior. An automated regression for the complete durable lifecycle
-is still missing.
+learned behavior. `tests/waypoint_reflector_evolution_cli.rs::real_waypoint_roles_train_from_gap_requirements_and_execute_with_exact_pins`
+automates the durable job-to-registration-to-operator-selection-to-Engine and
+Serve lifecycle using real CPU-trained Planner and Reflector artifacts. The
+test invokes both roles under task-scoped policy, checks exact artifact and
+selection pins, and requires the compiled Rust verifier to control acceptance.
+The focused test passed on 2026-12-15 (one test, 202.28 seconds). It validates
+training and runtime wiring only; the tiny project-authored splits and
+same-runner metrics do not establish useful learned behavior, generalization,
+or independent evaluation. Reflector advice remains advisory and a missing or
+failing Reflector does not replace Planner execution.
 
 Schema version 32 removes the accidental uniqueness constraint on the runner
 binary hash. The same reviewed executable can now be registered under multiple

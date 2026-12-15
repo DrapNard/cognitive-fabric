@@ -556,11 +556,23 @@ releases the receipt after database reopen. That Engine task reaches a Language
 Interface clarification response; successful Noesis task completion still
 requires the separate native cognitive execution path.
 
-**Next verifiable slice:** exercise a resource-bound configured pool through an
-actual interrupted Engine continuation, checking that the original
-`resource_history`, restored pool snapshot, and next task admission retain one
-resident base and one working allocation. Keep declarations distinct from
-measured provider or physical memory; do not present observation as enforcement.
+The previously proposed conventional-provider continuation is not a valid
+Noesis execution path: resource adapters reconstruct the deny-by-default
+reasoning policy, which grants provider-backed LLM generation only to the
+Language Interface. Tests must not bypass that boundary to make a mock Noesis
+continuation appear successful. The native Jev inference path already reserves
+declared resources, but its recurrent pair state is returned to the caller and
+is not yet integrated with the durable per-role session records.
+
+**Next verifiable slice:** add a durable native Praxis–Noesis session checkpoint
+that pins both exact artifacts and selection revisions, atomically claims one
+bounded cycle, commits both recurrent states and bidirectional messages, and
+can be reopened and resumed without provider calls. Verify stale-claim refusal,
+artifact/selection drift denial, cancellation state, and one resource lease per
+cycle. Keep declared host-memory accounting distinct from measured or enforced
+physical memory. This is the appropriate continuation path under the canonical
+architecture; the prior provider-backed test idea is deferred until the native
+session path exists.
 
 Evidence to advance: `src/resource_scheduler/{resident,admission,configured}.rs`,
 `src/residency/managed.rs`, `src/residency/lifecycle.rs`, `src/gpu/`,
