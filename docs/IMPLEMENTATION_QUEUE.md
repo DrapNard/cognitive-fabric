@@ -47,9 +47,11 @@ would leave no executor budget. Solver, pair, masked-route, skip and
 low-budget-bypass regressions pass. A Store/Engine lifecycle integration
 selects the exact graph dispatcher, loads its current selection, reloads a
 replacement, rolls back, and checks pins on subsequent tasks with fixture
-artifacts. A separate external graph-path outcome evaluator now exists and is
-fixture-tested; evaluation against retained trained graph candidates remains
-to be run.
+artifacts. A supervised external graph-path outcome evaluation has now run in
+one disposable home with standalone Solver v2, pair Solver v1, Critic v1 and
+graph Praxis v1 registry candidates. The ledger returned all four exact
+ID/version pins through reopened `show` and `list`; the route scores remain
+same-project outcomes, not competence evidence.
 
 The graph-path schema now has a distinct Critic proposal input contract, and
 `research/jev-lab/src/bin/noesis_graph_critic.rs` trains/reloads a separate
@@ -201,29 +203,49 @@ the four checked artifact bundles; it rechecks graph routes and aggregate
 scores on read. CLI record/list/show/export and migrations from schemas 13 and
 35 were exercised in disposable homes. Unique role/capability/artifact-digest
 matches now add immutable candidate ID/version pins; multiple registry matches
-leave that role explicitly unlinked. Unit coverage verifies exact-match and
-ambiguity behavior. Report `5342ae0a…438fec06` was recorded
-under `37968516-e42f-4967-9b92-44db9dfa3193`; a changed aggregate was rejected
-and export reproduced the exact report hash. The
-`run-graph-outcome-evaluation` CLI now executes a copied evaluator and exact
-pinned inputs under process limits, then stores a checksummed host-observed
-receipt. A final schema-38 supervised run recorded
-`023efcc4-f81b-4493-9da0-60231249b460` with report digest
-`a68aeaee32fb69eee5b8c70333140fb2470708823acadafc692902231aafeecf` and
-receipt digest `2a831b01a132f6cc4b02da2901f262e14ef2ab1f493372e116855c3303712517`;
-its show readback validated the receipt pins. This remains provenance only:
-process limits are not isolation or attestation, and no model selection or
-promotion occurs. The supervised disposable home did not include matching
-candidate registry rows, so full four-artifact linkage has not been exercised
-end to end.
+leave that role explicitly unlinked. Unit coverage verifies exact-match,
+ambiguity, and refusal to substitute the maze Praxis capability for the graph
+dispatcher. Report `5342ae0a…438fec06` was recorded under
+`37968516-e42f-4967-9b92-44db9dfa3193`; a changed aggregate was rejected and
+export reproduced the exact report hash. The `run-graph-outcome-evaluation`
+CLI executes a copied evaluator and exact pinned inputs under process limits,
+then stores a checksummed host-observed receipt. After correcting the Praxis
+capability pin to `path.executor.dispatch.v1`, a follow-up schema-38 run in one
+home with two registered Solver versions, Critic and graph Praxis recorded
+`9380c0db-c8d7-4536-a589-0d33b616cf7e`, report digest
+`50adadf782898e2c34194853352750cbcce0466745b22c1acc53f0f28e988b6c`, and
+candidate-pin digest
+`fa39a07004d193fc69f82d9fff83f6425dbde7b88e22b0aaae6de6905fc4d3f8`. All four
+IDs/versions roundtripped through reopened `show` and `list`; an altered pin
+checksum failed closed on `show`. Process limits are not isolation or
+attestation, the evaluation remains non-independent, and this ledger neither
+selects nor promotes models.
 
-**Next verifiable slice:** run the supervised workflow in one disposable home
-that contains the exact registered standalone Solver, pair Solver, Critic and
-Praxis candidates. Confirm all four ID/version links roundtrip through ledger
-show/list and that an altered registry pin fails closed. Preserve the receipt's
-provenance-only status. Continue to treat the corrected 6/10, 5/10 and 6/10
-measurements as same-project outcomes only; same-runner and project-authored
-reports remain non-independent.
+An ordinary `/v1/tasks` Engine run was then executed from that same disposable
+home with the selected graph Solver/Critic binding and graph Praxis loaded
+under explicit server startup approval. The bounded `research` task completed
+in two calls/two cycles. Its trace pins Praxis
+`65944970-66a4-4b83-a0a2-b0a672a16a19` v1 at artifact digest
+`dd6dbd94ff79bccf28856fa33b6f987222cc178dbfd2a592d46b0edd6d4c13cc`, and
+records its `native_solver` dispatch to standalone Solver
+`c48bef3a-9635-4262-aa72-0e9fe6967e8f` v2 at artifact digest
+`637f7736507c54fc5aa8482e8f7f159d4ef946fd497f7fb2eaac1ca226244e1f`.
+The compiled `shortest_path/v1` checker marked the result verified, and the
+task persisted its evidence trace. The loaded Solver/Critic pair was not
+invoked on this route, so the trace has no Critic pin; the outcome ledger
+remained a report store and did not choose or activate these candidates.
+
+**Next verifiable slice:** make the Praxis graph dispatcher represent and
+select the active Solver/Critic pair as a distinct executor route when its
+contract is compatible; the route is implemented and fixture-tested, but the
+registered Praxis candidate selected standalone Solver in all 10 evaluator
+cases. Improve training coverage and run a genuinely held-out same-project
+evaluation that exercises pair selection, then trace that route through the
+server to confirm both exact candidate pins, Critic review before the Rust
+checker, bounded budgets, permission scope and rollback. Preserve the
+standalone Solver route. Keep the 6/10, 5/10 and 6/10 route measurements
+labeled as same-project outcomes; the same-runner and project-authored reports
+remain non-independent.
 The durable pair
 selection/reload path, revision exhaustion, active-task pinning, replacement
 and rollback are covered with fixture artifacts; all calls remain under the
