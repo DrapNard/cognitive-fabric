@@ -6557,6 +6557,24 @@ quality. The Planner Engine lifecycle regression now creates its durable job
 through the exact-gap requirement before candidate registration, selection and
 later execution; it continues to use fixture weights for wiring only.
 
+## Real waypoint candidate evolution to Engine execution — 2026-12-15
+
+`tests/waypoint_reflector_evolution_cli.rs` now builds the reviewed
+`noesis_role_objectives` research runner, prepares the seed-17 16/8/8 Planner
+and Reflector datasets, creates immutable requirements from separate exact
+capability-gap events, and executes both durable CPU jobs under the supervisor.
+It registers the actual trained bundles as inactive candidates, explicitly
+selects each from its recorded gap, then loads those exact selection pins into
+Engine and runs an ordered-waypoint task. The trace must include the trained
+Reflector advice and its selection ID; the advice remains untrusted and cannot
+change the Planner route, while the compiled checker controls the verification
+status. The run covers 16 Planner updates, 64 Reflector updates, and same-runner
+held-out reports over 8 and 32 examples respectively. These authored small
+splits and same-runner reports establish lifecycle and runtime wiring only;
+they do not demonstrate useful planning/reflection, generalization, or
+independent evaluation. The CLI Ask/Serve route remains separately unverified
+by this automated regression.
+
 ## Native selection and rollback history — 2026-12-12
 
 Schema 17 adds append-only selection pins for exact native candidate ID,
