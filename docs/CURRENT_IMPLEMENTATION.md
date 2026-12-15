@@ -32,11 +32,19 @@ compiled Rust path checker. Praxis availability and route-choice conditions
 are explicitly CGF-authored because Moving AI supplies only map topology and
 scenario endpoints. A local `8room_000` import produced 10 graph cases.
 
-The evaluator has passed CPU fixture coverage but has not yet been run against
-retained trained graph artifacts. Its evaluation is project-authored and
-reports `independent_evaluation=false`; it grants no promotion authority.
-The harness directly invokes native artifacts and does not exercise Engine
-scheduling, cancellation, Store traces or process recovery.
+The evaluator was run against distinct file-backed trained standalone and pair
+Solvers, a Critic, and a graph Praxis dispatcher on the 10-case snapshot. After
+correcting the harness to reset Solver state per route step and hold its input
+peer message fixed as Engine does, the results were Solver-only 6/10,
+Solver/Critic 5/10, and Praxis dispatch 6/10. Praxis selected the standalone
+Solver on all cases. The report SHA-256 is
+`5342ae0aa449924be80fbf5ca174afcc4214097eecf81d8bcd46cdce438fec06`.
+Same-runner held-out scores remain weak: standalone Solver 1/4, pair Solver
+1/4, Critic 4/16, and Praxis 1/4. An independent code review confirmed the
+corrected state/message flow and distinct artifact selection. This
+project-authored report has `independent_evaluation=false` and grants no
+promotion authority. The harness directly invokes native artifacts and does
+not exercise Engine scheduling, cancellation, Store traces or process recovery.
 Moving AI diagonal costs are not represented in this cardinal-only graph
 contract, and 8×8 crops can change global connectivity. See the implementation
 matrix for snapshot hashes, commands and exact remaining work.

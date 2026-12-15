@@ -67,7 +67,8 @@ pub struct EvaluationReport {
     pub snapshot_sha256: String,
     pub map_sha256: String,
     pub scenario_sha256: String,
-    pub solver_artifact_sha256: String,
+    pub standalone_solver_artifact_sha256: String,
+    pub pair_solver_artifact_sha256: String,
     pub critic_artifact_sha256: String,
     pub pair_contract_sha256: String,
     pub praxis_artifact_sha256: String,
@@ -84,7 +85,8 @@ pub struct EvaluationReport {
 }
 
 struct LoadedModels {
-    solver: LoadedModularNoesis,
+    standalone_solver: LoadedModularNoesis,
+    pair_solver: LoadedModularNoesis,
     critic: LoadedModularNoesis,
     praxis: LoadedJevArtifact,
     pair_contract: ModularNoesisPairContract,
@@ -112,7 +114,8 @@ impl Resources {
 
 pub fn evaluate(
     snapshot_bytes: &[u8],
-    solver_bundle: &[u8],
+    standalone_solver_bundle: &[u8],
+    pair_solver_bundle: &[u8],
     critic_bundle: &[u8],
     pair_contract_bytes: &[u8],
     praxis_bundle: &[u8],
@@ -131,12 +134,14 @@ pub fn evaluate(
     snapshot.validate()?;
     let snapshot_sha256 = sha256(snapshot_bytes);
     let models = load_models(
-        solver_bundle,
+        standalone_solver_bundle,
+        pair_solver_bundle,
         critic_bundle,
         pair_contract_bytes,
         praxis_bundle,
     )?;
-    let solver_sha256 = sha256(solver_bundle);
+    let standalone_solver_sha256 = sha256(standalone_solver_bundle);
+    let pair_solver_sha256 = sha256(pair_solver_bundle);
     let critic_sha256 = sha256(critic_bundle);
     let praxis_sha256 = sha256(praxis_bundle);
     let pair_contract_sha256 = models.pair_contract.contract_sha256()?;
@@ -150,7 +155,7 @@ pub fn evaluate(
             started.elapsed().as_millis() <= MAX_WALL_MILLIS,
             "graph outcome evaluation exceeded wall-time budget"
         );
-        let solver_only = run_solver_mode(&models.solver, &case.task)?;
+        let solver_only = run_solver_mode(&models.standalone_solver, &case.task)?;
         let solver_critic = run_pair_mode(&models, &case.task)?;
         let praxis_dispatch = run_dispatch_mode(&models, &case.task)?;
         solver_successes += usize::from(solver_only.shortest_path);
@@ -172,11 +177,12 @@ pub fn evaluate(
         evaluator_id: EVALUATOR_ID.into(),
         evaluator_revision: EVALUATOR_REVISION.into(),
         evaluator_sha256: evaluator_sha256.into(),
-        evaluator_execution: "standalone_rust_binary".into(),
+        evaluator_execution: "direct_rust_api".into(),
         snapshot_sha256,
         map_sha256: snapshot.provenance.map_sha256,
         scenario_sha256: snapshot.provenance.scenario_sha256,
-        solver_artifact_sha256: solver_sha256,
+        standalone_solver_artifact_sha256: standalone_solver_sha256,
+        pair_solver_artifact_sha256: pair_solver_sha256,
         critic_artifact_sha256: critic_sha256,
         pair_contract_sha256,
         praxis_artifact_sha256: praxis_sha256,
@@ -200,23 +206,41 @@ pub fn evaluate(
 }
 
 fn load_models(
-    solver_bundle: &[u8],
+    standalone_solver_bundle: &[u8],
+    pair_solver_bundle: &[u8],
     critic_bundle: &[u8],
     pair_bytes: &[u8],
     praxis_bundle: &[u8],
 ) -> Result<LoadedModels> {
-    for bundle in [solver_bundle, critic_bundle, praxis_bundle] {
+    for bundle in [
+        standalone_solver_bundle,
+        pair_solver_bundle,
+        critic_bundle,
+        praxis_bundle,
+    ] {
         ensure!(
             bundle.len() <= MAX_ARTIFACT_BYTES + 32 * 1024,
             "model artifact bundle exceeds byte limit"
         );
     }
-    let (solver_manifest_bytes, solver_checkpoint) = decode_artifact_bundle(solver_bundle)?;
+    let (standalone_manifest_bytes, standalone_checkpoint) =
+        decode_artifact_bundle(standalone_solver_bundle)?;
+    let (pair_solver_manifest_bytes, pair_solver_checkpoint) =
+        decode_artifact_bundle(pair_solver_bundle)?;
     let (critic_manifest_bytes, critic_checkpoint) = decode_artifact_bundle(critic_bundle)?;
-    let solver = LoadedModularNoesis::load_bytes_flex(&solver_manifest_bytes, &solver_checkpoint)?;
+    let standalone_solver =
+        LoadedModularNoesis::load_bytes_flex(&standalone_manifest_bytes, &standalone_checkpoint)?;
+    let pair_solver =
+        LoadedModularNoesis::load_bytes_flex(&pair_solver_manifest_bytes, &pair_solver_checkpoint)?;
     let critic = LoadedModularNoesis::load_bytes_flex(&critic_manifest_bytes, &critic_checkpoint)?;
     validate_noesis_dimensions(
-        &solver,
+        &standalone_solver,
+        NoesisMechanism::Solver,
+        GRAPH_PATH_SCHEMA_ID,
+        GRAPH_PATH_CANDIDATE_WIDTH,
+    )?;
+    validate_noesis_dimensions(
+        &pair_solver,
         NoesisMechanism::Solver,
         GRAPH_PATH_SCHEMA_ID,
         GRAPH_PATH_CANDIDATE_WIDTH,
@@ -232,7 +256,7 @@ fn load_models(
         pair_contract.direction == NoesisMessageDirection::SolverCriticBidirectional,
         "graph evaluator requires bidirectional Solver/Critic message contract"
     );
-    pair_contract.validate(&solver.manifest, &critic.manifest)?;
+    pair_contract.validate(&pair_solver.manifest, &critic.manifest)?;
 
     let (praxis_manifest_bytes, praxis_checkpoint) = decode_jev_artifact_bundle(praxis_bundle)?;
     let praxis = LoadedJevArtifact::load_bytes(
@@ -249,7 +273,8 @@ fn load_models(
         "Praxis artifact does not implement the graph-path dispatch contract"
     );
     Ok(LoadedModels {
-        solver,
+        standalone_solver,
+        pair_solver,
         critic,
         praxis,
         pair_contract,
@@ -279,10 +304,9 @@ fn validate_noesis_dimensions(
 }
 
 fn run_solver_mode(model: &LoadedModularNoesis, task: &GraphPathTask) -> Result<ModeScore> {
-    let (path, _, _, resources) = run_solver(
+    let (path, _, resources) = run_solver(
         model,
         task,
-        None,
         &[0.0; GRAPH_PATH_MESSAGE_WIDTH],
         Resources::default(),
     )?;
@@ -290,10 +314,9 @@ fn run_solver_mode(model: &LoadedModularNoesis, task: &GraphPathTask) -> Result<
 }
 
 fn run_pair_mode(models: &LoadedModels, task: &GraphPathTask) -> Result<ModeScore> {
-    let (path, solver_state, solver_message, mut resources) = run_solver(
-        &models.solver,
+    let (path, solver_message, mut resources) = run_solver(
+        &models.pair_solver,
         task,
-        None,
         &[0.0; GRAPH_PATH_MESSAGE_WIDTH],
         Resources::default(),
     )?;
@@ -323,10 +346,9 @@ fn run_pair_mode(models: &LoadedModels, task: &GraphPathTask) -> Result<ModeScor
         let revise = control != 0;
         revise_request = Some(revise);
         if revise {
-            let (revised, _, _, after_retry) = run_solver(
-                &models.solver,
+            let (revised, _, after_retry) = run_solver(
+                &models.pair_solver,
                 task,
-                Some(solver_state),
                 &output.next_peer_message,
                 resources,
             )?;
@@ -367,10 +389,9 @@ fn run_dispatch_mode(models: &LoadedModels, task: &GraphPathTask) -> Result<Mode
     let proposal_name = format!("{:?}", proposal).to_ascii_lowercase();
     let (path, final_resources, critic_revision, selected) = match action {
         GraphExecutorAction::NativeSolver => {
-            let (path, _, _, resources) = run_solver(
-                &models.solver,
+            let (path, _, resources) = run_solver(
+                &models.standalone_solver,
                 task,
-                None,
                 &[0.0; GRAPH_PATH_MESSAGE_WIDTH],
                 resources,
             )?;
@@ -406,10 +427,9 @@ fn run_pair_mode_with_initial(
     task: &GraphPathTask,
     mut resources: Resources,
 ) -> Result<ModeScore> {
-    let (path, solver_state, solver_message, after_solver) = run_solver(
-        &models.solver,
+    let (path, solver_message, after_solver) = run_solver(
+        &models.pair_solver,
         task,
-        None,
         &[0.0; GRAPH_PATH_MESSAGE_WIDTH],
         resources,
     )?;
@@ -439,10 +459,9 @@ fn run_pair_mode_with_initial(
         let revise = control != 0;
         revise_request = Some(revise);
         if revise {
-            let (revised, _, _, after_retry) = run_solver(
-                &models.solver,
+            let (revised, _, after_retry) = run_solver(
+                &models.pair_solver,
                 task,
-                Some(solver_state),
                 &output.next_peer_message,
                 resources,
             )?;
@@ -464,20 +483,10 @@ fn run_pair_mode_with_initial(
 fn run_solver(
     model: &LoadedModularNoesis,
     task: &GraphPathTask,
-    previous_state: Option<cogfabric_jev_model::modular_noesis::ModularNoesisState>,
     initial_peer: &[f32],
     mut resources: Resources,
-) -> Result<(
-    Vec<usize>,
-    cogfabric_jev_model::modular_noesis::ModularNoesisState,
-    Vec<f32>,
-    Resources,
-)> {
-    let mut state = match previous_state {
-        Some(state) => state,
-        None => model.initialize_state(task.node_ids.clone())?,
-    };
-    let mut peer = initial_peer.to_vec();
+) -> Result<(Vec<usize>, Vec<f32>, Resources)> {
+    let mut last_peer_message = initial_peer.to_vec();
     let mut path = vec![task.start];
     let mut current = task.start;
     for _ in 0..task.node_ids.len() {
@@ -490,10 +499,10 @@ fn run_solver(
         }
         let max_steps = REASONING_STEPS.min(cycles as usize);
         let (input, mask) = task.model_input(current)?;
-        let output = model.infer_bounded(&mask, &peer, &input, state, max_steps, 0.0)?;
+        let state = model.initialize_state(task.node_ids.clone())?;
+        let output = model.infer_bounded(&mask, initial_peer, &input, state, max_steps, 0.0)?;
         resources.charge(1, u8::try_from(output.steps)?);
-        state = output.state;
-        peer = output.next_peer_message;
+        last_peer_message = output.next_peer_message;
         let offset = current * GRAPH_PATH_OUTPUT_WIDTH;
         let row = &output.candidate_logits[offset..offset + GRAPH_PATH_OUTPUT_WIDTH];
         let Some(next) = task.decode_route_step(current, &path, row)? else {
@@ -502,7 +511,7 @@ fn run_solver(
         path.push(next);
         current = next;
     }
-    Ok((path, state, peer, resources))
+    Ok((path, last_peer_message, resources))
 }
 
 fn score_mode(
@@ -666,6 +675,7 @@ mod tests {
         let report = evaluate(
             &snapshot,
             &solver,
+            &solver,
             &critic,
             &pair_contract,
             &praxis,
@@ -687,8 +697,61 @@ mod tests {
             );
         }
         assert!(!report.independent_evaluation);
-        assert_eq!(report.evaluator_execution, "standalone_rust_binary");
+        assert_eq!(report.evaluator_execution, "direct_rust_api");
         assert_eq!(report.map_sha256, sha256(map));
         assert_eq!(report.scenario_sha256, sha256(scenario));
+    }
+
+    #[test]
+    fn solver_route_matches_engine_fresh_state_and_fixed_peer_message_semantics() {
+        use cogfabric_jev_model::graph_path_schema::GraphPathTask;
+
+        let bundle = noesis_bundle(
+            NoesisMechanism::Solver,
+            GRAPH_PATH_SCHEMA_ID,
+            GRAPH_PATH_CANDIDATE_WIDTH,
+        );
+        let (manifest_bytes, checkpoint) = decode_artifact_bundle(&bundle).unwrap();
+        let model = LoadedModularNoesis::load_bytes_flex(&manifest_bytes, &checkpoint).unwrap();
+        let task = GraphPathTask {
+            node_ids: vec!["s".into(), "a".into(), "b".into(), "g".into()],
+            edges: vec![[0, 1], [0, 2], [1, 3], [2, 3]],
+            start: 0,
+            goal: 3,
+        };
+        let fixed_peer = [0.125_f32; GRAPH_PATH_MESSAGE_WIDTH];
+        let (actual_path, actual_last_message, actual_resources) =
+            run_solver(&model, &task, &fixed_peer, Resources::default()).unwrap();
+
+        let mut expected_path = vec![task.start];
+        let mut expected_last_message = fixed_peer.to_vec();
+        let mut expected_resources = Resources::default();
+        let mut current = task.start;
+        for _ in 0..task.node_ids.len() {
+            if current == task.goal {
+                break;
+            }
+            let (input, mask) = task.model_input(current).unwrap();
+            let state = model.initialize_state(task.node_ids.clone()).unwrap();
+            let output = model
+                .infer_bounded(&mask, &fixed_peer, &input, state, REASONING_STEPS, 0.0)
+                .unwrap();
+            expected_resources.charge(1, u8::try_from(output.steps).unwrap());
+            expected_last_message = output.next_peer_message;
+            let offset = current * GRAPH_PATH_OUTPUT_WIDTH;
+            let row = &output.candidate_logits[offset..offset + GRAPH_PATH_OUTPUT_WIDTH];
+            let Some(next) = task
+                .decode_route_step(current, &expected_path, row)
+                .unwrap()
+            else {
+                break;
+            };
+            expected_path.push(next);
+            current = next;
+        }
+        assert_eq!(actual_path, expected_path);
+        assert_eq!(actual_last_message, expected_last_message);
+        assert_eq!(actual_resources.calls, expected_resources.calls);
+        assert_eq!(actual_resources.cycles, expected_resources.cycles);
     }
 }

@@ -172,19 +172,33 @@ Moving AI supplies only map topology and endpoints; route availability and
 choice remain CGF-authored. CPU fixture coverage passes, and a real
 `8room_000` import produced 10 graph cases (snapshot SHA-256
 `043bd25fe1b76a8015b295f6ef4a516467a24b9ba04a19dc4ca1c7c32d4113d2`). The
-evaluator sets `independent_evaluation=false`, does not approve candidates, and
-has not yet been run against retained trained graph artifacts. It invokes the
-native artifacts directly and does not exercise Engine scheduling,
+evaluator sets `independent_evaluation=false` and grants no candidate
+approval. An independent code review found and confirmed correction of a route
+semantics mismatch: Engine resets Solver state per node and supplies the same
+input peer message to every step. The evaluator now matches that behavior, has
+a focused regression test, and accepts distinct standalone and pair Solver
+artifacts. A corrected run on the frozen 10-case snapshot used standalone
+Solver (seed 94421, 16 updates), pair Solver (seed 7101, 8 updates), Critic
+(seed 7102, 32 updates), and Praxis (seed 19, 8 updates). Outcomes were 6/10
+Solver-only, 5/10 Solver/Critic, and 6/10 Praxis dispatch; Praxis selected the
+standalone Solver on every case. Aggregate calls/cycles were 45/45, 171/171
+and 55/55, with every case within 32/64. Corrected report SHA-256:
+`5342ae0aa449924be80fbf5ca174afcc4214097eecf81d8bcd46cdce438fec06`.
+The earlier 4/10 report is superseded because it carried Solver state and
+messages differently from Engine. Same-runner held-out scores remain weak
+(standalone Solver 1/4, pair Solver 1/4, Critic 4/16, Praxis 1/4). These are
+wiring and outcome-evaluation evidence, not competence results. The harness
+invokes native artifacts directly and does not exercise Engine scheduling,
 cancellation, Store traces or process recovery. This work is separate from the
 Maze4x4 schema. Other Noesis roles still do not participate in ordinary Engine
 orchestration.
 
-**Next verifiable slice:** run the new evaluator against an exact retained
-graph Solver, graph Solver/Critic pair and graph Praxis artifact on a frozen
-external snapshot; record real call/cycle outcomes and preserve its
-non-promotion status. Then seek a reviewer outside the implementation path for
-the snapshot transformation and evaluator contract. Same-runner and
-project-authored reports remain non-independent.
+**Next verifiable slice:** add a hash-bound, append-only Store ledger for graph
+outcome reports if the existing candidate evaluation contracts can represent
+the distinct standalone Solver, pair Solver/Critic, Praxis artifacts, snapshot
+and evaluator pins without implying promotion authority. Continue to treat the
+corrected 6/10, 5/10 and 6/10 measurements as same-project outcomes only;
+same-runner and project-authored reports remain non-independent.
 The durable pair
 selection/reload path, revision exhaustion, active-task pinning, replacement
 and rollback are covered with fixture artifacts; all calls remain under the
