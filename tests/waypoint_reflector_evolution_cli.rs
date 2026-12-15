@@ -166,6 +166,15 @@ fn create_and_run_job(home: &Path, requirement_id: &str) -> Value {
 #[tokio::test]
 async fn real_waypoint_roles_train_from_gap_requirements_and_execute_with_exact_pins() {
     let home = TemporaryHome::new();
+    Config {
+        home: home.path().to_path_buf(),
+        interpret_goals: false,
+        max_calls: 32,
+        max_cycles: 16,
+        ..Config::default()
+    }
+    .save()
+    .unwrap();
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let runner = build_runner(&repository);
     let store = Store::open(&home.path().join("fabric.sqlite3")).unwrap();
@@ -402,5 +411,37 @@ async fn real_waypoint_roles_train_from_gap_requirements_and_execute_with_exact_
     assert_eq!(
         reflector_selection["selection"]["candidate_id"],
         reflector_candidate["id"]
+    );
+
+    let query = format!("waypoint6x6:{}", serde_json::to_string(&task).unwrap());
+    let ask_output = run(home.path(), &["ask", &query, "--mode", "deep"]);
+    let ask_result: Value = serde_json::from_slice(&ask_output.stdout).unwrap();
+    assert!(matches!(
+        ask_result["status"].as_str(),
+        Some("completed" | "rejected" | "exhausted")
+    ));
+    assert!(ask_result["calls"].as_u64().unwrap() <= 32);
+    assert!(ask_result["cycles"].as_u64().unwrap() <= 16);
+    let ask_trace = store.task(ask_result["task_id"].as_str().unwrap()).unwrap();
+    let ask_events = ask_trace["events"].as_array().unwrap();
+    let ask_advice = ask_events
+        .iter()
+        .find(|event| event["kind"] == "native_waypoint_reflector_advice")
+        .expect("Ask must reload and execute the selected trained Reflector");
+    assert_eq!(
+        ask_advice["payload"]["advice"]["candidate_id"],
+        reflector_candidate["id"]
+    );
+    assert_eq!(
+        ask_advice["payload"]["advice"]["selection_id"],
+        reflector_pin.id
+    );
+    let ask_verification = ask_events
+        .iter()
+        .find(|event| event["kind"] == "verification")
+        .expect("Ask result must be checked by the compiled route verifier");
+    assert_eq!(
+        ask_verification["payload"]["verified"].as_bool().unwrap(),
+        ask_result["status"] == "completed"
     );
 }

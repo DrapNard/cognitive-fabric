@@ -6572,8 +6572,10 @@ status. The run covers 16 Planner updates, 64 Reflector updates, and same-runner
 held-out reports over 8 and 32 examples respectively. These authored small
 splits and same-runner reports establish lifecycle and runtime wiring only;
 they do not demonstrate useful planning/reflection, generalization, or
-independent evaluation. The CLI Ask/Serve route remains separately unverified
-by this automated regression.
+independent evaluation. The same test also invokes the actual `cogfabric ask`
+entrypoint, which reloads both current selections from SQLite and records the
+trained Reflector selection in its advice trace. Server/Serve startup is not
+covered by this automated regression.
 
 ## Native selection and rollback history — 2026-12-12
 
