@@ -560,19 +560,24 @@ The previously proposed conventional-provider continuation is not a valid
 Noesis execution path: resource adapters reconstruct the deny-by-default
 reasoning policy, which grants provider-backed LLM generation only to the
 Language Interface. Tests must not bypass that boundary to make a mock Noesis
-continuation appear successful. The native Jev inference path already reserves
-declared resources, but its recurrent pair state is returned to the caller and
-is not yet integrated with the durable per-role session records.
+continuation appear successful. The native Jev inference path now has a durable
+coupled Praxis–Noesis checkpoint. Schema 39 pins both exact loaded artifacts and
+native selection revisions; one immediate transaction claims a
+revision-fenced cycle, and another atomically commits both recurrent states and
+bidirectional messages. A reopened Store resumes from the committed state
+without provider calls. Cancellation preserves the last completed checkpoint
+and marks the session interrupted; recovery requires explicit operator
+confirmation that no external effect occurred. The Engine integration also
+closes a session and verifies stale worker fencing.
 
-**Next verifiable slice:** add a durable native Praxis–Noesis session checkpoint
-that pins both exact artifacts and selection revisions, atomically claims one
-bounded cycle, commits both recurrent states and bidirectional messages, and
-can be reopened and resumed without provider calls. Verify stale-claim refusal,
-artifact/selection drift denial, cancellation state, and one resource lease per
-cycle. Keep declared host-memory accounting distinct from measured or enforced
-physical memory. This is the appropriate continuation path under the canonical
-architecture; the prior provider-backed test idea is deferred until the native
-session path exists.
+**Next verifiable slice:** expose the durable native pair lifecycle through the
+CLI and authenticated server, then integrate its one-cycle execution with the
+existing task resource lease and process supervision. Define automatic orphan
+recovery ownership so operator confirmation cannot race a live worker, and
+verify limits under server admission, cancellation, restart and concurrent
+requests. Keep declared host-memory accounting distinct from measured or
+enforced physical memory. This is a local experimental cognitive path; it does
+not make conventional provider-backed Noesis calls permissible.
 
 Evidence to advance: `src/resource_scheduler/{resident,admission,configured}.rs`,
 `src/residency/managed.rs`, `src/residency/lifecycle.rs`, `src/gpu/`,

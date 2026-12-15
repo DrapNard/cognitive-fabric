@@ -1,5 +1,26 @@
 # Current Rust implementation
 
+## Durable native Praxis–Noesis pair sessions — 2026-12-15
+
+Schema 39 adds an experimental coupled session checkpoint for the local native
+Jev path. A session pins both loaded Praxis and Noesis artifacts, including
+candidate and selection revisions when present. SQLite revision-fenced claims
+allow one active cycle; successful completion atomically stores both recurrent
+states and both directions of peer messaging. Engine can reopen the Store and
+resume from the last committed checkpoint without provider calls. Cancellation
+keeps that checkpoint and marks the session interrupted; explicit recovery
+increments the fence, and close is persisted.
+
+The focused Store, Engine reopen/cancel/recover, schema migration,
+configuration-restoration and strict Clippy checks passed. The full root
+`cargo test --all-targets` run aborted when
+`benchmarking::tests::workflow_checks_are_explicit_and_never_attest_held_out_review`
+overflowed its test-thread stack. The disposable Cargo build cache was cleared
+after the run. The lifecycle has no CLI/server endpoint or integration with
+task resource leases and process supervision yet; recovery still depends on an
+operator asserting that no external effect occurred. This is wiring evidence,
+not evidence of trained cognitive competence.
+
 ## Managed receipt resident-catalog binding — 2026-12-15
 
 Managed receipt format 3 now binds a load to the canonical resource-catalog

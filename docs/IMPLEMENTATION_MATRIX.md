@@ -10526,3 +10526,23 @@ documented above in the verification refresh. The real-input import used local
 `8room_000` map/scenario files. The trained-artifact report is a same-project
 run on cropped cardinal-only graphs; it is not independent evaluation, full
 Engine integration, or neural-safety evidence.
+
+## Durable native Praxis–Noesis pair sessions — Partial, 2026-12-15
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Persist an exact coupled native session identity | Implemented experimentally | Schema 39 and `src/store/jev_pair_sessions.rs` pin the loaded Praxis and Noesis model IDs, full bundle/checkpoint hashes, and optional candidate plus selection revision/action; validation rejects malformed or drifting pins | Session creation is available through Engine only; no CLI or server endpoint |
+| Claim and commit one bounded recurrent cycle atomically | Implemented experimentally | Immediate SQLite claim increments a revision fence; completion validates the exact next cycle, entity IDs and latent dimensions, and commits both role states plus both message directions in one transaction. Store tests cover single-writer claims, stale worker denial, exact-pin drift, atomic persistence and v38 migration | Existing task resource leases/process supervision are not attached to the session cycle |
+| Resume and recover safely | Partial | Engine integration creates a session, persists a cycle, drops and reopens Engine/Store, resumes from exact loaded artifacts, then exercises cancellation, explicit recovery and close. Interrupted sessions retain the last committed checkpoint; recovery increments the revision fence | Recovery relies on operator confirmation that no external effect occurred; no automatic supervisor ownership/lease proves the old worker is gone |
+| Enforce independent policy for the session lifecycle | Implemented experimentally | `jev.cognitive.session.{create,step,close,recover}` grants are individually authorized for `human-cli`; the cognitive path uses local native inference and does not authorize conventional provider calls | No CLI/server route or authenticated actor-scoped session grant; do not treat this as general Noesis workflow support |
+
+Focused validation on 2026-12-15 passed: `cargo fmt --all -- --check`,
+`cargo test --lib store::jev_pair_sessions::tests` (2 tests),
+`cargo test --lib experimental_jev_pair_runs_shared_artifacts_and_carries_bidirectional_state`
+(1 test), `cargo test --test restore_configuration` (1 test), and
+`cargo clippy --all-targets -- -D warnings`. The full `cargo test --all-targets`
+run did not pass: `benchmarking::tests::workflow_checks_are_explicit_and_never_attest_held_out_review`
+overflowed its test-thread stack and aborted the library test process. This run
+does not establish that the remaining targets passed. `cargo clean` then removed
+the 54.9-GiB local `target` build cache; source files and retained model
+artifacts were not removed.

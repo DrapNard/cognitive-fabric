@@ -22,6 +22,29 @@ struct ExperimentalJevModel {
     native_selection: Option<NativeSelectionIdentity>,
 }
 
+fn experimental_jev_role_pin(
+    model: &ExperimentalJevModel,
+) -> crate::store::jev_pair_sessions::JevRolePin {
+    crate::store::jev_pair_sessions::JevRolePin {
+        model_id: model.model.manifest.model_id.clone(),
+        artifact_sha256: model.artifact_sha256.clone(),
+        checkpoint_sha256: model.model.manifest.checkpoint_sha256.clone(),
+        native_candidate: model.native_candidate.as_ref().map(|(id, version)| {
+            crate::store::jev_pair_sessions::NativeCandidatePin {
+                id: id.clone(),
+                version: *version,
+            }
+        }),
+        native_selection: model.native_selection.as_ref().map(|selection| {
+            crate::store::jev_pair_sessions::NativeSelectionPin {
+                id: selection.id.clone(),
+                revision: selection.revision,
+                action: selection.action.clone(),
+            }
+        }),
+    }
+}
+
 #[derive(Clone)]
 struct LoadedNoesisMechanism {
     model: Arc<cogfabric_jev_model::modular_noesis::LoadedModularNoesis>,
@@ -208,6 +231,10 @@ pub struct ModularNoesisPairIdentity {
 pub struct ExperimentalJevPairOutcome {
     pub format_version: u16,
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_revision: Option<u32>,
     pub state: cogfabric_jev_model::PersistentCognitiveState,
     pub praxis: cogfabric_jev_model::CognitiveOutput,
     pub noesis: cogfabric_jev_model::CognitiveOutput,
@@ -4438,29 +4465,158 @@ impl Engine {
     where
         F: std::future::Future<Output = ()> + Send,
     {
+        self.infer_experimental_jev_pair_pinned(
+            praxis_observation,
+            noesis_observation,
+            state,
+            None,
+            None,
+            cancel,
+        )
+        .await
+    }
+
+    /// Create a durable coupled checkpoint for the exact loaded Praxis and
+    /// Noesis artifacts. Candidate selection and model loading stay operator
+    /// controlled; this grants only session storage authority.
+    pub fn create_experimental_jev_pair_session(
+        &self,
+        entity_ids: Vec<String>,
+    ) -> Result<crate::store::jev_pair_sessions::JevPairSession> {
+        crate::security::authorize("human-cli", "jev.cognitive.session.create")?;
+        let (praxis, noesis) = self.loaded_experimental_jev_pair()?;
+        let state = cogfabric_jev_model::PersistentCognitiveState::initialize_graph(
+            &praxis.model,
+            &noesis.model,
+            entity_ids,
+        )?;
+        let identity = crate::store::jev_pair_sessions::JevPairIdentity {
+            praxis: experimental_jev_role_pin(&praxis),
+            noesis: experimental_jev_role_pin(&noesis),
+        };
+        self.store.create_jev_pair_session(identity, state)
+    }
+
+    /// Execute and atomically persist one bounded local Praxis–Noesis cycle.
+    /// A failed cycle leaves the prior checkpoint intact and marks it
+    /// interrupted; recovery requires explicit operator approval because a
+    /// process may have stopped between inference and checkpoint commit.
+    pub async fn step_experimental_jev_pair_session<F>(
+        &self,
+        session_id: &str,
+        expected_revision: u32,
+        praxis_observation: Vec<f32>,
+        noesis_observation: Vec<f32>,
+        cancel: F,
+    ) -> Result<ExperimentalJevPairOutcome>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        crate::security::authorize("human-cli", "jev.cognitive.session.step")?;
+        let (praxis, noesis) = self.loaded_experimental_jev_pair()?;
+        let identity = crate::store::jev_pair_sessions::JevPairIdentity {
+            praxis: experimental_jev_role_pin(&praxis),
+            noesis: experimental_jev_role_pin(&noesis),
+        };
+        let claimed =
+            self.store
+                .claim_jev_pair_session(session_id, expected_revision, &identity)?;
+        let inference = self
+            .infer_experimental_jev_pair_pinned(
+                praxis_observation,
+                noesis_observation,
+                claimed.state.clone(),
+                Some(&identity),
+                Some((session_id, claimed.revision)),
+                cancel,
+            )
+            .await;
+        let mut outcome = match inference {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = self
+                    .store
+                    .interrupt_jev_pair_session(session_id, claimed.revision);
+                return Err(error);
+            }
+        };
+        let completed = match self
+            .store
+            .finish_jev_pair_session_step(&claimed, outcome.state.clone())
+        {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = self
+                    .store
+                    .interrupt_jev_pair_session(session_id, claimed.revision);
+                return Err(error);
+            }
+        };
+        outcome.session_id = Some(completed.id.clone());
+        outcome.session_revision = Some(completed.revision);
+        self.store.event(
+            &outcome.task_id,
+            "jev_pair_session_checkpoint",
+            "cognitive-fabric",
+            json!({
+                "format_version":1,
+                "session_id":completed.id,
+                "session_revision":completed.revision,
+                "cycle":completed.cycle,
+                "state_sha256":store::sha256(&serde_json::to_vec(&completed.state)?),
+                "praxis_artifact_sha256":completed.identity.praxis.artifact_sha256,
+                "noesis_artifact_sha256":completed.identity.noesis.artifact_sha256,
+                "external_effect":false,
+                "provider_calls":0,
+            }),
+        )?;
+        Ok(outcome)
+    }
+
+    fn loaded_experimental_jev_pair(&self) -> Result<(ExperimentalJevModel, ExperimentalJevModel)> {
+        let registry = self
+            .experimental_jev_models
+            .as_ref()
+            .context("Experimental Jev inference is not enabled on this Engine")?;
+        let models = registry
+            .read()
+            .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?;
+        Ok((
+            models
+                .get(&crate::jev::Role::Praxis)
+                .context("A Praxis artifact is required for cooperative inference")?
+                .clone(),
+            models
+                .get(&crate::jev::Role::Noesis)
+                .context("A Noesis artifact is required for cooperative inference")?
+                .clone(),
+        ))
+    }
+
+    async fn infer_experimental_jev_pair_pinned<F>(
+        &self,
+        praxis_observation: Vec<f32>,
+        noesis_observation: Vec<f32>,
+        state: cogfabric_jev_model::PersistentCognitiveState,
+        expected_identity: Option<&crate::store::jev_pair_sessions::JevPairIdentity>,
+        session: Option<(&str, u32)>,
+        cancel: F,
+    ) -> Result<ExperimentalJevPairOutcome>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
         self.cfg.validate()?;
         if self.cfg.max_calls < 2 || self.cfg.max_cycles == 0 {
             bail!("Praxis-Noesis cycle exceeds configured call or cycle limits")
         }
-        let (praxis, noesis) = {
-            let registry = self
-                .experimental_jev_models
-                .as_ref()
-                .context("Experimental Jev inference is not enabled on this Engine")?;
-            let models = registry
-                .read()
-                .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?;
-            (
-                models
-                    .get(&crate::jev::Role::Praxis)
-                    .context("A Praxis artifact is required for cooperative inference")?
-                    .clone(),
-                models
-                    .get(&crate::jev::Role::Noesis)
-                    .context("A Noesis artifact is required for cooperative inference")?
-                    .clone(),
-            )
+        let (praxis, noesis) = self.loaded_experimental_jev_pair()?;
+        let loaded_identity = crate::store::jev_pair_sessions::JevPairIdentity {
+            praxis: experimental_jev_role_pin(&praxis),
+            noesis: experimental_jev_role_pin(&noesis),
         };
+        if expected_identity.is_some_and(|expected| expected != &loaded_identity) {
+            bail!("Loaded Jev pair changed after the session was claimed")
+        }
         state.validate(&praxis.model, &noesis.model)?;
         if state.cycle >= self.cfg.max_cycles as u64 {
             bail!("Praxis-Noesis recurrent session exhausted its cycle budget")
@@ -4503,6 +4659,7 @@ impl Engine {
                 "cycle_limit":1,
                 "provider_calls":0,
                 "llm_slots_used":0,
+                "session_id":session.map(|(id, _)| id),
                 "verified":false,
             }),
         )?;
@@ -4562,6 +4719,8 @@ impl Engine {
                 "praxis_artifact_sha256":praxis.artifact_sha256,
                 "noesis_artifact_sha256":noesis.artifact_sha256,
                 "parallel_roles":true,
+                "session_id":session.map(|(id, _)| id),
+                "session_revision":session.map(|(_, revision)| revision),
                 "communication":"previous-cycle latent messages in both directions",
                 "external_effect":false,
             }),
@@ -4689,6 +4848,8 @@ impl Engine {
         Ok(ExperimentalJevPairOutcome {
             format_version: 1,
             task_id: task,
+            session_id: None,
+            session_revision: None,
             state: next_state,
             praxis: praxis_output,
             noesis: noesis_output,
@@ -12458,10 +12619,11 @@ mod execution_settings_tests {
 
     #[tokio::test]
     async fn experimental_jev_pair_runs_shared_artifacts_and_carries_bidirectional_state() {
-        let store = Arc::new(Store::in_memory().unwrap());
-        store::bootstrap(&store).unwrap();
         let root = std::env::temp_dir().join(format!("engine-jev-pair-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
+        let database = root.join("state.sqlite3");
+        let store = Arc::new(Store::open(&database).unwrap());
+        store::bootstrap(&store).unwrap();
         let device = cogfabric_jev_model::cpu_device();
         let praxis = cogfabric_jev_model::PraxisModel::new(8, 16, 4, 5, &device).unwrap();
         let noesis = cogfabric_jev_model::NoesisModel::new(6, 16, 4, &device).unwrap();
@@ -12508,7 +12670,7 @@ mod execution_settings_tests {
         paths.insert(crate::jev::Role::Praxis, praxis_path);
         paths.insert(crate::jev::Role::Noesis, noesis_path);
         let engine = Engine::new(Config::default(), store.clone())
-            .with_experimental_jev_artifacts(paths, true)
+            .with_experimental_jev_artifacts(paths.clone(), true)
             .unwrap();
         let result = engine
             .infer_experimental_jev_pair(
@@ -12544,6 +12706,112 @@ mod execution_settings_tests {
         assert!(events
             .iter()
             .any(|event| event["kind"] == "jev_pair_result"));
+
+        let session = engine
+            .create_experimental_jev_pair_session(vec!["root".into()])
+            .unwrap();
+        assert_eq!(session.revision, 0);
+        let durable_first = engine
+            .step_experimental_jev_pair_session(
+                &session.id,
+                0,
+                vec![0.1; 8],
+                vec![-0.2; 6],
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(durable_first.state.cycle, 1);
+        assert_eq!(
+            durable_first.session_id.as_deref(),
+            Some(session.id.as_str())
+        );
+        assert_eq!(durable_first.session_revision, Some(2));
+        drop(engine);
+        drop(store);
+
+        let reopened = Arc::new(Store::open(&database).unwrap());
+        let resumed_engine = Engine::new(Config::default(), reopened.clone())
+            .with_experimental_jev_artifacts(paths, true)
+            .unwrap();
+        let durable_second = resumed_engine
+            .step_experimental_jev_pair_session(
+                &session.id,
+                durable_first.session_revision.unwrap(),
+                vec![0.1; 8],
+                vec![-0.2; 6],
+                std::future::pending::<()>(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(durable_second.state.cycle, 2);
+        assert_eq!(durable_second.session_revision, Some(4));
+        let durable_task = reopened.task(&durable_second.task_id).unwrap();
+        let checkpoint = durable_task["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["kind"] == "jev_pair_session_checkpoint")
+            .unwrap();
+        assert_eq!(checkpoint["payload"]["session_id"], session.id);
+        assert_eq!(checkpoint["payload"]["cycle"], 2);
+        assert_eq!(checkpoint["payload"]["session_revision"], 4);
+        let persisted_state: String = reopened
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state_json FROM jev_pair_sessions WHERE id=?1",
+                [&session.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let persisted_state: cogfabric_jev_model::PersistentCognitiveState =
+            serde_json::from_str(&persisted_state).unwrap();
+        assert_eq!(persisted_state.cycle, 2);
+        for (persisted, returned) in persisted_state
+            .praxis_latent
+            .iter()
+            .chain(&persisted_state.noesis_latent)
+            .chain(&persisted_state.praxis_to_noesis)
+            .chain(&persisted_state.noesis_to_praxis)
+            .zip(
+                durable_second
+                    .state
+                    .praxis_latent
+                    .iter()
+                    .chain(&durable_second.state.noesis_latent)
+                    .chain(&durable_second.state.praxis_to_noesis)
+                    .chain(&durable_second.state.noesis_to_praxis),
+            )
+        {
+            assert!((persisted - returned).abs() < 1e-7);
+        }
+        assert!(resumed_engine
+            .step_experimental_jev_pair_session(
+                &session.id,
+                durable_second.session_revision.unwrap(),
+                vec![0.1; 8],
+                vec![-0.2; 6],
+                std::future::ready(()),
+            )
+            .await
+            .is_err());
+        let interrupted = reopened.inspect_jev_pair_session(&session.id).unwrap();
+        assert_eq!(interrupted.status, "interrupted");
+        assert_eq!(interrupted.state.cycle, 2);
+        reopened
+            .recover_jev_pair_session(&session.id, interrupted.revision, true)
+            .unwrap();
+        assert_eq!(
+            reopened
+                .inspect_jev_pair_session(&session.id)
+                .unwrap()
+                .status,
+            "active"
+        );
+        reopened.close_jev_pair_session(&session.id).unwrap();
+        drop(resumed_engine);
+        drop(reopened);
         let _ = std::fs::remove_dir_all(root);
     }
 

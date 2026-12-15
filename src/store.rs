@@ -16,6 +16,7 @@ mod agent_sessions_migration_tests;
 pub mod expert_requirements;
 pub mod graph_noesis_pairs;
 pub mod graph_outcome_evaluations;
+pub mod jev_pair_sessions;
 pub mod native_candidates;
 pub mod noesis_pair_candidates;
 pub mod noesis_pair_sessions;
@@ -64,7 +65,30 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 38;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 39;
+
+const JEV_PAIR_SESSIONS_SCHEMA_V39: &str = r#"
+CREATE TABLE jev_pair_sessions (
+ id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+ identity_json TEXT NOT NULL CHECK(length(CAST(identity_json AS BLOB)) BETWEEN 2 AND 8192),
+ state_json TEXT NOT NULL CHECK(length(CAST(state_json AS BLOB)) BETWEEN 2 AND 262144),
+ cycle INTEGER NOT NULL CHECK(cycle BETWEEN 0 AND 4096),
+ revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 1000000),
+ steps INTEGER NOT NULL CHECK(steps BETWEEN 0 AND 64),
+ status TEXT NOT NULL CHECK(status IN ('active','running','interrupted','closed')),
+ created REAL NOT NULL,
+ updated REAL NOT NULL
+);
+CREATE INDEX jev_pair_sessions_status_updated ON jev_pair_sessions(status,updated);
+CREATE TRIGGER jev_pair_sessions_quota BEFORE INSERT ON jev_pair_sessions
+WHEN (SELECT count(*) FROM jev_pair_sessions)>=4096
+ OR (SELECT coalesce(sum(length(identity_json)+length(state_json)),0) FROM jev_pair_sessions)+length(NEW.identity_json)+length(NEW.state_json)>67108864
+BEGIN SELECT RAISE(ABORT,'Jev pair session capacity exhausted'); END;
+CREATE TRIGGER jev_pair_sessions_update_quota BEFORE UPDATE OF identity_json,state_json ON jev_pair_sessions
+WHEN (SELECT coalesce(sum(length(identity_json)+length(state_json)),0) FROM jev_pair_sessions)-length(OLD.identity_json)-length(OLD.state_json)+length(NEW.identity_json)+length(NEW.state_json)>67108864
+BEGIN SELECT RAISE(ABORT,'Jev pair session capacity exhausted'); END;
+PRAGMA user_version=39;
+"#;
 
 const PRAXIS_EXTERNAL_EVALUATIONS_SCHEMA_V29: &str = r#"
 CREATE TABLE praxis_model_candidate_external_evaluations (
@@ -1986,6 +2010,22 @@ impl Store {
                 )?;
             } else {
                 tx.pragma_update(None, "user_version", 38)?;
+            }
+        }
+        if version < 39 {
+            let schema_objects: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='jev_pair_sessions'), (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='jev_pair_sessions_status_updated'), (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('jev_pair_sessions_quota','jev_pair_sessions_update_quota'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0) | (1, 1, 2)),
+                "Jev pair session schema migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0) {
+                tx.execute_batch(JEV_PAIR_SESSIONS_SCHEMA_V39)?;
+            } else {
+                tx.pragma_update(None, "user_version", 39)?;
             }
         }
         tx.commit()?;
