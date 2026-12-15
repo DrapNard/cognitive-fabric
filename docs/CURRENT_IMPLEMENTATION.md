@@ -6574,8 +6574,10 @@ splits and same-runner reports establish lifecycle and runtime wiring only;
 they do not demonstrate useful planning/reflection, generalization, or
 independent evaluation. The same test also invokes the actual `cogfabric ask`
 entrypoint, which reloads both current selections from SQLite and records the
-trained Reflector selection in its advice trace. Server/Serve startup is not
-covered by this automated regression.
+trained Reflector selection in its advice trace, then starts the actual
+`cogfabric-server` binary with both current selections and submits an
+authenticated `/v1/tasks` request. The Serve trace records the trained
+Reflector selection and leaves completion to the compiled route verifier.
 
 ## Native selection and rollback history — 2026-12-12
 

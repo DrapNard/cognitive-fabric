@@ -10,12 +10,27 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
+    net::TcpListener,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::Arc,
+    time::Duration,
 };
 use uuid::Uuid;
+
+const SERVER_API_KEY: &str = "waypoint-reflector-server-test-key-123456";
+
+struct ServerChild(Child);
+
+impl Drop for ServerChild {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
 
 struct TemporaryHome(PathBuf);
 
@@ -73,6 +88,60 @@ fn build_runner(repository: &Path) -> PathBuf {
     let metadata: Value = serde_json::from_slice(&metadata.stdout).unwrap();
     PathBuf::from(metadata["target_directory"].as_str().unwrap())
         .join("debug/noesis_role_objectives")
+}
+
+fn build_server(repository: &Path) -> PathBuf {
+    let manifest = repository.join("Cargo.toml");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = Command::new(&cargo)
+        .args(["build", "--manifest-path"])
+        .arg(&manifest)
+        .args(["-p", "cogfabric-server", "--bin", "cogfabric-server"])
+        .current_dir(repository)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "server build failed:\n{}\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let metadata = Command::new(cargo)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .current_dir(repository)
+        .output()
+        .unwrap();
+    assert!(metadata.status.success());
+    let metadata: Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    PathBuf::from(metadata["target_directory"].as_str().unwrap()).join("debug/cogfabric-server")
+}
+
+async fn server_ready(server: &mut ServerChild, base: &str) -> bool {
+    let client = reqwest::Client::new();
+    for _ in 0..120 {
+        if server.0.try_wait().unwrap().is_some() {
+            return false;
+        }
+        if client
+            .get(format!("{base}/v1/models"))
+            .bearer_auth(SERVER_API_KEY)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    false
 }
 
 fn run(home: &Path, args: &[&str]) -> std::process::Output {
@@ -443,5 +512,79 @@ async fn real_waypoint_roles_train_from_gap_requirements_and_execute_with_exact_
     assert_eq!(
         ask_verification["payload"]["verified"].as_bool().unwrap(),
         ask_result["status"] == "completed"
+    );
+
+    let server_binary = build_server(&repository);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut server = ServerChild(
+        Command::new(server_binary)
+            .env_clear()
+            .env("COGFABRIC_SERVER_API_KEY", SERVER_API_KEY)
+            .arg("--home")
+            .arg(home.path())
+            .arg("--bind")
+            .arg(address.to_string())
+            .arg("--native-noesis-current-selection")
+            .arg("waypoint.plan@planner")
+            .arg("--native-noesis-current-selection")
+            .arg("waypoint.reflect@reflector")
+            .arg("--approve-native-noesis-candidates")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let base = format!("http://{address}");
+    assert!(server_ready(&mut server, &base).await);
+    assert!(server.0.try_wait().unwrap().is_none());
+
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1/tasks"))
+        .bearer_auth(SERVER_API_KEY)
+        .json(&serde_json::json!({
+            "schema_version": 1,
+            "goal": query,
+            "mode": "deep"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let response_status = response.status();
+    let response_body = response.text().await.unwrap();
+    assert_eq!(response_status, reqwest::StatusCode::OK, "{response_body}");
+    let served_result: Value = serde_json::from_str(&response_body).unwrap();
+    assert!(matches!(
+        served_result["status"].as_str(),
+        Some("completed" | "rejected" | "exhausted")
+    ));
+    assert!(served_result["calls"].as_u64().unwrap() <= 32);
+    assert!(served_result["cycles"].as_u64().unwrap() <= 16);
+    let served_trace = store
+        .task(served_result["task_id"].as_str().unwrap())
+        .unwrap();
+    let served_events = served_trace["events"].as_array().unwrap();
+    let served_advice = served_events
+        .iter()
+        .find(|event| event["kind"] == "native_waypoint_reflector_advice")
+        .expect("Serve must load and execute the selected trained Reflector");
+    assert_eq!(
+        served_advice["payload"]["advice"]["candidate_id"],
+        reflector_candidate["id"]
+    );
+    assert_eq!(
+        served_advice["payload"]["advice"]["selection_id"],
+        reflector_pin.id
+    );
+    let served_verification = served_events
+        .iter()
+        .find(|event| event["kind"] == "verification")
+        .expect("Serve outcome must be checked by the compiled route verifier");
+    assert_eq!(
+        served_verification["payload"]["verified"]
+            .as_bool()
+            .unwrap(),
+        served_result["status"] == "completed"
     );
 }
