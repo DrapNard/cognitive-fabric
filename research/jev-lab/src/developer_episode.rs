@@ -1055,4 +1055,28 @@ mod tests {
             .remove("license");
         assert!(serde_json::from_value::<Dataset>(missing_provenance).is_err());
     }
+
+    #[test]
+    fn rejects_episode_missing_required_training_evidence() {
+        let original: Value = serde_json::from_slice(&dataset()).unwrap();
+        for field in [
+            "objective",
+            "source_context",
+            "steps",
+            "verification_outcomes",
+        ] {
+            let mut incomplete = original.clone();
+            incomplete["episodes"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            let error = prepare(&serde_json::to_vec(&incomplete).unwrap(), 42, 0.6, 0.2)
+                .err()
+                .expect("episode missing required training evidence must be rejected");
+            assert!(
+                error.to_string().contains("Parse episode dataset"),
+                "missing {field} should fail schema validation: {error:#}"
+            );
+        }
+    }
 }

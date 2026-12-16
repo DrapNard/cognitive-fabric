@@ -17,6 +17,28 @@ A tiny CPU CLI fixture trains and resumes the source stage. This verifies the
 acquisition-data-to-trainer handoff only; it does not demonstrate useful source
 understanding, code competence, or successful autonomous expert evolution.
 
+## Repository-disjoint developer-agent episode training — 2026-12-16
+
+Schema-v1/v2 episode preparation validates required source context, objectives,
+patches or other output targets, correlated tool calls/results, verifier
+outcomes, and curated repository-family provenance before deterministic
+repository-disjoint splitting. The `developer_training` CLI exposes `prepare`
+and delegates `train --` to the existing staged trainer. Episode training has
+joint encoder→Praxis↔Noesis→decoder gradients, configurable frozen stages,
+gradient accumulation, activation checkpointing, atomic model+Adam update
+checkpoints and exact split/training-setting resume identity. Aggregate context
+and generated-target byte bounds are checked for every split before training.
+CUDA admission uses physical `nvidia-smi` polling; each metadata process has a
+bounded timeout and output capture.
+
+Minimal fixtures exercise required-field rejection, staged and joint gradients,
+repository-disjoint training, and complete optimizer resume. The GPU path is
+not re-run in this change. Burn's current F16 mode has F32 loss accounting and
+static loss scaling, but lacks FP32 master weights and a dynamic scaler; the
+physical memory ceiling is monitored rather than allocator-enforced. These are
+implementation limits, and fixture training does not establish developer-agent
+competence.
+
 ## Modality-aware native session inputs — 2026-12-15
 
 `src/native_input.rs` defines versioned opaque-byte envelopes for source code,

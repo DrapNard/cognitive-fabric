@@ -32,6 +32,16 @@ const MAGIC: &[u8; 8] = b"CGFJNT01";
 const MAX_DATASET_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
 const TRAINER_REVISION: &str = "0.3.0";
+const DEFAULT_EPISODE_CONTEXT_BYTES: usize = 262_144;
+const DEFAULT_EPISODE_TARGET_BYTES: usize = 65_536;
+
+fn default_episode_context_bytes() -> usize {
+    DEFAULT_EPISODE_CONTEXT_BYTES
+}
+
+fn default_episode_target_bytes() -> usize {
+    DEFAULT_EPISODE_TARGET_BYTES
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -67,6 +77,12 @@ struct Args {
     gradient_accumulation: usize,
     #[arg(long, default_value_t = 1)]
     micro_batch_size: usize,
+    /// Maximum aggregate source/objective/tool-result bytes in one episode.
+    #[arg(long, default_value_t = DEFAULT_EPISODE_CONTEXT_BYTES)]
+    max_episode_context_bytes: usize,
+    /// Maximum teacher-forced output bytes in one episode.
+    #[arg(long, default_value_t = DEFAULT_EPISODE_TARGET_BYTES)]
+    max_episode_target_bytes: usize,
     #[arg(long, default_value_t = 1)]
     steps: usize,
     #[arg(long, default_value_t = 0.0003)]
@@ -158,6 +174,10 @@ struct CheckpointHeader {
     loss_scale_bits: u32,
     gradient_accumulation: usize,
     micro_batch_size: usize,
+    #[serde(default = "default_episode_context_bytes")]
+    max_episode_context_bytes: usize,
+    #[serde(default = "default_episode_target_bytes")]
+    max_episode_target_bytes: usize,
     completed_updates: usize,
     model_sha256: String,
     optimizer_sha256: String,
@@ -233,6 +253,8 @@ struct Report {
     activation_checkpointing: bool,
     gradient_accumulation: usize,
     micro_batch_size: usize,
+    max_episode_context_bytes: usize,
+    max_episode_target_bytes: usize,
     learning_rate: f64,
     seed: u64,
     dataset_objective: &'static str,
@@ -282,6 +304,48 @@ impl TrainingSplit {
             Self::DeveloperEpisodes(rows) => rows.len(),
             Self::SourceContinuation(_) => 0,
         }
+    }
+
+    fn validate_example_limits(&self, context_limit: usize, target_limit: usize) -> Result<()> {
+        match self {
+            Self::DeveloperEpisodes(rows) => {
+                for (index, episode) in rows.iter().enumerate() {
+                    let mut context_bytes = 0usize;
+                    let mut target_bytes = 0usize;
+                    for turn in &episode.turns {
+                        context_bytes = context_bytes
+                            .checked_add(turn.source_context.len())
+                            .and_then(|bytes| bytes.checked_add(turn.objective.len()))
+                            .and_then(|bytes| bytes.checked_add(turn.tool_result_context.len()))
+                            .context("episode context byte count overflow")?;
+                        target_bytes = target_bytes
+                            .checked_add(turn.output_target.len())
+                            .context("episode target byte count overflow")?;
+                    }
+                    ensure!(
+                        context_bytes <= context_limit,
+                        "episode {index} aggregate context is {context_bytes} bytes, above configured limit {context_limit}"
+                    );
+                    ensure!(
+                        target_bytes <= target_limit,
+                        "episode {index} aggregate target is {target_bytes} bytes, above configured limit {target_limit}"
+                    );
+                }
+            }
+            Self::SourceContinuation(rows) => {
+                for (index, example) in rows.iter().enumerate() {
+                    ensure!(
+                        example.prefix_utf8.len() <= context_limit,
+                        "source example {index} prefix exceeds configured context limit"
+                    );
+                    ensure!(
+                        example.target_utf8.len() <= target_limit,
+                        "source example {index} target exceeds configured target limit"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn repository_families(&self) -> BTreeSet<String> {
@@ -339,6 +403,11 @@ fn main() -> Result<()> {
         "steps must be in 1..=1000000"
     );
     ensure!(
+        (1..=16 * 1024 * 1024).contains(&args.max_episode_context_bytes)
+            && (1..=4 * 1024 * 1024).contains(&args.max_episode_target_bytes),
+        "episode context cap must be 1..=16777216 bytes and target cap 1..=4194304 bytes"
+    );
+    ensure!(
         args.learning_rate.is_finite() && args.learning_rate > 0.0,
         "learning-rate must be positive and finite"
     );
@@ -394,6 +463,12 @@ fn main() -> Result<()> {
         !train.is_empty() && !validation.is_empty() && !test.is_empty(),
         "train, validation and test splits must all be nonempty"
     );
+    for split in [&train, &validation, &test] {
+        split.validate_example_limits(
+            args.max_episode_context_bytes,
+            args.max_episode_target_bytes,
+        )?;
+    }
     validate_training_splits_disjoint(&train, &validation, &test)?;
     let hashes = (
         sha256(&train_raw),
@@ -495,6 +570,8 @@ fn main() -> Result<()> {
             loss_scale_bits: args.loss_scale.to_bits(),
             gradient_accumulation: args.gradient_accumulation,
             micro_batch_size: args.micro_batch_size,
+            max_episode_context_bytes: args.max_episode_context_bytes,
+            max_episode_target_bytes: args.max_episode_target_bytes,
             completed_updates: checkpoint.header.completed_updates,
             model_sha256: checkpoint.header.model_sha256.clone(),
             optimizer_sha256: checkpoint.header.optimizer_sha256.clone(),
@@ -618,6 +695,8 @@ fn main() -> Result<()> {
                 loss_scale_bits: args.loss_scale.to_bits(),
                 gradient_accumulation: args.gradient_accumulation,
                 micro_batch_size: args.micro_batch_size,
+                max_episode_context_bytes: args.max_episode_context_bytes,
+                max_episode_target_bytes: args.max_episode_target_bytes,
                 completed_updates: update + 1,
                 model_sha256: String::new(),
                 optimizer_sha256: String::new(),
@@ -681,6 +760,8 @@ fn main() -> Result<()> {
         activation_checkpointing: args.activation_checkpointing,
         gradient_accumulation: args.gradient_accumulation,
         micro_batch_size: args.micro_batch_size,
+        max_episode_context_bytes: args.max_episode_context_bytes,
+        max_episode_target_bytes: args.max_episode_target_bytes,
         learning_rate: args.learning_rate,
         seed: args.seed,
         dataset_objective: if args.stage == Stage::SourcePretrain {
@@ -924,6 +1005,49 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod episode_limit_tests {
+    use super::*;
+    use cogfabric_jev_lab::joint_developer_training::{DeveloperEpisode, DeveloperTurn};
+
+    #[test]
+    fn episode_caps_bound_aggregate_unroll_before_training() {
+        let split = TrainingSplit::DeveloperEpisodes(vec![DeveloperEpisode {
+            repository_id: "fixture/repo".into(),
+            outcome_label: 0,
+            turns: vec![
+                DeveloperTurn {
+                    source_context: b"source".to_vec(),
+                    objective: "goal".into(),
+                    tool_result_context: b"result".to_vec(),
+                    output_target: b"target".to_vec(),
+                    praxis_action: 0,
+                    noesis_candidate_features: vec![0.5],
+                    noesis_candidate_label: 0,
+                    noesis_control_label: 0,
+                    verification_succeeded: true,
+                },
+                DeveloperTurn {
+                    source_context: b"source".to_vec(),
+                    objective: "goal".into(),
+                    tool_result_context: b"result".to_vec(),
+                    output_target: b"target".to_vec(),
+                    praxis_action: 0,
+                    noesis_candidate_features: vec![0.5],
+                    noesis_candidate_label: 0,
+                    noesis_control_label: 0,
+                    verification_succeeded: true,
+                },
+            ],
+        }]);
+
+        // Per-turn records fit, but the episode's aggregate unroll is rejected.
+        assert!(split.validate_example_limits(32, 12).is_ok());
+        assert!(split.validate_example_limits(31, 12).is_err());
+        assert!(split.validate_example_limits(32, 11).is_err());
+    }
 }
 
 fn unscale_gradients<M: Module>(

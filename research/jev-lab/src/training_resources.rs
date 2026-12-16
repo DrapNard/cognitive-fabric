@@ -11,7 +11,8 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use std::{
     env,
-    process::Command,
+    io::{self, Read},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -22,6 +23,9 @@ use std::{
 
 const MAX_GPU_INDEX: u32 = 31;
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_COMMAND_OUTPUT_BYTES: usize = 4096;
+const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct CudaMemorySnapshot {
@@ -84,7 +88,8 @@ impl CudaAdmission {
 ///
 /// The training loop must call `check()` at bounded intervals; this module
 /// cannot interrupt arbitrary Burn kernels safely. Dropping the guard stops its
-/// poller and joins it.
+/// poller and joins it. Each physical query has a fixed subprocess deadline,
+/// so teardown waits at most one query deadline plus normal process cleanup.
 pub struct CudaVramMonitor {
     admission: CudaAdmission,
     initial_snapshot: CudaMemorySnapshot,
@@ -204,24 +209,113 @@ pub fn query_cuda_memory(gpu_index: u32) -> Result<CudaMemorySnapshot> {
         })
         .transpose()?;
     let selector = physical_cuda_selector(gpu_index, visible_devices)?;
-    let output = Command::new("nvidia-smi")
-        .args([
-            "--id",
-            &selector,
-            "--query-gpu=memory.total,memory.used,memory.free",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .context("Run nvidia-smi; physical CUDA admission requires NVIDIA driver tools")?;
+    let args = [
+        "--id",
+        &selector,
+        "--query-gpu=memory.total,memory.used,memory.free",
+        "--format=csv,noheader,nounits",
+    ];
+    let (status, stdout, stderr) =
+        run_bounded_command(Command::new("nvidia-smi").args(args), COMMAND_TIMEOUT)
+            .context("Run nvidia-smi; physical CUDA admission requires NVIDIA driver tools")?;
     ensure!(
-        output.status.success(),
+        status.success(),
         "nvidia-smi exited with status {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
+        status,
+        String::from_utf8_lossy(&stderr).trim()
     );
-    parse_nvidia_smi_memory(
-        &String::from_utf8(output.stdout).context("nvidia-smi output is not UTF-8")?,
-    )
+    let stdout = String::from_utf8(stdout).context("nvidia-smi output is not UTF-8")?;
+    parse_nvidia_smi_memory(&stdout)
+}
+
+/// Run a short metadata command without `Command::output`, which has no
+/// deadline. Both pipes are drained concurrently and bounded in retained
+/// memory. If the command times out, kill and reap it before returning so a
+/// monitoring thread cannot keep `CudaVramMonitor::drop` blocked forever.
+fn run_bounded_command(
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().context("spawn bounded metadata command")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("metadata command stdout unavailable")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("metadata command stderr unavailable")?;
+    let stdout_reader = spawn_bounded_reader(stdout);
+    let stderr_reader = spawn_bounded_reader(stderr);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Err(error) => {
+                let cleanup = terminate_and_reap(&mut child);
+                let _ = join_bounded_reader(stdout_reader);
+                let _ = join_bounded_reader(stderr_reader);
+                cleanup?;
+                return Err(error).context("poll metadata command");
+            }
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                terminate_and_reap(&mut child)?;
+                let _ = join_bounded_reader(stdout_reader);
+                let _ = join_bounded_reader(stderr_reader);
+                bail!("metadata command exceeded its {timeout:?} deadline");
+            }
+            Ok(None) => thread::sleep(PROCESS_POLL_INTERVAL),
+        }
+    };
+    let (stdout, stdout_overflow) = join_bounded_reader(stdout_reader)?;
+    let (stderr, stderr_overflow) = join_bounded_reader(stderr_reader)?;
+    ensure!(
+        !stdout_overflow && !stderr_overflow,
+        "metadata command output exceeded {MAX_COMMAND_OUTPUT_BYTES} bytes"
+    );
+    Ok((status, stdout, stderr))
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    mut reader: R,
+) -> JoinHandle<io::Result<(Vec<u8>, bool)>> {
+    thread::spawn(move || {
+        let mut retained = Vec::with_capacity(MAX_COMMAND_OUTPUT_BYTES.min(1024));
+        let mut overflow = false;
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = reader.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            let remaining = MAX_COMMAND_OUTPUT_BYTES.saturating_sub(retained.len());
+            let kept = remaining.min(read);
+            retained.extend_from_slice(&chunk[..kept]);
+            overflow |= kept < read;
+        }
+        Ok((retained, overflow))
+    })
+}
+
+fn join_bounded_reader(reader: JoinHandle<io::Result<(Vec<u8>, bool)>>) -> Result<(Vec<u8>, bool)> {
+    reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("metadata command output reader panicked"))?
+        .context("read metadata command output")
+}
+
+fn terminate_and_reap(child: &mut Child) -> Result<()> {
+    match child.kill() {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+        Err(error) => return Err(error).context("kill timed-out metadata command"),
+    }
+    child.wait().context("reap timed-out metadata command")?;
+    Ok(())
 }
 
 /// Resolve Burn's logical CUDA ordinal to the physical selector used by
@@ -396,5 +490,27 @@ mod tests {
         };
         assert_eq!(max_memory_snapshot(start, peak), peak);
         assert_eq!(max_memory_snapshot(peak, lower), peak);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_kills_and_reaps_a_timed_out_process() {
+        let start = Instant::now();
+        let result = run_bounded_command(
+            Command::new("sh").args(["-c", "exec sleep 2"]),
+            Duration::from_millis(50),
+        );
+        assert!(result.unwrap_err().to_string().contains("deadline"));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_rejects_excessive_output_without_retaining_it() {
+        let result = run_bounded_command(
+            Command::new("sh").args(["-c", "head -c 8192 /dev/zero"]),
+            Duration::from_secs(1),
+        );
+        assert!(result.unwrap_err().to_string().contains("output exceeded"));
     }
 }
