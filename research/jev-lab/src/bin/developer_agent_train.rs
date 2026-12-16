@@ -18,19 +18,18 @@ use cogfabric_jev_lab::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-#[cfg(feature = "cuda")]
-use std::time::Duration;
 use std::{
     fs,
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const MAGIC: &[u8; 8] = b"CGFJNT01";
 const MAX_DATASET_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
-const TRAINER_REVISION: &str = "0.2.0";
+const TRAINER_REVISION: &str = "0.3.0";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -107,6 +106,9 @@ struct Args {
     /// Initialize model weights from a prior stage checkpoint; optimizer is reset.
     #[arg(long)]
     init_from: Option<PathBuf>,
+    /// Pause at optimizer checkpoint boundaries while shared native inference is active.
+    #[arg(long)]
+    inference_demand_directory: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize, Deserialize)]
@@ -156,6 +158,7 @@ struct CheckpointHeader {
     completed_updates: usize,
     model_sha256: String,
     optimizer_sha256: String,
+    inference_demand_directory: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -238,6 +241,8 @@ struct Report {
     validation_loss: f64,
     test_loss: f64,
     gpu_memory: Option<GpuMemoryReport>,
+    inference_yield_count: u64,
+    inference_yield_elapsed_millis: u64,
     learned_competence_claimed: bool,
 }
 
@@ -281,6 +286,15 @@ fn main() -> Result<()> {
         !(args.resume && args.init_from.is_some()),
         "--resume and --init-from are mutually exclusive"
     );
+
+    let inference_demand_directory = args
+        .inference_demand_directory
+        .as_deref()
+        .map(canonical_inference_demand_directory)
+        .transpose()?;
+    let inference_demand_identity = inference_demand_directory
+        .as_ref()
+        .map(|directory| directory.to_string_lossy().into_owned());
 
     let train_raw = read_bounded(&args.train, MAX_DATASET_BYTES)?;
     let validation_raw = read_bounded(&args.validation, MAX_DATASET_BYTES)?;
@@ -394,6 +408,7 @@ fn main() -> Result<()> {
             completed_updates: checkpoint.header.completed_updates,
             model_sha256: checkpoint.header.model_sha256.clone(),
             optimizer_sha256: checkpoint.header.optimizer_sha256.clone(),
+            inference_demand_directory: inference_demand_identity.clone(),
         };
         ensure!(
             checkpoint.header == expected,
@@ -424,6 +439,8 @@ fn main() -> Result<()> {
     }
     fs::create_dir_all(&args.output)?;
 
+    let mut inference_yield_count = 0u64;
+    let mut inference_yield_elapsed = Duration::ZERO;
     for update in completed..args.steps {
         let mut accumulator = GradientsAccumulator::new();
         let batch_size = args.gradient_accumulation * args.micro_batch_size;
@@ -468,12 +485,19 @@ fn main() -> Result<()> {
             let gradients = GradientsParams::from_grads(raw_gradients, &model);
             accumulator.accumulate(&model, gradients);
         }
+        // Validate every optimizer update before Adam can mutate parameters or
+        // the recoverable checkpoint. F32 does not need scaling, but it still
+        // needs the same finite-gradient guard as mixed precision.
         let gradients = accumulator.grads();
-        let gradients = if args.precision == Precision::F16Mixed {
-            unscale_gradients(&model, gradients, args.loss_scale)?
-        } else {
-            gradients
-        };
+        let gradients = unscale_gradients(
+            &model,
+            gradients,
+            if args.precision == Precision::F16Mixed {
+                args.loss_scale
+            } else {
+                1.0
+            },
+        )?;
         model = optimizer.step(args.learning_rate, model, gradients);
         save_checkpoint(
             &checkpoint_path,
@@ -502,8 +526,15 @@ fn main() -> Result<()> {
                 completed_updates: update + 1,
                 model_sha256: String::new(),
                 optimizer_sha256: String::new(),
+                inference_demand_directory: inference_demand_identity.clone(),
             },
         )?;
+        if let Some(directory) = &inference_demand_directory {
+            if let Some(elapsed) = yield_for_inference_demand(directory)? {
+                inference_yield_count = inference_yield_count.saturating_add(1);
+                inference_yield_elapsed = inference_yield_elapsed.saturating_add(elapsed);
+            }
+        }
         #[cfg(feature = "cuda")]
         if let Some(monitor) = &monitor {
             monitor.check()?;
@@ -566,6 +597,9 @@ fn main() -> Result<()> {
         validation_loss,
         test_loss,
         gpu_memory,
+        inference_yield_count,
+        inference_yield_elapsed_millis: u64::try_from(inference_yield_elapsed.as_millis())
+            .unwrap_or(u64::MAX),
         learned_competence_claimed: false,
     };
     write_atomic(
@@ -625,6 +659,31 @@ fn validate_repository_disjoint(
         "repository identities overlap between validation and test"
     );
     Ok(())
+}
+
+fn canonical_inference_demand_directory(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        !path.as_os_str().is_empty() && path.as_os_str().len() <= 4096,
+        "inference-demand-directory must be a non-empty path no longer than 4096 bytes"
+    );
+    // This uses the shared helper's symlink, permission, marker-count, and stale
+    // marker checks before pinning the canonical directory identity.
+    cogfabric_jev_model::training_control::inference_is_active(path)?;
+    let canonical = fs::canonicalize(path).context("Resolve inference-demand-directory")?;
+    ensure!(
+        canonical.as_os_str().len() <= 4096,
+        "canonical inference-demand-directory exceeds 4096 bytes"
+    );
+    Ok(canonical)
+}
+
+fn yield_for_inference_demand(directory: &Path) -> Result<Option<Duration>> {
+    if !cogfabric_jev_model::training_control::inference_is_active(directory)? {
+        return Ok(None);
+    }
+    let start = Instant::now();
+    cogfabric_jev_model::training_control::wait_until_inference_idle(directory)?;
+    Ok(Some(start.elapsed()))
 }
 
 struct Checkpoint {
@@ -810,6 +869,8 @@ impl ModuleVisitor for GradientUnscaler<'_> {
 mod tests {
     use super::*;
     use burn::tensor::TensorData;
+    use cogfabric_jev_model::training_control::InferenceDemandLease;
+    use std::{os::unix::fs::PermissionsExt, sync::mpsc, thread, time::Duration};
 
     #[test]
     fn fixed_loss_scale_is_removed_from_parameter_gradients() {
@@ -845,20 +906,77 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_unscaled_gradients_are_rejected_before_update() {
+    fn non_finite_gradients_are_rejected_before_update_in_f32_and_mixed_precision() {
         let device = Device::flex().autodiff();
         let model = LinearConfig::new(2, 1).init(&device);
         let input = Tensor::<2>::from_data(TensorData::new(vec![0.25f32, -0.5], [1, 2]), &device);
         let target = Tensor::<2>::from_data(TensorData::new(vec![0.75f32], [1, 1]), &device);
-        let loss = (model.forward(input) - target).powf_scalar(2.0).mean();
-        let mut gradients = GradientsParams::from_grads(loss.backward(), &model);
-        gradients.remove::<2>(model.weight.id);
-        gradients.register(
-            model.weight.id,
-            Tensor::<2>::from_data(TensorData::new(vec![f32::NAN, 1.0], [1, 2]), &device),
-        );
+        for loss_scale in [1.0, 128.0] {
+            let loss = (model.forward(input.clone()) - target.clone())
+                .powf_scalar(2.0)
+                .mean();
+            let mut gradients = GradientsParams::from_grads(loss.clone().backward(), &model);
+            gradients.remove::<2>(model.weight.id);
+            gradients.register(
+                model.weight.id,
+                Tensor::<2>::from_data(TensorData::new(vec![f32::NAN, 1.0], [1, 2]), &device),
+            );
 
-        let error = unscale_gradients(&model, gradients, 128.0).unwrap_err();
-        assert!(error.to_string().contains("non-finite unscaled gradient"));
+            let error = unscale_gradients(&model, gradients, loss_scale).unwrap_err();
+            assert!(error.to_string().contains("non-finite unscaled gradient"));
+        }
+    }
+
+    #[test]
+    fn inference_demand_waits_only_after_checkpoint_publication() {
+        let root = std::env::temp_dir().join(format!(
+            "cgf-joint-training-yield-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = root.join("inference-demand");
+        let lease = InferenceDemandLease::acquire(&directory).unwrap();
+        let checkpoint = root.join("checkpoint");
+        let worker_directory = directory.clone();
+        let worker_checkpoint = checkpoint.clone();
+        let (published_tx, published_rx) = mpsc::channel();
+        let (resumed_tx, resumed_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            fs::write(worker_checkpoint, b"complete optimizer checkpoint").unwrap();
+            published_tx.send(()).unwrap();
+            let elapsed = yield_for_inference_demand(&worker_directory).unwrap();
+            resumed_tx.send(elapsed).unwrap();
+        });
+
+        published_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            fs::read(&checkpoint).unwrap(),
+            b"complete optimizer checkpoint"
+        );
+        assert!(resumed_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(lease);
+        let elapsed = resumed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(elapsed.is_some_and(|duration| duration >= Duration::from_millis(75)));
+        worker.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inference_demand_identity_requires_private_real_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "cgf-joint-training-demand-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let directory = root.join("demand");
+        let canonical = canonical_inference_demand_directory(&directory).unwrap();
+        assert_eq!(canonical, fs::canonicalize(&directory).unwrap());
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(canonical_inference_demand_directory(&directory).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }
