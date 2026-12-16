@@ -13,7 +13,7 @@ use cogfabric_jev_lab::training_resources::CudaAdmission;
 #[cfg(feature = "cuda")]
 use cogfabric_jev_lab::training_resources::CudaVramMonitor;
 use cogfabric_jev_lab::{
-    developer_episode::load_training_episodes,
+    developer_episode::load_training_episodes_bytes,
     joint_developer_training::{JointDeveloperModel, JointModelConfig, ModuleTrainability},
 };
 use serde::{Deserialize, Serialize};
@@ -299,9 +299,12 @@ fn main() -> Result<()> {
     let train_raw = read_bounded(&args.train, MAX_DATASET_BYTES)?;
     let validation_raw = read_bounded(&args.validation, MAX_DATASET_BYTES)?;
     let test_raw = read_bounded(&args.test, MAX_DATASET_BYTES)?;
-    let train = load_training_episodes(&args.train)?;
-    let validation = load_training_episodes(&args.validation)?;
-    let test = load_training_episodes(&args.test)?;
+    // Hash and parse the exact same bounded buffers. Reopening paths here
+    // would allow a concurrent file replacement to make checkpoint hashes
+    // describe different data from the episodes consumed by the trainer.
+    let train = load_training_episodes_bytes(&train_raw)?;
+    let validation = load_training_episodes_bytes(&validation_raw)?;
+    let test = load_training_episodes_bytes(&test_raw)?;
     ensure!(
         !train.is_empty() && !validation.is_empty() && !test.is_empty(),
         "train, validation and test splits must all be nonempty"

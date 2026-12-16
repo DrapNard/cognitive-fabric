@@ -335,8 +335,18 @@ pub fn load_training_episodes(
     path: &Path,
 ) -> Result<Vec<crate::joint_developer_training::DeveloperEpisode>> {
     let bytes = read_bounded(path, MAX_DATASET_BYTES).context("Read developer episode split")?;
+    load_training_episodes_bytes(&bytes)
+}
+
+/// Parse and validate a split from the exact bytes already read by a caller.
+/// Training runners can hash these bytes and consume this parsed value without
+/// reopening a mutable pathname between provenance hashing and training.
+pub fn load_training_episodes_bytes(
+    bytes: &[u8],
+) -> Result<Vec<crate::joint_developer_training::DeveloperEpisode>> {
+    ensure!(bytes.len() <= MAX_DATASET_BYTES, "dataset exceeds 256 MiB");
     let dataset: Dataset =
-        serde_json::from_slice(&bytes).context("Parse developer episode split")?;
+        serde_json::from_slice(bytes).context("Parse developer episode split")?;
     ensure!(
         matches!(dataset.schema_version, 1 | 2),
         "unsupported episode schema version"
