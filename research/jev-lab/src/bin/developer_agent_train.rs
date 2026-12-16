@@ -382,6 +382,20 @@ impl TrainingSplit {
     }
 }
 
+fn load_training_split(
+    bytes: &[u8],
+    stage: Stage,
+    split_name: &str,
+) -> Result<(TrainingSplit, String)> {
+    let digest = sha256(bytes);
+    let split = if stage == Stage::SourcePretrain {
+        TrainingSplit::SourceContinuation(load_source_examples_bytes(bytes, split_name)?)
+    } else {
+        TrainingSplit::DeveloperEpisodes(load_training_episodes_bytes(bytes)?)
+    };
+    Ok((split, digest))
+}
+
 #[derive(Serialize)]
 struct GpuMemoryReport {
     gpu_index: u32,
@@ -443,22 +457,10 @@ fn main() -> Result<()> {
     // Hash and parse the exact same bounded buffers. Reopening paths here
     // would allow a concurrent file replacement to make checkpoint hashes
     // describe different data from the episodes consumed by the trainer.
-    let (train, validation, test) = if args.stage == Stage::SourcePretrain {
-        (
-            TrainingSplit::SourceContinuation(load_source_examples_bytes(&train_raw, "train")?),
-            TrainingSplit::SourceContinuation(load_source_examples_bytes(
-                &validation_raw,
-                "validation",
-            )?),
-            TrainingSplit::SourceContinuation(load_source_examples_bytes(&test_raw, "test")?),
-        )
-    } else {
-        (
-            TrainingSplit::DeveloperEpisodes(load_training_episodes_bytes(&train_raw)?),
-            TrainingSplit::DeveloperEpisodes(load_training_episodes_bytes(&validation_raw)?),
-            TrainingSplit::DeveloperEpisodes(load_training_episodes_bytes(&test_raw)?),
-        )
-    };
+    let (train, train_sha256) = load_training_split(&train_raw, args.stage, "train")?;
+    let (validation, validation_sha256) =
+        load_training_split(&validation_raw, args.stage, "validation")?;
+    let (test, test_sha256) = load_training_split(&test_raw, args.stage, "test")?;
     ensure!(
         !train.is_empty() && !validation.is_empty() && !test.is_empty(),
         "train, validation and test splits must all be nonempty"
@@ -470,11 +472,7 @@ fn main() -> Result<()> {
         )?;
     }
     validate_training_splits_disjoint(&train, &validation, &test)?;
-    let hashes = (
-        sha256(&train_raw),
-        sha256(&validation_raw),
-        sha256(&test_raw),
-    );
+    let hashes = (train_sha256, validation_sha256, test_sha256);
     let config = JointModelConfigWire::from(&args);
 
     #[cfg(feature = "cuda")]
@@ -1011,6 +1009,80 @@ fn sha256(bytes: &[u8]) -> String {
 mod episode_limit_tests {
     use super::*;
     use cogfabric_jev_lab::joint_developer_training::{DeveloperEpisode, DeveloperTurn};
+
+    fn episode_split(repository_id: &str) -> Vec<u8> {
+        let source = "fn value() { 1 }";
+        let output = "fn value() { 2 }";
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 2,
+            "episodes": [{
+                "episode_id": format!("episode-{repository_id}"),
+                "repository": {
+                    "repository_id": repository_id,
+                    "url": format!("https://example.test/{repository_id}"),
+                    "commit": "deadbeef",
+                    "license": "MIT",
+                    "source_sha256": "a".repeat(64),
+                    "dataset_id": "hash-race-fixture"
+                },
+                "objective": "Change the returned value",
+                "source_context": [{
+                    "path": "src/lib.rs",
+                    "language": "rust",
+                    "content": source,
+                    "sha256": sha256(source.as_bytes())
+                }],
+                "steps": [{
+                    "step_id": "step-1",
+                    "input_text": "Change the returned value",
+                    "agent_request_messages": [],
+                    "agent_trace_provenance": null,
+                    "tool_results": [],
+                    "target_text": null,
+                    "target_code": output,
+                    "target_patch": null,
+                    "target_tool_call": null,
+                    "target_tool_calls": [],
+                    "praxis_action": 0,
+                    "noesis_candidate_features": [0.25, 0.75],
+                    "noesis_candidate_label": 0,
+                    "noesis_control_label": 0,
+                    "verification_succeeded": true
+                }],
+                "verification_outcomes": [],
+                "compiled_verification": {
+                    "final_step_id": "step-1",
+                    "final_target_kind": "code",
+                    "checker": "fixture.checker",
+                    "criterion": null,
+                    "result_sha256": sha256(output.as_bytes()),
+                    "verification_event_sha256": "b".repeat(64)
+                },
+                "outcome": "success"
+            }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn training_split_hash_and_examples_use_the_same_captured_bytes() {
+        let path =
+            std::env::temp_dir().join(format!("cgf-pinned-split-{}.json", uuid::Uuid::new_v4()));
+        let captured = episode_split("captured-repository");
+        let replacement = episode_split("replacement-repository");
+        fs::write(&path, &captured).unwrap();
+        let bounded = read_bounded(&path, MAX_DATASET_BYTES).unwrap();
+        fs::write(&path, &replacement).unwrap();
+
+        let (split, digest) = load_training_split(&bounded, Stage::Joint, "train").unwrap();
+        assert_eq!(digest, sha256(&captured));
+        let TrainingSplit::DeveloperEpisodes(episodes) = split else {
+            panic!("joint stage must load developer episodes")
+        };
+        assert_eq!(episodes[0].repository_id, "captured-repository");
+        assert_ne!(digest, sha256(&replacement));
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn episode_caps_bound_aggregate_unroll_before_training() {
