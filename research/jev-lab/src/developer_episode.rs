@@ -351,6 +351,11 @@ pub fn load_training_episodes(
             .collect::<Result<Vec<_>>>()?;
         converted.push(crate::joint_developer_training::DeveloperEpisode {
             repository_id: episode.repository.repository_id.clone(),
+            outcome_label: match episode.outcome {
+                EpisodeOutcome::Success => 0,
+                EpisodeOutcome::Partial => 1,
+                EpisodeOutcome::Failure => 2,
+            },
             turns,
         });
     }
@@ -798,6 +803,36 @@ mod tests {
         assert!(!repo_a.turns[1].output_target.is_empty());
         assert!(!repo_a.turns[2].tool_result_context.is_empty());
         assert!(repo_a.turns[2].verification_succeeded);
+        assert_eq!(repo_a.outcome_label, 0);
+    }
+
+    #[test]
+    fn loader_preserves_partial_and_failure_outcomes_as_supervision() {
+        let mut data: Dataset = serde_json::from_slice(&dataset()).unwrap();
+        data.episodes[2].outcome = EpisodeOutcome::Partial;
+        data.episodes[3].outcome = EpisodeOutcome::Failure;
+        let bytes = serde_json::to_vec(&data).unwrap();
+        let path = std::env::temp_dir().join(format!("cgf-outcomes-{}.json", sha256(&bytes)));
+        fs::write(&path, bytes).unwrap();
+        let loaded = load_training_episodes(&path).unwrap();
+        fs::remove_file(path).unwrap();
+
+        assert_eq!(
+            loaded
+                .iter()
+                .find(|episode| episode.repository_id == "repo-b")
+                .unwrap()
+                .outcome_label,
+            1
+        );
+        assert_eq!(
+            loaded
+                .iter()
+                .find(|episode| episode.repository_id == "repo-c")
+                .unwrap()
+                .outcome_label,
+            2
+        );
     }
 
     #[test]

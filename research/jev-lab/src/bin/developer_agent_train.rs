@@ -30,7 +30,7 @@ use std::{
 const MAGIC: &[u8; 8] = b"CGFJNT01";
 const MAX_DATASET_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
-const TRAINER_REVISION: &str = "0.1.0";
+const TRAINER_REVISION: &str = "0.2.0";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -341,6 +341,10 @@ fn main() -> Result<()> {
     let mut model = JointDeveloperModel::new(model_config, &device)?;
     if let Some(path) = &args.init_from {
         let source = read_checkpoint(path)?;
+        ensure!(
+            source.header.trainer_revision == TRAINER_REVISION,
+            "stage initialization checkpoint trainer revision is incompatible"
+        );
         ensure!(
             source.header.config == config,
             "stage initialization checkpoint model dimensions do not match"

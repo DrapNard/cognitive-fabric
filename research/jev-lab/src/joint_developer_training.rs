@@ -23,6 +23,7 @@ use cogfabric_jev_model::{
 const MAX_EPISODE_TURNS: usize = 64;
 const MAX_TURN_CONTEXT_BYTES: usize = 64 * 1024;
 const MAX_TURN_TARGET_BYTES: usize = 16 * 1024;
+const EPISODE_OUTCOME_CLASSES: usize = 3;
 
 #[derive(Clone, Copy, Debug)]
 pub struct JointModelConfig {
@@ -88,6 +89,8 @@ impl ModuleTrainability {
 #[derive(Clone, Debug)]
 pub struct DeveloperEpisode {
     pub repository_id: String,
+    /// success=0, partial=1, failure=2, derived from the verified episode record.
+    pub outcome_label: usize,
     pub turns: Vec<DeveloperTurn>,
 }
 
@@ -116,6 +119,7 @@ pub struct JointDeveloperModel {
     praxis_to_noesis_peer: Linear,
     joint_to_decoder: Linear,
     verifier: Linear,
+    episode_outcome: Linear,
     #[module(skip)]
     config: JointModelConfig,
 }
@@ -127,6 +131,7 @@ pub struct JointEpisodeLoss {
     pub noesis_control: Tensor<1>,
     pub decoder_bytes: Tensor<1>,
     pub verification: Tensor<1>,
+    pub episode_outcome: Tensor<1>,
     pub turns: usize,
 }
 
@@ -188,6 +193,11 @@ impl JointDeveloperModel {
                 1,
             )
             .init(device),
+            episode_outcome: LinearConfig::new(
+                config.encoder_width + config.praxis_hidden_width + config.noesis_hidden_width,
+                EPISODE_OUTCOME_CLASSES,
+            )
+            .init(device),
             config,
         })
     }
@@ -242,6 +252,11 @@ impl JointDeveloperModel {
         } else {
             self.verifier.freeze()
         };
+        self.episode_outcome = if trainable.encoder || trainable.praxis || trainable.noesis {
+            self.episode_outcome.unfreeze()
+        } else {
+            self.episode_outcome.freeze()
+        };
         self
     }
 
@@ -259,6 +274,7 @@ impl JointDeveloperModel {
         let noesis_loss = CrossEntropyLossConfig::new().init(device);
         let control_loss = CrossEntropyLossConfig::new().init(device);
         let byte_loss = CrossEntropyLossConfig::new().init(device);
+        let episode_outcome_loss = CrossEntropyLossConfig::new().init(device);
         let verification_loss = BinaryCrossEntropyLossConfig::new()
             .with_logits(true)
             .init(device);
@@ -273,6 +289,7 @@ impl JointDeveloperModel {
         let mut control_losses = Vec::new();
         let mut decoder_losses = Vec::new();
         let mut verifier_losses = Vec::new();
+        let mut final_joint = None;
 
         for turn in &episode.turns {
             let source = turn_context(turn);
@@ -330,6 +347,7 @@ impl JointDeveloperModel {
                 vec![encoded.clone(), praxis_state.clone(), noesis_latent.clone()],
                 1,
             );
+            final_joint = Some(joint.clone());
             let decoder_condition = self.joint_to_decoder.forward(joint.clone());
             verifier_losses.push(verification_loss.forward(
                 self.verifier.forward(joint).cast(FloatDType::F32),
@@ -369,11 +387,21 @@ impl JointDeveloperModel {
         let control = mean(control_losses);
         let decoder = mean(decoder_losses);
         let verification = mean(verifier_losses);
+        let episode_outcome = episode_outcome_loss.forward(
+            self.episode_outcome
+                .forward(final_joint.expect("validated non-empty episode"))
+                .cast(FloatDType::F32),
+            Tensor::<1, Int>::from_data(
+                TensorData::new(vec![episode.outcome_label as i32], [1]),
+                device,
+            ),
+        );
         let total = action.clone()
             + candidate.clone()
             + control.clone()
             + decoder.clone()
-            + verification.clone();
+            + verification.clone()
+            + episode_outcome.clone();
         Ok(JointEpisodeLoss {
             total,
             praxis_action: action,
@@ -381,6 +409,7 @@ impl JointDeveloperModel {
             noesis_control: control,
             decoder_bytes: decoder,
             verification,
+            episode_outcome,
             turns: episode.turns.len(),
         })
     }
@@ -414,6 +443,10 @@ fn validate_episode(episode: &DeveloperEpisode, config: &JointModelConfig) -> Re
     ensure!(
         !episode.repository_id.trim().is_empty(),
         "episode requires repository identity"
+    );
+    ensure!(
+        episode.outcome_label < EPISODE_OUTCOME_CLASSES,
+        "episode outcome label is out of range"
     );
     ensure!(
         (1..=MAX_EPISODE_TURNS).contains(&episode.turns.len()),
@@ -495,6 +528,7 @@ mod tests {
     fn episode() -> DeveloperEpisode {
         DeveloperEpisode {
             repository_id: "fixture/repo@sha256:0123".into(),
+            outcome_label: 0,
             turns: vec![
                 DeveloperTurn {
                     source_context: b"fn add(a: i32, b: i32) -> i32 { a + b }".to_vec(),
@@ -547,6 +581,25 @@ mod tests {
             !GradientsParams::from_module(&mut decoder_gradients, &model.decoder).is_empty(),
             "decoder loss must update decoder parameters"
         );
+        let outcome_only = model.forward_episode(&episode(), &device).unwrap();
+        let mut outcome_gradients = outcome_only.episode_outcome.backward();
+        assert!(
+            !GradientsParams::from_module(&mut outcome_gradients, &model.episode_outcome)
+                .is_empty(),
+            "episode outcome loss must update its classification head"
+        );
+        assert!(
+            !GradientsParams::from_module(&mut outcome_gradients, &model.encoder).is_empty(),
+            "episode outcome loss must update source encoding"
+        );
+        assert!(
+            !GradientsParams::from_module(&mut outcome_gradients, &model.praxis).is_empty(),
+            "episode outcome loss must update Praxis representations"
+        );
+        assert!(
+            !GradientsParams::from_module(&mut outcome_gradients, &model.noesis).is_empty(),
+            "episode outcome loss must update Noesis representations"
+        );
         let recurrent_exchange = model.forward_episode(&episode(), &device).unwrap();
         let mut exchange_gradients = recurrent_exchange.praxis_action.backward();
         assert!(
@@ -555,6 +608,11 @@ mod tests {
         );
         let losses = model.forward_episode(&episode(), &device).unwrap();
         assert_eq!(losses.turns, 2);
+        assert!(losses
+            .episode_outcome
+            .clone()
+            .into_scalar::<f32>()
+            .is_finite());
         assert!(losses.total.clone().into_scalar::<f32>().is_finite());
         let mut raw_gradients = losses.total.backward();
         assert!(!GradientsParams::from_module(&mut raw_gradients, &model.encoder).is_empty());
@@ -584,6 +642,9 @@ mod tests {
         device.seed(20261215);
         let model = JointDeveloperModel::new(config(), &device).unwrap();
         assert!(model.forward_episode(&bad, &device).is_err());
+        let mut invalid_outcome = episode();
+        invalid_outcome.outcome_label = EPISODE_OUTCOME_CLASSES;
+        assert!(model.forward_episode(&invalid_outcome, &device).is_err());
     }
 
     #[test]
@@ -669,6 +730,11 @@ mod tests {
                 GradientsParams::from_module(&mut gradients, &model.verifier).is_empty(),
                 !(stage.encoder || stage.praxis || stage.noesis),
                 "verification head must follow trainable feature sources"
+            );
+            assert_eq!(
+                GradientsParams::from_module(&mut gradients, &model.episode_outcome).is_empty(),
+                !(stage.encoder || stage.praxis || stage.noesis),
+                "episode outcome head must follow trainable feature sources"
             );
         }
 
