@@ -512,6 +512,7 @@ fn validate_episode(episode: &Episode) -> Result<()> {
             "tool feedback exceeds joint trainer's 64 KiB limit"
         );
     }
+    let mut verified_call_ids = BTreeSet::new();
     for verification in &episode.verification_outcomes {
         ensure!(
             call_ids.contains(verification.call_id.as_str())
@@ -519,6 +520,10 @@ fn validate_episode(episode: &Episode) -> Result<()> {
                 && valid_token(&verification.checker, 128)
                 && verification.details.len() <= 64 * 1024,
             "verification outcome must reference a completed tool call"
+        );
+        ensure!(
+            verified_call_ids.insert(verification.call_id.as_str()),
+            "each tool call may have only one verification outcome"
         );
     }
     let verification_by_call = episode
@@ -786,6 +791,20 @@ mod tests {
         data.episodes[0].steps[2].tool_results[0].call_id = "unknown-call".into();
         let bytes = serde_json::to_vec(&data).unwrap();
         assert!(prepare(&bytes, 42, 0.6, 0.2).is_err());
+    }
+
+    #[test]
+    fn rejects_conflicting_verification_outcomes_for_one_tool_call() {
+        let mut data: Dataset = serde_json::from_slice(&dataset()).unwrap();
+        let mut conflicting = data.episodes[0].verification_outcomes[0].clone();
+        conflicting.checker = "independent_checker".into();
+        conflicting.passed = false;
+        data.episodes[0].verification_outcomes.push(conflicting);
+        let bytes = serde_json::to_vec(&data).unwrap();
+        let error = prepare(&bytes, 42, 0.6, 0.2)
+            .err()
+            .expect("conflicting verifier outcomes must be rejected");
+        assert!(error.to_string().contains("only one verification outcome"));
     }
 
     #[test]

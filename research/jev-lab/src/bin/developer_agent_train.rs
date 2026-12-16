@@ -5,7 +5,7 @@ use burn::nn::LinearConfig;
 use burn::{
     module::{Module, ModuleVisitor, Param},
     optim::{AdamConfig, GradientsAccumulator, GradientsParams, ModuleOptimizer},
-    tensor::{Bytes, Device, FloatDType, Tensor},
+    tensor::{Bool, Bytes, Device, FloatDType, Tensor},
 };
 use clap::{Parser, ValueEnum};
 #[cfg(feature = "cuda")]
@@ -771,21 +771,37 @@ fn unscale_gradients<M: Module>(
     let mut visitor = GradientUnscaler {
         gradients: &mut gradients,
         loss_scale,
+        all_finite: None,
     };
     model.visit(&mut visitor);
+    let all_finite = visitor
+        .all_finite
+        .take()
+        .map(|finite| finite.into_scalar::<bool>())
+        .unwrap_or(true);
+    ensure!(
+        all_finite,
+        "non-finite unscaled gradient; abort before optimizer update"
+    );
     Ok(gradients)
 }
 
 struct GradientUnscaler<'a> {
     gradients: &'a mut GradientsParams,
     loss_scale: f32,
+    all_finite: Option<Tensor<1, Bool>>,
 }
 
 impl ModuleVisitor for GradientUnscaler<'_> {
     fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<D>>) {
         if let Some(gradient) = self.gradients.remove::<D>(parameter.id) {
-            self.gradients
-                .register(parameter.id, gradient.div_scalar(self.loss_scale));
+            let unscaled = gradient.div_scalar(self.loss_scale);
+            let finite = unscaled.clone().is_finite().all();
+            self.all_finite = Some(match self.all_finite.take() {
+                Some(previous) => previous.bool_and(finite),
+                None => finite,
+            });
+            self.gradients.register(parameter.id, unscaled);
         }
     }
 }
@@ -826,5 +842,23 @@ mod tests {
         for (expected, actual) in expected_weight.iter().zip(actual_weight) {
             assert!((expected - actual).abs() <= 1e-5);
         }
+    }
+
+    #[test]
+    fn non_finite_unscaled_gradients_are_rejected_before_update() {
+        let device = Device::flex().autodiff();
+        let model = LinearConfig::new(2, 1).init(&device);
+        let input = Tensor::<2>::from_data(TensorData::new(vec![0.25f32, -0.5], [1, 2]), &device);
+        let target = Tensor::<2>::from_data(TensorData::new(vec![0.75f32], [1, 1]), &device);
+        let loss = (model.forward(input) - target).powf_scalar(2.0).mean();
+        let mut gradients = GradientsParams::from_grads(loss.backward(), &model);
+        gradients.remove::<2>(model.weight.id);
+        gradients.register(
+            model.weight.id,
+            Tensor::<2>::from_data(TensorData::new(vec![f32::NAN, 1.0], [1, 2]), &device),
+        );
+
+        let error = unscale_gradients(&model, gradients, 128.0).unwrap_err();
+        assert!(error.to_string().contains("non-finite unscaled gradient"));
     }
 }

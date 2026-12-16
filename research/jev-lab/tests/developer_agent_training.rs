@@ -214,14 +214,30 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
         "--seed",
         "7",
     ];
-    let first = Command::new(trainer).args(common).status().unwrap();
+    let encoder_output = root.join("stage-encoder-decoder");
+    let mut encoder_args = common.to_vec();
+    let output_index = encoder_args
+        .iter()
+        .position(|arg| *arg == "--output")
+        .unwrap()
+        + 1;
+    encoder_args[output_index] = encoder_output.to_str().unwrap();
+    let stage_index = encoder_args
+        .iter()
+        .position(|arg| *arg == "--stage")
+        .unwrap()
+        + 1;
+    encoder_args[stage_index] = "encoder-decoder";
+    let first = Command::new(trainer).args(encoder_args).status().unwrap();
     assert!(first.success());
     let first_report: Value =
-        serde_json::from_slice(&fs::read(output.join("evaluation-report.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(encoder_output.join("evaluation-report.json")).unwrap())
+            .unwrap();
     assert_eq!(first_report["completed_updates"], 1);
+    assert_eq!(first_report["stage"], "encoder_decoder");
     assert_eq!(first_report["learned_competence_claimed"], false);
     assert!(
-        output
+        encoder_output
             .join("joint-training.checkpoint")
             .metadata()
             .unwrap()
@@ -239,7 +255,7 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
     stage_args[output_index] = stage_output.to_str().unwrap();
     let stage_index = stage_args.iter().position(|arg| *arg == "--stage").unwrap() + 1;
     stage_args[stage_index] = "cognitive";
-    let init_checkpoint = output.join("joint-training.checkpoint");
+    let init_checkpoint = encoder_output.join("joint-training.checkpoint");
     stage_args.extend(["--init-from", init_checkpoint.to_str().unwrap()]);
     let staged = Command::new(trainer).args(stage_args).status().unwrap();
     assert!(staged.success());
@@ -247,6 +263,15 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
         .join("joint-training.checkpoint")
         .metadata()
         .is_ok());
+
+    let cognitive_checkpoint = stage_output.join("joint-training.checkpoint");
+    let mut joint_args = common.to_vec();
+    joint_args.extend(["--init-from", cognitive_checkpoint.to_str().unwrap()]);
+    let joint = Command::new(trainer).args(&joint_args).status().unwrap();
+    assert!(joint.success());
+    let joint_report: Value =
+        serde_json::from_slice(&fs::read(output.join("evaluation-report.json")).unwrap()).unwrap();
+    assert_eq!(joint_report["stage"], "joint");
 
     let mut resume_args = common.to_vec();
     let steps_index = resume_args.iter().position(|arg| *arg == "1").unwrap();
@@ -259,7 +284,7 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
     assert_eq!(resumed_report["completed_updates"], 2);
 
     let uninterrupted_output = root.join("uninterrupted");
-    let mut uninterrupted_args = common.to_vec();
+    let mut uninterrupted_args = joint_args;
     let output_index = uninterrupted_args
         .iter()
         .position(|arg| *arg == "--output")

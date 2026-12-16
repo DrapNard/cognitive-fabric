@@ -33,7 +33,10 @@ and component hashes.
 
 The input is schema version 1 JSON. See the `raw_dataset()` fixture in
 `research/jev-lab/tests/developer_agent_training.rs` for a complete minimal
-episode. For real data, curate the provenance and labels before training.
+episode. A tool call must have a correlated result, and each call currently
+supports exactly one verifier outcome so the binary verification label cannot
+depend on checker ordering. For real data, curate the provenance and labels
+before training.
 
 ```bash
 export D=/data/cgf/developer-v1
@@ -88,8 +91,11 @@ For CPU smoke validation, use the same schema with three or more distinct
 repository-family IDs, `--device cpu`, `--precision f32`, tiny model widths,
 and `--steps 1`. The regression fixture in
 `research/jev-lab/tests/developer_agent_training.rs` exercises split
-preparation, a multi-step patch/tool-feedback episode, a joint update, staged
-initialization, and full optimizer checkpoint recovery.
+preparation, a multi-step patch/tool-feedback episode, one update in each of the
+three stages, and full model-plus-Adam checkpoint recovery. It also checks that
+resuming to two updates produces the same held-out losses as an uninterrupted
+two-update run. The runner rejects non-finite gradients after unscaling and
+before Adam can modify weights or the checkpoint.
 
 ## Evidence boundary
 
