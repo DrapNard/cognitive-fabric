@@ -253,11 +253,13 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
     let key = "0123456789abcdef0123456789abcdef";
     let run_native_opencode = std::env::var("CGF_TEST_NATIVE_OPENCODE").as_deref() == Ok("1");
     if run_native_opencode {
-        let mut server_config = cogfabric::config::Config::default();
+        let server_config = cogfabric::config::Config {
+            api_base: "http://127.0.0.1:9/v1".into(),
+            ..Default::default()
+        };
         // The server-level guard is the native-only boundary. Keep the
         // generic agent config unchanged to verify OpenCode does not depend
         // on the legacy typed-worker setting.
-        server_config.api_base = "http://127.0.0.1:9/v1".into();
         fs::write(
             home.join("config.json"),
             serde_json::to_vec_pretty(&server_config).unwrap(),

@@ -228,7 +228,7 @@ pub struct LoadedModalityEncoder {
 
 enum LoadedEncoderModel {
     Legacy(ByteHistogramProjection),
-    Ordered(OrderedByteSequenceEncoder),
+    Ordered(Box<OrderedByteSequenceEncoder>),
 }
 
 /// Validate and inspect an encoder artifact without allocating model tensors.
@@ -267,7 +267,7 @@ impl LoadedModalityEncoder {
                 .try_load_record(record)?,
             )
         } else {
-            LoadedEncoderModel::Ordered(
+            LoadedEncoderModel::Ordered(Box::new(
                 OrderedByteSequenceEncoder::new(
                     manifest.output_width,
                     manifest.embedding_width,
@@ -276,7 +276,7 @@ impl LoadedModalityEncoder {
                     &device,
                 )?
                 .try_load_record(record)?,
-            )
+            ))
         };
         let parameter_count = match &model {
             LoadedEncoderModel::Legacy(model) => model.parameter_count(),
@@ -527,6 +527,8 @@ pub mod training {
         pub seed: u64,
     }
 
+    type CheckpointSaveCallback<'a> = &'a mut dyn FnMut(&EncoderTrainingCheckpoint) -> Result<()>;
+
     pub fn train_fixture(
         config: ModalityEncoderTrainingConfig,
         examples: &[Vec<u8>],
@@ -546,7 +548,7 @@ pub mod training {
         targets: &[Vec<f32>],
         device: Device,
         resume: Option<EncoderTrainingCheckpoint>,
-        mut save_checkpoint: Option<&mut dyn FnMut(&EncoderTrainingCheckpoint) -> Result<()>>,
+        mut save_checkpoint: Option<CheckpointSaveCallback<'_>>,
     ) -> Result<(Vec<u8>, EncoderTrainingCheckpoint, EncoderTrainingMetrics)> {
         ensure!(
             !examples.is_empty()

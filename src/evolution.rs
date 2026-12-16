@@ -2,6 +2,7 @@
 pub mod acquisition;
 pub mod catalog;
 pub mod discovery;
+pub mod knowledge;
 pub mod preparation;
 pub mod prepared;
 use crate::{

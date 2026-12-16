@@ -277,6 +277,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
             "knowledge.search"
                 | "math.evaluate"
                 | "ordering.verify"
+                | "project.draft_verified_lesson"
                 | "sorting.verify"
                 | "path.verify"
                 | "constraints.verify"
@@ -731,6 +732,17 @@ mod tests {
             assert!(authorize(actor, "project.propose").is_err());
             assert!(authorize(actor, "project.review").is_err());
             assert!(authorize(actor, "project.read").is_err());
+        }
+    }
+
+    #[test]
+    fn verified_lesson_draft_capability_is_narrow_and_cannot_review_or_publish() {
+        assert!(authorize("praxis", "project.draft_verified_lesson").is_ok());
+        assert!(authorize("praxis", "project.propose").is_err());
+        assert!(authorize("praxis", "project.review").is_err());
+        assert!(authorize("praxis", "project.publish").is_err());
+        for actor in ["noesis", "interface", "human-cli", "rust.s1"] {
+            assert!(authorize(actor, "project.draft_verified_lesson").is_err());
         }
     }
 

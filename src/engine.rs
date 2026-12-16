@@ -8511,7 +8511,24 @@ impl Engine {
         if status == "completed" {
             // Memory capture is best-effort: a storage quota or integrity
             // failure must not change the already verified task outcome.
-            let _ = self.store.capture_verified_episodic_memory(&id);
+            if self
+                .store
+                .capture_verified_episodic_memory(&id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                // Automatic extraction is restricted to deterministic
+                // ordering edges from the compiled verifier and the exact
+                // project profile explicitly pinned by this task. Drafts are
+                // pending review and never enter task context before separate
+                // operator approval and publication.
+                if let Some(project_ref) = options.project_ref.as_deref() {
+                    let _ = self
+                        .store
+                        .propose_verified_ordering_lesson(&id, project_ref);
+                }
+            }
         }
         Ok(Outcome {
             task_id: id,

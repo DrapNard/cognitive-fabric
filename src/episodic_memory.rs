@@ -689,12 +689,36 @@ pub(crate) fn project_memory_episode_revocations(
             let payload = crate::strict_json::value(snapshot.as_bytes(), 16_000)?;
             ensure!(
                 payload["reference"].as_str() == Some(record.project_ref.as_str())
-                    && payload["profile_sha256"].as_str() == Some(profile_sha256),
+                    && project_snapshot_hash_matches(
+                        &payload,
+                        &record.project_ref,
+                        profile_sha256,
+                    )?,
                 "Episodic evidence belongs to a different project profile"
             );
         }
     }
     Ok(revoked_ids)
+}
+
+fn project_snapshot_hash_matches(
+    payload: &serde_json::Value,
+    project_ref: &str,
+    profile_sha256: &str,
+) -> Result<bool> {
+    let Some(snapshot_hash) = payload["profile_sha256"].as_str() else {
+        return Ok(false);
+    };
+    let Some(profile_value) = payload.get("profile") else {
+        return Ok(snapshot_hash == profile_sha256);
+    };
+    let profile: crate::projects::ProjectProfile = serde_json::from_value(profile_value.clone())?;
+    profile.validate()?;
+    let selection = crate::projects::Selection::parse(project_ref)?;
+    Ok(profile.id == selection.id()
+        && profile.version == selection.version()
+        && profile.checksum == profile_sha256
+        && crate::store::sha256(&serde_json::to_vec(&profile)?) == snapshot_hash)
 }
 
 fn validate_source_snapshot(db: &Connection, record: &EpisodicMemoryRecord) -> Result<()> {

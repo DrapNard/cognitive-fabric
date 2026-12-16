@@ -1,4 +1,5 @@
 use cogfabric::{
+    agent::{AgentRuntime, ChatBackend, Completion, Turn},
     config::Config,
     engine::Engine,
     store::{
@@ -24,11 +25,25 @@ use cogfabric_jev_model::{
     },
     ArtifactManifest, PraxisModel,
 };
+use cogfabric_server::{serve_until, Server};
 use serde_json::{json, Value};
+use std::{future::Future, pin::Pin};
 use std::{path::Path, sync::Arc};
 
 const CAPABILITY: &str = "path.executor.dispatch.v1";
 const TASK: &str = r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#;
+
+struct UnusedBackend;
+
+impl ChatBackend for UnusedBackend {
+    fn complete<'a>(
+        &'a self,
+        _request: &'a Turn,
+        _tokens: usize,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<Completion>> + Send + 'a>> {
+        Box::pin(async { anyhow::bail!("chat backend is not part of this test") })
+    }
+}
 
 fn fixture_dispatch_candidate(
     store: &Store,
@@ -335,5 +350,108 @@ async fn selected_graph_dispatcher_reload_and_rollback_keep_exact_task_pins() {
         .iter()
         .any(|event| event["kind"] == "verification"));
 
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test]
+async fn selected_praxis_candidate_reloads_through_authenticated_http_route() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!(
+        "cgf-graph-praxis-http-reload-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&home).unwrap();
+    let cfg = Config {
+        home: home.clone(),
+        ..Config::default()
+    };
+    let store = Arc::new(Store::open(&cfg.db()).unwrap());
+    let (first, first_bundle) = fixture_dispatch_candidate(&store, &home, 61);
+    let first_selection = store
+        .select_native_candidate(
+            &first.id,
+            CAPABILITY,
+            "praxis",
+            first.version,
+            &first.artifact_sha256,
+            0,
+            true,
+            &home.join("training-artifacts"),
+        )
+        .unwrap();
+    let engine = Engine::new(cfg.clone(), store.clone())
+        .with_registered_praxis_candidate_selection(
+            first.clone(),
+            first_bundle,
+            Some(first_selection),
+            true,
+        )
+        .unwrap();
+    let runtime = AgentRuntime::with_backend(cfg, store.clone(), Arc::new(UnusedBackend)).unwrap();
+    let server = Server::new(runtime, engine, "praxis-reload-http-fixture-key-123456")
+        .unwrap()
+        .with_native_praxis_reload(true, true)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let handle = tokio::spawn(serve_until(server, listener, async {
+        let _ = shutdown.await;
+    }));
+
+    let (replacement, _) = fixture_dispatch_candidate(&store, &home, 73);
+    let selection = store
+        .select_native_candidate(
+            &replacement.id,
+            CAPABILITY,
+            "praxis",
+            replacement.version,
+            &replacement.artifact_sha256,
+            1,
+            true,
+            &home.join("training-artifacts"),
+        )
+        .unwrap();
+    let client = reqwest::Client::new();
+    let reload = client
+        .post(format!("{base}/v1/jev/praxis/reload"))
+        .bearer_auth("praxis-reload-http-fixture-key-123456")
+        .json(&json!({
+            "schema_version":1,
+            "capability":CAPABILITY,
+            "expected_selection_revision":selection.revision
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = reload.status();
+    let body: Value = reload.json().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "loaded");
+    assert_eq!(body["identity"]["native_candidate"][0], replacement.id);
+    assert_eq!(
+        body["identity"]["native_selection"]["revision"],
+        selection.revision
+    );
+
+    let inference = client
+        .post(format!("{base}/v1/jev/praxis-step"))
+        .bearer_auth("praxis-reload-http-fixture-key-123456")
+        .json(&json!({
+            "schema_version":1,
+            "features":vec![0.1; GRAPH_DISPATCH_OBSERVATION_WIDTH]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inference.status(), reqwest::StatusCode::OK);
+    let inference: Value = inference.json().await.unwrap();
+    assert_eq!(inference["result"]["native_candidate"][0], replacement.id);
+
+    let _ = stop.send(());
+    handle.await.unwrap().unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }

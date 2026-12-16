@@ -876,7 +876,7 @@ impl Store {
                 && current.gap_checksum == requirement.gap_checksum,
             "Expert requirement changed before job creation"
         );
-        super::expert_requirements::validate_gap_pin(
+        super::expert_requirements::validate_current_gap_pin(
             &tx,
             &current.gap_task_id,
             current.gap_event_id,

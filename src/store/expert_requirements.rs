@@ -41,7 +41,7 @@ pub struct ExpertRequirement {
     pub created: f64,
 }
 
-fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
+pub(super) fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
     spec.validate()?;
     ensure!(
         spec.format_version == 2 && spec.max_cuda_vram_bytes <= MAX_CUDA_VRAM_BYTES,
@@ -473,6 +473,27 @@ pub(crate) fn validate_gap_pin(
     Ok(())
 }
 
+pub(crate) fn validate_current_gap_pin(
+    db: &rusqlite::Connection,
+    task_id: &str,
+    event_id: i64,
+    expected_checksum: &str,
+    capability: &str,
+) -> Result<()> {
+    let latest: Option<i64> = db
+        .query_row(
+            "SELECT id FROM events WHERE task_id=?1 AND kind='capability_gap' AND source='praxis' ORDER BY id DESC LIMIT 1",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    ensure!(
+        latest == Some(event_id),
+        "Capability-gap proposal is no longer bound to the latest gap"
+    );
+    validate_gap_pin(db, task_id, event_id, expected_checksum, capability)
+}
+
 impl Store {
     /// Record one immutable supported-expert requirement from the latest exact matching gap.
     pub fn create_expert_requirement_from_gap(
@@ -480,15 +501,44 @@ impl Store {
         task_id: &str,
         spec: TrainingJobSpec,
     ) -> Result<ExpertRequirement> {
+        self.create_expert_requirement_from_gap_pinned(task_id, spec, None)
+    }
+
+    pub(super) fn create_expert_requirement_from_gap_exact(
+        &self,
+        task_id: &str,
+        spec: TrainingJobSpec,
+        expected_event_id: i64,
+        expected_checksum: &str,
+    ) -> Result<ExpertRequirement> {
+        self.create_expert_requirement_from_gap_pinned(
+            task_id,
+            spec,
+            Some((expected_event_id, expected_checksum)),
+        )
+    }
+
+    fn create_expert_requirement_from_gap_pinned(
+        &self,
+        task_id: &str,
+        spec: TrainingJobSpec,
+        expected_gap: Option<(i64, &str)>,
+    ) -> Result<ExpertRequirement> {
         crate::security::authorize("human-cli", "training.job.manage")?;
         validate_spec(&spec)?;
         let gap = crate::gaps::prepare(self, task_id, &spec.capability)?;
+        if let Some((expected_event_id, expected_checksum)) = expected_gap {
+            ensure!(
+                gap.gap_event_id == expected_event_id && gap.gap_checksum == expected_checksum,
+                "Capability-gap proposal became stale before requirement creation"
+            );
+        }
         uuid::Uuid::parse_str(task_id)?;
         let requirement_json = serde_json::to_string(&spec)?;
         let requirement_sha256 = sha256(requirement_json.as_bytes());
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        validate_gap_pin(
+        validate_current_gap_pin(
             &tx,
             task_id,
             gap.gap_event_id,

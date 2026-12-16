@@ -241,6 +241,33 @@ impl ProjectMemoryRecord {
         Ok(record)
     }
 
+    /// Build a deterministic record identity for idempotent, system-derived
+    /// proposals. The caller must derive the identity from pinned provenance.
+    pub(crate) fn new_with_id(
+        id: String,
+        project_ref: String,
+        revision: u32,
+        facts: Vec<Fact>,
+        relations: Vec<Relation>,
+        constraints: Vec<Constraint>,
+        evidence: Vec<EvidenceRef>,
+    ) -> Result<Self> {
+        let mut record = Self {
+            format_version: FORMAT_VERSION,
+            id,
+            project_ref,
+            revision,
+            facts,
+            relations,
+            constraints,
+            evidence,
+            checksum: String::new(),
+        };
+        record.checksum = record.digest()?;
+        record.validate()?;
+        Ok(record)
+    }
+
     fn digest(&self) -> Result<String> {
         Ok(crate::store::sha256(&serde_json::to_vec(&DigestFields {
             format_version: self.format_version,

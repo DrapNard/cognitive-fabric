@@ -41,6 +41,7 @@ pub(crate) struct Origin {
     pub source: String,
     pub license: String,
     pub bytes: usize,
+    pub url_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -224,6 +225,7 @@ fn validate_payloads(plan_bytes: &[u8], report_bytes: &[u8]) -> Result<Vec<Origi
             source: source.source,
             license: source.license,
             bytes: reported.bytes,
+            url_sha256: reported.url_sha256,
         });
     }
     if report.total_bytes != total_bytes {

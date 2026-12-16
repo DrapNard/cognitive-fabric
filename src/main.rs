@@ -1658,6 +1658,17 @@ enum Command {
         #[arg(long)]
         license: String,
     },
+    /// Index only operator-reviewed reference sources; held-out sources stay private.
+    IngestReviewedReferences {
+        #[arg(long)]
+        source_root: PathBuf,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        sha256: String,
+        #[arg(long)]
+        skill: String,
+    },
     Search {
         query: String,
         #[arg(long)]
@@ -9919,6 +9930,18 @@ async fn run_cli() -> Result<()> {
             let added = store.add_document(&document)?;
             json!({"added":added,"id":if added{Some(id)}else{None},"sha256":hash})
         }
+        Command::IngestReviewedReferences {
+            source_root,
+            manifest,
+            sha256,
+            skill,
+        } => cogfabric::evolution::knowledge::ingest_reviewed_references(
+            &store,
+            &skill,
+            &source_root,
+            &manifest,
+            &sha256,
+        )?,
         Command::Search { query, skill } => {
             serde_json::to_value(store.search(&query, skill.as_deref(), 10)?)?
         }

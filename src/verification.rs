@@ -247,6 +247,16 @@ impl Criterion {
             Self::FiniteDomain(_) => "finite_domain/v1",
         }
     }
+
+    /// Return only explicitly declared precedence edges from a parsed and
+    /// validated ordering criterion. Callers must still run `check` against
+    /// the task result before deriving any lesson from these edges.
+    pub(crate) fn ordering_precedence_pairs(&self) -> Option<Vec<[String; 2]>> {
+        match self {
+            Self::Ordering(criterion) => Some(criterion.before.clone()),
+            _ => None,
+        }
+    }
     pub(crate) fn instruction(&self) -> &'static str {
         match self {
             Self::FiniteDomain(_) => "Return only one JSON object mapping every declared variable identifier to a signed integer from its declared domain. Satisfy every linear relation and all_different constraint. No extra keys, prose, confidence or claim of impossibility. A valid assignment is the required witness.",

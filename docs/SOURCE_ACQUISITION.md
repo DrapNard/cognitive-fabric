@@ -154,6 +154,27 @@ snapshot, so origin URLs and approval assertions survive after the source bundle
 is moved or removed. The existing candidate/provenance transaction, retention
 protection and independent evaluation/promotion gates still apply.
 
+## Make reviewed references immediately searchable
+
+After reviewing and splitting `sources.json`, you can publish just the reference
+documents to the existing retrieval index while training or evaluation remains a
+separate activity:
+
+```sh
+cogfabric --json ingest-reviewed-references \
+  --source-root ./downloaded-sources \
+  --manifest ./downloaded-sources/sources.json \
+  --sha256 REVIEWED_MANIFEST_SHA256 \
+  --skill rust.runtime
+```
+
+The target skill must already exist. The command re-runs the bounded preparation
+validator, atomically indexes unique `reference` documents, and stores the source
+label, license, original-byte hash and acquired URL hash with each record.
+Validation/test splits are retained for evaluation only and are not indexed.
+Repeated imports are content-deduplicated. This is a retrieval action, not an
+approval of training data, candidate weights or source safety.
+
 These are consistent, hash-bound operator records. They do not prove a remote
 server was contacted, a publisher's identity, a license's legal validity, or
 independent review against a malicious owner who can construct new local records.

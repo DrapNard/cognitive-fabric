@@ -13,6 +13,7 @@ use uuid::Uuid;
 #[cfg(test)]
 #[path = "store/agent_sessions_migration_tests.rs"]
 mod agent_sessions_migration_tests;
+pub mod expert_factory;
 pub mod expert_requirements;
 pub mod graph_noesis_pairs;
 pub mod graph_outcome_evaluations;
@@ -27,6 +28,7 @@ pub mod praxis_sessions;
 #[cfg(test)]
 mod skill_inventory_tests;
 pub mod training_jobs;
+pub mod verified_episode_lessons;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS tasks (
@@ -2344,6 +2346,21 @@ impl Store {
         record: &crate::project_memory::ProjectMemoryRecord,
     ) -> Result<crate::project_memory::ProjectMemoryProposal> {
         crate::security::authorize("human-cli", "project.propose")?;
+        self.propose_project_memory_record(record)
+    }
+
+    pub(crate) fn propose_verified_project_memory_draft(
+        &self,
+        record: &crate::project_memory::ProjectMemoryRecord,
+    ) -> Result<crate::project_memory::ProjectMemoryProposal> {
+        crate::security::authorize("praxis", "project.draft_verified_lesson")?;
+        self.propose_project_memory_record(record)
+    }
+
+    fn propose_project_memory_record(
+        &self,
+        record: &crate::project_memory::ProjectMemoryRecord,
+    ) -> Result<crate::project_memory::ProjectMemoryProposal> {
         record.validate()?;
         record.require_consistent_claims()?;
         let mut db = self.lock()?;

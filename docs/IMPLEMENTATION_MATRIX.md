@@ -1,5 +1,20 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Immediate retrieval from reviewed source bundles — 2026-12-16
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Make reviewed reference material searchable while learning/evaluation continues | Implemented | `candidate ingest-reviewed-references` validates the existing hash-pinned source manifest, atomically indexes only unique `reference` documents, and stores original content hash, source label, license and acquired URL hash with each indexed record; focused test verifies immediate retrieval and repeat-import deduplication | The operator still performs source/license review and invokes the command; automatic background acquisition/training orchestration is not added here |
+| Keep validation/test sources out of production retrieval | Implemented | `src/evolution/knowledge.rs` only consumes the reference-only outputs of the existing preparation validator; fixture confirms validation/test text is not searchable | No separate independent license or semantic-quality attestation is implied |
+
+Real-source smoke on 2026-12-16: `candidate fetch-sources` acquired
+`https://raw.githubusercontent.com/rust-lang/rust/main/LICENSE-MIT` over HTTPS after an independently computed
+SHA-256 check (1,068 bytes; `b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1`).
+The receipt preserved the source/license and URL hash and reported
+`candidate_created=false` and `model_promoted=false`. This proves the bounded
+source-transfer path only, not a representative corpus, semantic learning, or
+automatic discovery.
+
 ## Native developer-agent training pipeline — 2026-12-15
 
 | Requirement | Status | Evidence | Remaining work |
@@ -40,7 +55,7 @@ Clippy, formatting and whitespace checks passed after implementation. No externa
 LLM/provider was configured or called by the fixture path. No encoder training
 campaign or physical GPU run was performed.
 
-## Automatic verified episodic capture — 2026-12-15
+## Automatic verified episodic capture and bounded lesson drafts — 2026-12-16
 
 **Status: Partial.** Schema 35 adds an immutable origin marker while preserving
 legacy schema-15 record checksums. `Engine` attempts hash-only episode capture
@@ -55,11 +70,23 @@ authority, capability or verification state; failures do not change the task's
 completed outcome.
 
 Tests: `episodic_memory::tests::automatic_capture_requires_a_matching_compiled_verification_and_is_idempotent`, `engine::...selected_graph_solver_executes_and_uses_the_compiled_path_verifier`, and `store::tests::schema_thirty_four_migrates_episodic_origin_without_changing_legacy_hashes`.
-Remaining work: only structured criteria and Maze4x4 are captured; other
-verifier families, event authenticity beyond the trusted Engine/Store boundary, automatic
-lesson extraction, general task-time retrieval, and usefulness of episode reuse
-remain incomplete. Human-authored project lessons still require explicit
-proposal, review and publication.
+`Store::propose_verified_ordering_lesson` now derives a deterministic, idempotent
+pending project-memory draft from the exact declared precedence edges of a
+completed `order:` task, only after the compiled verifier and hash-bound
+`verified_engine` episode pass. Engine invokes this only for an explicitly
+pinned project profile. The proposal preserves the exact episode/profile
+checksums and remains unavailable to task context until a human separately
+reviews and publishes it. `project.draft_verified_lesson` is a Praxis-only
+capability; it cannot propose arbitrary memory or review/publish a draft.
+
+Focused tests cover idempotent derivation, invalid output rejection,
+non-activation before review/publication, and the narrow capability boundary.
+Remaining work: automatic extraction covers only structured ordering edges;
+other verifier families, event authenticity beyond the trusted Engine/Store
+boundary, general task-time retrieval, and usefulness of episode reuse remain
+incomplete. Human-authored project lessons still require explicit proposal,
+review and publication. Derived facts are untrusted task context after
+publication and grant no permissions.
 
 ## Native waypoint Planner evaluation — 2026-12-15
 
@@ -10630,3 +10657,25 @@ MCP execution, correlated continuation, zero upstream fallback, and client
 cancellation. No full workspace suite was run and no build cache was cleaned.
 See `docs/OPENCODE.md` and `research/jev-lab/NATIVE_TRAINING.md` for operator
 commands and limitations.
+
+## Versioned Expert Factory gap proposals — Partial, 2026-12-16
+
+`src/store/expert_factory.rs` defines an explicit profile catalog for the
+reviewed Noesis and Praxis gap/task contracts. A prepared report is normalized
+only after its bounded raw bytes match the pinned trainer, role, architecture,
+task/action schema, dataset and split hashes, sample counts, seed, epochs,
+updates and parameter count. Proposal resolution reads the latest exact gap
+and remains read-only. Persistence requires explicit approval, re-resolves the
+proposal, rechecks the latest gap inside SQLite requirement and job
+transactions, and requires the exact trainer runner. Refusal and selection do
+not grant task permissions; registered jobs remain queued and candidates
+remain inactive.
+
+Focused validation: `cargo test --lib expert_factory::tests -- --nocapture`
+passed (6 tests). Coverage includes every catalog mapping, unsupported
+capabilities and roles, profile drift, prepared-report identity and split
+mismatches, stale gaps, approval refusal without persistence, and successful
+runner-gated job creation after approval. The normalized resolver API is not
+yet wired into the existing CLI preparation-report command; prepared profile
+types remain task-specific, and cross-profile evaluation and activation gates
+are still incomplete.

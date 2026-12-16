@@ -47,7 +47,19 @@ enum Split {
 pub struct Prepared {
     artifact: String,
     held_out: BTreeMap<String, String>,
+    pub(crate) reference_documents: Vec<ReferenceDocument>,
     report: Value,
+}
+
+/// A reviewed reference-only source ready for the runtime knowledge index.
+/// Held-out documents are deliberately not represented here.
+pub(crate) struct ReferenceDocument {
+    pub id: String,
+    pub body: String,
+    pub source: String,
+    pub license: String,
+    pub original_sha256: String,
+    pub acquisition_url_sha256: Option<String>,
 }
 
 fn read_beneath(root: &File, path: &str) -> Result<Vec<u8>> {
@@ -207,6 +219,7 @@ pub fn prepare(root: &Path, manifest: &Path, expected_sha256: &str) -> Result<Pr
     let mut artifact = String::new();
     let mut held_out = BTreeMap::new();
     let mut records = Vec::new();
+    let mut reference_documents = Vec::new();
     let mut seen_splits = BTreeSet::new();
     let mut total = 0usize;
     for source in parsed.sources {
@@ -277,6 +290,20 @@ pub fn prepare(root: &Path, manifest: &Path, expected_sha256: &str) -> Result<Pr
                     if artifact.len() > 256_000 {
                         bail!("Prepared RAG artifact exceeds 256 KB")
                     }
+                    let acquisition_url_sha256 = acquisition_evidence
+                        .as_ref()
+                        .and_then(|(_, origins)| {
+                            origins.iter().find(|origin| origin.id == source.id)
+                        })
+                        .map(|origin| origin.url_sha256.clone());
+                    reference_documents.push(ReferenceDocument {
+                        id: source.id.clone(),
+                        body: cleaned.clone(),
+                        source: source.source.clone(),
+                        license: source.license.clone(),
+                        original_sha256: source.sha256.clone(),
+                        acquisition_url_sha256,
+                    });
                 }
                 _ => {
                     held_out.insert(source.id.clone(), cleaned.clone());
@@ -310,6 +337,7 @@ pub fn prepare(root: &Path, manifest: &Path, expected_sha256: &str) -> Result<Pr
     Ok(Prepared {
         artifact,
         held_out,
+        reference_documents,
         report,
     })
 }

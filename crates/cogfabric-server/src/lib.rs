@@ -3524,9 +3524,7 @@ async fn run_native_chat(
                     .and_then(|function| function.get("name"))
             })
             .and_then(Value::as_str)
-            .or_else(|| {
-                select_native_tool_by_goal(&request).map(|tool| tool.function.name.as_str())
-            })
+            .or_else(|| select_native_tool_by_goal(request).map(|tool| tool.function.name.as_str()))
             .ok_or_else(|| anyhow::anyhow!("Native tool choice has no selectable function"))?;
         Some(
             request
@@ -3670,10 +3668,7 @@ async fn run_native_chat(
             &json!({"name":tool.function.name,"description":tool.function.description,"parameters":tool.function.parameters}),
         )?;
         native_inputs.push(cogfabric::native_input::NativeInput::new(
-            format!(
-                "tool-schema-{}",
-                format!("{:x}", sha2::Sha256::digest(&catalog))
-            ),
+            format!("tool-schema-{:x}", sha2::Sha256::digest(&catalog)),
             cogfabric::native_input::Modality::StructuredToolResult,
             cogfabric::native_input::Target::Praxis,
             cogfabric::native_input::Provenance {
@@ -3688,10 +3683,7 @@ async fn run_native_chat(
     if let Some(schema) = &output_constraint.schema {
         let schema_bytes = serde_json::to_vec(schema)?;
         native_inputs.push(cogfabric::native_input::NativeInput::new(
-            format!(
-                "output-schema-{}",
-                format!("{:x}", sha2::Sha256::digest(&schema_bytes))
-            ),
+            format!("output-schema-{:x}", sha2::Sha256::digest(&schema_bytes)),
             cogfabric::native_input::Modality::StructuredToolResult,
             cogfabric::native_input::Target::Praxis,
             cogfabric::native_input::Provenance {
