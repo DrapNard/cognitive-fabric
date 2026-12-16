@@ -19,13 +19,17 @@ use cogfabric_jev_model::{
     native_decoder::{NativeByteDecoder, NATIVE_DECODER_BOS, NATIVE_DECODER_EOS},
     PraxisModel,
 };
+use serde::{Deserialize, Serialize};
 
 const MAX_EPISODE_TURNS: usize = 64;
 const MAX_TURN_CONTEXT_BYTES: usize = 64 * 1024;
 const MAX_TURN_TARGET_BYTES: usize = 16 * 1024;
 const EPISODE_OUTCOME_CLASSES: usize = 3;
+const MAX_INFERENCE_OUTPUT_BYTES: usize = 16 * 1024;
+const MAX_INFERENCE_STATE_BYTES: usize = 2 * 1024 * 1024;
+const JOINT_INFERENCE_STATE_VERSION: u16 = 1;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JointModelConfig {
     pub encoder_width: usize,
     pub encoder_embedding_width: usize,
@@ -143,7 +147,100 @@ pub struct SourceContinuationLoss {
     pub target_bytes: usize,
 }
 
+/// Durable recurrent state for native, provider-free developer generation.
+/// The caller must pass this state back only to the exact model fingerprint it
+/// was created from. It contains learned latent state and decoder carry, never
+/// permissions or verified tool results.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointDeveloperInferenceState {
+    pub format_version: u16,
+    pub artifact_sha256: String,
+    pub turn: u64,
+    pub praxis_state: Vec<f32>,
+    pub noesis_latent: Vec<f32>,
+    pub noesis_memory: Vec<f32>,
+    pub noesis_peer_message: Vec<f32>,
+    pub decoder_hidden: Vec<f32>,
+    pub decoder_previous_token: u16,
+    pub generated_bytes: Vec<u8>,
+    pub decoder_finished: bool,
+}
+
+impl JointDeveloperInferenceState {
+    pub fn to_bytes(&self, config: JointModelConfig) -> Result<Vec<u8>> {
+        self.validate(config, &self.artifact_sha256)?;
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(
+            bytes.len() <= MAX_INFERENCE_STATE_BYTES,
+            "joint developer inference state exceeds its size bound"
+        );
+        Ok(bytes)
+    }
+
+    pub fn from_bytes(
+        bytes: &[u8],
+        config: JointModelConfig,
+        expected_artifact_sha256: &str,
+    ) -> Result<Self> {
+        ensure!(
+            bytes.len() <= MAX_INFERENCE_STATE_BYTES,
+            "joint developer inference state exceeds its size bound"
+        );
+        let state: Self = serde_json::from_slice(bytes)?;
+        state.validate(config, expected_artifact_sha256)?;
+        ensure!(
+            serde_json::to_vec(&state)? == bytes,
+            "joint developer inference state is not canonical"
+        );
+        Ok(state)
+    }
+
+    fn validate(&self, config: JointModelConfig, expected_artifact_sha256: &str) -> Result<()> {
+        ensure!(
+            self.format_version == JOINT_INFERENCE_STATE_VERSION
+                && is_sha256(expected_artifact_sha256)
+                && self.artifact_sha256 == expected_artifact_sha256
+                && self.praxis_state.len() == config.praxis_hidden_width
+                && self.noesis_latent.len() == config.noesis_hidden_width
+                && self.noesis_memory.len() == config.noesis_hidden_width
+                && self.noesis_peer_message.len() == config.noesis_message_width
+                && self.decoder_hidden.len() == config.decoder_hidden_width
+                && self.generated_bytes.len()
+                    <= cogfabric_jev_model::native_decoder::MAX_NATIVE_DECODER_OUTPUT_BYTES
+                && self
+                    .praxis_state
+                    .iter()
+                    .chain(&self.noesis_latent)
+                    .chain(&self.noesis_memory)
+                    .chain(&self.noesis_peer_message)
+                    .chain(&self.decoder_hidden)
+                    .all(|value| value.is_finite())
+                && (self.decoder_previous_token == NATIVE_DECODER_BOS
+                    || self.decoder_previous_token < NATIVE_DECODER_EOS
+                    || (self.decoder_finished
+                        && self.decoder_previous_token == NATIVE_DECODER_EOS))
+                && (self.decoder_finished == (self.decoder_previous_token == NATIVE_DECODER_EOS)),
+            "joint developer inference state is incompatible or invalid"
+        );
+        Ok(())
+    }
+}
+
+pub struct JointDeveloperInference {
+    pub praxis_action: usize,
+    pub praxis_value: f32,
+    pub noesis_candidate: usize,
+    pub noesis_control: usize,
+    pub generated_delta: Vec<u8>,
+    pub state: JointDeveloperInferenceState,
+}
+
 impl JointDeveloperModel {
+    pub fn config(&self) -> JointModelConfig {
+        self.config
+    }
+
     pub fn new(config: JointModelConfig, device: &Device) -> Result<Self> {
         config.validate()?;
         Ok(Self {
@@ -476,6 +573,236 @@ impl JointDeveloperModel {
         })
     }
 
+    /// Run one bounded native reasoning/generation turn. Raw source bytes,
+    /// objective text and structured tool-result bytes go directly through the
+    /// ordered encoder and recurrent cognitive stack. `allowed_tokens` can
+    /// enforce a caller-owned grammar (including EOS); no tool is executed by
+    /// this method. `on_chunk` receives each generated byte and may stop the
+    /// stream by returning an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn infer_turn<F, C>(
+        &self,
+        device: &Device,
+        artifact_sha256: &str,
+        prior_state: Option<JointDeveloperInferenceState>,
+        source_context: &[u8],
+        objective: &str,
+        tool_result_context: &[u8],
+        noesis_candidate_features: &[f32],
+        max_output_bytes: usize,
+        mut allowed_tokens: F,
+        mut on_chunk: C,
+    ) -> Result<JointDeveloperInference>
+    where
+        F: FnMut(&[u8]) -> Result<Vec<u16>>,
+        C: FnMut(&[u8]) -> Result<()>,
+    {
+        self.config.validate()?;
+        ensure!(
+            is_sha256(artifact_sha256),
+            "native inference artifact identity must be a lowercase SHA-256 digest"
+        );
+        ensure!(
+            !source_context.is_empty()
+                && source_context.len() <= MAX_TURN_CONTEXT_BYTES
+                && !objective.trim().is_empty()
+                && objective.len() <= 16 * 1024
+                && tool_result_context.len() <= MAX_TURN_CONTEXT_BYTES
+                && source_context
+                    .len()
+                    .saturating_add(objective.len())
+                    .saturating_add(tool_result_context.len())
+                    <= MAX_TURN_CONTEXT_BYTES,
+            "native inference context is empty or exceeds its byte bound"
+        );
+        ensure!(
+            noesis_candidate_features.len() == self.config.noesis_candidate_width
+                && noesis_candidate_features
+                    .iter()
+                    .all(|value| value.is_finite() && value.abs() <= 32.0),
+            "native inference candidate features do not match the model contract"
+        );
+        ensure!(
+            (1..=MAX_INFERENCE_OUTPUT_BYTES).contains(&max_output_bytes),
+            "native inference output byte limit is invalid"
+        );
+
+        let mut state = match prior_state {
+            Some(state) => {
+                state.validate(self.config, artifact_sha256)?;
+                state
+            }
+            None => JointDeveloperInferenceState {
+                format_version: JOINT_INFERENCE_STATE_VERSION,
+                artifact_sha256: artifact_sha256.to_owned(),
+                turn: 0,
+                praxis_state: vec![0.0; self.config.praxis_hidden_width],
+                noesis_latent: vec![0.0; self.config.noesis_hidden_width],
+                noesis_memory: vec![0.0; self.config.noesis_hidden_width],
+                noesis_peer_message: vec![0.0; self.config.noesis_message_width],
+                decoder_hidden: vec![0.0; self.config.decoder_hidden_width],
+                decoder_previous_token: NATIVE_DECODER_BOS,
+                generated_bytes: Vec::new(),
+                decoder_finished: false,
+            },
+        };
+        // A completed output starts a fresh grammar prefix while preserving the
+        // recurrent decoder carry and both cognitive workspaces.
+        state.generated_bytes.clear();
+        state.decoder_previous_token = NATIVE_DECODER_BOS;
+        state.decoder_finished = false;
+
+        let context = inference_turn_context(source_context, objective, tool_result_context);
+        ensure!(
+            context.len() <= MAX_TURN_CONTEXT_BYTES,
+            "serialized native inference context exceeds its byte bound"
+        );
+        let encoded = self.encoder.forward_bytes(&context, device)?;
+        let praxis_state = Tensor::from_data(
+            TensorData::new(
+                state.praxis_state.clone(),
+                [1, self.config.praxis_hidden_width],
+            ),
+            device,
+        );
+        let noesis_peer_message = Tensor::from_data(
+            TensorData::new(
+                state.noesis_peer_message.clone(),
+                [1, self.config.noesis_message_width],
+            ),
+            device,
+        );
+        let praxis_peer = self.encoder_to_praxis_peer.forward(encoded.clone())
+            + self.noesis_to_praxis_peer.forward(noesis_peer_message);
+        let praxis = self
+            .praxis
+            .forward(encoded.clone(), praxis_state, praxis_peer)?;
+        let praxis_action_logits = praxis.action_logits.cast(FloatDType::F32);
+        let praxis_action = argmax_tensor(praxis_action_logits)?;
+        let praxis_value = praxis
+            .value
+            .cast(FloatDType::F32)
+            .into_data()
+            .try_to_vec::<f32>()?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Praxis returned an empty value estimate"))?;
+
+        let praxis_to_noesis = self.praxis_to_noesis_peer.forward(praxis.latent.clone());
+        let noesis = self.noesis.forward_training(ModularNoesisTrainInput {
+            observation: encoded.clone(),
+            candidate_features: Tensor::from_data(
+                TensorData::new(
+                    noesis_candidate_features.to_vec(),
+                    [1, self.config.noesis_candidate_width],
+                ),
+                device,
+            ),
+            attention_mask: Tensor::ones([1, 1], device),
+            peer_message: praxis_to_noesis,
+            latent: Tensor::from_data(
+                TensorData::new(
+                    state.noesis_latent.clone(),
+                    [1, self.config.noesis_hidden_width],
+                ),
+                device,
+            ),
+            memory: Tensor::from_data(
+                TensorData::new(
+                    state.noesis_memory.clone(),
+                    [1, self.config.noesis_hidden_width],
+                ),
+                device,
+            ),
+            steps: 1,
+        })?;
+        let noesis_candidate = argmax_tensor(noesis.candidate_logits.cast(FloatDType::F32))?;
+        let noesis_control = argmax_tensor(noesis.control_logits.cast(FloatDType::F32))?;
+        state.praxis_state = praxis.latent.clone().into_data().try_to_vec::<f32>()?;
+        state.noesis_latent = noesis.latent.clone().into_data().try_to_vec::<f32>()?;
+        state.noesis_memory = noesis.memory.clone().into_data().try_to_vec::<f32>()?;
+        state.noesis_peer_message = noesis
+            .peer_message
+            .clone()
+            .into_data()
+            .try_to_vec::<f32>()?;
+
+        let joint = Tensor::cat(vec![encoded, praxis.latent, noesis.latent], 1);
+        let conditioning = self.joint_to_decoder.forward(joint);
+        let conditioning_values = conditioning.into_data().try_to_vec::<f32>()?;
+        let conditioning = Tensor::from_data(
+            TensorData::new(
+                conditioning_values.clone(),
+                [1, self.config.decoder_conditioning_width],
+            ),
+            device,
+        );
+        let mut decoder_hidden = Tensor::from_data(
+            TensorData::new(
+                state.decoder_hidden.clone(),
+                [1, self.config.decoder_hidden_width],
+            ),
+            device,
+        );
+        let mut previous_token = NATIVE_DECODER_BOS;
+        let mut generated_delta = Vec::with_capacity(max_output_bytes.min(4096));
+        for _ in 0..max_output_bytes {
+            let token = Tensor::<1, Int>::from_data(
+                TensorData::new(vec![i32::from(previous_token)], [1]),
+                device,
+            );
+            let (logits, next_hidden) =
+                self.decoder
+                    .forward_step(token, decoder_hidden, conditioning.clone())?;
+            decoder_hidden = next_hidden;
+            state.decoder_hidden = decoder_hidden.clone().into_data().try_to_vec::<f32>()?;
+            let logits = logits
+                .cast(FloatDType::F32)
+                .into_data()
+                .try_to_vec::<f32>()?;
+            let allowed = allowed_tokens(&generated_delta)?;
+            ensure!(
+                !allowed.is_empty()
+                    && allowed.iter().all(|token| {
+                        *token <= NATIVE_DECODER_EOS && *token != NATIVE_DECODER_BOS
+                    }),
+                "native decoder constraint returned invalid or empty tokens"
+            );
+            let selected = allowed
+                .into_iter()
+                .max_by(|left, right| {
+                    logits[usize::from(*left)].total_cmp(&logits[usize::from(*right)])
+                })
+                .expect("nonempty decoder constraint validated");
+            if selected == NATIVE_DECODER_EOS {
+                state.decoder_previous_token = NATIVE_DECODER_EOS;
+                state.decoder_finished = true;
+                break;
+            }
+            let emitted = selected as u8;
+            generated_delta.push(emitted);
+            state.generated_bytes.push(emitted);
+            previous_token = selected;
+            state.decoder_previous_token = selected;
+            on_chunk(&[emitted])?;
+        }
+        if !state.decoder_finished {
+            // Reaching the byte budget closes this turn exactly like EOS.
+            state.decoder_previous_token = NATIVE_DECODER_EOS;
+            state.decoder_finished = true;
+        }
+        state.turn = state.turn.saturating_add(1);
+        state.validate(self.config, artifact_sha256)?;
+        Ok(JointDeveloperInference {
+            praxis_action,
+            praxis_value,
+            noesis_candidate,
+            noesis_control,
+            generated_delta,
+            state,
+        })
+    }
+
     pub fn checkpoint_bytes(&self) -> Result<Vec<u8>> {
         Ok(self.clone().into_record().into_bytes()?.to_vec())
     }
@@ -490,15 +817,52 @@ impl JointDeveloperModel {
     }
 }
 
-fn turn_context(turn: &DeveloperTurn) -> Vec<u8> {
-    let mut bytes = turn.source_context.clone();
+fn inference_turn_context(
+    source_context: &[u8],
+    objective: &str,
+    tool_result_context: &[u8],
+) -> Vec<u8> {
+    let mut bytes = source_context.to_vec();
     bytes.extend_from_slice(b"\n\0OBJECTIVE\0");
-    bytes.extend_from_slice(turn.objective.as_bytes());
-    if !turn.tool_result_context.is_empty() {
+    bytes.extend_from_slice(objective.as_bytes());
+    if !tool_result_context.is_empty() {
         bytes.extend_from_slice(b"\n\0TOOL_RESULT\0");
-        bytes.extend_from_slice(&turn.tool_result_context);
+        bytes.extend_from_slice(tool_result_context);
     }
     bytes
+}
+
+fn turn_context(turn: &DeveloperTurn) -> Vec<u8> {
+    inference_turn_context(
+        &turn.source_context,
+        &turn.objective,
+        &turn.tool_result_context,
+    )
+}
+
+fn argmax_tensor(tensor: Tensor<2>) -> Result<usize> {
+    ensure!(
+        tensor.shape()[0] == 1,
+        "joint inference action logits must have batch size one"
+    );
+    let values = tensor.into_data().try_to_vec::<f32>()?;
+    ensure!(
+        !values.is_empty() && values.iter().all(|value| value.is_finite()),
+        "joint inference returned invalid logits"
+    );
+    Ok(values
+        .iter()
+        .enumerate()
+        .max_by(|(_, left), (_, right)| left.total_cmp(right))
+        .map(|(index, _)| index)
+        .expect("nonempty logits were validated"))
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn validate_episode(episode: &DeveloperEpisode, config: &JointModelConfig) -> Result<()> {
@@ -753,6 +1117,122 @@ mod tests {
         let mut invalid_outcome = episode();
         invalid_outcome.outcome_label = EPISODE_OUTCOME_CLASSES;
         assert!(model.forward_episode(&invalid_outcome, &device).is_err());
+    }
+
+    #[test]
+    fn native_inference_carries_latents_through_tool_feedback_and_pins_state() {
+        let device = cpu_device();
+        device.seed(20261216);
+        let model = JointDeveloperModel::new(config(), &device).unwrap();
+        let artifact_sha256 = "a".repeat(64);
+        let mut streamed = Vec::new();
+        let first = model
+            .infer_turn(
+                &device,
+                &artifact_sha256,
+                None,
+                b"fn add(a: i32, b: i32) -> i32 { a + b }",
+                "prepare a checked patch",
+                b"",
+                &[0.25],
+                2,
+                |_| Ok(vec![u16::from(b'A')]),
+                |chunk| {
+                    streamed.extend_from_slice(chunk);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(streamed, b"AA");
+        assert_eq!(first.generated_delta, b"AA");
+        assert_eq!(first.state.turn, 1);
+        assert_eq!(first.state.artifact_sha256, artifact_sha256);
+        assert_eq!(first.state.generated_bytes, b"AA");
+        assert!(first.state.decoder_finished);
+
+        let encoded_state = first.state.to_bytes(config()).unwrap();
+        let restored =
+            JointDeveloperInferenceState::from_bytes(&encoded_state, config(), &artifact_sha256)
+                .unwrap();
+        assert_eq!(restored, first.state);
+
+        let second = model
+            .infer_turn(
+                &device,
+                &artifact_sha256,
+                Some(restored.clone()),
+                b"fn add(a: i32, b: i32) -> i32 { a.checked_add(b) }",
+                "continue after tool feedback",
+                br#"{"call_id":"test-call","result":{"passed":true}}"#,
+                &[0.5],
+                1,
+                |_| Ok(vec![u16::from(b'B')]),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(second.generated_delta, b"B");
+        assert_eq!(second.state.turn, 2);
+        assert_eq!(second.state.generated_bytes, b"B");
+        assert_ne!(second.state.noesis_memory, restored.noesis_memory);
+        assert_eq!(second.state.artifact_sha256, artifact_sha256);
+    }
+
+    #[test]
+    fn native_inference_rejects_bad_constraints_and_propagates_cancellation() {
+        let device = cpu_device();
+        device.seed(20261216);
+        let model = JointDeveloperModel::new(config(), &device).unwrap();
+        let artifact_sha256 = "b".repeat(64);
+        let infer = |allowed: Vec<u16>, on_chunk: fn(&[u8]) -> Result<()>| {
+            model.infer_turn(
+                &device,
+                &artifact_sha256,
+                None,
+                b"source",
+                "objective",
+                b"",
+                &[0.0],
+                1,
+                |_| Ok(allowed.clone()),
+                on_chunk,
+            )
+        };
+        assert!(infer(vec![u16::MAX], |_| Ok(())).is_err());
+        assert!(infer(vec![], |_| Ok(())).is_err());
+        let cancelled = infer(vec![u16::from(b'C')], |_| anyhow::bail!("cancelled"));
+        assert!(cancelled.is_err());
+
+        let mut state = model
+            .infer_turn(
+                &device,
+                &artifact_sha256,
+                None,
+                b"source",
+                "objective",
+                b"",
+                &[0.0],
+                1,
+                |_| Ok(vec![u16::from(b'C')]),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .state;
+        state.artifact_sha256 = "c".repeat(64);
+        assert!(state.to_bytes(config()).is_ok());
+        assert!(model
+            .infer_turn(
+                &device,
+                &artifact_sha256,
+                Some(state),
+                b"source",
+                "objective",
+                b"",
+                &[0.0],
+                1,
+                |_| Ok(vec![u16::from(b'C')]),
+                |_| Ok(()),
+            )
+            .is_err());
     }
 
     #[test]

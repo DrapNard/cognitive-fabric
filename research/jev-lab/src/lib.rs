@@ -28,6 +28,7 @@ use std::{
 pub mod developer_episode;
 pub mod developer_episode_conversion;
 pub mod experiment;
+pub mod joint_developer_artifact;
 pub mod joint_developer_training;
 pub mod noesis_graph_explorer_snapshot;
 pub mod noesis_graph_outcome_evaluation;

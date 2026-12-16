@@ -14,6 +14,7 @@ use cogfabric_jev_lab::training_resources::CudaAdmission;
 use cogfabric_jev_lab::training_resources::CudaVramMonitor;
 use cogfabric_jev_lab::{
     developer_episode::load_training_episodes_bytes,
+    joint_developer_artifact::encode_artifact,
     joint_developer_training::{JointDeveloperModel, JointModelConfig, ModuleTrainability},
     source_pretraining::{load_bytes as load_source_examples_bytes, SourceContinuationExample},
 };
@@ -268,6 +269,9 @@ struct Report {
     train_dataset_sha256: String,
     validation_dataset_sha256: String,
     test_dataset_sha256: String,
+    model_artifact: String,
+    model_artifact_sha256: String,
+    model_artifact_bytes: usize,
     validation_loss: f64,
     test_loss: f64,
     gpu_memory: Option<GpuMemoryReport>,
@@ -760,6 +764,32 @@ fn main() -> Result<()> {
     };
     #[cfg(not(feature = "cuda"))]
     let gpu_memory = None;
+    let stage_name = match args.stage {
+        Stage::SourcePretrain => "source_pretrain",
+        Stage::EncoderDecoder => "encoder_decoder",
+        Stage::Cognitive => "cognitive",
+        Stage::Joint => "joint",
+    };
+    let checkpoint = master_model.checkpoint_bytes()?;
+    let model_id = format!("native.developer-agent.{}", &sha256(&checkpoint)[..16]);
+    let model_artifact_bytes = encode_artifact(
+        &master_model,
+        JointModelConfig::from(config),
+        &model_id,
+        stage_name,
+        u64::try_from(args.steps)?,
+        "jev_lab.developer_agent_train",
+        TRAINER_REVISION,
+        args.seed,
+        &hashes.0,
+        &hashes.1,
+        &hashes.2,
+    )?;
+    let model_artifact_sha256 = sha256(&model_artifact_bytes);
+    write_atomic(
+        &args.output.join("joint-developer-model.cgf"),
+        &model_artifact_bytes,
+    )?;
     let report = Report {
         trainer_revision: TRAINER_REVISION,
         completed_updates: args.steps,
@@ -788,6 +818,9 @@ fn main() -> Result<()> {
         train_dataset_sha256: hashes.0,
         validation_dataset_sha256: hashes.1,
         test_dataset_sha256: hashes.2,
+        model_artifact: "joint-developer-model.cgf".into(),
+        model_artifact_sha256,
+        model_artifact_bytes: model_artifact_bytes.len(),
         validation_loss,
         test_loss,
         gpu_memory,

@@ -35,6 +35,19 @@ store the FP32 master model and optimizer state, so format v2 rejects older
 incompatible checkpoints. The ceiling remains monitored rather than
 allocator-enforced.
 
+After held-out evaluation, each stage also writes `joint-developer-model.cgf`,
+a model-only artifact separate from the resumable optimizer checkpoint. Its
+bounded manifest pins the architecture and input/output schemas, model
+dimensions, trainer revision and seed, training stage, exact split hashes, and
+checkpoint digest. `joint_developer_artifact::load_artifact` validates and
+reconstructs the model. `JointDeveloperModel::infer_turn` accepts source bytes,
+an objective, and tool-result bytes directly; it carries recurrent Praxis,
+Noesis, and decoder state, streams caller-constrained bytes through a callback,
+and pins serializable state to the artifact SHA. It does not execute tools or
+invoke an external LLM. This inference path remains in the research crate;
+production Engine loading, candidate registration, and tool dispatch remain
+separate implementation work.
+
 ## Prepare episodes
 
 The input is schema version 1 JSON. See the `raw_dataset()` fixture in

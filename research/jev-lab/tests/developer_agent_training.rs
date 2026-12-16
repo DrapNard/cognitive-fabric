@@ -214,6 +214,30 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
         "--seed",
         "7",
     ];
+    let rejected_output = root.join("rejected-by-episode-cap");
+    let mut over_limit_args = common.to_vec();
+    let output_index = over_limit_args
+        .iter()
+        .position(|arg| *arg == "--output")
+        .unwrap()
+        + 1;
+    over_limit_args[output_index] = rejected_output.to_str().unwrap();
+    over_limit_args.extend(["--max-episode-target-bytes", "1"]);
+    let over_limit = Command::new(trainer)
+        .args(over_limit_args)
+        .output()
+        .unwrap();
+    assert!(!over_limit.status.success());
+    assert!(
+        String::from_utf8_lossy(&over_limit.stderr).contains("above configured limit 1"),
+        "unexpected cap rejection: {}",
+        String::from_utf8_lossy(&over_limit.stderr)
+    );
+    assert!(
+        !rejected_output.exists(),
+        "invalid input must be rejected before creating training output"
+    );
+
     let encoder_output = root.join("stage-encoder-decoder");
     let mut encoder_args = common.to_vec();
     let output_index = encoder_args
@@ -282,6 +306,43 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
     let resumed_report: Value =
         serde_json::from_slice(&fs::read(output.join("evaluation-report.json")).unwrap()).unwrap();
     assert_eq!(resumed_report["completed_updates"], 2);
+    let inference_artifact = output.join("joint-developer-model.cgf");
+    let inference_artifact_bytes = fs::read(&inference_artifact).unwrap();
+    assert!(!inference_artifact_bytes.is_empty());
+    assert_eq!(
+        resumed_report["model_artifact_sha256"],
+        sha(&inference_artifact_bytes),
+        "evaluation metadata must pin the exported model-only inference artifact"
+    );
+    let runtime_artifact = cogfabric_jev_lab::joint_developer_artifact::load_artifact(
+        &inference_artifact_bytes,
+        &cogfabric_jev_model::cpu_device(),
+    )
+    .unwrap();
+    assert_eq!(
+        runtime_artifact.artifact_sha256,
+        resumed_report["model_artifact_sha256"]
+    );
+    let generated = runtime_artifact
+        .model
+        .infer_turn(
+            &cogfabric_jev_model::cpu_device(),
+            &runtime_artifact.artifact_sha256,
+            None,
+            b"fn value() -> u8 { 1 }",
+            "make a checked value helper",
+            br#"{"test_result":"passed"}"#,
+            &[0.0, 0.0],
+            2,
+            |_| Ok(vec![u16::from(b'X')]),
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(generated.generated_delta, b"XX");
+    assert_eq!(
+        generated.state.artifact_sha256,
+        runtime_artifact.artifact_sha256
+    );
 
     let uninterrupted_output = root.join("uninterrupted");
     let mut uninterrupted_args = joint_args;
