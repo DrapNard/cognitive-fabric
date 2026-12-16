@@ -313,10 +313,22 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
         resumed_report["test_loss"],
         uninterrupted_report["test_loss"]
     );
-    assert!(
-        checkpoint_header(&output.join("joint-training.checkpoint"))["optimizer_sha256"]
-            .is_string()
+    let resumed_checkpoint = output.join("joint-training.checkpoint");
+    let uninterrupted_checkpoint = uninterrupted_output.join("joint-training.checkpoint");
+    let resumed_header = checkpoint_header(&resumed_checkpoint);
+    let uninterrupted_header = checkpoint_header(&uninterrupted_checkpoint);
+    assert_eq!(
+        resumed_header["model_sha256"], uninterrupted_header["model_sha256"],
+        "resume must reproduce the model after the same ordered updates"
     );
+    assert_eq!(resumed_header["completed_updates"], 2);
+    assert_eq!(resumed_header["seed"], 7);
+    assert_eq!(resumed_header["precision"], "f32");
+    assert_eq!(resumed_header["gradient_accumulation"], 2);
+    assert_eq!(resumed_header["micro_batch_size"], 1);
+    assert!(resumed_header["model_sha256"].is_string());
+    assert!(resumed_header["optimizer_sha256"].is_string());
+    assert!(uninterrupted_header["optimizer_sha256"].is_string());
     fs::remove_dir_all(root).unwrap();
 }
 

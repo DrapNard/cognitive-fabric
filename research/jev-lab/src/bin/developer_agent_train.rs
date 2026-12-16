@@ -3,8 +3,8 @@ use anyhow::{ensure, Context, Result};
 #[cfg(test)]
 use burn::nn::LinearConfig;
 use burn::{
-    module::{Module, ModuleVisitor, Param},
-    optim::{AdamConfig, GradientsAccumulator, GradientsParams, ModuleOptimizer},
+    module::{Module, ModuleMapper, ModuleVisitor, Param},
+    optim::{AdamConfig, GradientsParams, ModuleOptimizer},
     tensor::{Bool, Bytes, Device, FloatDType, Tensor},
 };
 use clap::{Parser, ValueEnum};
@@ -31,7 +31,7 @@ use std::{
 const MAGIC: &[u8; 8] = b"CGFJNT01";
 const MAX_DATASET_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
-const TRAINER_REVISION: &str = "0.3.0";
+const TRAINER_REVISION: &str = "0.4.0";
 const DEFAULT_EPISODE_CONTEXT_BYTES: usize = 262_144;
 const DEFAULT_EPISODE_TARGET_BYTES: usize = 65_536;
 
@@ -87,6 +87,7 @@ struct Args {
     steps: usize,
     #[arg(long, default_value_t = 0.0003)]
     learning_rate: f64,
+    /// Fixed F16 loss scale. Non-finite loss/gradients abort before Adam; no dynamic scaler.
     #[arg(long, default_value_t = 128.0)]
     loss_scale: f32,
     #[arg(long, default_value_t = 20261215)]
@@ -513,7 +514,29 @@ fn main() -> Result<()> {
     device.seed(args.seed);
 
     let model_config = JointModelConfig::from(config);
-    let mut model = JointDeveloperModel::new(model_config, &device)?;
+    let mut compute_model = JointDeveloperModel::new(model_config, &device)?;
+    compute_model = match args.stage {
+        Stage::SourcePretrain | Stage::EncoderDecoder => {
+            compute_model.set_trainability(ModuleTrainability {
+                encoder: true,
+                praxis: false,
+                noesis: false,
+                decoder: true,
+            })
+        }
+        Stage::Cognitive => compute_model.set_trainability(ModuleTrainability {
+            encoder: false,
+            praxis: true,
+            noesis: true,
+            decoder: false,
+        }),
+        Stage::Joint => compute_model.set_trainability(ModuleTrainability::ALL),
+    };
+    // Keep an FP32 master copy for updates/checkpoints. The compute copy uses
+    // explicit tensor casts; the physical device is configured only once.
+    // Initial parameters are created in the compute dtype, then retained in F32
+    // after this synchronization boundary and every optimizer update.
+    let mut master_model = cast_model(compute_model, FloatDType::F32);
     if let Some(path) = &args.init_from {
         let source = read_checkpoint(path)?;
         ensure!(
@@ -524,32 +547,23 @@ fn main() -> Result<()> {
             source.header.config == config,
             "stage initialization checkpoint model dimensions do not match"
         );
-        model.restore_checkpoint(source.model)?;
+        master_model.restore_checkpoint(source.model)?;
     }
-    model = match args.stage {
-        Stage::SourcePretrain | Stage::EncoderDecoder => {
-            model.set_trainability(ModuleTrainability {
-                encoder: true,
-                praxis: false,
-                noesis: false,
-                decoder: true,
-            })
-        }
-        Stage::Cognitive => model.set_trainability(ModuleTrainability {
-            encoder: false,
-            praxis: true,
-            noesis: true,
-            decoder: false,
-        }),
-        Stage::Joint => model.set_trainability(ModuleTrainability::ALL),
-    };
+    let mut model = cast_model(
+        master_model.clone(),
+        if args.precision == Precision::F16Mixed {
+            FloatDType::F16
+        } else {
+            FloatDType::F32
+        },
+    );
     let mut optimizer = AdamConfig::new().init();
     let mut completed = 0usize;
     let checkpoint_path = args.output.join("joint-training.checkpoint");
     if args.resume {
         let checkpoint = read_checkpoint(&checkpoint_path)?;
         let expected = CheckpointHeader {
-            format_version: 1,
+            format_version: 2,
             trainer_revision: TRAINER_REVISION.into(),
             train_sha256: hashes.0.clone(),
             validation_sha256: hashes.1.clone(),
@@ -583,24 +597,15 @@ fn main() -> Result<()> {
             checkpoint.header.completed_updates <= args.steps,
             "resume checkpoint is beyond requested total steps"
         );
-        model.restore_checkpoint(checkpoint.model)?;
-        model = match args.stage {
-            Stage::SourcePretrain | Stage::EncoderDecoder => {
-                model.set_trainability(ModuleTrainability {
-                    encoder: true,
-                    praxis: false,
-                    noesis: false,
-                    decoder: true,
-                })
-            }
-            Stage::Cognitive => model.set_trainability(ModuleTrainability {
-                encoder: false,
-                praxis: true,
-                noesis: true,
-                decoder: false,
-            }),
-            Stage::Joint => model.set_trainability(ModuleTrainability::ALL),
-        };
+        master_model.restore_checkpoint(checkpoint.model)?;
+        model = cast_model(
+            master_model.clone(),
+            if args.precision == Precision::F16Mixed {
+                FloatDType::F16
+            } else {
+                FloatDType::F32
+            },
+        );
         optimizer = optimizer.from_bytes(Bytes::from_bytes_vec(checkpoint.optimizer))?;
         completed = checkpoint.header.completed_updates;
     }
@@ -609,7 +614,7 @@ fn main() -> Result<()> {
     let mut inference_yield_count = 0u64;
     let mut inference_yield_elapsed = Duration::ZERO;
     for update in completed..args.steps {
-        let mut accumulator = GradientsAccumulator::new();
+        let mut accumulated_gradients = GradientsParams::new();
         let batch_size = args.gradient_accumulation * args.micro_batch_size;
         let start = update.saturating_mul(batch_size) % train.len();
         let mut loss_total = 0.0f64;
@@ -653,28 +658,35 @@ fn main() -> Result<()> {
                 monitor.check()?;
             }
             let gradients = GradientsParams::from_grads(raw_gradients, &model);
-            accumulator.accumulate(&model, gradients);
+            accumulate_fp32_gradients(&model, &mut accumulated_gradients, gradients);
         }
         // Validate every optimizer update before Adam can mutate parameters or
         // the recoverable checkpoint. F32 does not need scaling, but it still
         // needs the same finite-gradient guard as mixed precision.
-        let gradients = accumulator.grads();
         let gradients = unscale_gradients(
             &model,
-            gradients,
+            accumulated_gradients,
             if args.precision == Precision::F16Mixed {
                 args.loss_scale
             } else {
                 1.0
             },
         )?;
-        model = optimizer.step(args.learning_rate, model, gradients);
+        master_model = optimizer.step(args.learning_rate, master_model, gradients);
+        model = cast_model(
+            master_model.clone(),
+            if args.precision == Precision::F16Mixed {
+                FloatDType::F16
+            } else {
+                FloatDType::F32
+            },
+        );
         save_checkpoint(
             &checkpoint_path,
-            &model,
+            &master_model,
             &optimizer,
             CheckpointHeader {
-                format_version: 1,
+                format_version: 2,
                 trainer_revision: TRAINER_REVISION.into(),
                 train_sha256: hashes.0.clone(),
                 validation_sha256: hashes.1.clone(),
@@ -929,6 +941,10 @@ fn read_checkpoint(path: &Path) -> Result<Checkpoint> {
         .context("checkpoint header overflow")?;
     ensure!(header_end <= bytes.len(), "truncated checkpoint header");
     let header: CheckpointHeader = serde_json::from_slice(&bytes[cursor..header_end])?;
+    ensure!(
+        header.format_version == 2 && header.trainer_revision == TRAINER_REVISION,
+        "joint checkpoint format is incompatible with FP32-master training"
+    );
     cursor = header_end;
     let model_len = take_u64(&bytes, &mut cursor)?;
     let model_end = cursor
@@ -1122,6 +1138,57 @@ mod episode_limit_tests {
     }
 }
 
+fn cast_model<M: Module>(model: M, dtype: FloatDType) -> M {
+    struct FloatDtypeMapper(FloatDType);
+    impl ModuleMapper for FloatDtypeMapper {
+        fn map_float<const D: usize>(&mut self, parameter: Param<Tensor<D>>) -> Param<Tensor<D>> {
+            let dtype = self.0;
+            let trainable = parameter.is_require_grad();
+            parameter.map(|tensor| {
+                // Parameter casts are synchronization boundaries: create fresh
+                // leaves so the compute copy records gradients for itself.
+                let tensor = tensor.cast(dtype).detach();
+                if trainable {
+                    tensor.require_grad()
+                } else {
+                    tensor
+                }
+            })
+        }
+    }
+
+    model.map(&mut FloatDtypeMapper(dtype))
+}
+
+fn accumulate_fp32_gradients<M: Module>(
+    model: &M,
+    accumulated: &mut GradientsParams,
+    mut incoming: GradientsParams,
+) {
+    struct Accumulator<'a> {
+        accumulated: &'a mut GradientsParams,
+        incoming: &'a mut GradientsParams,
+    }
+    impl ModuleVisitor for Accumulator<'_> {
+        fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<D>>) {
+            let Some(incoming) = self.incoming.remove::<D>(parameter.id) else {
+                return;
+            };
+            let incoming = incoming.cast(FloatDType::F32);
+            let combined = match self.accumulated.remove::<D>(parameter.id) {
+                Some(previous) => previous.cast(FloatDType::F32).add(incoming),
+                None => incoming,
+            };
+            self.accumulated.register(parameter.id, combined);
+        }
+    }
+
+    model.visit(&mut Accumulator {
+        accumulated,
+        incoming: &mut incoming,
+    });
+}
+
 fn unscale_gradients<M: Module>(
     model: &M,
     mut gradients: GradientsParams,
@@ -1207,6 +1274,95 @@ mod tests {
         for (expected, actual) in expected_weight.iter().zip(actual_weight) {
             assert!((expected - actual).abs() <= 1e-5);
         }
+    }
+
+    #[test]
+    fn f16_compute_accumulates_and_updates_f32_master_parameters() {
+        let device = Device::flex().autodiff();
+        let master = LinearConfig::new(2, 1).init(&device);
+        let compute = cast_model(master.clone(), FloatDType::F16);
+        assert!(compute.weight.is_require_grad());
+        assert_eq!(master.weight.val().dtype(), FloatDType::F32.into());
+        assert_eq!(compute.weight.val().dtype(), FloatDType::F16.into());
+
+        let input = Tensor::<2>::from_data(TensorData::new(vec![0.25f32, -0.5], [1, 2]), &device)
+            .cast(FloatDType::F16);
+        let target = Tensor::<2>::from_data(TensorData::new(vec![0.75f32], [1, 1]), &device);
+        let scale = 128.0;
+        let loss = (compute.forward(input).cast(FloatDType::F32) - target)
+            .powf_scalar(2.0)
+            .mean()
+            * scale;
+        let gradients = GradientsParams::from_grads(loss.backward(), &compute);
+        assert!(
+            !gradients.is_empty(),
+            "compute graph did not produce parameter gradients"
+        );
+        let mut accumulated = GradientsParams::new();
+        accumulate_fp32_gradients(&compute, &mut accumulated, gradients);
+        let gradients = unscale_gradients(&compute, accumulated, scale).unwrap();
+        assert_eq!(
+            gradients.get::<2>(compute.weight.id).unwrap().dtype(),
+            FloatDType::F32.into()
+        );
+
+        let before = master.weight.val().into_data().try_to_vec::<f32>().unwrap();
+        let mut optimizer = AdamConfig::new().init();
+        let updated = optimizer.step(0.01, master, gradients);
+        assert_eq!(updated.weight.val().dtype(), FloatDType::F32.into());
+        let after = updated
+            .weight
+            .val()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert!(before.iter().zip(after.iter()).any(|(a, b)| a != b));
+
+        let master_bytes = updated.clone().into_record().into_bytes().unwrap().to_vec();
+        let optimizer_bytes = optimizer.clone().into_bytes().unwrap().to_vec();
+        let restored = LinearConfig::new(2, 1)
+            .init(&device)
+            .try_load_record(
+                burn::store::ModuleRecord::from_bytes(Bytes::from_bytes_vec(master_bytes)).unwrap(),
+            )
+            .unwrap();
+        let mut resumed_optimizer = AdamConfig::new()
+            .init()
+            .from_bytes(Bytes::from_bytes_vec(optimizer_bytes.clone()))
+            .unwrap();
+        assert_eq!(
+            restored
+                .weight
+                .val()
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap(),
+            after
+        );
+        let resumed = cast_model(restored.clone(), FloatDType::F16);
+        assert_eq!(resumed.weight.val().dtype(), FloatDType::F16.into());
+        assert!(resumed.weight.val().is_finite().all().into_scalar::<bool>());
+        let resume_input =
+            Tensor::<2>::from_data(TensorData::new(vec![-0.4f32, 0.2], [1, 2]), &device)
+                .cast(FloatDType::F16);
+        let resume_target = Tensor::<2>::from_data(TensorData::new(vec![0.1f32], [1, 1]), &device);
+        let resume_loss = (resumed.forward(resume_input).cast(FloatDType::F32) - resume_target)
+            .powf_scalar(2.0)
+            .mean()
+            * scale;
+        let resume_gradients = GradientsParams::from_grads(resume_loss.backward(), &resumed);
+        let mut resume_accumulated = GradientsParams::new();
+        accumulate_fp32_gradients(&resumed, &mut resume_accumulated, resume_gradients);
+        let resume_gradients = unscale_gradients(&resumed, resume_accumulated, scale).unwrap();
+        let resumed_updated = resumed_optimizer.step(0.01, restored, resume_gradients);
+        let resumed_after = resumed_updated
+            .weight
+            .val()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert!(after.iter().zip(resumed_after).any(|(a, b)| *a != b));
+        assert_eq!(TRAINER_REVISION, "0.4.0");
     }
 
     #[test]

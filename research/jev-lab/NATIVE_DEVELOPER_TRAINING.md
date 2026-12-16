@@ -24,11 +24,16 @@ CUDA admission checks device-global used/free VRAM with `nvidia-smi` before
 model setup and polls for the configured ceiling during training. This is a
 monitored stop threshold, not a CUDA allocator cap: one in-flight kernel can
 exceed it before the next check, and unrelated processes count toward the
-ceiling. Run only on a device with adequate headroom. F16 mode uses F16 model
-computation, F32 loss accounting, and a fixed loss scale that is explicitly
-removed from gradients before the optimizer step. It does not provide F32
-master weights or dynamic loss scaling. The checkpoint records all run settings
-and component hashes.
+ceiling. Run only on a device with adequate headroom. F16 mode initializes
+parameters in the selected compute dtype, then keeps an FP32 master copy for
+optimizer updates/checkpoints. The forward/backward pass computes in F16; each
+microbatch gradient is cast to FP32 before accumulation, and Adam state is
+FP32. Updated master weights are cast back to F16 after every optimizer step.
+The configurable loss scale is fixed for the run; non-finite gradients abort
+before the update, and dynamic loss scaling is not implemented. Checkpoints
+store the FP32 master model and optimizer state, so format v2 rejects older
+incompatible checkpoints. The ceiling remains monitored rather than
+allocator-enforced.
 
 ## Prepare episodes
 

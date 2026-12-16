@@ -32,12 +32,14 @@ CUDA admission uses physical `nvidia-smi` polling; each metadata process has a
 bounded timeout and output capture.
 
 Minimal fixtures exercise required-field rejection, staged and joint gradients,
-repository-disjoint training, and complete optimizer resume. The GPU path is
-not re-run in this change. Burn's current F16 mode has F32 loss accounting and
-static loss scaling, but lacks FP32 master weights and a dynamic scaler; the
-physical memory ceiling is monitored rather than allocator-enforced. These are
-implementation limits, and fixture training does not establish developer-agent
-competence.
+repository-disjoint training, dtype conversion, F32 gradient accumulation and
+Adam state, and resume equivalence against an uninterrupted two-update run.
+F16 CUDA execution uses FP32 master weights and optimizer state with a fixed
+loss scale; dynamic scaling remains unsupported. One three-split CUDA update
+with activation checkpointing completed on the RTX 3060 under physical memory
+admission (1,659 MiB initial, 1,781 MiB peak/final against an 8,192 MiB ceiling).
+The physical memory ceiling is monitored rather than allocator-enforced.
+Fixture training does not establish developer-agent competence.
 
 ## Modality-aware native session inputs — 2026-12-15
 
