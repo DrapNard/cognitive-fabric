@@ -211,6 +211,7 @@ impl Server {
     pub fn router(self) -> Router {
         Router::new()
             .route("/v1/models", get(models))
+            .route("/v1/native-models/residency", get(native_model_residency))
             .route("/v1/chat/completions", post(chat))
             .route("/v1/tasks", post(run_task))
             .route("/v1/tasks/maze4x4/solve", post(solve_maze4x4_task))
@@ -563,6 +564,18 @@ async fn models() -> Json<Value> {
     .map(|id| json!({"id":id,"object":"model","created":0,"owned_by":"cognitive-fabric"}))
     .collect::<Vec<_>>();
     Json(json!({"object":"list","data":models}))
+}
+
+/// Authenticated operator view of the durable native-model population and the
+/// roles resident in this Engine. Size values remain estimates from manifests.
+async fn native_model_residency(State(server): State<Server>) -> Response {
+    match server.engine.native_model_residency_snapshot() {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Native model residency is unavailable",
+        ),
+    }
 }
 
 #[derive(Deserialize)]
