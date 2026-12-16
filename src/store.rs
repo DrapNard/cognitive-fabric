@@ -13,6 +13,7 @@ use uuid::Uuid;
 #[cfg(test)]
 #[path = "store/agent_sessions_migration_tests.rs"]
 mod agent_sessions_migration_tests;
+pub mod agent_training_traces;
 pub mod developer_experiences;
 pub mod expert_factory;
 pub mod expert_requirements;
@@ -69,7 +70,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 40;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 41;
 
 const JEV_PAIR_SESSIONS_SCHEMA_V39: &str = r#"
 CREATE TABLE jev_pair_sessions (
@@ -2084,6 +2085,55 @@ impl Store {
                 )?;
             } else {
                 tx.pragma_update(None, "user_version", 40)?;
+            }
+        }
+        if version < 41 {
+            let schema_objects: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('agent_training_trace_capture','agent_training_traces')),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='agent_training_traces_task_generation'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('agent_training_traces_task_binding','agent_training_traces_quota','agent_training_traces_no_update'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0) | (2, 1, 3)),
+                "Agent training trace migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE agent_training_trace_capture (
+                        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                        authorized_by TEXT NOT NULL CHECK(authorized_by='human-cli'),
+                        active INTEGER NOT NULL CHECK(active IN (0,1)),
+                        created REAL NOT NULL,
+                        revoked REAL
+                    );
+                    CREATE TABLE agent_training_traces (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        task_id TEXT NOT NULL REFERENCES agent_training_trace_capture(task_id) ON DELETE CASCADE,
+                        session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+                        generation INTEGER NOT NULL CHECK(generation BETWEEN 1 AND 64),
+                        envelope_json TEXT NOT NULL CHECK(length(CAST(envelope_json AS BLOB)) BETWEEN 2 AND 262144),
+                        envelope_sha256 TEXT NOT NULL CHECK(length(envelope_sha256)=64 AND envelope_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        created REAL NOT NULL,
+                        UNIQUE(task_id,generation)
+                    );
+                    CREATE INDEX agent_training_traces_task_generation ON agent_training_traces(task_id,generation);
+                    CREATE TRIGGER agent_training_traces_task_binding BEFORE INSERT ON agent_training_traces
+                    WHEN NOT EXISTS(SELECT 1 FROM agent_sessions WHERE id=NEW.session_id AND task_id=NEW.task_id)
+                     OR NOT EXISTS(SELECT 1 FROM agent_training_trace_capture WHERE task_id=NEW.task_id AND active=1)
+                    BEGIN SELECT RAISE(ABORT,'Agent trace is not bound to an authorized session'); END;
+                    CREATE TRIGGER agent_training_traces_quota BEFORE INSERT ON agent_training_traces
+                    WHEN (SELECT count(*) FROM agent_training_traces WHERE task_id=NEW.task_id)>=64
+                     OR (SELECT coalesce(sum(length(envelope_json)),0) FROM agent_training_traces WHERE task_id=NEW.task_id)+length(NEW.envelope_json)>1048576
+                     OR (SELECT count(*) FROM agent_training_traces)>=65536
+                     OR (SELECT coalesce(sum(length(envelope_json)),0) FROM agent_training_traces)+length(NEW.envelope_json)>67108864
+                    BEGIN SELECT RAISE(ABORT,'Agent training trace capacity exhausted'); END;
+                    CREATE TRIGGER agent_training_traces_no_update BEFORE UPDATE ON agent_training_traces BEGIN
+                      SELECT RAISE(ABORT,'Agent training traces are immutable');
+                    END;
+                    PRAGMA user_version=41;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 41)?;
             }
         }
         tx.commit()?;

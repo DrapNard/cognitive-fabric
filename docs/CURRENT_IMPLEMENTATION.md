@@ -7009,3 +7009,17 @@ artifacts are minimal; no semantic encoder quality or language/code competence
 is claimed. CPU integration passed; physical CUDA execution and a live
 OpenCode-client run remain unverified. See the focused evidence and detailed
 limits in [IMPLEMENTATION_MATRIX.md](IMPLEMENTATION_MATRIX.md#modality-aware-native-generation-pipeline--partial--experimental-2026-12-15).
+
+## Opt-in verified developer-agent trace retention — Partial, 2026-12-16
+
+Raw user/tool-result deltas and native completions can be retained only when an
+operator enables `agent_training_trace_capture` in config (process-wide for new
+agent sessions) or explicitly authorizes a fresh generation-0 session through
+the Store API. Default behavior remains hash-only. Capture is bounded, rejects
+common credential patterns, preserves client-reported tool results as unverified,
+and checks tool IDs/payload digests against the durable session call ledger.
+Revocation erases retained database payloads. The verified experience exporter
+includes traces only when the exact final completion matches a compiled-checked
+answer and the objective is present in the first retained input. These traces
+are not yet proof that the client executed tools or that repository/test claims
+are true; external exported files are not erased by database revocation.

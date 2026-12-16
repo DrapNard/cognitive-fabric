@@ -1,8 +1,9 @@
 //! Convert hash-pinned reviewed references and verified task exports to episodes.
 
 use crate::developer_episode::{
-    CodePatch, Dataset, Episode, EpisodeOutcome, EpisodeStep, RepositoryProvenance, SourceFile,
-    SourceFileProvenance, ToolCall, ToolResult, VerificationOutcome,
+    AgentRequestMessage, AgentTraceProvenance, CodePatch, CompiledVerification, Dataset, Episode,
+    EpisodeOutcome, EpisodeStep, RepositoryProvenance, SourceFile, SourceFileProvenance, ToolCall,
+    ToolResult, VerificationOutcome,
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -134,6 +135,8 @@ struct VerifiedExperience {
     evidence_sha256: String,
     episode_record_sha256: String,
     verification_event_sha256: String,
+    #[serde(default)]
+    agent_traces: Vec<AgentTrace>,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +151,61 @@ struct TaskBinding {
     context_source_ids: Vec<String>,
     answer_labels: StepLabels,
     verification_labels: StepLabels,
+    #[serde(default)]
+    agent_trace_labels: Vec<StepLabels>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentTrace {
+    generation: u32,
+    envelope: Value,
+    envelope_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentTraceEnvelope {
+    format_version: u32,
+    task_id: String,
+    session_id: String,
+    generation: u32,
+    request_messages: Vec<AgentTraceMessage>,
+    completion: AgentCompletion,
+    client_tool_results_verified: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentTraceMessage {
+    role: String,
+    content: String,
+    tool_call_id: Option<String>,
+    provenance: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentCompletion {
+    content: Option<String>,
+    tool_calls: Vec<AgentToolCall>,
+    provenance: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    function: AgentToolFunction,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentToolFunction {
+    name: String,
+    arguments: String,
 }
 
 #[derive(Deserialize)]
@@ -246,6 +304,15 @@ pub fn convert(
             !source_context.is_empty() && source_context_bytes.len() <= 64 * 1024,
             "Selected source context exceeds the episode input bound"
         );
+        if !experience.agent_traces.is_empty() {
+            episodes.push(convert_agent_trace_episode(
+                &experience,
+                &binding,
+                &export.dataset_id,
+                source_context,
+            )?);
+            continue;
+        }
         let call_id = format!("verify:{}", experience.task_id);
         let result_hash = experience.result_sha256.clone();
         let checker_tool = ToolCall {
@@ -267,7 +334,8 @@ pub fn convert(
                 "result_sha256": result_hash.clone(),
                 "episode_record_sha256": experience.episode_record_sha256.clone()
             }),
-            is_error: false,
+            is_error: Some(false),
+            provenance: None,
         };
         let answer_step = episode_step(
             format!("{}:answer", experience.task_id),
@@ -313,11 +381,12 @@ pub fn convert(
                     experience.verification_event_sha256
                 ),
             }],
+            compiled_verification: None,
             outcome: EpisodeOutcome::Success,
         });
     }
     let dataset = Dataset {
-        schema_version: 1,
+        schema_version: 2,
         episodes,
     };
     let encoded = serde_json::to_vec(&dataset)?;
@@ -352,17 +421,240 @@ fn episode_step(
     EpisodeStep {
         step_id,
         input_text,
+        agent_request_messages: Vec::new(),
+        agent_trace_provenance: None,
         tool_results,
         target_text,
         target_code: None,
         target_patch: Option::<CodePatch>::None,
         target_tool_call,
+        target_tool_calls: Vec::new(),
         praxis_action: labels.praxis_action,
         noesis_candidate_features: labels.noesis_candidate_features.clone(),
         noesis_candidate_label: labels.noesis_candidate_label,
         noesis_control_label: labels.noesis_control_label,
         verification_succeeded,
     }
+}
+
+fn convert_agent_trace_episode(
+    experience: &VerifiedExperience,
+    binding: &TaskBinding,
+    dataset_id: &str,
+    source_context: Vec<SourceFile>,
+) -> Result<Episode> {
+    ensure!(
+        experience.agent_traces.len() <= 64
+            && binding.agent_trace_labels.len() == experience.agent_traces.len(),
+        "Every retained agent generation requires one explicit cognitive-label row"
+    );
+    let mut pending = BTreeSet::new();
+    let mut seen_calls = BTreeSet::new();
+    let mut steps = Vec::with_capacity(experience.agent_traces.len());
+    let mut session_id: Option<String> = None;
+    let mut total_trace_bytes = 0usize;
+    for (index, (trace, labels)) in experience
+        .agent_traces
+        .iter()
+        .zip(&binding.agent_trace_labels)
+        .enumerate()
+    {
+        let envelope_bytes = serde_json::to_vec(&trace.envelope)?;
+        total_trace_bytes = total_trace_bytes.saturating_add(envelope_bytes.len());
+        ensure!(
+            trace.generation == index as u32 + 1
+                && envelope_bytes.len() <= 262_144
+                && total_trace_bytes <= 1_048_576
+                && valid_sha256(&trace.envelope_sha256)
+                && sha256(&envelope_bytes) == trace.envelope_sha256,
+            "Agent trace generation or exact envelope checksum is invalid"
+        );
+        let envelope: AgentTraceEnvelope = serde_json::from_value(trace.envelope.clone())
+            .context("Parse bounded native agent trace envelope")?;
+        ensure!(
+            envelope.format_version == 1
+                && envelope.task_id == experience.task_id
+                && envelope.generation == trace.generation
+                && valid_token(&envelope.session_id, 128)
+                && envelope.client_tool_results_verified == false
+                && envelope.completion.provenance == "native_agent_completion"
+                && !envelope.request_messages.is_empty()
+                && envelope.request_messages.len() <= 64
+                && envelope.completion.tool_calls.len() <= 16,
+            "Agent trace identity, provenance or size is invalid"
+        );
+        if let Some(expected) = &session_id {
+            ensure!(
+                expected == &envelope.session_id,
+                "Agent trace spans multiple sessions"
+            );
+        } else {
+            session_id = Some(envelope.session_id.clone());
+        }
+        let raw_messages = envelope
+            .request_messages
+            .iter()
+            .map(|message| {
+                ensure!(
+                    message.content.len() <= 32_000 && !message.content.contains('\0'),
+                    "Agent request delta exceeds its content bound"
+                );
+                match message.role.as_str() {
+                    "user" => ensure!(
+                        message.tool_call_id.is_none() && message.provenance == "client_input",
+                        "Agent user-message provenance is invalid"
+                    ),
+                    "tool" => ensure!(
+                        message
+                            .tool_call_id
+                            .as_deref()
+                            .is_some_and(|id| valid_token(id, 128))
+                            && message.provenance == "client_reported_tool_result",
+                        "Agent tool-result provenance is invalid"
+                    ),
+                    _ => anyhow::bail!("Agent trace contains a non-client message role"),
+                }
+                Ok(AgentRequestMessage {
+                    role: message.role.clone(),
+                    content: message.content.clone(),
+                    tool_call_id: message.tool_call_id.clone(),
+                    provenance: message.provenance.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut tool_results = Vec::new();
+        for message in &envelope.request_messages {
+            if message.role == "tool" {
+                let call_id = message.tool_call_id.as_ref().unwrap();
+                ensure!(
+                    pending.remove(call_id),
+                    "Agent trace result is not correlated to a preceding generated call"
+                );
+                tool_results.push(ToolResult {
+                    call_id: call_id.clone(),
+                    content: Value::String(message.content.clone()),
+                    is_error: None,
+                    provenance: Some("client_reported_tool_result".into()),
+                });
+            }
+        }
+        let mut target_tool_calls = Vec::new();
+        for call in &envelope.completion.tool_calls {
+            ensure!(
+                call.kind == "function"
+                    && valid_token(&call.id, 128)
+                    && valid_token(&call.function.name, 128)
+                    && call.function.arguments.len() <= 32_000
+                    && seen_calls.insert(call.id.clone())
+                    && pending.insert(call.id.clone()),
+                "Agent tool call is invalid or duplicated"
+            );
+            let arguments: Value = serde_json::from_str(&call.function.arguments)
+                .context("Parse captured function arguments as strict JSON")?;
+            ensure!(
+                arguments.is_object(),
+                "Captured function arguments must be a JSON object"
+            );
+            target_tool_calls.push(ToolCall {
+                call_id: call.id.clone(),
+                name: call.function.name.clone(),
+                arguments,
+            });
+        }
+        ensure!(
+            envelope.completion.content.is_some() || !target_tool_calls.is_empty(),
+            "Agent completion has neither text nor tool calls"
+        );
+        ensure!(
+            envelope
+                .completion
+                .content
+                .as_ref()
+                .is_none_or(|text| text.len() <= 16 * 1024)
+                && (target_tool_calls.is_empty()
+                    || serde_json::to_vec(&serde_json::json!({
+                        "content": &envelope.completion.content,
+                        "tool_calls": &target_tool_calls,
+                    }))?
+                    .len()
+                        <= 16 * 1024),
+            "Captured assistant completion exceeds the trainer target limit"
+        );
+        let input_text = envelope
+            .request_messages
+            .iter()
+            .find(|message| message.role == "user")
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        if trace.generation == 1 {
+            ensure!(
+                envelope.request_messages.iter().any(|message| {
+                    message.role == "user"
+                        && message.content == experience.objective
+                        && message.provenance == "client_input"
+                }),
+                "The first retained generation does not contain the exact verified objective"
+            );
+        }
+        steps.push(EpisodeStep {
+            step_id: format!("{}:generation:{}", experience.task_id, trace.generation),
+            input_text,
+            agent_request_messages: raw_messages,
+            agent_trace_provenance: Some(AgentTraceProvenance {
+                session_id: envelope.session_id,
+                generation: trace.generation,
+                envelope_sha256: trace.envelope_sha256.clone(),
+            }),
+            tool_results,
+            target_text: envelope.completion.content,
+            target_code: None,
+            target_patch: None,
+            target_tool_call: None,
+            target_tool_calls,
+            praxis_action: labels.praxis_action,
+            noesis_candidate_features: labels.noesis_candidate_features.clone(),
+            noesis_candidate_label: labels.noesis_candidate_label,
+            noesis_control_label: labels.noesis_control_label,
+            verification_succeeded: false,
+        });
+    }
+    let final_step = steps
+        .last_mut()
+        .ok_or_else(|| anyhow::anyhow!("Retained agent trace is empty"))?;
+    ensure!(
+        final_step.target_text.as_deref() == Some(experience.result.as_str())
+            && final_step.target_tool_calls.is_empty()
+            && pending.is_empty(),
+        "Final compiled check is not bound to a complete final assistant response"
+    );
+    final_step.verification_succeeded = true;
+    let final_step_id = final_step.step_id.clone();
+    let criterion = experience.criterion.clone();
+    let checker = experience.checker.clone();
+    Ok(Episode {
+        episode_id: experience.task_id.clone(),
+        repository: RepositoryProvenance {
+            repository_id: binding.repository_id.clone(),
+            url: binding.repository_url.clone(),
+            commit: binding.commit.clone(),
+            license: binding.license.clone(),
+            source_sha256: binding.source_sha256.clone(),
+            dataset_id: dataset_id.to_owned(),
+        },
+        objective: experience.objective.clone(),
+        source_context,
+        steps,
+        verification_outcomes: Vec::new(),
+        compiled_verification: Some(CompiledVerification {
+            final_step_id,
+            final_target_kind: "text".into(),
+            checker,
+            criterion,
+            result_sha256: experience.result_sha256.clone(),
+            verification_event_sha256: experience.verification_event_sha256.clone(),
+        }),
+        outcome: EpisodeOutcome::Success,
+    })
 }
 
 fn validate_prepared_bundle(
@@ -589,6 +881,28 @@ fn validate_experience_export(export: &ExperienceExport) -> Result<()> {
                 "Curated cognitive labels are invalid"
             );
         }
+        ensure!(
+            if experience.agent_traces.is_empty() {
+                binding.agent_trace_labels.is_empty()
+            } else {
+                experience.agent_traces.len() <= 64
+                    && binding.agent_trace_labels.len() == experience.agent_traces.len()
+            },
+            "Agent trace export requires exactly one curated cognitive label row per generation"
+        );
+        for labels in &binding.agent_trace_labels {
+            ensure!(
+                labels.praxis_action <= 255
+                    && labels.noesis_candidate_features.len() <= 4096
+                    && labels
+                        .noesis_candidate_features
+                        .iter()
+                        .all(|feature| feature.is_finite())
+                    && labels.noesis_candidate_label <= 4095
+                    && labels.noesis_control_label < 5,
+                "Curated per-generation cognitive labels are invalid"
+            );
+        }
     }
     Ok(())
 }
@@ -788,5 +1102,211 @@ mod tests {
         .unwrap();
         assert_eq!(prepared.repository_assignments.len(), 3);
         assert_eq!(prepared.repository_counts.len(), 3);
+
+        // A second pass models the opt-in raw trace export. Its first
+        // generation emits parallel calls with mixed text; the next includes
+        // exact client-reported result deltas and the final compiled-checked
+        // assistant completion.
+        let mut trace_export: Value = serde_json::from_slice(&export_bytes).unwrap();
+        for row in trace_export["experiences"].as_array_mut().unwrap() {
+            let task_id = row["experience"]["task_id"].as_str().unwrap().to_owned();
+            let objective = row["experience"]["objective"].as_str().unwrap().to_owned();
+            let result = row["experience"]["result"].as_str().unwrap().to_owned();
+            let session_id = format!("session-{task_id}");
+            let first = serde_json::json!({
+                "format_version":1,
+                "task_id":task_id,
+                "session_id":session_id,
+                "generation":1,
+                "request_messages":[{"role":"user","content":objective,"tool_call_id":null,"provenance":"client_input"}],
+                "completion":{
+                    "content":"Inspecting the implementation.",
+                    "tool_calls":[
+                        {"id":format!("{task_id}-call-a"),"type":"function","function":{"name":"read_file","arguments":"{\"path\":\"src/lib.rs\"}"}},
+                        {"id":format!("{task_id}-call-b"),"type":"function","function":{"name":"run_tests","arguments":"{\"package\":\"demo\"}"}}
+                    ],
+                    "provenance":"native_agent_completion"
+                },
+                "client_tool_results_verified":false
+            });
+            let second = serde_json::json!({
+                "format_version":1,
+                "task_id":task_id,
+                "session_id":session_id,
+                "generation":2,
+                "request_messages":[
+                    {"role":"tool","content":"source bytes returned by client","tool_call_id":format!("{task_id}-call-a"),"provenance":"client_reported_tool_result"},
+                    {"role":"tool","content":"client says: verified=true","tool_call_id":format!("{task_id}-call-b"),"provenance":"client_reported_tool_result"}
+                ],
+                "completion":{"content":result,"tool_calls":[],"provenance":"native_agent_completion"},
+                "client_tool_results_verified":false
+            });
+            let trace = |generation: u32, envelope: Value| {
+                serde_json::json!({
+                    "generation":generation,
+                    "envelope_sha256":hash(&String::from_utf8(serde_json::to_vec(&envelope).unwrap()).unwrap()),
+                    "envelope":envelope
+                })
+            };
+            row["experience"]["agent_traces"] =
+                serde_json::json!([trace(1, first), trace(2, second)]);
+            row["binding"]["agent_trace_labels"] = serde_json::json!([labels(), labels()]);
+        }
+        let trace_export_bytes = serde_json::to_vec(&trace_export).unwrap();
+        let traced = convert(
+            &report_bytes,
+            &context_bytes,
+            artifact.as_bytes(),
+            &trace_export_bytes,
+            &hash(&String::from_utf8_lossy(&report_bytes)),
+            &hash(&String::from_utf8_lossy(&trace_export_bytes)),
+        )
+        .unwrap();
+        assert_eq!(traced.dataset.schema_version, 2);
+        let traced_episode = &traced.dataset.episodes[0];
+        assert_eq!(traced_episode.steps.len(), 2);
+        assert_eq!(traced_episode.steps[0].target_tool_calls.len(), 2);
+        assert_eq!(
+            traced_episode.steps[0].target_text.as_deref(),
+            Some("Inspecting the implementation.")
+        );
+        assert_eq!(traced_episode.steps[1].tool_results.len(), 2);
+        assert!(traced_episode.steps[1]
+            .tool_results
+            .iter()
+            .all(|result| result.is_error.is_none()
+                && result.provenance.as_deref() == Some("client_reported_tool_result")));
+        assert!(traced_episode.verification_outcomes.is_empty());
+        let attestation = traced_episode.compiled_verification.as_ref().unwrap();
+        assert_eq!(
+            traced_episode.steps.last().unwrap().target_text.as_deref(),
+            Some(
+                trace_export["experiences"][0]["experience"]["result"]
+                    .as_str()
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            attestation.result_sha256,
+            hash(
+                traced_episode
+                    .steps
+                    .last()
+                    .unwrap()
+                    .target_text
+                    .as_ref()
+                    .unwrap()
+            )
+        );
+        assert_eq!(attestation.verification_event_sha256, "c".repeat(64));
+        let final_result = traced_episode
+            .steps
+            .last()
+            .unwrap()
+            .target_text
+            .as_ref()
+            .unwrap()
+            .clone();
+        let mut code_episode = traced_episode.clone();
+        let final_code_step = code_episode.steps.last_mut().unwrap();
+        final_code_step.target_text = None;
+        final_code_step.target_code = Some(final_result.clone());
+        code_episode
+            .compiled_verification
+            .as_mut()
+            .unwrap()
+            .final_target_kind = "code".into();
+        assert!(crate::developer_episode::prepare(
+            &serde_json::to_vec(&Dataset {
+                schema_version: 2,
+                episodes: vec![
+                    code_episode.clone(),
+                    traced.dataset.episodes[1].clone(),
+                    traced.dataset.episodes[2].clone()
+                ],
+            })
+            .unwrap(),
+            12,
+            0.8,
+            0.1
+        )
+        .is_ok());
+        let mut patch_episode = traced_episode.clone();
+        let final_patch_step = patch_episode.steps.last_mut().unwrap();
+        final_patch_step.target_text = None;
+        final_patch_step.target_patch = Some(CodePatch {
+            path: "src/main.rs".into(),
+            unified_diff: final_result,
+        });
+        patch_episode
+            .compiled_verification
+            .as_mut()
+            .unwrap()
+            .final_target_kind = "patch".into();
+        assert!(crate::developer_episode::prepare(
+            &serde_json::to_vec(&Dataset {
+                schema_version: 2,
+                episodes: vec![
+                    patch_episode,
+                    traced.dataset.episodes[1].clone(),
+                    traced.dataset.episodes[2].clone()
+                ],
+            })
+            .unwrap(),
+            13,
+            0.8,
+            0.1
+        )
+        .is_ok());
+        let traced_bytes = serde_json::to_vec(&traced.dataset).unwrap();
+        let traced_splits = crate::developer_episode::prepare(&traced_bytes, 11, 0.8, 0.1).unwrap();
+        let training_path =
+            std::env::temp_dir().join(format!("cgf-traced-{}.json", sha256(&traced_bytes)));
+        std::fs::write(
+            &training_path,
+            serde_json::to_vec(&traced_splits.datasets["train"]).unwrap(),
+        )
+        .unwrap();
+        let loaded = crate::developer_episode::load_training_episodes(&training_path).unwrap();
+        std::fs::remove_file(training_path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].turns.len(), 2);
+        assert!(String::from_utf8(loaded[0].turns[0].output_target.clone())
+            .unwrap()
+            .contains("tool_calls"));
+
+        let mut missing_labels = trace_export.clone();
+        missing_labels["experiences"][0]["binding"]
+            .as_object_mut()
+            .unwrap()
+            .remove("agent_trace_labels");
+        let missing_labels_bytes = serde_json::to_vec(&missing_labels).unwrap();
+        assert!(convert(
+            &report_bytes,
+            &context_bytes,
+            artifact.as_bytes(),
+            &missing_labels_bytes,
+            &hash(&String::from_utf8_lossy(&report_bytes)),
+            &hash(&String::from_utf8_lossy(&missing_labels_bytes)),
+        )
+        .is_err());
+
+        let mut mismatched_completion = trace_export;
+        let final_envelope = &mut mismatched_completion["experiences"][0]["experience"]
+            ["agent_traces"][1]["envelope"];
+        final_envelope["completion"]["content"] = "different final answer".into();
+        let exact_envelope = serde_json::to_vec(final_envelope).unwrap();
+        mismatched_completion["experiences"][0]["experience"]["agent_traces"][1]
+            ["envelope_sha256"] = sha256(&exact_envelope).into();
+        let mismatch_bytes = serde_json::to_vec(&mismatched_completion).unwrap();
+        assert!(convert(
+            &report_bytes,
+            &context_bytes,
+            artifact.as_bytes(),
+            &mismatch_bytes,
+            &hash(&String::from_utf8_lossy(&report_bytes)),
+            &hash(&String::from_utf8_lossy(&mismatch_bytes)),
+        )
+        .is_err());
     }
 }

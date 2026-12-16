@@ -38,6 +38,13 @@ supports exactly one verifier outcome so the binary verification label cannot
 depend on checker ordering. For real data, curate the provenance and labels
 before training.
 
+Schema version 2 can also carry consented native-agent traces. Enable
+`agent_training_trace_capture` together with `agent_collective` to retain
+bounded request deltas and completions. The hash-pinned episode export requires
+one operator-supplied Praxis/Noesis label row per captured generation; client
+tool results remain unverified. Trace capture is off by default, and revoking
+it erases the retained database payloads.
+
 ```bash
 export D=/data/cgf/developer-v1
 cargo run --manifest-path research/jev-lab/Cargo.toml --bin developer_episode_prepare -- \

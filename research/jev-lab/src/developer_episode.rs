@@ -42,6 +42,10 @@ pub struct Episode {
     pub source_context: Vec<SourceFile>,
     pub steps: Vec<EpisodeStep>,
     pub verification_outcomes: Vec<VerificationOutcome>,
+    /// Trusted compiled-checker attestation bound to the exact final assistant
+    /// completion. Client-reported tool results are never used as this proof.
+    #[serde(default)]
+    pub compiled_verification: Option<CompiledVerification>,
     pub outcome: EpisodeOutcome,
 }
 
@@ -51,17 +55,56 @@ pub struct EpisodeStep {
     pub step_id: String,
     /// Current human instruction or the native summary of the latest tool event.
     pub input_text: String,
+    /// Exact newly submitted agent request deltas, retained only for episodes
+    /// whose raw trace capture was explicitly authorized.
+    #[serde(default)]
+    pub agent_request_messages: Vec<AgentRequestMessage>,
+    #[serde(default)]
+    pub agent_trace_provenance: Option<AgentTraceProvenance>,
     /// Tool results arrive as structured native data on the next step.
     pub tool_results: Vec<ToolResult>,
     pub target_text: Option<String>,
     pub target_code: Option<String>,
     pub target_patch: Option<CodePatch>,
     pub target_tool_call: Option<ToolCall>,
+    /// Multiple calls emitted by one assistant completion, including mixed
+    /// text-and-call completions. `target_tool_call` remains for schema v1.
+    #[serde(default)]
+    pub target_tool_calls: Vec<ToolCall>,
     pub praxis_action: usize,
     pub noesis_candidate_features: Vec<f32>,
     pub noesis_candidate_label: usize,
     pub noesis_control_label: usize,
     pub verification_succeeded: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRequestMessage {
+    pub role: String,
+    pub content: String,
+    pub tool_call_id: Option<String>,
+    pub provenance: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentTraceProvenance {
+    pub session_id: String,
+    pub generation: u32,
+    pub envelope_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompiledVerification {
+    pub final_step_id: String,
+    /// Which exact output field the compiled checker evaluated.
+    pub final_target_kind: String,
+    pub checker: String,
+    pub criterion: Option<String>,
+    pub result_sha256: String,
+    pub verification_event_sha256: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -116,7 +159,11 @@ pub struct ToolCall {
 pub struct ToolResult {
     pub call_id: String,
     pub content: Value,
-    pub is_error: bool,
+    /// `None` means the client protocol did not declare whether this result was
+    /// an error; do not infer that from user-controlled result text.
+    pub is_error: Option<bool>,
+    #[serde(default)]
+    pub provenance: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -170,7 +217,7 @@ pub fn prepare(
     validate_fractions(train_fraction, validation_fraction)?;
     let dataset: Dataset = serde_json::from_slice(source).context("Parse episode dataset")?;
     ensure!(
-        dataset.schema_version == 1,
+        matches!(dataset.schema_version, 1 | 2),
         "unsupported episode schema version"
     );
     ensure!(
@@ -263,7 +310,7 @@ pub fn prepare(
     for (name, mut episodes) in buckets {
         episodes.sort_by(|left, right| left.episode_id.cmp(&right.episode_id));
         let output = Dataset {
-            schema_version: 1,
+            schema_version: dataset.schema_version,
             episodes,
         };
         let bytes = serde_json::to_vec(&output)?;
@@ -289,7 +336,7 @@ pub fn load_training_episodes(
     let dataset: Dataset =
         serde_json::from_slice(&bytes).context("Parse developer episode split")?;
     ensure!(
-        dataset.schema_version == 1,
+        matches!(dataset.schema_version, 1 | 2),
         "unsupported episode schema version"
     );
     ensure!(
@@ -312,8 +359,14 @@ pub fn load_training_episodes(
                 let tool_result_context = serde_json::to_vec(&serde_json::json!({
                     "input_text": step.input_text,
                     "tool_results": step.tool_results,
+                    "agent_request_messages": step.agent_request_messages,
                 }))?;
-                let output_target = if let Some(text) = &step.target_text {
+                let output_target = if !step.target_tool_calls.is_empty() {
+                    serde_json::to_vec(&serde_json::json!({
+                        "content": step.target_text,
+                        "tool_calls": step.target_tool_calls,
+                    }))?
+                } else if let Some(text) = &step.target_text {
                     text.as_bytes().to_vec()
                 } else if let Some(code) = &step.target_code {
                     code.as_bytes().to_vec()
@@ -392,9 +445,10 @@ fn validate_episode(episode: &Episode) -> Result<()> {
         "episode must contain 1..=64 steps"
     );
     ensure!(
-        !episode.verification_outcomes.is_empty()
-            && episode.verification_outcomes.len() <= MAX_VERIFICATIONS,
-        "verification_outcomes must contain 1..=128 results"
+        episode.verification_outcomes.len() <= MAX_VERIFICATIONS
+            && (!episode.verification_outcomes.is_empty()
+                || episode.compiled_verification.is_some()),
+        "episode must contain a compiled attestation or tool verification"
     );
 
     let mut context_paths = BTreeSet::new();
@@ -434,17 +488,22 @@ fn validate_episode(episode: &Episode) -> Result<()> {
     for step in &episode.steps {
         ensure!(
             valid_token(&step.step_id, 128)
-                && valid_text(&step.input_text, 256 * 1024)
-                && step.tool_results.len() <= 64,
+                && (step.input_text.is_empty() || valid_text(&step.input_text, 256 * 1024))
+                && (!step.input_text.is_empty() || !step.agent_request_messages.is_empty())
+                && step.tool_results.len() <= 64
+                && step.agent_request_messages.len() <= 64,
             "invalid episode step"
         );
         let target_count = usize::from(step.target_text.is_some())
             + usize::from(step.target_code.is_some())
             + usize::from(step.target_patch.is_some())
-            + usize::from(step.target_tool_call.is_some());
+            + usize::from(step.target_tool_call.is_some())
+            + usize::from(!step.target_tool_calls.is_empty());
         ensure!(
-            target_count == 1,
-            "each step must have exactly one output target"
+            target_count >= 1
+                && (step.target_code.is_none() && step.target_patch.is_none() || target_count == 1)
+                && !(step.target_tool_call.is_some() && !step.target_tool_calls.is_empty()),
+            "each step must have one output target, except assistant text may accompany calls"
         );
         ensure!(
             step.praxis_action <= 255
@@ -459,7 +518,7 @@ fn validate_episode(episode: &Episode) -> Result<()> {
         );
         if let Some(text) = &step.target_text {
             ensure!(
-                !text.is_empty() && text.len() <= 16 * 1024,
+                (!text.is_empty() || !step.target_tool_calls.is_empty()) && text.len() <= 16 * 1024,
                 "invalid text target"
             );
         }
@@ -491,6 +550,42 @@ fn validate_episode(episode: &Episode) -> Result<()> {
                 "tool-call target exceeds joint trainer's 16 KiB limit"
             );
         }
+        for call in &step.target_tool_calls {
+            ensure!(
+                valid_token(&call.call_id, 128)
+                    && valid_token(&call.name, 128)
+                    && call_ids.insert(call.call_id.as_str()),
+                "invalid or duplicate tool call identity"
+            );
+            validate_json_value(&call.arguments)?;
+            ensure!(
+                serde_json::to_vec(call)?.len() <= 16 * 1024,
+                "tool-call target exceeds joint trainer's 16 KiB limit"
+            );
+        }
+        for message in &step.agent_request_messages {
+            ensure!(
+                message.content.len() <= 32_000
+                    && !message.content.contains('\0')
+                    && match message.role.as_str() {
+                        "user" =>
+                            message.tool_call_id.is_none() && message.provenance == "client_input",
+                        "tool" =>
+                            message.tool_call_id.is_some()
+                                && message.provenance == "client_reported_tool_result",
+                        _ => false,
+                    },
+                "invalid retained agent request message"
+            );
+        }
+        if let Some(provenance) = &step.agent_trace_provenance {
+            ensure!(
+                valid_token(&provenance.session_id, 128)
+                    && (1..=64).contains(&provenance.generation)
+                    && is_sha256(&provenance.envelope_sha256),
+                "invalid agent trace provenance"
+            );
+        }
         for result in &step.tool_results {
             ensure!(
                 call_ids.contains(result.call_id.as_str()),
@@ -501,11 +596,19 @@ fn validate_episode(episode: &Episode) -> Result<()> {
                 "duplicate tool result call_id"
             );
             validate_json_value(&result.content)?;
+            ensure!(
+                result
+                    .provenance
+                    .as_deref()
+                    .is_none_or(|value| value == "client_reported_tool_result"),
+                "unsupported tool-result provenance"
+            );
         }
         ensure!(
             serde_json::to_vec(&serde_json::json!({
                 "input_text": step.input_text,
                 "tool_results": step.tool_results,
+                "agent_request_messages": step.agent_request_messages,
             }))?
             .len()
                 <= 64 * 1024,
@@ -537,14 +640,53 @@ fn validate_episode(episode: &Episode) -> Result<()> {
                 .get(result.call_id.as_str())
                 .is_some_and(|passed| *passed)
         });
+        let compiled_verified = episode
+            .compiled_verification
+            .as_ref()
+            .is_some_and(|compiled| {
+                compiled.final_step_id == step.step_id
+                    && compiled_target_bytes(step, &compiled.final_target_kind)
+                        .is_some_and(|bytes| sha256(bytes) == compiled.result_sha256)
+            });
         ensure!(
-            step.verification_succeeded == expected,
+            step.verification_succeeded == (expected || compiled_verified),
             "verification label must match correlated verification tool result"
+        );
+    }
+    if let Some(compiled) = &episode.compiled_verification {
+        ensure!(
+            episode.steps.last().is_some_and(|step| {
+                step.step_id == compiled.final_step_id
+                    && compiled_target_bytes(step, &compiled.final_target_kind)
+                        .is_some_and(|bytes| sha256(bytes) == compiled.result_sha256)
+            }) && matches!(
+                compiled.final_target_kind.as_str(),
+                "text" | "code" | "patch"
+            ) && valid_token(&compiled.checker, 128)
+                && compiled
+                    .criterion
+                    .as_deref()
+                    .is_none_or(|value| valid_token(value, 128))
+                && is_sha256(&compiled.result_sha256)
+                && is_sha256(&compiled.verification_event_sha256),
+            "compiled checker attestation is not bound to the exact final assistant completion"
         );
     }
     let encoded = serde_json::to_vec(episode)?;
     ensure!(encoded.len() <= MAX_EPISODE_BYTES, "episode exceeds 2 MiB");
     Ok(())
+}
+
+fn compiled_target_bytes<'a>(step: &'a EpisodeStep, kind: &str) -> Option<&'a [u8]> {
+    match kind {
+        "text" => step.target_text.as_deref().map(str::as_bytes),
+        "code" => step.target_code.as_deref().map(str::as_bytes),
+        "patch" => step
+            .target_patch
+            .as_ref()
+            .map(|patch| patch.unified_diff.as_bytes()),
+        _ => None,
+    }
 }
 
 fn validate_patch(patch: &CodePatch) -> Result<()> {
@@ -658,6 +800,8 @@ mod tests {
                 EpisodeStep {
                     step_id: "step-1".into(),
                     input_text: "Add a function".into(),
+                    agent_request_messages: vec![],
+                    agent_trace_provenance: None,
                     tool_results: vec![],
                     target_text: None,
                     target_code: None,
@@ -666,6 +810,7 @@ mod tests {
                         unified_diff: "--- a/src/main.rs\n+++ b/src/main.rs\n".into(),
                     }),
                     target_tool_call: None,
+                    target_tool_calls: vec![],
                     praxis_action: 0,
                     noesis_candidate_features: vec![0.0, 1.0],
                     noesis_candidate_label: 0,
@@ -675,6 +820,8 @@ mod tests {
                 EpisodeStep {
                     step_id: "step-2".into(),
                     input_text: "Run the tests".into(),
+                    agent_request_messages: vec![],
+                    agent_trace_provenance: None,
                     tool_results: vec![],
                     target_text: None,
                     target_code: None,
@@ -684,6 +831,7 @@ mod tests {
                         name: "cargo_test".into(),
                         arguments: serde_json::json!({"package":"demo"}),
                     }),
+                    target_tool_calls: vec![],
                     praxis_action: 1,
                     noesis_candidate_features: vec![0.5, 0.2],
                     noesis_candidate_label: 1,
@@ -693,15 +841,19 @@ mod tests {
                 EpisodeStep {
                     step_id: "step-3".into(),
                     input_text: "Continue with test result".into(),
+                    agent_request_messages: vec![],
+                    agent_trace_provenance: None,
                     tool_results: vec![ToolResult {
                         call_id: "call-1".into(),
                         content: serde_json::json!({"exit_code":0}),
-                        is_error: false,
+                        is_error: Some(false),
+                        provenance: None,
                     }],
                     target_text: Some("Tests passed; implementation is complete.".into()),
                     target_code: None,
                     target_patch: None,
                     target_tool_call: None,
+                    target_tool_calls: vec![],
                     praxis_action: 2,
                     noesis_candidate_features: vec![0.5, 0.2],
                     noesis_candidate_label: 1,
@@ -715,6 +867,7 @@ mod tests {
                 passed: true,
                 details: "one test passed".into(),
             }],
+            compiled_verification: None,
             outcome: EpisodeOutcome::Success,
         }
     }

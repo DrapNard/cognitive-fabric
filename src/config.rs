@@ -104,6 +104,10 @@ pub struct Config {
     /// compatibility and conservative resource use.
     #[serde(skip_serializing_if = "is_false")]
     pub agent_collective: bool,
+    /// Operator-wide explicit consent to retain bounded raw agent tool-loop
+    /// traces for verified training export. Disabled for older configs and by default.
+    #[serde(skip_serializing_if = "is_false")]
+    pub agent_training_trace_capture: bool,
     /// Restrict client collective inference to interpretation and presentation.
     #[serde(skip_serializing_if = "is_false")]
     pub native_only_client: bool,
@@ -160,6 +164,7 @@ impl Default for Config {
             role_profiles: BTreeMap::new(),
             interpret_goals: true,
             agent_collective: false,
+            agent_training_trace_capture: false,
             native_only_client: false,
             noesis_only: false,
             client_tool_routes: BTreeMap::new(),
@@ -426,6 +431,9 @@ impl Config {
         {
             bail!("Invalid inference configuration or resource ceiling")
         }
+        if self.agent_training_trace_capture && !self.agent_collective {
+            bail!("Agent training trace retention requires the client collective to be enabled")
+        }
         crate::backend::local_endpoint(&self.api_base)?;
         if self.native_only_client && self.language_model().is_none() {
             bail!("Native-only client mode requires a configured language interface")
@@ -654,6 +662,33 @@ mod tests {
                 .unwrap()
                 .agent_collective
         );
+    }
+
+    #[test]
+    fn agent_training_trace_retention_is_version_one_operator_opt_in_and_defaults_off() {
+        let mut cfg = Config::default();
+        let legacy = serde_json::to_value(&cfg).unwrap();
+        assert!(legacy.get("agent_training_trace_capture").is_none());
+        assert!(
+            !serde_json::from_value::<Config>(legacy)
+                .unwrap()
+                .agent_training_trace_capture
+        );
+
+        cfg.agent_collective = true;
+        cfg.agent_training_trace_capture = true;
+        cfg.validate().unwrap();
+        let encoded = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(encoded["format_version"], 1);
+        assert_eq!(encoded["agent_training_trace_capture"], true);
+        assert!(
+            serde_json::from_value::<Config>(encoded)
+                .unwrap()
+                .agent_training_trace_capture
+        );
+
+        cfg.agent_collective = false;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

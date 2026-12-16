@@ -17,15 +17,25 @@ const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 struct Args {
     #[arg(long)]
     home: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Operator-reviewed repository and source-context annotations.
     #[arg(long)]
-    bindings: PathBuf,
+    bindings: Option<PathBuf>,
     /// SHA-256 of the exact bindings file.
     #[arg(long)]
-    bindings_sha256: String,
+    bindings_sha256: Option<String>,
     /// New file path; existing files are refused.
     #[arg(long)]
-    output: PathBuf,
+    output: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    /// Explicitly enable bounded raw agent trace retention for a fresh session.
+    CaptureTrainingTrace { task_id: String },
+    /// Revoke trace retention and erase the retained task payloads.
+    RevokeTrainingTrace { task_id: String },
 }
 
 #[derive(Deserialize)]
@@ -49,6 +59,9 @@ struct TaskBinding {
     context_source_ids: Vec<String>,
     answer_labels: StepLabels,
     verification_labels: StepLabels,
+    /// Operator-authored labels for each retained trace generation in order.
+    #[serde(default)]
+    agent_trace_labels: Vec<StepLabels>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -76,11 +89,44 @@ struct ExportedExperience {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
-    let bindings_bytes = security::read_regular_bytes(&args.bindings, MAX_BINDINGS_BYTES)?;
+    let mut args = Args::parse();
+    let cfg = Config::load(args.home.take(), None)?;
+    let store = Store::open_existing_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+    match args.command.take() {
+        Some(Command::CaptureTrainingTrace { task_id }) => {
+            store.authorize_agent_training_trace_capture(&task_id)?;
+            println!(
+                "{}",
+                serde_json::json!({"task_id":task_id,"capture":"enabled","raw_trace_retention":true,"operator_authorized":true,"permissions_granted":false})
+            );
+            return Ok(());
+        }
+        Some(Command::RevokeTrainingTrace { task_id }) => {
+            store.revoke_agent_training_trace_capture(&task_id)?;
+            println!(
+                "{}",
+                serde_json::json!({"task_id":task_id,"capture":"revoked","raw_trace_payloads_erased":true,"permissions_granted":false})
+            );
+            return Ok(());
+        }
+        None => {}
+    }
+    let bindings_path = args
+        .bindings
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Export requires --bindings"))?;
+    let expected_bindings_sha256 = args
+        .bindings_sha256
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Export requires --bindings-sha256"))?;
+    let output_path = args
+        .output
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Export requires --output"))?;
+    let bindings_bytes = security::read_regular_bytes(bindings_path, MAX_BINDINGS_BYTES)?;
     let bindings_sha256 = cogfabric::store::sha256(&bindings_bytes);
     ensure!(
-        args.bindings_sha256 == bindings_sha256,
+        expected_bindings_sha256 == bindings_sha256,
         "Repository bindings checksum mismatch"
     );
     let bindings: Bindings = serde_json::from_slice(&bindings_bytes)?;
@@ -103,8 +149,6 @@ fn main() -> Result<()> {
         );
     }
 
-    let cfg = Config::load(args.home, None)?;
-    let store = Store::open_existing_with_limit(&cfg.db(), cfg.max_database_bytes)?;
     let mut experiences = Vec::with_capacity(bindings.tasks.len());
     for binding in bindings.tasks {
         let experience = store
@@ -115,6 +159,7 @@ fn main() -> Result<()> {
                     binding.task_id
                 )
             })?;
+        validate_trace_label_count(&binding, experience.agent_traces.len())?;
         experiences.push(ExportedExperience {
             experience,
             binding,
@@ -132,12 +177,12 @@ fn main() -> Result<()> {
         bytes.len() <= MAX_EXPORT_BYTES,
         "Experience export exceeds 64 MiB"
     );
-    write_new(&args.output, &bytes).context("Write verified experience export")?;
+    write_new(output_path, &bytes).context("Write verified experience export")?;
     println!(
         "{}",
         serde_json::json!({
             "format_version":1,
-            "output":args.output,
+            "output":output_path,
             "experiences":export.experiences.len(),
             "bindings_sha256":export.bindings_sha256,
             "export_sha256":cogfabric::store::sha256(&bytes),
@@ -175,6 +220,11 @@ fn validate_binding(binding: &TaskBinding) -> Result<()> {
             "invalid context source ID"
         );
     }
+    ensure!(
+        binding.agent_trace_labels.len() <= 64
+            && binding.agent_trace_labels.iter().all(valid_labels),
+        "invalid per-generation agent trace labels"
+    );
     Ok(())
 }
 
@@ -187,6 +237,15 @@ fn valid_labels(labels: &StepLabels) -> bool {
             .all(|feature| feature.is_finite())
         && labels.noesis_candidate_label <= 4095
         && labels.noesis_control_label < 5
+}
+
+fn validate_trace_label_count(binding: &TaskBinding, trace_generations: usize) -> Result<()> {
+    ensure!(
+        binding.agent_trace_labels.len() == trace_generations,
+        "Task {} requires exactly one operator-supplied label row per retained agent generation",
+        binding.task_id
+    );
+    Ok(())
 }
 
 fn valid_token(value: &str, max_bytes: usize) -> bool {
@@ -217,4 +276,80 @@ fn write_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         std::fs::File::open(parent)?.sync_all()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operator_capture_and_revoke_commands_do_not_change_export_arguments() {
+        let capture = Args::try_parse_from([
+            "cogfabric-episode-export",
+            "capture-training-trace",
+            "00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        assert!(matches!(
+            capture.command,
+            Some(Command::CaptureTrainingTrace { .. })
+        ));
+        let revoke = Args::try_parse_from([
+            "cogfabric-episode-export",
+            "revoke-training-trace",
+            "00000000-0000-4000-8000-000000000001",
+        ])
+        .unwrap();
+        assert!(matches!(
+            revoke.command,
+            Some(Command::RevokeTrainingTrace { .. })
+        ));
+        let export = Args::try_parse_from([
+            "cogfabric-episode-export",
+            "--bindings",
+            "bindings.json",
+            "--bindings-sha256",
+            &"a".repeat(64),
+            "--output",
+            "episodes.json",
+        ])
+        .unwrap();
+        assert!(export.command.is_none());
+        assert_eq!(
+            export.bindings.as_deref(),
+            Some(std::path::Path::new("bindings.json"))
+        );
+    }
+
+    #[test]
+    fn operator_binding_accepts_only_explicit_per_generation_labels() {
+        let label = serde_json::json!({
+            "praxis_action":1,
+            "noesis_candidate_features":[0.0,0.5],
+            "noesis_candidate_label":2,
+            "noesis_control_label":1
+        });
+        let raw = serde_json::json!({
+            "task_id":"00000000-0000-4000-8000-000000000001",
+            "repository_id":"repo-family-1",
+            "repository_url":"https://example.test/repo",
+            "commit":"deadbeef",
+            "license":"MIT",
+            "source_sha256":"a".repeat(64),
+            "context_source_ids":["docs"],
+            "answer_labels":label,
+            "verification_labels":label,
+            "agent_trace_labels":[label,label]
+        });
+        let binding: TaskBinding = serde_json::from_value(raw).unwrap();
+        validate_binding(&binding).unwrap();
+        assert_eq!(binding.agent_trace_labels.len(), 2);
+        assert!(validate_trace_label_count(&binding, 2).is_ok());
+        assert!(validate_trace_label_count(&binding, 1).is_err());
+        assert!(validate_trace_label_count(&binding, 0).is_err());
+
+        let mut malformed = binding;
+        malformed.agent_trace_labels[1].praxis_action = usize::MAX;
+        assert!(validate_binding(&malformed).is_err());
+    }
 }

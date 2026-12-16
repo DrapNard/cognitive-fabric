@@ -1304,11 +1304,14 @@ impl Lease {
             super::typed_snapshot_storage::persist(&tx, &task, raw)?;
         }
         tx.execute("INSERT INTO agent_sessions(id,task_id,state,generation,claim,snapshot,snapshot_sha256,updated) VALUES (?1,?2,'active',0,?3,?4,?5,unixepoch())",params![id,task,claim,raw,checksum])?;
+        if runtime.cfg.agent_training_trace_capture {
+            crate::store::Store::authorize_agent_training_trace_capture_from_config(&tx, &task)?;
+        }
         audit(
             &tx,
             &task,
             "agent_session_start",
-            json!({"format_version":1,"mode":state.mode,"call_limit":state.call_limit,"cycle_limit":state.cycle_limit,"output_limit":state.output_limit,"input_limit":state.input_limit,"tool_limit":state.tool_limit,"session_budget_scope":"tool_loop","raw_history_stored":false,"sensitive_derived_advice_stored":true,"reference_pins":state.reference_pins,"internal_tools":state.internal_tools}),
+            json!({"format_version":1,"mode":state.mode,"call_limit":state.call_limit,"cycle_limit":state.cycle_limit,"output_limit":state.output_limit,"input_limit":state.input_limit,"tool_limit":state.tool_limit,"session_budget_scope":"tool_loop","raw_history_stored":false,"raw_trace_retention_opt_in":runtime.cfg.agent_training_trace_capture,"sensitive_derived_advice_stored":true,"reference_pins":state.reference_pins,"internal_tools":state.internal_tools}),
         )?;
         if let Some(snapshot) = &typed_experts {
             audit(
@@ -2845,6 +2848,22 @@ impl Lease {
             .is_ok();
         remaining(&self.state.clock)?;
         self.store.event(&self.task,"agent_checker_result","verifier-r",json!({"criterion":criterion.name(),"verified":verified,"client_results_verified":false}))?;
+        if verified {
+            let answer = completion.content.as_deref().unwrap_or("");
+            self.store.event(
+                &self.task,
+                "verification",
+                "verifier-r",
+                json!({
+                    "checker":"compiled_criterion/v1",
+                    "criterion":criterion.name(),
+                    "answer_sha256":sha256(answer.as_bytes()),
+                    "objective_sha256":sha256(query.as_bytes()),
+                    "verified":true,
+                    "client_results_verified":false
+                }),
+            )?;
+        }
         Ok(Some(verified))
     }
     fn checkpoint(
@@ -2929,8 +2948,45 @@ impl Lease {
             }])?;
             tx.execute("INSERT INTO agent_session_calls(id,session_id,generation,call_sha256) VALUES (?1,?2,?3,?4)",params![call.id,self.id,self.generation+1,hash])?;
         }
+        let captured_messages = request.messages[self.state.history_len..]
+            .iter()
+            .filter(|message| matches!(message.role.as_str(), "user" | "tool"))
+            .map(|message| {
+                json!({
+                    "role": message.role,
+                    "content": message.content,
+                    "tool_call_id": message.tool_call_id,
+                    "provenance": if message.role == "tool" { "client_reported_tool_result" } else { "client_input" }
+                })
+            })
+            .collect::<Vec<_>>();
+        let trace_envelope = json!({
+            "format_version": 1,
+            "task_id": self.task,
+            "session_id": self.id,
+            "generation": self.generation + 1,
+            "request_messages": captured_messages,
+            "completion": {
+                "content": completion.content,
+                "tool_calls": completion.tool_calls,
+                "provenance": "native_agent_completion"
+            },
+            "client_tool_results_verified": false
+        });
+        let trace_retained = crate::store::agent_training_traces::append_in(
+            &tx,
+            &self.task,
+            &self.id,
+            (self.generation + 1) as u32,
+            &trace_envelope,
+        )?;
+        let retained_objective = if trace_retained {
+            Some(self.original_objective(request)?.to_owned())
+        } else {
+            None
+        };
         if tx.execute(
-            "UPDATE tasks SET status=?2,updated=unixepoch() WHERE id=?1 AND status='running'",
+            "UPDATE tasks SET status=?2,answer=CASE WHEN ?3='completed' AND ?6=1 THEN ?4 ELSE answer END,query=COALESCE(?5,query),updated=unixepoch() WHERE id=?1 AND status='running'",
             params![
                 self.task,
                 if waiting {
@@ -2941,7 +2997,11 @@ impl Lease {
                     } else {
                         "unverified"
                     }
-                }
+                },
+                if !waiting && verified { "completed" } else { "" },
+                completion.content.as_deref().unwrap_or(""),
+                retained_objective,
+                trace_retained
             ],
         )? != 1
         {
@@ -3087,4 +3147,133 @@ pub(super) async fn run(
         session.fail("failed")?;
     }
     result
+}
+
+#[cfg(test)]
+mod training_trace_consent_tests {
+    use super::*;
+
+    struct UnusedBackend;
+
+    impl ChatBackend for UnusedBackend {
+        fn complete_for<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a Turn,
+            _: usize,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            Box::pin(async { bail!("The consent fixture must not dispatch inference") })
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _: &'a Turn,
+            _: usize,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+            Box::pin(async { bail!("The consent fixture must not dispatch inference") })
+        }
+    }
+
+    #[test]
+    fn config_opt_in_authorizes_only_fresh_sessions_and_default_stays_hash_only() {
+        for enabled in [false, true] {
+            let store = Arc::new(Store::in_memory().unwrap());
+            let cfg = Config {
+                agent_collective: true,
+                agent_training_trace_capture: enabled,
+                ..Config::default()
+            };
+            let runtime =
+                AgentRuntime::with_backend(cfg.clone(), store.clone(), Arc::new(UnusedBackend))
+                    .unwrap();
+            let mut request: Turn = serde_json::from_value(json!({
+                "messages":[{"role":"user","content":"sort:{\"values\":[2,1]}"}],
+                "tools":[],"max_tokens":128
+            }))
+            .unwrap();
+            request.tools = Vec::new();
+            let registration = serde_json::to_value(store.pin_model(&cfg).unwrap()).unwrap();
+            let session = Lease::begin(&runtime, &request, &registration).unwrap();
+            let db = store.lock().unwrap();
+            let capture: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_training_trace_capture WHERE task_id=?1 AND active=1)",
+                [&session.task],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(capture, enabled);
+            let query: String = db
+                .query_row(
+                    "SELECT query FROM tasks WHERE id=?1",
+                    [&session.task],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if enabled {
+                assert!(query.starts_with("Agent turn "));
+            } else {
+                assert!(query.starts_with("Agent turn "));
+                assert!(!query.contains("sort:"));
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_persists_verified_answer_only_with_trace_consent() {
+        let expected_answer = "[1,2]";
+        let objective = "sort:{\"values\":[2,1]}";
+        for enabled in [false, true] {
+            let store = Arc::new(Store::in_memory().unwrap());
+            let cfg = Config {
+                agent_collective: true,
+                agent_training_trace_capture: enabled,
+                ..Config::default()
+            };
+            let runtime =
+                AgentRuntime::with_backend(cfg.clone(), store.clone(), Arc::new(UnusedBackend))
+                    .unwrap();
+            let request: Turn = serde_json::from_value(json!({
+                "messages":[{"role":"user","content":objective}],
+                "tools":[],"max_tokens":128
+            }))
+            .unwrap();
+            let registration = serde_json::to_value(store.pin_model(&cfg).unwrap()).unwrap();
+            let mut session = Lease::begin(&runtime, &request, &registration).unwrap();
+            let mut completion = Completion {
+                content: Some(expected_answer.into()),
+                tool_calls: Vec::new(),
+                model: "fixture/shared-model".into(),
+                finish_reason: "stop".into(),
+                input_tokens: Some(1),
+                output_tokens: Some(1),
+            };
+            let checked = crate::verification::Criterion::from_query(objective)
+                .unwrap()
+                .unwrap()
+                .check(expected_answer)
+                .is_ok();
+            assert!(checked);
+            session
+                .checkpoint(&request, &mut completion, String::new(), checked)
+                .unwrap();
+
+            let db = store.lock().unwrap();
+            let (status, query, answer, trace_count): (String, String, String, i64) = db
+                .query_row(
+                    "SELECT t.status,t.query,t.answer,(SELECT count(*) FROM agent_training_traces x WHERE x.task_id=t.id) FROM tasks t WHERE t.id=?1",
+                    [&session.task],
+                    |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "completed");
+            if enabled {
+                assert_eq!(query, objective);
+                assert_eq!(answer, expected_answer);
+                assert_eq!(trace_count, 1);
+            } else {
+                assert!(query.starts_with("Agent turn "));
+                assert!(answer.is_empty());
+                assert_eq!(trace_count, 0);
+            }
+        }
+    }
 }
