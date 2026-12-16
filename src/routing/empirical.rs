@@ -82,6 +82,9 @@ pub struct Summary {
     pub pairs: u32,
     pub wins: u32,
     pub regressions: u32,
+    /// One-sided 90% Wilson lower-bound estimate of paired net successes.
+    /// This is a conservative routing signal, not a calibrated probability.
+    pub conservative_net_successes: u32,
     pub extra_output_tokens: u64,
     pub max_extra_calls: u32,
     pub max_extra_output_tokens: u32,
@@ -92,6 +95,31 @@ impl Summary {
     fn net(&self) -> u32 {
         self.wins.saturating_sub(self.regressions)
     }
+
+    fn conservative_net(&self) -> u32 {
+        self.conservative_net_successes
+    }
+}
+
+fn conservative_net_successes(pairs: u32, wins: u32, regressions: u32) -> u32 {
+    let discordant = wins.saturating_add(regressions);
+    if pairs == 0 || discordant == 0 {
+        return 0;
+    }
+
+    // A one-sided 90% Wilson lower bound on the share of discordant pairs
+    // favoring the expert. Convert its improvement over 50% into a conservative
+    // count of net wins. Tied outcomes remain part of the denominator below.
+    const Z: f64 = 1.644_853_626_951_472_2;
+    let n = f64::from(discordant);
+    let observed = f64::from(wins) / n;
+    let z_squared = Z * Z;
+    let denominator = 1.0 + z_squared / n;
+    let center = observed + z_squared / (2.0 * n);
+    let spread = Z * (observed * (1.0 - observed) / n + z_squared / (4.0 * n * n)).sqrt();
+    let lower = ((center - spread) / denominator).clamp(0.0, 1.0);
+    let conservative = (2.0 * lower - 1.0).max(0.0) * f64::from(discordant);
+    conservative.floor().clamp(0.0, f64::from(pairs)) as u32
 }
 pub struct EvidenceRouter {
     descriptor: Descriptor,
@@ -189,6 +217,7 @@ impl EvidenceRouter {
                     pairs: study.pairs.len() as u32,
                     wins: 0,
                     regressions: 0,
+                    conservative_net_successes: 0,
                     extra_output_tokens: 0,
                     max_extra_calls: 0,
                     max_extra_output_tokens: 0,
@@ -221,6 +250,8 @@ impl EvidenceRouter {
                             .saturating_sub(pair.baseline.elapsed_ms),
                     );
                 }
+                summary.conservative_net_successes =
+                    conservative_net_successes(summary.pairs, summary.wins, summary.regressions);
                 summary
             })
             .collect();
@@ -263,7 +294,7 @@ impl ExpertRouter for EvidenceRouter {
             }) else {
                 continue;
             };
-            let net = summary.net();
+            let net = summary.conservative_net();
             let cost = summary
                 .extra_output_tokens
                 .max(u64::from(summary.pairs) * u64::from(candidate.required_output_tokens));
@@ -293,8 +324,9 @@ impl ExpertRouter for EvidenceRouter {
             ranked.push((summary, cost));
         }
         ranked.sort_by(|(a, ac), (b, bc)| {
-            (u128::from(b.net()) * u128::from(*ac))
-                .cmp(&(u128::from(a.net()) * u128::from(*bc)))
+            (u128::from(b.conservative_net()) * u128::from(*ac))
+                .cmp(&(u128::from(a.conservative_net()) * u128::from(*bc)))
+                .then_with(|| a.max_extra_ms.cmp(&b.max_extra_ms))
                 .then_with(|| a.workflow_id.cmp(&b.workflow_id))
         });
         Ok(ranked

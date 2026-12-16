@@ -16,7 +16,7 @@ fn study(id: &str, sha: &str, wins: usize, losses: usize, extra: u32) -> Study {
         workflow_id: id.into(),
         workflow_version: "1.0.0".into(),
         workflow_sha256: sha.repeat(64),
-        pairs: (0..4)
+        pairs: (0..(wins + losses).max(4))
             .map(|i| Pair {
                 case_sha256: crate::store::sha256(format!("{id}-{i}").as_bytes()),
                 baseline: measurement(i >= wins, 0),
@@ -51,7 +51,7 @@ fn evidence() -> Evidence {
         held_out_operator_attested: true,
         independent_outcomes_operator_attested: true,
         includes_failed_attempts_operator_attested: true,
-        studies: vec![study("sort.one", "1", 3, 1, 192)],
+        studies: vec![study("sort.one", "1", 15, 1, 192)],
     }
 }
 fn request() -> WorkflowRequest {
@@ -92,21 +92,25 @@ fn all_failures_and_regressions_count_in_exact_net_benefit_and_cost_edges() {
             summary.net(),
             summary.extra_output_tokens
         ),
-        (3, 1, 2, 768)
+        (15, 1, 14, 3072)
     );
+    assert_eq!(summary.conservative_net_successes, 8);
     assert_eq!(router.rank_workflows(&request()).unwrap(), vec!["sort.one"]);
     for variant in 0..4 {
         let mut t = thresholds();
         match variant {
-            0 => t.min_pairs = 5,
-            1 => t.min_net_successes = 3,
+            0 => t.min_pairs = 17,
+            1 => t.min_net_successes = 9,
             2 => t.min_net_gain_per_mille = 501,
             _ => t.max_extra_output_tokens_per_net_success = 383,
         };
-        assert!(policy(&data, t)
-            .rank_workflows(&request())
-            .unwrap()
-            .is_empty());
+        assert!(
+            policy(&data, t)
+                .rank_workflows(&request())
+                .unwrap()
+                .is_empty(),
+            "threshold variant {variant}"
+        );
     }
     let mut negative = evidence();
     negative.studies[0] = study("sort.one", "1", 1, 3, 192);
@@ -158,7 +162,7 @@ fn scope_or_pinned_version_drift_declines_instead_of_using_unmatched_evidence() 
 #[test]
 fn benefit_per_conservative_cost_ranking_is_order_independent_and_identity_is_immutable() {
     let mut data = evidence();
-    data.studies.push(study("sort.two", "2", 3, 0, 384));
+    data.studies.push(study("sort.two", "2", 16, 0, 384));
     let mut t = thresholds();
     t.max_extra_output_tokens_per_net_success = 1000;
     let router = policy(&data, t.clone());
@@ -190,6 +194,45 @@ fn benefit_per_conservative_cost_ranking_is_order_independent_and_identity_is_im
     );
     t.min_pairs = 3;
     assert_ne!(router.descriptor(), policy(&data, t).descriptor());
+}
+
+#[test]
+fn uncertain_small_samples_fall_back_even_when_raw_net_successes_pass() {
+    let mut data = evidence();
+    data.studies[0] = study("sort.one", "1", 3, 1, 192);
+    let router = policy(&data, thresholds());
+    assert_eq!(router.summaries[0].net(), 2);
+    assert_eq!(router.summaries[0].conservative_net_successes, 0);
+    assert!(router.rank_workflows(&request()).unwrap().is_empty());
+}
+
+#[test]
+fn equal_evidence_cost_uses_lower_observed_latency_as_tie_breaker() {
+    let mut data = evidence();
+    let mut faster = study("sort.two", "2", 15, 1, 192);
+    for pair in &mut faster.pairs {
+        pair.expert.elapsed_ms = 15;
+    }
+    data.studies.push(faster);
+    let mut t = thresholds();
+    t.max_extra_output_tokens_per_net_success = 512;
+    let router = policy(&data, t);
+    let mut r = request();
+    r.remaining_calls = 20;
+    r.remaining_output_tokens = 4096;
+    r.remaining_prompt_bytes = 4096;
+    r.remaining_ms = 1000;
+    r.candidates.push(WorkflowCandidate {
+        id: "sort.two".into(),
+        version: "1.0.0".into(),
+        snapshot_sha256: "2".repeat(64),
+        required_calls: 1,
+        required_output_tokens: 192,
+    });
+    assert_eq!(
+        router.rank_workflows(&r).unwrap(),
+        vec!["sort.two", "sort.one"]
+    );
 }
 #[test]
 fn rejects_unreviewed_ambiguous_duplicate_or_impossible_measurements() {
