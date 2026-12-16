@@ -48,7 +48,9 @@ it erases the retained database payloads.
 
 ```bash
 export D=/data/cgf/developer-v1
-cargo run --manifest-path research/jev-lab/Cargo.toml --bin developer_episode_prepare -- \
+cargo build --manifest-path research/jev-lab/Cargo.toml \
+  --bin developer_training --bin developer_episode_prepare
+research/jev-lab/target/debug/developer_training prepare \
   --input /data/cgf/episodes.json --output-dir "$D/split" \
   --seed 20261215 --train-fraction 0.8 --validation-fraction 0.1
 ```
@@ -64,7 +66,8 @@ feature once and keep the same executable feature set for the whole run.
 
 ```bash
 export D=/data/cgf/developer-v1
-cargo build --manifest-path research/jev-lab/Cargo.toml --features cuda --bin developer_agent_train
+cargo build --manifest-path research/jev-lab/Cargo.toml --features cuda \
+  --bin developer_training --bin developer_agent_train --bin developer_episode_prepare
 
 TRAIN="$D/split/train.json"
 VALIDATION="$D/split/validation.json"
@@ -75,21 +78,21 @@ COMMON="--train $TRAIN --validation $VALIDATION --test $TEST --device cuda --gpu
 # The acquisition bundle emits reference.json (train), validation.json, and test.json.
 # Each example bounds the encoder prefix to 2 KiB and decoder target to 512 bytes.
 SOURCE_COMMON="--train $D/acquisition/source-pretraining/reference.json --validation $D/acquisition/source-pretraining/validation.json --test $D/acquisition/source-pretraining/test.json --device cuda --gpu-index 0 --max-vram-mib 8192 --startup-reserve-mib 2048 --precision f16-mixed --loss-scale 128 --activation-checkpointing --gradient-accumulation 4 --micro-batch-size 1 --learning-rate 0.0003 --seed 20261215 --encoder-width 128 --encoder-embedding-width 32 --encoder-hidden-width 128 --encoder-window 1024 --praxis-hidden-width 128 --praxis-message-width 64 --praxis-actions 8 --noesis-candidate-width 16 --noesis-hidden-width 128 --noesis-message-width 64 --noesis-candidates 8 --decoder-conditioning-width 256 --decoder-hidden-width 128 --decoder-embedding-width 32"
-research/jev-lab/target/debug/developer_agent_train $SOURCE_COMMON \
+research/jev-lab/target/debug/developer_training train -- $SOURCE_COMMON \
   --output "$D/stage-0-source" --stage source-pretrain --steps 10000
 
 # Stage 1: supervised encoder/decoder episode training, initialized from stage 0.
-research/jev-lab/target/debug/developer_agent_train $COMMON \
+research/jev-lab/target/debug/developer_training train -- $COMMON \
   --output "$D/stage-1-encoder-decoder" --stage encoder-decoder --steps 10000 \
   --init-from "$D/stage-0-source/joint-training.checkpoint"
 
 # Stage 2: freeze encoder/decoder and train Praxis/Noesis plus latent bridges.
-research/jev-lab/target/debug/developer_agent_train $COMMON \
+research/jev-lab/target/debug/developer_training train -- $COMMON \
   --output "$D/stage-2-cognitive" --stage cognitive --steps 10000 \
   --init-from "$D/stage-1-encoder-decoder/joint-training.checkpoint"
 
 # Stage 3: unfreeze all modules for joint episode fine-tuning.
-research/jev-lab/target/debug/developer_agent_train $COMMON \
+research/jev-lab/target/debug/developer_training train -- $COMMON \
   --output "$D/stage-3-joint" --stage joint --steps 10000 \
   --init-from "$D/stage-2-cognitive/joint-training.checkpoint"
 ```
@@ -99,7 +102,7 @@ same output directory and settings, increase `--steps` to the intended total,
 and add `--resume`. Do not pass `--init-from` when resuming. For example:
 
 ```bash
-research/jev-lab/target/debug/developer_agent_train $COMMON \
+research/jev-lab/target/debug/developer_training train -- $COMMON \
   --output "$D/stage-3-joint" --stage joint --steps 20000 --resume
 ```
 
