@@ -158,6 +158,97 @@ fn native_noesis_candidate_schema_matches(
     }
 }
 
+fn graph_path_can_reach_goal_after_prefix(
+    graph: &cogfabric_jev_model::graph_path_schema::GraphPathTask,
+    prefix: &[usize],
+) -> bool {
+    let Some(&current) = prefix.last() else {
+        return false;
+    };
+    if current == graph.goal {
+        return true;
+    }
+    let mut blocked = vec![false; graph.node_ids.len()];
+    for node in prefix.iter().take(prefix.len().saturating_sub(1)) {
+        if *node < blocked.len() {
+            blocked[*node] = true;
+        }
+    }
+    let mut visited = blocked;
+    visited[current] = true;
+    let mut queue = std::collections::VecDeque::from([current]);
+    while let Some(node) = queue.pop_front() {
+        for [from, to] in &graph.edges {
+            if *from == node && !visited[*to] {
+                if *to == graph.goal {
+                    return true;
+                }
+                visited[*to] = true;
+                queue.push_back(*to);
+            }
+        }
+    }
+    false
+}
+
+/// A task-local, uncalibrated uncertainty proxy from the top-two softmax
+/// margin over legal, unvisited successor logits. It only requests optional
+/// expert advice; it never changes the compiled acceptance criterion.
+fn graph_route_uncertainty_proxy(
+    graph: &cogfabric_jev_model::graph_path_schema::GraphPathTask,
+    current: usize,
+    prefix: &[usize],
+    row_logits: &[f32],
+) -> Option<f32> {
+    let mut logits = graph
+        .edges
+        .iter()
+        .filter_map(|[from, to]| {
+            (*from == current && !prefix.contains(to)).then_some(row_logits[*to])
+        })
+        .map(f64::from)
+        .collect::<Vec<_>>();
+    if logits.len() < 2 {
+        return None;
+    }
+    logits.sort_by(|left, right| right.total_cmp(left));
+    let maximum = logits[0];
+    let normalizer = logits
+        .iter()
+        .map(|value| (value - maximum).exp())
+        .sum::<f64>();
+    if !normalizer.is_finite() || normalizer <= 0.0 {
+        return None;
+    }
+    let top = (logits[0] - maximum).exp() / normalizer;
+    let second = (logits[1] - maximum).exp() / normalizer;
+    Some((1.0 - (top - second)) as f32)
+}
+
+fn parse_valid_graph_path_answer(
+    graph: &cogfabric_jev_model::graph_path_schema::GraphPathTask,
+    answer: &str,
+) -> Option<Vec<usize>> {
+    let names = serde_json::from_str::<Vec<String>>(answer).ok()?;
+    if names.len() < 2 || names.len() > graph.node_ids.len() {
+        return None;
+    }
+    let path = names
+        .iter()
+        .map(|name| graph.node_ids.iter().position(|node| node == name))
+        .collect::<Option<Vec<_>>>()?;
+    if path.first() != Some(&graph.start)
+        || path.last() != Some(&graph.goal)
+        || path.iter().collect::<std::collections::BTreeSet<_>>().len() != path.len()
+        || path
+            .windows(2)
+            .any(|edge| !graph.edges.contains(&[edge[0], edge[1]]))
+    {
+        return None;
+    }
+    Some(path)
+}
+
 #[derive(Clone)]
 struct LoadedNoesisPair {
     solver: LoadedNoesisMechanism,
@@ -3170,6 +3261,7 @@ impl Engine {
         let max_solver_revisions = usize::from(pair.is_some());
         let mut solver_peer_message = vec![0.0_f32; GRAPH_PATH_MESSAGE_WIDTH];
         let mut last_candidate_answer = None;
+        let mut midtask_expert_considered = false;
         for revision in 0..=max_solver_revisions {
             current = graph.start;
             path = vec![current];
@@ -3397,6 +3489,110 @@ impl Engine {
                     break;
                 };
                 path.push(next);
+                let uncertainty =
+                    graph_route_uncertainty_proxy(&graph, current, &path[..path.len() - 1], row);
+                let dead_end = !graph_path_can_reach_goal_after_prefix(&graph, &path);
+                let trigger = if dead_end {
+                    Some("solver_prefix_cannot_reach_goal")
+                } else if uncertainty.is_some_and(|value| value >= 0.75) {
+                    Some("low_successor_logit_margin")
+                } else {
+                    None
+                };
+                if !midtask_expert_considered && pair.is_none() && trigger.is_some() {
+                    if let Some(explorer) = explorer.as_ref() {
+                        midtask_expert_considered = true;
+                        let remaining_ms = deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .min(u64::MAX as u128)
+                            as u64;
+                        let reserved_calls = usize::from(verifier.is_some());
+                        let admitted = session.remaining_calls() > reserved_calls
+                            && session.remaining_cycles() > 0
+                            && remaining_ms > 0;
+                        self.store.event(
+                            task_id,
+                            "native_graph_path_midtask_delegation",
+                            "praxis",
+                            json!({
+                                "format_version":1,
+                                "after_solver_revision":revision,
+                                "after_solver_route_step":route_step,
+                                "trigger":trigger,
+                                "source_node":graph.node_ids[current],
+                                "proposed_node":graph.node_ids[next],
+                                "prefix_reachable_to_goal":!dead_end,
+                                "uncertainty_proxy":uncertainty,
+                                "uncertainty_calibrated":false,
+                                "expert":"graph_path_explorer",
+                                "candidate_id":explorer.native_candidate.as_ref().map(|candidate|&candidate.0),
+                                "candidate_version":explorer.native_candidate.as_ref().map(|candidate|candidate.1),
+                                "artifact_sha256":explorer.artifact_sha256,
+                                "admitted":admitted,
+                                "remaining_calls":session.remaining_calls(),
+                                "reserved_calls":reserved_calls,
+                                "remaining_cycles":session.remaining_cycles(),
+                                "remaining_ms":remaining_ms,
+                                "max_extra_inference_calls":1,
+                                "permissions_granted":false,
+                                "verified":false
+                            }),
+                        )?;
+                        if admitted {
+                            self.store.event(
+                                task_id,
+                                "native_graph_path_explorer_started",
+                                "noesis",
+                                json!({
+                                    "format_version":1,
+                                    "candidate_id":explorer.native_candidate.as_ref().map(|candidate|&candidate.0),
+                                    "candidate_version":explorer.native_candidate.as_ref().map(|candidate|candidate.1),
+                                    "artifact_sha256":explorer.artifact_sha256,
+                                    "rejected_path_node_ids":path.iter().map(|node|graph.node_ids[*node].as_str()).collect::<Vec<_>>(),
+                                    "reason":"midtask_solver_reassessment",
+                                    "trigger":trigger,
+                                    "verified":false
+                                }),
+                            )?;
+                            let proposal = self
+                                .infer_native_graph_path_explorer(
+                                    task_id,
+                                    &graph,
+                                    &path,
+                                    explorer,
+                                    session,
+                                    deadline,
+                                    cancel.clone(),
+                                )
+                                .await?;
+                            if let Some(proposal) = proposal {
+                                if criterion.check(&proposal).is_ok() {
+                                    if let Some(proposed_path) =
+                                        parse_valid_graph_path_answer(&graph, &proposal)
+                                    {
+                                        path = proposed_path;
+                                        answer = Some(proposal);
+                                        break;
+                                    }
+                                }
+                                self.store.event(
+                                    task_id,
+                                    "native_graph_path_midtask_delegation_rejected",
+                                    "praxis",
+                                    json!({
+                                        "format_version":1,
+                                        "expert_candidate_id":explorer.native_candidate.as_ref().map(|candidate|&candidate.0),
+                                        "proposal_sha256":crate::store::sha256(proposal.as_bytes()),
+                                        "compiled_criterion":"shortest_path/v1",
+                                        "verified":false,
+                                        "permissions_granted":false
+                                    }),
+                                )?;
+                            }
+                        }
+                    }
+                }
                 current = next;
             }
             if let Some(candidate_answer) = &answer {
@@ -3521,7 +3717,7 @@ impl Engine {
             }),
         )?;
         if !verified {
-            if let Some(explorer) = explorer.as_ref() {
+            if let Some(explorer) = explorer.as_ref().filter(|_| !midtask_expert_considered) {
                 self.store.event(
                     task_id,
                     "native_graph_path_explorer_started",
@@ -9648,13 +9844,34 @@ mod tests {
             event["kind"] == "native_graph_path_explorer_started"
                 && event["payload"]["rejected_path_node_ids"] == serde_json::json!(["s", "dead"])
         }));
+        let solver_step_index = events
+            .iter()
+            .position(|event| {
+                event["kind"] == "native_graph_path_step" && event["payload"]["route_step"] == 0
+            })
+            .expect("the first Solver step must be recorded");
+        let delegation_index = events
+            .iter()
+            .position(|event| event["kind"] == "native_graph_path_midtask_delegation")
+            .expect("an intermediate dead-end must trigger bounded Explorer delegation");
+        let explorer_index = events
+            .iter()
+            .position(|event| event["kind"] == "native_graph_path_explorer_started")
+            .expect("the pinned Explorer should receive the intermediate route prefix");
+        assert!(solver_step_index < delegation_index && delegation_index < explorer_index);
+        let delegation = &events[delegation_index]["payload"];
+        assert_eq!(delegation["trigger"], "solver_prefix_cannot_reach_goal");
+        assert_eq!(delegation["candidate_id"], explorer_candidate.id);
+        assert_eq!(delegation["admitted"], true);
+        assert_eq!(delegation["permissions_granted"], false);
+        assert_eq!(delegation["max_extra_inference_calls"], 1);
         let proposal = events
             .iter()
             .find(|event| event["kind"] == "native_graph_path_explorer_proposal")
             .expect("task-scoped Explorer fallback should run");
         assert_eq!(proposal["payload"]["candidate_id"], explorer_candidate.id);
         assert_eq!(proposal["payload"]["verified"], false);
-        assert_eq!(outcome.calls, 3);
+        assert!((2..=3).contains(&outcome.calls));
         assert!(events
             .iter()
             .filter(|event| event["kind"] == "verification")

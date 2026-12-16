@@ -13,6 +13,7 @@ use uuid::Uuid;
 #[cfg(test)]
 #[path = "store/agent_sessions_migration_tests.rs"]
 mod agent_sessions_migration_tests;
+pub mod developer_experiences;
 pub mod expert_factory;
 pub mod expert_requirements;
 pub mod graph_noesis_pairs;
@@ -1602,6 +1603,14 @@ pub(crate) struct ProjectTaskContextSnapshot {
 }
 
 impl Store {
+    /// Return the private process-shared directory used to advertise active
+    /// inference demand to cooperative background training runners.
+    pub fn training_demand_directory(&self) -> Option<std::path::PathBuf> {
+        self.runtime_lock
+            .as_deref()
+            .map(cogfabric_jev_model::training_control::demand_directory)
+    }
+
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.db
             .lock()

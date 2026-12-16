@@ -332,6 +332,7 @@ pub fn authorize(principal: &str, capability: &str) -> Result<()> {
                 | "episodic_memory.publish"
                 | "episodic_memory.revoke"
                 | "episodic_memory.search"
+                | "episodic_memory.export_training"
                 | "candidate.create"
                 | "candidate.prepare"
                 | "candidate.acquire"
@@ -752,6 +753,7 @@ mod tests {
             "episodic_memory.publish",
             "episodic_memory.search",
             "episodic_memory.revoke",
+            "episodic_memory.export_training",
         ] {
             assert!(authorize("human-cli", capability).is_ok());
             for actor in ["noesis", "praxis", "interface", "rust.s1"] {

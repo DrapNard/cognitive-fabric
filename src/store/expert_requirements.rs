@@ -504,7 +504,7 @@ impl Store {
         self.create_expert_requirement_from_gap_pinned(task_id, spec, None)
     }
 
-    pub(super) fn create_expert_requirement_from_gap_exact(
+    pub fn create_expert_requirement_from_gap_exact(
         &self,
         task_id: &str,
         spec: TrainingJobSpec,

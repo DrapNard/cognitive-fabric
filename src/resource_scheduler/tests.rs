@@ -29,6 +29,42 @@ fn pool(capacity: Allocation) -> Arc<ResourcePool> {
     )
     .unwrap()
 }
+
+#[tokio::test]
+async fn configured_inference_lease_publishes_cross_process_training_demand() {
+    let root =
+        std::env::temp_dir().join(format!("resource-training-demand-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let cfg = Config::load(Some(root.clone()), Some("demo".into())).unwrap();
+    cfg.prepare().unwrap();
+    let store = Arc::new(Store::open(&cfg.db()).unwrap());
+    let pool = ResourcePool::new(
+        "human-cli",
+        store.clone(),
+        Settings {
+            label: "gpu.training-priority".into(),
+            capacity: allocation(1, 100, 100),
+            max_pending: 4,
+            max_wait_ms: 1000,
+            max_execution_ms: 1000,
+            scheduling: None,
+        },
+    )
+    .unwrap();
+    let task = store.create_task("priority fixture", "fast").unwrap();
+    let demand_dir = cogfabric_jev_model::training_control::demand_directory(
+        store.runtime_lock.as_deref().unwrap(),
+    );
+
+    let inference = pool
+        .acquire_native_jev(&task, allocation(1, 1, 1))
+        .await
+        .unwrap();
+    assert!(cogfabric_jev_model::training_control::inference_is_active(&demand_dir).unwrap());
+    inference.release().unwrap();
+    assert!(!cogfabric_jev_model::training_control::inference_is_active(&demand_dir).unwrap());
+    std::fs::remove_dir_all(root).unwrap();
+}
 fn task(pool: &ResourcePool) -> String {
     pool.store.create_task("fixture objective", "fast").unwrap()
 }

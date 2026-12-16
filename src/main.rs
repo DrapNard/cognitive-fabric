@@ -2137,7 +2137,7 @@ enum TrainingJobAction {
         #[arg(long, default_value_t = 3600)]
         max_wall_seconds: u32,
     },
-    /// Record a versioned, immutable expert requirement from an exact capability gap.
+    /// Resolve a prepared report against an exact gap; use --approve with returned pins to persist it.
     CreateRequirementFromGap {
         task: String,
         report: PathBuf,
@@ -2149,6 +2149,15 @@ enum TrainingJobAction {
         license: String,
         #[arg(long, default_value_t = 3600)]
         max_wall_seconds: u32,
+        /// Persist this reviewed proposal; requires the exact pins printed by the read-only proposal.
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        expected_gap_event_id: Option<i64>,
+        #[arg(long)]
+        expected_gap_checksum: Option<String>,
+        #[arg(long)]
+        expected_prepared_report_sha256: Option<String>,
     },
     /// Create one bounded training job from an existing expert requirement.
     CreateFromGap {
@@ -4961,6 +4970,14 @@ async fn execute_training_job(
     }
     command.args(expected_hashes);
     command.arg("--checkpoint-state").arg(&checkpoint_path);
+    if matches!(
+        job.spec.trainer_config.as_ref(),
+        Some(TrainingJobConfig::NoesisGraphPath { .. })
+    ) {
+        if let Some(demand_directory) = store.training_demand_directory() {
+            command.arg("--training-pause-dir").arg(demand_directory);
+        }
+    }
     if let Some(TrainingJobConfig::NoesisSolverCriticPair {
         pair_run_sha256, ..
     }) = job.spec.trainer_config.as_ref()
@@ -8288,11 +8305,54 @@ async fn run_cli() -> Result<()> {
                         .create_training_job(prepared_spec.expect("create spec was preflighted"))?,
                 )?
             }
-            TrainingJobAction::CreateRequirementFromGap { task, .. } => {
-                serde_json::to_value(store.create_expert_requirement_from_gap(
+            TrainingJobAction::CreateRequirementFromGap {
+                task,
+                report,
+                approve,
+                expected_gap_event_id,
+                expected_gap_checksum,
+                expected_prepared_report_sha256,
+                ..
+            } => {
+                let spec = prepared_spec.expect("requirement spec was preflighted");
+                let report_bytes = security::read_regular_bytes(
+                    report,
+                    cogfabric::store::training_jobs::MAX_JOB_RESULT_BYTES,
+                )?;
+                let prepared_report =
+                    cogfabric::store::expert_factory::PreparedExpertProfileReport::from_validated_preparation(
+                        spec,
+                        &report_bytes,
+                    )?;
+                let proposal = cogfabric::store::expert_factory::resolve_proposal(
+                    &store,
                     task,
-                    prepared_spec.expect("requirement spec was preflighted"),
-                )?)?
+                    &prepared_report,
+                )?;
+                if *approve {
+                    anyhow::ensure!(
+                        expected_gap_event_id == &Some(proposal.gap_event_id)
+                            && expected_gap_checksum.as_deref()
+                                == Some(proposal.gap_checksum.as_str())
+                            && expected_prepared_report_sha256.as_deref()
+                                == Some(proposal.prepared_report_sha256.as_str()),
+                        "Approving a gap proposal requires its exact event, checksum, and prepared-report hash"
+                    );
+                    serde_json::to_value(store.create_expert_requirement_from_gap_exact(
+                        task,
+                        proposal.spec,
+                        proposal.gap_event_id,
+                        &proposal.gap_checksum,
+                    )?)?
+                } else {
+                    anyhow::ensure!(
+                        expected_gap_event_id.is_none()
+                            && expected_gap_checksum.is_none()
+                            && expected_prepared_report_sha256.is_none(),
+                        "Proposal approval pins require --approve"
+                    );
+                    serde_json::to_value(proposal)?
+                }
             }
             TrainingJobAction::CreateFromGap { requirement_id } => serde_json::to_value(
                 store.create_training_job_from_expert_requirement(requirement_id)?,

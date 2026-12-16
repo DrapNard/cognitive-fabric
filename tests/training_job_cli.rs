@@ -21,6 +21,25 @@ fn require_success(output: std::process::Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn approve_prepared_gap_requirement(home: &Path, args: &[&str]) -> Value {
+    let proposal = require_success(run(home, args));
+    let mut approved_args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    approved_args.extend([
+        "--approve".to_owned(),
+        "--expected-gap-event-id".to_owned(),
+        proposal["gap_event_id"].as_i64().unwrap().to_string(),
+        "--expected-gap-checksum".to_owned(),
+        proposal["gap_checksum"].as_str().unwrap().to_owned(),
+        "--expected-prepared-report-sha256".to_owned(),
+        proposal["prepared_report_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    ]);
+    let approved_refs = approved_args.iter().map(String::as_str).collect::<Vec<_>>();
+    require_success(run(home, &approved_refs))
+}
+
 #[test]
 fn cli_requires_approval_and_rejects_a_runner_with_an_invalid_descriptor() {
     let home = std::env::temp_dir().join(format!("cgf-training-runner-cli-{}", Uuid::new_v4()));
@@ -111,7 +130,55 @@ fn cli_persists_gap_bound_expert_requirement_and_requires_its_exact_runner() {
         .to_string(),
     )
     .unwrap();
-    let requirement = require_success(run(
+    let proposal_args = [
+        "training-job",
+        "create-requirement-from-gap",
+        &task,
+        report.to_str().unwrap(),
+        "--capability",
+        "path.solve",
+        "--source",
+        "authored-fixture",
+        "--license",
+        "CC0",
+    ];
+    let proposal = require_success(run(&home, &proposal_args));
+    assert_eq!(proposal["profile_id"], "noesis.graph_path.solver.v1");
+    assert!(!proposal["automatic_promotion"].as_bool().unwrap());
+    assert!(!proposal["permissions_granted"].as_bool().unwrap());
+    assert!(require_success(run(
+        &home,
+        &["training-job", "requirements", "--capability", "path.solve"]
+    ))
+    .as_array()
+    .unwrap()
+    .is_empty());
+    let approval_without_pins = run(
+        &home,
+        &[
+            "training-job",
+            "create-requirement-from-gap",
+            &task,
+            report.to_str().unwrap(),
+            "--capability",
+            "path.solve",
+            "--source",
+            "authored-fixture",
+            "--license",
+            "CC0",
+            "--approve",
+        ],
+    );
+    assert!(!approval_without_pins.status.success());
+    assert!(require_success(run(
+        &home,
+        &["training-job", "requirements", "--capability", "path.solve"]
+    ))
+    .as_array()
+    .unwrap()
+    .is_empty());
+
+    let requirement = approve_prepared_gap_requirement(
         &home,
         &[
             "training-job",
@@ -125,7 +192,7 @@ fn cli_persists_gap_bound_expert_requirement_and_requires_its_exact_runner() {
             "--license",
             "CC0",
         ],
-    ));
+    );
     assert_eq!(requirement["capability"], "path.solve");
     assert_eq!(requirement["version"], 1);
     assert_eq!(requirement["gap_task_id"], task);
@@ -212,7 +279,7 @@ fn cli_creates_a_gap_bound_maze_solver_requirement_from_noesis_preparation() {
     )
     .unwrap();
 
-    let requirement = require_success(run(
+    let requirement = approve_prepared_gap_requirement(
         &home,
         &[
             "training-job",
@@ -226,7 +293,7 @@ fn cli_creates_a_gap_bound_maze_solver_requirement_from_noesis_preparation() {
             "--license",
             "CC0",
         ],
-    ));
+    );
     assert_eq!(requirement["capability"], "maze.solve");
     assert_eq!(requirement["spec"]["role"], "solver");
     assert_eq!(requirement["spec"]["trainer_id"], "jev_lab.noesis_roles");
@@ -305,7 +372,7 @@ fn cli_creates_a_gap_bound_noesis_pair_requirement_from_preparation() {
     )
     .unwrap();
 
-    let requirement = require_success(run(
+    let requirement = approve_prepared_gap_requirement(
         &home,
         &[
             "training-job",
@@ -319,7 +386,7 @@ fn cli_creates_a_gap_bound_noesis_pair_requirement_from_preparation() {
             "--license",
             "CC0",
         ],
-    ));
+    );
     assert_eq!(
         requirement["capability"],
         cogfabric::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY
@@ -398,7 +465,7 @@ fn cli_persists_a_praxis_dispatch_requirement_from_its_preparation_report() {
     )
     .unwrap();
 
-    let requirement = require_success(run(
+    let requirement = approve_prepared_gap_requirement(
         &home,
         &[
             "training-job",
@@ -412,7 +479,7 @@ fn cli_persists_a_praxis_dispatch_requirement_from_its_preparation_report() {
             "--license",
             "CC0",
         ],
-    ));
+    );
     assert_eq!(requirement["capability"], "maze.executor.dispatch.v1");
     assert_eq!(
         requirement["spec"]["trainer_id"],
@@ -502,7 +569,7 @@ fn cli_creates_a_gap_bound_praxis_orchestration_requirement_from_preparation() {
     )
     .unwrap();
 
-    let requirement = require_success(run(
+    let requirement = approve_prepared_gap_requirement(
         &home,
         &[
             "training-job",
@@ -516,7 +583,7 @@ fn cli_creates_a_gap_bound_praxis_orchestration_requirement_from_preparation() {
             "--license",
             "CC0",
         ],
-    ));
+    );
     assert_eq!(requirement["capability"], "praxis.orchestration");
     assert_eq!(requirement["spec"]["role"], "praxis");
     assert_eq!(
@@ -595,7 +662,7 @@ fn cli_creates_a_gap_bound_waypoint_reflector_requirement_from_preparation() {
     )
     .unwrap();
 
-    let requirement = require_success(run(
+    let requirement = approve_prepared_gap_requirement(
         &home,
         &[
             "training-job",
@@ -609,7 +676,7 @@ fn cli_creates_a_gap_bound_waypoint_reflector_requirement_from_preparation() {
             "--license",
             "CC0",
         ],
-    ));
+    );
     assert_eq!(requirement["capability"], "waypoint.reflect");
     assert_eq!(requirement["spec"]["role"], "reflector");
     assert_eq!(
@@ -688,7 +755,7 @@ fn cli_persists_a_graph_dispatch_requirement_and_requires_its_exact_runner() {
     )
     .unwrap();
 
-    let requirement = require_success(run(
+    let requirement = approve_prepared_gap_requirement(
         &home,
         &[
             "training-job",
@@ -702,7 +769,7 @@ fn cli_persists_a_graph_dispatch_requirement_and_requires_its_exact_runner() {
             "--license",
             "CC0",
         ],
-    ));
+    );
     assert_eq!(requirement["capability"], "path.executor.dispatch.v1");
     assert_eq!(
         requirement["spec"]["trainer_id"],

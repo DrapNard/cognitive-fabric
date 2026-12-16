@@ -63,6 +63,8 @@ struct Report {
     deduplication: String,
     split_overlap_check: String,
     #[serde(default)]
+    reference_context_sha256: Option<String>,
+    #[serde(default)]
     acquisition: Option<super::acquisition::lineage::Evidence>,
 }
 fn digest(hash: &str) -> bool {
@@ -123,6 +125,10 @@ fn report(raw: &[u8]) -> Result<Report> {
         || report.deduplication != "normalized-document-sha256/v1"
         || report.split_overlap_check
             != "exact-normalized-documents-and-paragraphs-at-least-32-bytes/v1"
+        || report
+            .reference_context_sha256
+            .as_ref()
+            .is_some_and(|hash| !digest(hash))
     {
         bail!("Prepared source report version, identity, bounds or non-authority flags are invalid")
     }

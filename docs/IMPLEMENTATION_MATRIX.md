@@ -15,6 +15,22 @@ The receipt preserved the source/license and URL hash and reported
 source-transfer path only, not a representative corpus, semantic learning, or
 automatic discovery.
 
+## Continuous evolution lifecycle progress — Partial, 2026-12-16
+
+| Requirement | Status | Evidence | Remaining work |
+| --- | --- | --- | --- |
+| Export verified experience into reproducible developer episodes | Partial | `src/store/developer_experiences.rs` exports only completed tasks whose retained episode and compiled-verifier event still match the exact answer hash. `cogfabric-episode-export` requires hash-pinned, operator-supplied repository/context/label bindings. `research/jev-lab/src/developer_episode_conversion.rs` verifies prepared reference-context, report, acquisition lineage and experience hashes; reads reference rows only; emits episodes and uses the existing repository-family splitter. Store/export and converter fixtures pass | Store task records do not retain full MCP/OpenCode tool arguments/results, patch trajectories or multi-tool feedback. The converter emits answer plus compiled-verifier feedback only; repository/context IDs and Praxis/Noesis labels remain curator-supplied |
+| Yield durable training to inference demand | Partial | `cogfabric-jev-model::training_control` uses private cross-process advisory-locked markers. `ResourcePool` holds a marker while inference is admitted; durable `NoesisGraphPath` training checkpoints at an optimizer boundary and waits until inference releases the marker. Unit, resource-pool and real subprocess pause/resume fixtures pass | Only durable graph-path training honors demand; jobs are not launched automatically; unconfigured inference pools publish no markers; CPU-side training data preparation is not scheduled asynchronously. No inference latency delta has been measured |
+| Re-evaluate expert help during native reasoning | Experimental | `Engine` can invoke the exact task-pinned Explorer after an intermediate Solver dead-end or low legal-successor margin, once and within remaining call/cycle/deadline budgets. The deterministic trace regression proves Solver step → delegation → Explorer; only the compiled shortest-path checker can accept the proposal | Margin is an explicitly uncalibrated uncertainty proxy; routing does not yet use measured competence, latency or cost, nor does this provide general multi-expert delegation at arbitrary Noesis steps |
+| Resolve a gap-bound Expert Factory proposal from the CLI | Partial | `create-requirement-from-gap` now prints a read-only exact-profile proposal. Persistence requires `--approve` plus returned gap-event ID, gap checksum and prepared-report hash; a focused CLI regression checks refusal without pins, explicit approval, and the separate runner gate | Proposal creation and training launch remain operator initiated; the CLI does not autonomously discover, approve, create or promote experts |
+
+Focused validations for this slice: compiled-verified Store export (1 test),
+prepared-source/experience conversion (1), exact Expert Factory CLI proposal
+(1), cross-process inference marker and trainer pause/resume (2 Jev control,
+1 resource-pool, 1 subprocess), and intermediate Explorer delegation (1).
+Targeted CLI and converter binaries compiled; `git diff --check` and per-file
+format checks passed. No broad suite or training campaign was run.
+
 ## Native developer-agent training pipeline — 2026-12-15
 
 | Requirement | Status | Evidence | Remaining work |
@@ -10675,7 +10691,12 @@ Focused validation: `cargo test --lib expert_factory::tests -- --nocapture`
 passed (6 tests). Coverage includes every catalog mapping, unsupported
 capabilities and roles, profile drift, prepared-report identity and split
 mismatches, stale gaps, approval refusal without persistence, and successful
-runner-gated job creation after approval. The normalized resolver API is not
-yet wired into the existing CLI preparation-report command; prepared profile
-types remain task-specific, and cross-profile evaluation and activation gates
-are still incomplete.
+runner-gated job creation after approval. The `training-job
+create-requirement-from-gap` CLI now resolves a prepared report in read-only
+mode by default and prints the proposal pins. Persistence requires `--approve`
+and the exact gap event ID, gap checksum, and prepared-report SHA-256 from that
+proposal. `tests/training_job_cli.rs` covers read-only resolution, refusal to
+persist without explicit pinned approval, and the separate exact-runner gate.
+This command does not select or promote a candidate or grant permissions.
+Prepared profile types remain task-specific, and cross-profile evaluation and
+activation gates are still incomplete.

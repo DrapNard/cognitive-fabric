@@ -88,6 +88,9 @@ struct Args {
     checkpoint_state: Option<PathBuf>,
     #[arg(long)]
     resume_state: Option<PathBuf>,
+    /// Shared inference-demand directory; checkpoint and pause at update boundaries while busy.
+    #[arg(long)]
+    training_pause_dir: Option<PathBuf>,
     #[arg(long)]
     expected_dataset_sha256: Option<String>,
     #[arg(long)]
@@ -563,11 +566,35 @@ fn train_updates(
                 optimizer,
             )?;
         }
+        if let Some(directory) = &args.training_pause_dir {
+            if cogfabric_jev_model::training_control::inference_is_active(directory)? {
+                let checkpoint_path = args
+                    .checkpoint_state
+                    .as_deref()
+                    .context("Inference-priority training requires optimizer checkpoints")?;
+                // Persist model and optimizer immediately at the safe update boundary
+                // before sleeping; continue with the same in-memory state when demand clears.
+                write_checkpoint(
+                    checkpoint_path,
+                    args,
+                    dataset,
+                    completed,
+                    planned_updates,
+                    model,
+                    optimizer,
+                )?;
+                cogfabric_jev_model::training_control::wait_until_inference_idle(directory)?;
+            }
+        }
     }
     Ok(())
 }
 
 fn validate_args(args: &Args) -> Result<()> {
+    ensure!(
+        args.training_pause_dir.is_none() || args.checkpoint_state.is_some(),
+        "inference-priority training requires an optimizer checkpoint path"
+    );
     ensure!(
         (8..=MAX_GRAPHS_PER_SPLIT).contains(&args.train_graphs)
             && (4..=MAX_GRAPHS_PER_SPLIT).contains(&args.validation_graphs)
@@ -1487,6 +1514,7 @@ mod tests {
             learning_rate: 0.001,
             checkpoint_state,
             resume_state,
+            training_pause_dir: None,
             expected_dataset_sha256: None,
             expected_train_split_sha256: None,
             expected_validation_split_sha256: None,

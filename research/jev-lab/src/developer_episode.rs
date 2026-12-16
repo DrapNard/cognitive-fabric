@@ -83,6 +83,17 @@ pub struct SourceFile {
     pub language: String,
     pub content: String,
     pub sha256: String,
+    #[serde(default)]
+    pub provenance: Option<SourceFileProvenance>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceFileProvenance {
+    pub source: String,
+    pub license: String,
+    pub original_sha256: String,
+    pub acquisition_url_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -392,6 +403,18 @@ fn validate_episode(episode: &Episode) -> Result<()> {
                 && source.sha256 == sha256(source.content.as_bytes()),
             "invalid source context or source hash"
         );
+        if let Some(provenance) = &source.provenance {
+            ensure!(
+                valid_text(&provenance.source, 2048)
+                    && valid_token(&provenance.license, 128)
+                    && is_sha256(&provenance.original_sha256)
+                    && provenance
+                        .acquisition_url_sha256
+                        .as_deref()
+                        .is_none_or(is_sha256),
+                "invalid acquired source provenance"
+            );
+        }
         ensure!(
             context_paths.insert(source.path.as_str()),
             "duplicate source context path"
@@ -619,6 +642,7 @@ mod tests {
                 language: "rust".into(),
                 content: source.into(),
                 sha256: sha256(source.as_bytes()),
+                provenance: None,
             }],
             steps: vec![
                 EpisodeStep {

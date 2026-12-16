@@ -53,12 +53,15 @@ pub struct Prepared {
 
 /// A reviewed reference-only source ready for the runtime knowledge index.
 /// Held-out documents are deliberately not represented here.
+#[derive(Serialize)]
 pub(crate) struct ReferenceDocument {
     pub id: String,
+    pub path: String,
     pub body: String,
     pub source: String,
     pub license: String,
     pub original_sha256: String,
+    pub normalized_sha256: String,
     pub acquisition_url_sha256: Option<String>,
 }
 
@@ -298,10 +301,12 @@ pub fn prepare(root: &Path, manifest: &Path, expected_sha256: &str) -> Result<Pr
                         .map(|origin| origin.url_sha256.clone());
                     reference_documents.push(ReferenceDocument {
                         id: source.id.clone(),
+                        path: source.path.clone(),
                         body: cleaned.clone(),
                         source: source.source.clone(),
                         license: source.license.clone(),
                         original_sha256: source.sha256.clone(),
+                        normalized_sha256: hash.clone(),
                         acquisition_url_sha256,
                     });
                 }
@@ -346,17 +351,27 @@ impl Prepared {
     /// Create a new private bundle; never overwrite existing operator files.
     /// The artifact excludes validation/test text, which is stored separately.
     pub fn write(&self, output: &Path) -> Result<Value> {
-        let report_bytes = serde_json::to_vec_pretty(&self.report)?;
+        let reference_context = json!({
+            "format_version": 1,
+            "manifest_sha256": self.report["manifest_sha256"],
+            "artifact_sha256": self.report["artifact_sha256"],
+            "sources": self.reference_documents
+        });
+        let reference_context_bytes = serde_json::to_vec_pretty(&reference_context)?;
+        let mut report = self.report.clone();
+        report["reference_context_sha256"] = json!(sha256(&reference_context_bytes));
+        let report_bytes = serde_json::to_vec_pretty(&report)?;
         if report_bytes.len() > 65_536 {
             bail!("Preparation report exceeds the 64 KB publication limit")
         }
         let payloads = vec![
             ("artifact.md", self.artifact.as_bytes().to_vec()),
             ("held-out.json", serde_json::to_vec_pretty(&self.held_out)?),
+            ("reference-context.json", reference_context_bytes),
             ("report.json", report_bytes),
         ];
         write_bundle(output, payloads)?;
-        Ok(self.report.clone())
+        Ok(report)
     }
 }
 

@@ -23,6 +23,7 @@ pub mod praxis_schema;
 pub mod praxis_task_schema;
 pub mod praxis_training_checkpoint;
 pub mod training_checkpoint;
+pub mod training_control;
 pub mod waypoint6x6_schema;
 
 /// Backend selected for native tensor artifacts.

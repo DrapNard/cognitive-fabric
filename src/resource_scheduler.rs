@@ -802,6 +802,18 @@ impl ResourcePool {
         id: String,
         priority: u8,
     ) -> Result<Lease> {
+        // Publish cross-process inference demand before entering the queue. A
+        // cooperative trainer can finish its current optimizer update, persist
+        // its checkpoint, and yield before this request reserves capacity.
+        let demand = self
+            .store
+            .runtime_lock
+            .as_deref()
+            .map(cogfabric_jev_model::training_control::demand_directory)
+            .map(|directory| {
+                cogfabric_jev_model::training_control::InferenceDemandLease::acquire(&directory)
+            })
+            .transpose()?;
         let notify = Arc::new(Notify::new());
         {
             let mut state = self.lock()?;
@@ -831,6 +843,7 @@ impl ResourcePool {
             pool: self.clone(),
             id,
             live: true,
+            _inference_demand: demand,
         };
         let wait = async {
             loop {
@@ -928,6 +941,7 @@ struct Lease {
     pool: Arc<ResourcePool>,
     id: String,
     live: bool,
+    _inference_demand: Option<cogfabric_jev_model::training_control::InferenceDemandLease>,
 }
 impl Lease {
     fn dispatched(&self) -> Result<()> {
