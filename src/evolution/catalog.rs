@@ -14,10 +14,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::CString,
     fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::Path,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use url::Url;
@@ -350,6 +354,38 @@ async fn acquire_gap_v2_inner(
     output_bundle: &Path,
     skill: &str,
 ) -> Result<Value> {
+    ensure_new_output_target(output_bundle)?;
+    let staging = private_staging_sibling(output_bundle)?;
+    let result = async {
+        let report = acquire_gap_v2_staged(
+            store,
+            task,
+            capability,
+            catalog_path,
+            expected_sha256,
+            &staging,
+            skill,
+        )
+        .await?;
+        publish_staged_directory(&staging, output_bundle)?;
+        Ok(report)
+    }
+    .await;
+    if result.is_err() {
+        remove_staging_directory(&staging)?;
+    }
+    result
+}
+
+async fn acquire_gap_v2_staged(
+    store: &Store,
+    task: &str,
+    capability: &str,
+    catalog_path: &Path,
+    expected_sha256: &str,
+    output_bundle: &Path,
+    skill: &str,
+) -> Result<Value> {
     if !acquisition::valid_sha256(expected_sha256)
         || !crate::registry::identifier(capability)
         || !crate::registry::identifier(skill)
@@ -576,6 +612,99 @@ fn create_private_output(path: &Path) -> Result<()> {
         .context("Output bundle must be a new directory")
 }
 
+fn ensure_new_output_target(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => bail!("Acquisition output name is already in use"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("Inspect acquisition output path"),
+    }
+}
+
+/// Allocate a private sibling name so publishing the finished bundle is one
+/// same-filesystem directory rename. Each lease attempt gets a unique name;
+/// a process crash can leave an orphan staging directory without poisoning the
+/// durable job's pinned final output path on its next retry.
+fn private_staging_sibling(output: &Path) -> Result<PathBuf> {
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file_name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .context("Acquisition output path has no safe final component")?;
+    Ok(parent.join(format!(".{file_name}.staging-{}", uuid::Uuid::new_v4())))
+}
+
+fn publish_staged_directory(staging: &Path, output: &Path) -> Result<()> {
+    let metadata =
+        fs::symlink_metadata(staging).context("Inspect completed acquisition staging")?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("Acquisition staging path must be a real directory")
+    }
+    ensure_new_output_target(output)?;
+    rename_directory_noreplace(staging, output)
+        .context("Atomically publish completed acquisition bundle")?;
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if let Err(error) = fs::File::open(parent).and_then(|directory| directory.sync_all()) {
+        // Keep the durable job retryable if the final directory entry cannot
+        // be synced: move our complete bundle back to the private attempt path
+        // so the caller can clean it up and leave the pinned output unused.
+        rename_directory_noreplace(output, staging)
+            .context("Roll back acquisition bundle after directory sync failure")?;
+        return Err(error).context("Persist acquisition bundle publication");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn rename_directory_noreplace(staging: &Path, output: &Path) -> Result<()> {
+    let staging = CString::new(staging.as_os_str().as_bytes())
+        .context("Acquisition staging path contains a NUL byte")?;
+    let output = CString::new(output.as_os_str().as_bytes())
+        .context("Acquisition output path contains a NUL byte")?;
+    // Both paths are siblings, so renameat2 keeps publication atomic and
+    // RENAME_NOREPLACE prevents a concurrent path creator from being replaced.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            staging.as_ptr(),
+            libc::AT_FDCWD,
+            output.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error()).context("renameat2 acquisition bundle");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_directory_noreplace(staging: &Path, output: &Path) -> Result<()> {
+    ensure_new_output_target(output)?;
+    fs::rename(staging, output).context("rename acquisition bundle")?;
+    Ok(())
+}
+
+fn remove_staging_directory(staging: &Path) -> Result<()> {
+    match fs::symlink_metadata(staging) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            fs::remove_dir_all(staging).context("Remove incomplete acquisition staging directory")
+        }
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            fs::remove_file(staging).context("Remove incomplete acquisition staging symlink")
+        }
+        Ok(_) => fs::remove_file(staging).context("Remove incomplete acquisition staging file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("Inspect incomplete acquisition staging path"),
+    }
+}
+
 fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -727,6 +856,47 @@ fn repository_family_id(supplied: Option<&str>, url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_acquisition_staging_does_not_block_retry_publication() {
+        let root =
+            std::env::temp_dir().join(format!("cgf-acquisition-staging-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let output = root.join("bundle");
+
+        // Model a process crash after creating a staging directory but before
+        // the final acquisition report and directory rename.
+        let interrupted = private_staging_sibling(&output).unwrap();
+        create_private_output(&interrupted).unwrap();
+        fs::write(interrupted.join("partial-source.bin"), b"partial").unwrap();
+        assert!(!output.exists(), "partial data must stay unpublished");
+
+        // A reclaimed durable job receives a fresh attempt path and can
+        // publish its complete bundle to the same pinned final output.
+        let retry = private_staging_sibling(&output).unwrap();
+        assert_ne!(retry, interrupted);
+        create_private_output(&retry).unwrap();
+        fs::write(retry.join("evolution-acquisition.json"), b"complete report").unwrap();
+        publish_staged_directory(&retry, &output).unwrap();
+
+        assert_eq!(
+            fs::read(output.join("evolution-acquisition.json")).unwrap(),
+            b"complete report"
+        );
+        assert!(interrupted.join("partial-source.bin").exists());
+        assert!(ensure_new_output_target(&output).is_err());
+        let conflict = private_staging_sibling(&output).unwrap();
+        create_private_output(&conflict).unwrap();
+        fs::write(conflict.join("marker"), b"must not replace output").unwrap();
+        assert!(publish_staged_directory(&conflict, &output).is_err());
+        assert_eq!(
+            fs::read(output.join("evolution-acquisition.json")).unwrap(),
+            b"complete report"
+        );
+        remove_staging_directory(&conflict).unwrap();
+        remove_staging_directory(&interrupted).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn catalog_schema_rejects_duplicate_capabilities_and_unreviewed_catalogs() {
