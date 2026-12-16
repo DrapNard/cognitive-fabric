@@ -15,6 +15,7 @@ use uuid::Uuid;
 mod agent_sessions_migration_tests;
 pub mod agent_training_traces;
 pub mod developer_experiences;
+pub mod evolution_acquisition_jobs;
 pub mod expert_factory;
 pub mod expert_requirements;
 pub mod graph_noesis_pairs;
@@ -70,7 +71,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 41;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 42;
 
 const JEV_PAIR_SESSIONS_SCHEMA_V39: &str = r#"
 CREATE TABLE jev_pair_sessions (
@@ -2134,6 +2135,87 @@ impl Store {
                 )?;
             } else {
                 tx.pragma_update(None, "user_version", 41)?;
+            }
+        }
+        if version < 42 {
+            let schema_objects: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('evolution_acquisition_jobs','evolution_acquisition_job_events')),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN ('evolution_acquisition_jobs_queue','evolution_acquisition_jobs_gap','evolution_acquisition_job_events_job_revision')),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('evolution_acquisition_jobs_identity_immutable','evolution_acquisition_jobs_revision_guard','evolution_acquisition_jobs_quota','evolution_acquisition_jobs_no_delete','evolution_acquisition_job_events_no_update','evolution_acquisition_job_events_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0) | (2, 3, 6)),
+                "Evolution acquisition job migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE evolution_acquisition_jobs (
+                        id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+                        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+                        capability TEXT NOT NULL CHECK(length(CAST(capability AS BLOB)) BETWEEN 1 AND 128),
+                        gap_event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE RESTRICT,
+                        gap_checksum TEXT NOT NULL CHECK(length(gap_checksum)=64 AND gap_checksum NOT GLOB '*[^0-9a-f]*'),
+                        catalog_path TEXT NOT NULL CHECK(length(CAST(catalog_path AS BLOB)) BETWEEN 1 AND 4096),
+                        catalog_sha256 TEXT NOT NULL CHECK(length(catalog_sha256)=64 AND catalog_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        output_bundle TEXT NOT NULL CHECK(length(CAST(output_bundle AS BLOB)) BETWEEN 1 AND 4096),
+                        skill TEXT NOT NULL CHECK(length(CAST(skill AS BLOB)) BETWEEN 1 AND 128),
+                        state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed')),
+                        attempts INTEGER NOT NULL CHECK(attempts BETWEEN 0 AND 5),
+                        revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 1000),
+                        lease_owner TEXT CHECK(lease_owner IS NULL OR length(CAST(lease_owner AS BLOB)) BETWEEN 1 AND 64),
+                        lease_token TEXT CHECK(lease_token IS NULL OR length(CAST(lease_token AS BLOB))=36),
+                        lease_expires REAL,
+                        result_json TEXT CHECK(result_json IS NULL OR length(CAST(result_json AS BLOB)) BETWEEN 2 AND 65536),
+                        error TEXT CHECK(error IS NULL OR length(CAST(error AS BLOB)) BETWEEN 1 AND 4096),
+                        created REAL NOT NULL,
+                        updated REAL NOT NULL,
+                        UNIQUE(task_id,capability,gap_event_id,gap_checksum,catalog_path,catalog_sha256,output_bundle,skill),
+                        CHECK((state='running' AND lease_owner IS NOT NULL AND lease_token IS NOT NULL AND lease_expires IS NOT NULL)
+                           OR (state!='running' AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires IS NULL)),
+                        CHECK((state='succeeded' AND result_json IS NOT NULL AND error IS NULL)
+                           OR (state!='succeeded' AND result_json IS NULL)),
+                        CHECK((state='failed' AND error IS NOT NULL) OR (state!='failed' AND error IS NULL))
+                    );
+                    CREATE INDEX evolution_acquisition_jobs_queue ON evolution_acquisition_jobs(state,lease_expires,created,id);
+                    CREATE INDEX evolution_acquisition_jobs_gap ON evolution_acquisition_jobs(task_id,capability,gap_event_id,gap_checksum);
+                    CREATE TRIGGER evolution_acquisition_jobs_identity_immutable
+                    BEFORE UPDATE OF id,task_id,capability,gap_event_id,gap_checksum,catalog_path,catalog_sha256,output_bundle,skill,created ON evolution_acquisition_jobs BEGIN
+                      SELECT RAISE(ABORT,'Evolution acquisition job pins are immutable');
+                    END;
+                    CREATE TRIGGER evolution_acquisition_jobs_revision_guard
+                    BEFORE UPDATE ON evolution_acquisition_jobs
+                    WHEN NEW.revision != OLD.revision + 1
+                      OR NOT ((OLD.state='queued' AND NEW.state IN ('running','failed'))
+                           OR (OLD.state='running' AND NEW.state IN ('running','succeeded','failed')))
+                      OR (NEW.state='running' AND NEW.attempts != OLD.attempts + 1)
+                      OR (NEW.state!='running' AND NEW.attempts != OLD.attempts)
+                    BEGIN SELECT RAISE(ABORT,'Invalid Evolution acquisition job transition'); END;
+                    CREATE TRIGGER evolution_acquisition_jobs_quota BEFORE INSERT ON evolution_acquisition_jobs
+                    WHEN (SELECT count(*) FROM evolution_acquisition_jobs)>=4096
+                    BEGIN SELECT RAISE(ABORT,'Evolution acquisition job capacity exhausted'); END;
+                    CREATE TRIGGER evolution_acquisition_jobs_no_delete BEFORE DELETE ON evolution_acquisition_jobs BEGIN
+                      SELECT RAISE(ABORT,'Evolution acquisition job records are retained');
+                    END;
+                    CREATE TABLE evolution_acquisition_job_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id TEXT NOT NULL REFERENCES evolution_acquisition_jobs(id) ON DELETE RESTRICT,
+                        revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 1000),
+                        kind TEXT NOT NULL CHECK(kind IN ('created','claimed','recovered','completed','failed')),
+                        payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+                        created REAL NOT NULL,
+                        UNIQUE(job_id,revision)
+                    );
+                    CREATE INDEX evolution_acquisition_job_events_job_revision ON evolution_acquisition_job_events(job_id,revision);
+                    CREATE TRIGGER evolution_acquisition_job_events_no_update BEFORE UPDATE ON evolution_acquisition_job_events BEGIN
+                      SELECT RAISE(ABORT,'Evolution acquisition job events are append-only');
+                    END;
+                    CREATE TRIGGER evolution_acquisition_job_events_no_delete BEFORE DELETE ON evolution_acquisition_job_events BEGIN
+                      SELECT RAISE(ABORT,'Evolution acquisition job events are append-only');
+                    END;
+                    PRAGMA user_version=42;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 42)?;
             }
         }
         tx.commit()?;

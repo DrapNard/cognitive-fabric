@@ -15,10 +15,22 @@ The receipt preserved the source/license and URL hash and reported
 source-transfer path only, not a representative corpus, semantic learning, or
 automatic discovery.
 
+Gap-bound v2 source smoke on 2026-12-16: a durable queue job fetched three
+distinct hash-pinned public documents from the Rust Book, Serde and Tokio
+repositories (24,633 total bytes), verified the exact catalog and recorded gap
+lineage, prepared reference/validation/test splits, and indexed only the
+reference chapter under `rust.s1`. The job was enqueued with
+`evolution queue-gap-v2` and completed by `evolution acquisition-worker --once`;
+the durable row reached `succeeded` after one attempt. A follow-up local search
+returned the chapter. The run made zero LLM calls and created no candidate. It
+still required an operator-supplied preapproved catalog, capability gap and
+retrieval skill; the report explicitly recorded `episodes_created=false`.
+
 ## Continuous evolution lifecycle progress — Partial, 2026-12-16
 
 | Requirement | Status | Evidence | Remaining work |
 | --- | --- | --- | --- |
+| Durable gap-bound source acquisition worker | Partial | `src/store/evolution_acquisition_jobs.rs` persists immutable task/gap/catalog/output/skill pins, an append-only event trail, leases, bounded attempts, stale-gap rejection and idempotent enqueue. The CLI exposes queue/list/continuous-worker operations. A targeted CLI fixture covers queue→worker failure recording; a live worker run completed a pinned public catalog in one attempt, indexed the reference immediately and recorded zero LLM calls | Requires a curator-reviewed preapproved catalog and explicit enqueue. No automatic episode conversion or training-job handoff exists yet; a crash leaving a partial output bundle requires a fresh output name |
 | Export verified experience into reproducible developer episodes | Partial | `src/store/developer_experiences.rs` exports only completed tasks whose retained episode and compiled-verifier event still match the exact answer hash. Raw generation deltas and native completions are captured only under explicit bounded training-trace consent. `cogfabric-episode-export` requires hash-pinned, operator-supplied repository/context/label bindings. `research/jev-lab/src/developer_episode_conversion.rs` verifies prepared reference-context, report, acquisition lineage and experience hashes; converts multi-turn traces, parallel calls and correlated client tool results into schema-v2 episodes; marks client results unverified; and binds compiled verification to the exact final answer hash. Store/export and converter fixtures pass | Repository/context bindings and per-generation Praxis/Noesis labels remain curator-supplied. Typed patch targets are supported by the episode schema but are not inferred from free-form completion text; captured tool results are client-reported evidence, not independently verified |
 | Yield durable training to inference demand | Partial | `cogfabric-jev-model::training_control` uses private cross-process advisory-locked markers. `ResourcePool` holds a marker while inference is admitted; durable `NoesisGraphPath` training checkpoints at an optimizer boundary and waits until inference releases the marker. Unit, resource-pool and real subprocess pause/resume fixtures pass | Only durable graph-path training honors demand; jobs are not launched automatically; unconfigured inference pools publish no markers; CPU-side training data preparation is not scheduled asynchronously. No inference latency delta has been measured |
 | Re-evaluate expert help during native reasoning | Experimental | `Engine` can invoke the exact task-pinned Explorer after an intermediate Solver dead-end or low legal-successor margin, once and within remaining call/cycle/deadline budgets. The deterministic trace regression proves Solver step → delegation → Explorer; only the compiled shortest-path checker can accept the proposal | Margin is an explicitly uncalibrated uncertainty proxy; routing does not yet use measured competence, latency or cost, nor does this provide general multi-expert delegation at arbitrary Noesis steps |

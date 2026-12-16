@@ -255,6 +255,123 @@ fn invalid_catalogs_and_unrecorded_capabilities_never_publish() {
 }
 
 #[test]
+fn queued_gap_acquisition_is_consumed_by_the_durable_worker() {
+    let f = Fixture::new();
+    f.store
+        .ensure_skill("rust.runtime", "Runtime references", &["rust".into()])
+        .unwrap();
+    let catalog_path = f.root.join("approved-empty-catalog.json");
+    let catalog_bytes = serde_json::to_vec(&json!({
+        "format_version":2,
+        "reviewer":"source curator",
+        "catalog_reviewed":true,
+        "automatic_acquisition_approved":true,
+        "sources":[]
+    }))
+    .unwrap();
+    std::fs::write(&catalog_path, &catalog_bytes).unwrap();
+    let digest = sha256(&catalog_bytes);
+
+    let queued = Command::new(env!("CARGO_BIN_EXE_cogfabric"))
+        .arg("--home")
+        .arg(&f.cfg.home)
+        .args([
+            "--json",
+            "evolution",
+            "queue-gap-v2",
+            &f.task,
+            "--capability",
+            "rust.async.s1",
+            "--catalog",
+        ])
+        .arg(&catalog_path)
+        .args([
+            "--catalog-sha256",
+            &digest,
+            "--output-name",
+            "rust-async-smoke",
+            "--skill",
+            "rust.runtime",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        queued.status.success(),
+        "{}",
+        String::from_utf8_lossy(&queued.stderr)
+    );
+    let queued: Value = serde_json::from_slice(&queued.stdout).unwrap();
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["catalog_sha256"], digest);
+    assert_eq!(queued["gap_event_id"], 1);
+    assert_eq!(
+        queued["output_bundle"],
+        f.cfg
+            .home
+            .join("evolution-acquisitions/rust-async-smoke")
+            .to_string_lossy()
+            .as_ref()
+    );
+
+    let listed = Command::new(env!("CARGO_BIN_EXE_cogfabric"))
+        .arg("--home")
+        .arg(&f.cfg.home)
+        .args([
+            "--json",
+            "evolution",
+            "acquisition-jobs",
+            "--task",
+            &f.task,
+            "--limit",
+            "10",
+        ])
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&listed.stdout)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let worker = Command::new(env!("CARGO_BIN_EXE_cogfabric"))
+        .arg("--home")
+        .arg(&f.cfg.home)
+        .args([
+            "--json",
+            "evolution",
+            "acquisition-worker",
+            "--once",
+            "--worker-id",
+            "evolution.test.worker",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        worker.status.success(),
+        "{}",
+        String::from_utf8_lossy(&worker.stderr)
+    );
+    let worker: Value = serde_json::from_slice(&worker.stdout).unwrap();
+    assert_eq!(worker["attempted"], 1);
+    assert_eq!(worker["failed"], 1);
+    assert_eq!(worker["completed"], 0);
+
+    let jobs = f
+        .store
+        .list_evolution_acquisition_jobs(Some(&f.task), 10)
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].state, "failed");
+    assert_eq!(jobs[0].error.as_deref(), Some("acquisition.failed"));
+    assert!(!std::path::Path::new(&jobs[0].output_bundle).exists());
+    assert!(f.store.candidates().unwrap().is_empty());
+}
+
+#[test]
 fn maximum_catalog_and_selection_are_bounded_and_ignore_input_order() {
     let f = Fixture::new();
     let mut entries=(0..128).map(|index|{

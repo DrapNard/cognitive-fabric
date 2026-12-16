@@ -1799,6 +1799,11 @@ enum Command {
         #[command(subcommand)]
         action: CandidateAction,
     },
+    /// Run one explicit, reviewed catalog acquisition for an exact recorded gap.
+    Evolution {
+        #[command(subcommand)]
+        action: EvolutionAction,
+    },
     /// Manage bounded, operator-controlled native training job records.
     TrainingJob {
         #[command(subcommand)]
@@ -1808,6 +1813,57 @@ enum Command {
     NativeCandidate {
         #[command(subcommand)]
         action: NativeCandidateAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvolutionAction {
+    /// Acquire and prepare public catalog references for one current capability gap.
+    AcquireGapV2 {
+        task: String,
+        #[arg(long)]
+        capability: String,
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        catalog_sha256: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        skill: String,
+    },
+    /// Persist an approved, exact-gap acquisition request for the background worker.
+    QueueGapV2 {
+        task: String,
+        #[arg(long)]
+        capability: String,
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        catalog_sha256: String,
+        /// A unique bundle name stored below the configured CGF home directory.
+        #[arg(long)]
+        output_name: String,
+        #[arg(long)]
+        skill: String,
+    },
+    /// List bounded durable acquisition job records.
+    AcquisitionJobs {
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Consume approved acquisition jobs; omit --once to keep polling until interrupted.
+    AcquisitionWorker {
+        #[arg(long, default_value = "evolution.worker.1")]
+        worker_id: String,
+        #[arg(long, default_value_t = 1000)]
+        poll_interval_ms: u64,
+        #[arg(long, default_value_t = false)]
+        once: bool,
+        #[arg(long)]
+        max_jobs: Option<u32>,
     },
 }
 
@@ -7248,6 +7304,147 @@ fn valid_skill_id(id: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c))
 }
+
+fn canonical_catalog_pin(path: &Path, expected_sha256: &str) -> Result<PathBuf> {
+    anyhow::ensure!(
+        expected_sha256.len() == 64
+            && expected_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        "Catalog SHA-256 must be lowercase hexadecimal"
+    );
+    let path = fs::canonicalize(path).context("Resolve approved source catalog")?;
+    let metadata = fs::symlink_metadata(&path)?;
+    anyhow::ensure!(
+        metadata.file_type().is_file(),
+        "Catalog must be a regular file"
+    );
+    anyhow::ensure!(metadata.len() <= 65_536, "Catalog exceeds 64 KiB");
+    let bytes = fs::read(&path)?;
+    anyhow::ensure!(
+        cogfabric::store::sha256(&bytes) == expected_sha256,
+        "Catalog hash does not match the queued pin"
+    );
+    let catalog = cogfabric::strict_json::value(&bytes, 65_536)?;
+    anyhow::ensure!(
+        catalog["format_version"] == 2
+            && catalog["catalog_reviewed"] == true
+            && catalog["automatic_acquisition_approved"] == true,
+        "Queued acquisition requires a reviewed, preapproved version-2 catalog"
+    );
+    Ok(path)
+}
+
+fn acquisition_output_path(cfg: &Config, output_name: &str) -> Result<PathBuf> {
+    anyhow::ensure!(
+        valid_skill_id(output_name) && output_name.len() <= 96,
+        "Acquisition output name must be a bounded registry identifier"
+    );
+    fs::create_dir_all(&cfg.home)?;
+    let home = fs::canonicalize(&cfg.home)?;
+    let root = home.join("evolution-acquisitions");
+    match fs::symlink_metadata(&root) {
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.file_type().is_dir(),
+                "Acquisition root must be a real directory"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                anyhow::ensure!(
+                    metadata.uid() == unsafe { libc::geteuid() }
+                        && metadata.permissions().mode() & 0o077 == 0,
+                    "Acquisition root must be owned by this user and private"
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new().mode(0o700).create(&root)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let output = root.join(output_name);
+    match fs::symlink_metadata(&output) {
+        Ok(_) => anyhow::bail!("Acquisition output name is already in use"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(output)
+}
+
+async fn run_evolution_acquisition_worker(
+    store: &Store,
+    worker_id: &str,
+    poll_interval_ms: u64,
+    once: bool,
+    max_jobs: Option<u32>,
+) -> Result<Value> {
+    anyhow::ensure!(
+        (250..=60_000).contains(&poll_interval_ms),
+        "Worker poll interval must be from 250 to 60000 milliseconds"
+    );
+    anyhow::ensure!(
+        max_jobs.is_none_or(|limit| (1..=256).contains(&limit)),
+        "Worker max-jobs must be from 1 to 256"
+    );
+    let mut attempted = 0u32;
+    let mut completed = 0u32;
+    let mut failed = 0u32;
+    let mut completed_ids = Vec::new();
+    let mut failed_ids = Vec::new();
+    loop {
+        if let Some(job) =
+            cogfabric::evolution::catalog::execute_next_gap_acquisition_job(store, worker_id)
+                .await?
+        {
+            attempted += 1;
+            if job.state == "succeeded" {
+                completed += 1;
+                completed_ids.push(job.id);
+            } else {
+                failed += 1;
+                failed_ids.push(job.id);
+            }
+            if once || max_jobs.is_some_and(|limit| attempted >= limit) {
+                return Ok(json!({
+                    "attempted": attempted,
+                    "completed": completed,
+                    "failed": failed,
+                    "completed_job_ids": completed_ids,
+                    "failed_job_ids": failed_ids,
+                    "idle": false,
+                }));
+            }
+            continue;
+        }
+        if once {
+            return Ok(json!({
+                "attempted": attempted,
+                "completed": completed,
+                "failed": failed,
+                "completed_job_ids": completed_ids,
+                "failed_job_ids": failed_ids,
+                "idle": true,
+            }));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(poll_interval_ms)) => {}
+            signal = tokio::signal::ctrl_c() => {
+                signal?;
+                return Ok(json!({
+                    "attempted": attempted,
+                    "completed": completed,
+                    "failed": failed,
+                    "completed_job_ids": completed_ids,
+                    "failed_job_ids": failed_ids,
+                    "interrupted": true,
+                }));
+            }
+        }
+    }
+}
+
 fn output<T: Serialize>(value: T, force_json: bool) -> Result<()> {
     if force_json {
         println!("{}", serde_json::to_string_pretty(&value)?)
@@ -7311,6 +7508,109 @@ async fn run_cli() -> Result<()> {
         if cli.typed_module_worker {
             bail!("Set typed_module_worker inside the approved native lifecycle policy")
         }
+    }
+    if let Command::Evolution {
+        action:
+            EvolutionAction::QueueGapV2 {
+                task,
+                capability,
+                catalog,
+                catalog_sha256,
+                output_name,
+                skill,
+            },
+    } = &cli.command
+    {
+        security::authorize("human-cli", "candidate.prepare")?;
+        uuid::Uuid::parse_str(task)?;
+        let cfg = Config::load(cli.home.clone(), cli.backend.clone())?;
+        let store = Store::open_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+        let gap = cogfabric::gaps::prepare(&store, task, capability)?;
+        anyhow::ensure!(
+            !gap.available_now,
+            "Capability is already available; reuse it before source acquisition"
+        );
+        let catalog_path = canonical_catalog_pin(catalog, catalog_sha256)?;
+        let output_bundle = acquisition_output_path(&cfg, output_name)?;
+        let job = store.create_evolution_acquisition_job(
+            cogfabric::store::evolution_acquisition_jobs::EvolutionAcquisitionJobSpec {
+                task_id: task.clone(),
+                capability: capability.clone(),
+                gap_event_id: gap.gap_event_id,
+                gap_checksum: gap.gap_checksum,
+                catalog_path: catalog_path.to_string_lossy().into_owned(),
+                catalog_sha256: catalog_sha256.clone(),
+                output_bundle: output_bundle.to_string_lossy().into_owned(),
+                skill: skill.clone(),
+            },
+        )?;
+        return output(job, cli.json);
+    }
+    if let Command::Evolution {
+        action: EvolutionAction::AcquisitionJobs { task, limit },
+    } = &cli.command
+    {
+        let cfg = Config::load(cli.home.clone(), cli.backend.clone())?;
+        let store = Store::open_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+        return output(
+            store.list_evolution_acquisition_jobs(task.as_deref(), *limit)?,
+            cli.json,
+        );
+    }
+    if let Command::Evolution {
+        action:
+            EvolutionAction::AcquisitionWorker {
+                worker_id,
+                poll_interval_ms,
+                once,
+                max_jobs,
+            },
+    } = &cli.command
+    {
+        let cfg = Config::load(cli.home.clone(), cli.backend.clone())?;
+        let store = Store::open_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+        return output(
+            run_evolution_acquisition_worker(
+                &store,
+                worker_id,
+                *poll_interval_ms,
+                *once,
+                *max_jobs,
+            )
+            .await?,
+            cli.json,
+        );
+    }
+    if let Command::Evolution {
+        action:
+            EvolutionAction::AcquireGapV2 {
+                task,
+                capability,
+                catalog,
+                catalog_sha256,
+                output: output_bundle,
+                skill,
+            },
+    } = &cli.command
+    {
+        uuid::Uuid::parse_str(task)?;
+        anyhow::ensure!(
+            !output_bundle.exists(),
+            "Acquisition output must be a new directory"
+        );
+        let cfg = Config::load(cli.home.clone(), cli.backend.clone())?;
+        let store = Store::open_with_limit(&cfg.db(), cfg.max_database_bytes)?;
+        let report = cogfabric::evolution::catalog::acquire_gap_v2(
+            &store,
+            task,
+            capability,
+            catalog,
+            catalog_sha256,
+            output_bundle,
+            skill,
+        )
+        .await?;
+        return output(report, cli.json);
     }
     if let Command::Candidate {
         action:
@@ -10222,6 +10522,9 @@ async fn run_cli() -> Result<()> {
                 evaluation::rollback(&store, &id, human_approve)?
             }
         },
+        Command::Evolution { .. } => {
+            bail!("Evolution acquisition must run before general runtime initialization")
+        }
     };
     output(response, cli.json)
 }

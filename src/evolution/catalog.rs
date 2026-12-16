@@ -13,7 +13,10 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     time::{Duration, Instant},
 };
@@ -30,6 +33,8 @@ struct Catalog {
     format_version: u32,
     reviewer: String,
     catalog_reviewed: bool,
+    #[serde(default)]
+    automatic_acquisition_approved: bool,
     sources: Vec<CatalogSource>,
 }
 
@@ -43,6 +48,8 @@ struct CatalogSource {
     license: String,
     capabilities: Vec<String>,
     priority: u32,
+    #[serde(default)]
+    split: Option<acquisition::SourceSplit>,
 }
 
 struct SelectedSource {
@@ -52,6 +59,7 @@ struct SelectedSource {
     source: String,
     license: String,
     priority: u32,
+    split: Option<acquisition::SourceSplit>,
 }
 
 /// A bounded acquisition-plan draft derived from a reviewed local catalog.
@@ -136,6 +144,7 @@ pub fn discover<'a>(
                     source: source.source,
                     license: source.license,
                     priority: source.priority,
+                    split: source.split,
                 })
         })
         .collect::<Vec<_>>();
@@ -232,6 +241,315 @@ pub fn discover<'a>(
     })
 }
 
+/// Acquire a gap-matched source set from a version-2 catalog that explicitly
+/// pre-authorizes automatic acquisition and assigns every source to a reviewed
+/// split. The caller must provide a new private output directory. Network fetch,
+/// preparation and immediate reference indexing reuse the existing validators;
+/// no candidate or model is created or promoted.
+pub async fn acquire_gap_v2(
+    store: &Store,
+    task: &str,
+    capability: &str,
+    catalog: &Path,
+    expected_sha256: &str,
+    output_bundle: &Path,
+    skill: &str,
+) -> Result<Value> {
+    security::authorize("human-cli", "candidate.acquire")?;
+    security::authorize("human-cli", "knowledge.ingest")?;
+    acquire_gap_v2_inner(
+        store,
+        task,
+        capability,
+        catalog,
+        expected_sha256,
+        output_bundle,
+        skill,
+    )
+    .await
+}
+
+/// Trusted background Evolution Engine entry point. The worker must select the
+/// catalog and output directory from operator configuration; models cannot
+/// supply either value. Catalog contents still have to explicitly authorize
+/// automatic acquisition and pin every source/split.
+pub(crate) async fn acquire_gap_v2_for_evolution(
+    store: &Store,
+    task: &str,
+    capability: &str,
+    catalog: &Path,
+    expected_sha256: &str,
+    output_bundle: &Path,
+    skill: &str,
+) -> Result<Value> {
+    acquire_gap_v2_inner(
+        store,
+        task,
+        capability,
+        catalog,
+        expected_sha256,
+        output_bundle,
+        skill,
+    )
+    .await
+}
+
+/// Claim and execute one durable acquisition request. The job contains the
+/// only catalog/output paths consumed by this worker; no model-provided values
+/// enter the acquisition boundary. Crashed claims are recovered by the Store
+/// lease protocol, and failures retain only a bounded stable reason code.
+pub async fn execute_next_gap_acquisition_job(
+    store: &Store,
+    worker_id: &str,
+) -> Result<Option<crate::store::evolution_acquisition_jobs::EvolutionAcquisitionJob>> {
+    use crate::store::evolution_acquisition_jobs::MAX_LEASE_SECONDS;
+
+    let Some(job) = store.claim_evolution_acquisition_job(worker_id, MAX_LEASE_SECONDS)? else {
+        return Ok(None);
+    };
+    let lease_token = job
+        .lease_token
+        .as_deref()
+        .context("Claimed acquisition job has no lease token")?;
+    let acquired = acquire_gap_v2_for_evolution(
+        store,
+        &job.task_id,
+        &job.capability,
+        Path::new(&job.catalog_path),
+        &job.catalog_sha256,
+        Path::new(&job.output_bundle),
+        &job.skill,
+    )
+    .await;
+    match acquired {
+        Ok(report) => Ok(Some(store.complete_evolution_acquisition_job(
+            &job.id,
+            lease_token,
+            report,
+        )?)),
+        Err(_) => Ok(Some(store.fail_evolution_acquisition_job(
+            &job.id,
+            lease_token,
+            "acquisition.failed",
+        )?)),
+    }
+}
+
+async fn acquire_gap_v2_inner(
+    store: &Store,
+    task: &str,
+    capability: &str,
+    catalog_path: &Path,
+    expected_sha256: &str,
+    output_bundle: &Path,
+    skill: &str,
+) -> Result<Value> {
+    if !acquisition::valid_sha256(expected_sha256)
+        || !crate::registry::identifier(capability)
+        || !crate::registry::identifier(skill)
+    {
+        bail!("Invalid catalog digest, capability or retrieval skill")
+    }
+    if !store.skills()?.iter().any(|entry| entry.id == skill) {
+        bail!("Unknown retrieval skill")
+    }
+    let gap = gaps::prepare_for_evolution(store, task, capability)?;
+    if gap.available_now {
+        bail!("Capability is already available; reuse it before source acquisition")
+    }
+    let catalog_bytes = security::read_regular_bytes(catalog_path, MAX_CATALOG_BYTES)?;
+    if sha256(&catalog_bytes) != expected_sha256 {
+        bail!("Reviewed catalog hash mismatch")
+    }
+    let parsed: Catalog = serde_json::from_value(crate::strict_json::value(
+        &catalog_bytes,
+        MAX_CATALOG_BYTES,
+    )?)
+    .context("Catalog must use the strict versioned source schema")?;
+    validate_catalog_header(&parsed)?;
+    if parsed.format_version != 2 || !parsed.automatic_acquisition_approved {
+        bail!("Automatic acquisition requires a reviewed version-2 catalog authorization")
+    }
+
+    let mut ids = BTreeSet::new();
+    let mut urls = BTreeSet::new();
+    let mut selected = Vec::new();
+    for source in &parsed.sources {
+        let url = validate_catalog_entry(source, &mut ids, &mut urls)?;
+        if source.capabilities.iter().any(|entry| entry == capability) {
+            selected.push(SelectedSource {
+                id: source.id.clone(),
+                url: url.to_string(),
+                sha256: source.sha256.clone(),
+                source: source.source.clone(),
+                license: source.license.clone(),
+                priority: source.priority,
+                split: source.split,
+            });
+        }
+    }
+    selected.sort_by(|left, right| {
+        left.priority
+            .cmp(&right.priority)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    if selected.is_empty() {
+        bail!("Reviewed catalog has no exact match for the recorded capability gap")
+    }
+
+    let mut selected_sources = Vec::new();
+    let mut split_by_hash = BTreeMap::<String, acquisition::SourceSplit>::new();
+    let mut duplicate_count = 0usize;
+    let mut split_policy = BTreeMap::new();
+    for source in selected {
+        let split = source
+            .split
+            .context("Version-2 source is missing its declared split")?;
+        if let Some(previous) = split_by_hash.get(&source.sha256) {
+            if *previous != split {
+                bail!("Duplicate content is assigned across reviewed source splits")
+            }
+            duplicate_count += 1;
+            continue;
+        }
+        split_by_hash.insert(source.sha256.clone(), split);
+        split_policy.insert(source.id.clone(), split);
+        selected_sources.push(source);
+    }
+    let unique_splits = split_policy.values().copied().collect::<BTreeSet<_>>();
+    if selected_sources.len() < 3 || unique_splits.len() != 3 {
+        bail!("Catalog gap selection must contain reference, validation and test sources")
+    }
+
+    let plan = json!({
+        "format_version": 1,
+        "reviewer": parsed.reviewer,
+        "acquisition_approved": true,
+        "sources": selected_sources.iter().map(|source| json!({
+            "id": source.id,
+            "url": source.url,
+            "sha256": source.sha256,
+            "source": source.source,
+            "license": source.license
+        })).collect::<Vec<_>>()
+    });
+    let plan_bytes = serde_json::to_vec_pretty(&plan)?;
+    if plan_bytes.len() > 32_000 {
+        bail!("Catalog-derived acquisition plan exceeds its bound")
+    }
+    create_private_output(output_bundle)?;
+    let plan_path = output_bundle.join("catalog-acquisition-plan.json");
+    let mut plan_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&plan_path)?;
+    plan_file.write_all(&plan_bytes)?;
+    plan_file.sync_all()?;
+    let plan_sha256 = sha256(&plan_bytes);
+    let acquired = acquisition::acquire_preapproved_catalog_plan(&plan_path, &plan_sha256).await?;
+
+    let current_gap = gaps::prepare_for_evolution(store, task, capability)?;
+    if current_gap.gap_event_id != gap.gap_event_id
+        || current_gap.gap_checksum != gap.gap_checksum
+        || current_gap.available_now
+    {
+        bail!("Recorded capability gap changed or became available during source acquisition")
+    }
+
+    let source_root = output_bundle.join("acquired");
+    let acquisition_report = acquired.write_reviewed_splits(
+        &source_root,
+        &parsed.reviewer,
+        &split_policy,
+        acquisition::lineage::CatalogBinding {
+            format_version: 1,
+            catalog_sha256: expected_sha256.to_owned(),
+            reviewer: parsed.reviewer.clone(),
+            automatic_acquisition_approved: parsed.automatic_acquisition_approved,
+            task_id: task.to_owned(),
+            gap_event_id: gap.gap_event_id,
+            gap_checksum: gap.gap_checksum.clone(),
+            capability: capability.to_owned(),
+        },
+    )?;
+    let manifest = source_root.join("sources.json");
+    let manifest_bytes = security::read_regular_bytes(&manifest, 32_000)?;
+    let manifest_sha256 = sha256(&manifest_bytes);
+    let prepared = preparation::prepare_for_evolution(&source_root, &manifest, &manifest_sha256)?;
+    let prepared_root = output_bundle.join("prepared");
+    let prepared_report = prepared.write(&prepared_root)?;
+
+    let current_gap = gaps::prepare_for_evolution(store, task, capability)?;
+    if current_gap.gap_event_id != gap.gap_event_id
+        || current_gap.gap_checksum != gap.gap_checksum
+        || current_gap.available_now
+    {
+        bail!("Recorded capability gap changed or became available before reference indexing")
+    }
+    let index = super::knowledge::ingest_reviewed_references_for_evolution(
+        store,
+        skill,
+        &source_root,
+        &manifest,
+        &manifest_sha256,
+    )?;
+    let prepared_report_bytes = serde_json::to_vec_pretty(&prepared_report)?;
+    let report = json!({
+        "format_version": 1,
+        "catalog_sha256": expected_sha256,
+        "catalog_reviewer": parsed.reviewer,
+        "automatic_acquisition_approved": true,
+        "task_id": task,
+        "gap_event_id": gap.gap_event_id,
+        "gap_checksum": gap.gap_checksum,
+        "capability": capability,
+        "selected_source_ids": split_policy.keys().collect::<Vec<_>>(),
+        "duplicate_content_count": duplicate_count,
+        "acquisition": acquisition_report,
+        "prepared_report_sha256": sha256(&prepared_report_bytes),
+        "reference_context_sha256": prepared_report["reference_context_sha256"],
+        "reference_index": index,
+        "reference_context_ready_for_episode_conversion": true,
+        "episodes_created": false,
+        "episode_conversion_ready": false,
+        "candidate_created": false,
+        "model_promoted": false,
+        "permissions_granted": false,
+        "held_out_indexed": false,
+        "external_llm_calls": 0
+    });
+    let report_bytes = serde_json::to_vec_pretty(&report)?;
+    if report_bytes.len() > 65_536 {
+        bail!("Catalog acquisition report exceeds its storage bound")
+    }
+    write_new_private_file(
+        &output_bundle.join("evolution-acquisition.json"),
+        &report_bytes,
+    )?;
+    Ok(report)
+}
+
+fn create_private_output(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .context("Output bundle must be a new directory")
+}
+
+fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 impl Draft<'_> {
     /// Publish a private, unapproved acquisition plan and its discovery record.
     pub fn write(&self, output: &Path) -> Result<Value> {
@@ -280,14 +598,18 @@ fn expired(started: Instant) -> bool {
 }
 
 fn validate_catalog_header(catalog: &Catalog) -> Result<()> {
-    if catalog.format_version != 1
+    if !matches!(catalog.format_version, 1 | 2)
         || !catalog.catalog_reviewed
         || catalog.reviewer.trim().is_empty()
         || catalog.reviewer.len() > 100
         || catalog.sources.is_empty()
         || catalog.sources.len() > MAX_CATALOG_SOURCES
+        || (catalog.format_version == 2 && !catalog.automatic_acquisition_approved)
     {
         bail!("Catalog lacks bounded operator review or source entries")
+    }
+    if catalog.format_version == 2 && catalog.sources.iter().any(|source| source.split.is_none()) {
+        bail!("Version 2 catalog requires an explicit source split policy")
     }
     Ok(())
 }
@@ -357,6 +679,42 @@ mod tests {
                 "capabilities":["rust.s1"],"priority":10}]
         });
         let parsed: Catalog = serde_json::from_value(unreviewed).unwrap();
+        assert!(validate_catalog_header(&parsed).is_err());
+    }
+
+    #[test]
+    fn catalog_v2_requires_explicit_automatic_approval_and_splits() {
+        let source = json!({
+            "id":"docs.runtime",
+            "url":"https://docs.example.org/a.txt",
+            "sha256":"a".repeat(64),
+            "source":"upstream documentation",
+            "license":"CC0-1.0",
+            "capabilities":["rust.s1"],
+            "priority":10,
+            "split":"reference"
+        });
+        let approved = json!({
+            "format_version":2,
+            "reviewer":"operator",
+            "catalog_reviewed":true,
+            "automatic_acquisition_approved":true,
+            "sources":[source]
+        });
+        let parsed: Catalog = serde_json::from_value(approved.clone()).unwrap();
+        assert!(validate_catalog_header(&parsed).is_ok());
+
+        let mut no_automatic_approval = approved.clone();
+        no_automatic_approval["automatic_acquisition_approved"] = false.into();
+        let parsed: Catalog = serde_json::from_value(no_automatic_approval).unwrap();
+        assert!(validate_catalog_header(&parsed).is_err());
+
+        let mut no_declared_split = approved;
+        no_declared_split["sources"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("split");
+        let parsed: Catalog = serde_json::from_value(no_declared_split).unwrap();
         assert!(validate_catalog_header(&parsed).is_err());
     }
 }
