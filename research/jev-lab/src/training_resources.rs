@@ -8,6 +8,7 @@
 //! guarantee for a single in-flight CUDA operation.
 
 use anyhow::{bail, ensure, Context, Result};
+use serde::Serialize;
 use std::{
     process::Command,
     sync::{
@@ -21,7 +22,7 @@ use std::{
 const MAX_GPU_INDEX: u32 = 31;
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct CudaMemorySnapshot {
     pub total_mib: u64,
     pub used_mib: u64,
@@ -85,24 +86,28 @@ impl CudaAdmission {
 /// poller and joins it.
 pub struct CudaVramMonitor {
     admission: CudaAdmission,
+    initial_snapshot: CudaMemorySnapshot,
     stop: Arc<AtomicBool>,
     exceeded: Arc<AtomicBool>,
     last_snapshot: Arc<Mutex<Option<CudaMemorySnapshot>>>,
+    peak_snapshot: Arc<Mutex<CudaMemorySnapshot>>,
     failure: Arc<Mutex<Option<String>>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl CudaVramMonitor {
     pub fn start(admission: CudaAdmission, interval: Duration) -> Result<Self> {
-        admission.admit()?;
+        let initial_snapshot = admission.admit()?;
         let interval = interval.max(MIN_POLL_INTERVAL);
         let stop = Arc::new(AtomicBool::new(false));
         let exceeded = Arc::new(AtomicBool::new(false));
-        let last_snapshot = Arc::new(Mutex::new(None));
+        let last_snapshot = Arc::new(Mutex::new(Some(initial_snapshot)));
+        let peak_snapshot = Arc::new(Mutex::new(initial_snapshot));
         let failure = Arc::new(Mutex::new(None));
         let thread_stop = Arc::clone(&stop);
         let thread_exceeded = Arc::clone(&exceeded);
         let thread_snapshot = Arc::clone(&last_snapshot);
+        let thread_peak = Arc::clone(&peak_snapshot);
         let thread_failure = Arc::clone(&failure);
         let gpu_index = admission.gpu_index;
         let max_used_mib = admission.max_used_mib;
@@ -114,6 +119,9 @@ impl CudaVramMonitor {
                         Ok(snapshot) => {
                             if let Ok(mut last) = thread_snapshot.lock() {
                                 *last = Some(snapshot);
+                            }
+                            if let Ok(mut peak) = thread_peak.lock() {
+                                *peak = max_memory_snapshot(*peak, snapshot);
                             }
                             if snapshot.used_mib > max_used_mib {
                                 thread_exceeded.store(true, Ordering::Release);
@@ -134,9 +142,11 @@ impl CudaVramMonitor {
             .context("Start CUDA VRAM monitor thread")?;
         Ok(Self {
             admission,
+            initial_snapshot,
             stop,
             exceeded,
             last_snapshot,
+            peak_snapshot,
             failure,
             worker: Some(worker),
         })
@@ -158,6 +168,17 @@ impl CudaVramMonitor {
             );
         }
         Ok(self.last_snapshot.lock().ok().and_then(|value| *value))
+    }
+
+    pub fn initial_snapshot(&self) -> CudaMemorySnapshot {
+        self.initial_snapshot
+    }
+
+    pub fn peak_snapshot(&self) -> CudaMemorySnapshot {
+        self.peak_snapshot
+            .lock()
+            .map(|snapshot| *snapshot)
+            .unwrap_or(self.initial_snapshot)
     }
 }
 
@@ -223,6 +244,17 @@ fn parse_field(value: Option<&str>, name: &str) -> Result<u64> {
         .with_context(|| format!("nvidia-smi returned invalid {name} memory"))
 }
 
+fn max_memory_snapshot(
+    current: CudaMemorySnapshot,
+    next: CudaMemorySnapshot,
+) -> CudaMemorySnapshot {
+    if next.used_mib > current.used_mib {
+        next
+    } else {
+        current
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +294,26 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn peak_snapshot_tracks_highest_observed_device_use() {
+        let start = CudaMemorySnapshot {
+            total_mib: 12_288,
+            used_mib: 1_000,
+            free_mib: 11_288,
+        };
+        let peak = CudaMemorySnapshot {
+            total_mib: 12_288,
+            used_mib: 2_500,
+            free_mib: 9_788,
+        };
+        let lower = CudaMemorySnapshot {
+            total_mib: 12_288,
+            used_mib: 1_500,
+            free_mib: 10_788,
+        };
+        assert_eq!(max_memory_snapshot(start, peak), peak);
+        assert_eq!(max_memory_snapshot(peak, lower), peak);
     }
 }

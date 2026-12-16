@@ -1,9 +1,11 @@
 //! Unified resumable training runner for repository-attributed developer episodes.
 use anyhow::{ensure, Context, Result};
+#[cfg(test)]
+use burn::nn::LinearConfig;
 use burn::{
-    module::Module,
+    module::{Module, ModuleVisitor, Param},
     optim::{AdamConfig, GradientsAccumulator, GradientsParams, ModuleOptimizer},
-    tensor::{Bytes, Device, FloatDType},
+    tensor::{Bytes, Device, FloatDType, Tensor},
 };
 use clap::{Parser, ValueEnum};
 #[cfg(feature = "cuda")]
@@ -221,6 +223,12 @@ struct Report {
     stage: Stage,
     device: Compute,
     precision: Precision,
+    loss_scale: Option<f32>,
+    activation_checkpointing: bool,
+    gradient_accumulation: usize,
+    micro_batch_size: usize,
+    learning_rate: f64,
+    seed: u64,
     train_episodes: usize,
     validation_episodes: usize,
     test_episodes: usize,
@@ -229,7 +237,18 @@ struct Report {
     test_dataset_sha256: String,
     validation_loss: f64,
     test_loss: f64,
+    gpu_memory: Option<GpuMemoryReport>,
     learned_competence_claimed: bool,
+}
+
+#[derive(Serialize)]
+struct GpuMemoryReport {
+    gpu_index: u32,
+    max_used_mib: u64,
+    initial_used_mib: u64,
+    peak_used_mib: u64,
+    final_used_mib: u64,
+    total_mib: u64,
 }
 
 fn main() -> Result<()> {
@@ -281,25 +300,6 @@ fn main() -> Result<()> {
     );
     let config = JointModelConfigWire::from(&args);
 
-    let mut device = match args.device {
-        Compute::Cpu => Device::flex(),
-        Compute::Cuda => {
-            #[cfg(feature = "cuda")]
-            {
-                let admission = CudaAdmission {
-                    gpu_index: args.gpu_index,
-                    max_used_mib: args.max_vram_mib,
-                    startup_reserve_mib: args.startup_reserve_mib,
-                };
-                admission.admit()?;
-                Device::cuda(args.gpu_index as usize)
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                anyhow::bail!("CUDA requested but this binary was built without --features cuda")
-            }
-        }
-    };
     #[cfg(feature = "cuda")]
     let monitor = if args.device == Compute::Cuda {
         Some(CudaVramMonitor::start(
@@ -312,6 +312,19 @@ fn main() -> Result<()> {
         )?)
     } else {
         None
+    };
+    let mut device = match args.device {
+        Compute::Cpu => Device::flex(),
+        Compute::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                Device::cuda(args.gpu_index as usize)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                anyhow::bail!("CUDA requested but this binary was built without --features cuda")
+            }
+        }
     };
     if args.precision == Precision::F16Mixed {
         device
@@ -421,13 +434,22 @@ fn main() -> Result<()> {
                 }
                 let episode = &train[(start + micro * args.micro_batch_size + row) % train.len()];
                 let losses = model.forward_episode(episode, &device)?;
-                loss_total += losses.total.clone().into_scalar::<f32>() as f64;
+                let raw_loss = losses.total.clone().into_scalar::<f32>();
+                ensure!(
+                    raw_loss.is_finite(),
+                    "non-finite training loss; stop before optimizer update"
+                );
+                loss_total += f64::from(raw_loss);
                 let normalized = losses.total / batch_size as f32;
                 let scaled = if args.precision == Precision::F16Mixed {
                     normalized * args.loss_scale
                 } else {
                     normalized
                 };
+                ensure!(
+                    scaled.clone().into_scalar::<f32>().is_finite(),
+                    "loss scaling produced a non-finite value; stop before optimizer update"
+                );
                 micro_loss = Some(match micro_loss {
                     Some(sum) => sum + scaled,
                     None => scaled,
@@ -443,6 +465,11 @@ fn main() -> Result<()> {
             accumulator.accumulate(&model, gradients);
         }
         let gradients = accumulator.grads();
+        let gradients = if args.precision == Precision::F16Mixed {
+            unscale_gradients(&model, gradients, args.loss_scale)?
+        } else {
+            gradients
+        };
         model = optimizer.step(args.learning_rate, model, gradients);
         save_checkpoint(
             &checkpoint_path,
@@ -487,14 +514,45 @@ fn main() -> Result<()> {
         }
     }
 
-    let validation_loss = evaluate(&model, &validation, &device)?;
-    let test_loss = evaluate(&model, &test, &device)?;
+    let mut check_device_memory = || {
+        #[cfg(feature = "cuda")]
+        if let Some(monitor) = &monitor {
+            monitor.check()?;
+        }
+        Ok(())
+    };
+    let validation_loss = evaluate(&model, &validation, &device, &mut check_device_memory)?;
+    let test_loss = evaluate(&model, &test, &device, &mut check_device_memory)?;
+    #[cfg(feature = "cuda")]
+    let gpu_memory = if let Some(monitor) = &monitor {
+        let final_snapshot = monitor.check()?.unwrap_or(monitor.initial_snapshot());
+        let initial_snapshot = monitor.initial_snapshot();
+        let peak_snapshot = monitor.peak_snapshot();
+        Some(GpuMemoryReport {
+            gpu_index: args.gpu_index,
+            max_used_mib: args.max_vram_mib,
+            initial_used_mib: initial_snapshot.used_mib,
+            peak_used_mib: peak_snapshot.used_mib,
+            final_used_mib: final_snapshot.used_mib,
+            total_mib: final_snapshot.total_mib,
+        })
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let gpu_memory = None;
     let report = Report {
         trainer_revision: TRAINER_REVISION,
         completed_updates: args.steps,
         stage: args.stage,
         device: args.device,
         precision: args.precision,
+        loss_scale: (args.precision == Precision::F16Mixed).then_some(args.loss_scale),
+        activation_checkpointing: args.activation_checkpointing,
+        gradient_accumulation: args.gradient_accumulation,
+        micro_batch_size: args.micro_batch_size,
+        learning_rate: args.learning_rate,
+        seed: args.seed,
         train_episodes: train.len(),
         validation_episodes: validation.len(),
         test_episodes: test.len(),
@@ -503,6 +561,7 @@ fn main() -> Result<()> {
         test_dataset_sha256: hashes.2,
         validation_loss,
         test_loss,
+        gpu_memory,
         learned_competence_claimed: false,
     };
     write_atomic(
@@ -517,14 +576,19 @@ fn evaluate(
     model: &JointDeveloperModel,
     episodes: &[cogfabric_jev_lab::joint_developer_training::DeveloperEpisode],
     device: &Device,
+    check_device_memory: &mut dyn FnMut() -> Result<()>,
 ) -> Result<f64> {
     let model = model.clone().valid();
     let mut sum = 0.0;
     for episode in episodes {
-        sum += model
+        check_device_memory()?;
+        let loss = model
             .forward_episode(episode, device)?
             .total
-            .into_scalar::<f32>() as f64;
+            .into_scalar::<f32>();
+        ensure!(loss.is_finite(), "non-finite evaluation loss");
+        sum += f64::from(loss);
+        check_device_memory()?;
     }
     Ok(sum / episodes.len() as f64)
 }
@@ -570,10 +634,10 @@ fn save_checkpoint(
     optimizer: &ModuleOptimizer,
     mut header: CheckpointHeader,
 ) -> Result<()> {
-    header.model_sha256 = sha256(&model.checkpoint_bytes()?);
-    header.optimizer_sha256 = sha256(&optimizer.clone().into_bytes()?.to_vec());
     let model_bytes = model.checkpoint_bytes()?;
     let optimizer_bytes = optimizer.clone().into_bytes()?.to_vec();
+    header.model_sha256 = sha256(&model_bytes);
+    header.optimizer_sha256 = sha256(&optimizer_bytes);
     let header_bytes = serde_json::to_vec(&header)?;
     let mut bytes = Vec::new();
     bytes.extend_from_slice(MAGIC);
@@ -689,4 +753,74 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn unscale_gradients<M: Module>(
+    model: &M,
+    mut gradients: GradientsParams,
+    loss_scale: f32,
+) -> Result<GradientsParams> {
+    ensure!(
+        loss_scale.is_finite() && loss_scale >= 1.0,
+        "gradient loss scale must be finite and at least one"
+    );
+    let mut visitor = GradientUnscaler {
+        gradients: &mut gradients,
+        loss_scale,
+    };
+    model.visit(&mut visitor);
+    Ok(gradients)
+}
+
+struct GradientUnscaler<'a> {
+    gradients: &'a mut GradientsParams,
+    loss_scale: f32,
+}
+
+impl ModuleVisitor for GradientUnscaler<'_> {
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<D>>) {
+        if let Some(gradient) = self.gradients.remove::<D>(parameter.id) {
+            self.gradients
+                .register(parameter.id, gradient.div_scalar(self.loss_scale));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::TensorData;
+
+    #[test]
+    fn fixed_loss_scale_is_removed_from_parameter_gradients() {
+        let device = Device::flex().autodiff();
+        let model = LinearConfig::new(2, 1).init(&device);
+        let input = Tensor::<2>::from_data(TensorData::new(vec![0.25f32, -0.5], [1, 2]), &device);
+        let target = Tensor::<2>::from_data(TensorData::new(vec![0.75f32], [1, 1]), &device);
+        let loss = (model.forward(input.clone()) - target.clone())
+            .powf_scalar(2.0)
+            .mean();
+        let expected = GradientsParams::from_grads(loss.backward(), &model);
+
+        let loss_scale = 128.0;
+        let scaled_loss = (model.forward(input) - target).powf_scalar(2.0).mean() * loss_scale;
+        let scaled = GradientsParams::from_grads(scaled_loss.backward(), &model);
+        let actual = unscale_gradients(&model, scaled, loss_scale).unwrap();
+        let expected_weight = expected
+            .get::<2>(model.weight.id)
+            .unwrap()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let actual_weight = actual
+            .get::<2>(model.weight.id)
+            .unwrap()
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(expected_weight.len(), actual_weight.len());
+        for (expected, actual) in expected_weight.iter().zip(actual_weight) {
+            assert!((expected - actual).abs() <= 1e-5);
+        }
+    }
 }

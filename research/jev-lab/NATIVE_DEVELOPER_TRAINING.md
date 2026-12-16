@@ -1,78 +1,102 @@
-# Native model training on RTX 3060 12 GB
+# Native developer-agent training
 
-This is the reproducible **component-stage** launch path available today. It is not joint developer-agent training: Praxis and Noesis still train on their task-specific orchestration/maze distributions, and encoder/decoder datasets are separate. Do not combine their metrics as one agent score.
+This pipeline jointly trains the order-aware source encoder, Praxis, Noesis,
+and native byte decoder on multi-turn developer episodes. The dataset schema
+retains repository/license/commit/source hashes, source files, objectives,
+patches, tool calls and correlated results, and verifier outcomes. Split by
+stable repository-family ID so forks and mirrors that could leak context stay
+in one partition. The preparer rejects duplicate episodes and writes exact
+split hashes. Training independently rejects overlap among split repository
+IDs.
 
-## 0. Keep runs bounded
+The runner supports deterministic CPU or CUDA execution, encoder-decoder
+pretraining, frozen encoder/decoder cognitive training, joint fine-tuning,
+gradient accumulation, Burn autodiff activation checkpointing, validation and
+test evaluation, and atomic model-plus-Adam checkpoints after each optimizer
+update. Resume with the same data, architecture, stage, device, precision, seed,
+and optimizer settings; set `--steps` to the desired total update count.
+`--init-from` starts a new staged run from model weights and resets optimizer
+state. No random sampling is used by this runner: it cycles deterministically
+through the supplied training split.
 
-Use a private, versioned dataset directory and fresh output directories. Record repository, commit, license, source hashes and deduplication decisions in the dataset manifest. Do not put secrets or generated checkpoints in the source tree. Start with one GPU and small windows/microbatches. Burn CUDA support does not currently enforce a VRAM ceiling or provide mixed-precision training; monitor with `nvidia-smi` and stop a run that exceeds the operator's budget. CUDA has not been validated on the RTX 3060 in this change.
+CUDA admission checks device-global used/free VRAM with `nvidia-smi` before
+model setup and polls for the configured ceiling during training. This is a
+monitored stop threshold, not a CUDA allocator cap: one in-flight kernel can
+exceed it before the next check, and unrelated processes count toward the
+ceiling. Run only on a device with adequate headroom. F16 mode uses F16 model
+computation, F32 loss accounting, and a fixed loss scale that is explicitly
+removed from gradients before the optimizer step. It does not provide F32
+master weights or dynamic loss scaling. The checkpoint records all run settings
+and component hashes.
 
-```bash
-nvidia-smi
-```
+## Prepare episodes
 
-## 1. Prepare and train an order-aware modality encoder
-
-`modality_encoder_train` accepts schema-version-1 JSON with `examples: [{"payload":[byte,...],"target":[float,...]}]`. The target vectors must come from a documented training signal; random or hash-derived targets only validate plumbing. Keep a separate held-out dataset. The encoder reads source bytes in order, and the checkpoint pins dataset hash, architecture dimensions, seed and optimizer state.
-
-```bash
-cargo run --manifest-path research/jev-lab/Cargo.toml --features cuda --bin modality_encoder_train -- \
-  --dataset /data/cgf/code-train.json \
-  --eval-dataset /data/cgf/code-heldout.json \
-  --output-dir /models/cgf/code-encoder-r1 \
-  --artifact-id cgf.encoder.code \
-  --modality source_code \
-  --device cuda --cuda-device 0 \
-  --steps 1000 --learning-rate 0.0003 --seed 20261215 \
-  --embedding-width 32 --hidden-width 64 --sequence-window 256 \
-  --micro-batch-size 1 \
-  --checkpoint-state /checkpoints/cgf/code-encoder.state
-```
-
-To resume, keep the same dataset and all pinned settings, increase `--steps` to the new total update count, and add:
-
-```bash
---resume-state /checkpoints/cgf/code-encoder.state
-```
-
-The trainer rejects a checkpoint when its identity pins differ. The current encoder dataset cap is 2 MiB total and 8 KiB per example, so this is a fixture/small-data path, not yet a repository-scale corpus loader.
-
-## 2. Train Praxis, Noesis and decoder components
-
-These commands train existing component objectives, not a shared developer-agent objective. Praxis and Noesis remain CPU trainers; CUDA is currently available only for the encoder and byte decoder.
+The input is schema version 1 JSON. See the `raw_dataset()` fixture in
+`research/jev-lab/tests/developer_agent_training.rs` for a complete minimal
+episode. For real data, curate the provenance and labels before training.
 
 ```bash
-cargo run --manifest-path research/jev-lab/Cargo.toml --bin praxis_orchestration -- \
-  --episodes 128 --epochs 4 --seed 73191 \
-  --output-dir /models/cgf/praxis-orchestration-r1 \
-  --checkpoint-state /checkpoints/cgf/praxis-orchestration.state
-
-cargo run --manifest-path research/jev-lab/Cargo.toml --bin noesis_roles -- \
-  --role all --seeds 101,211,307 \
-  --train-instances 80 --validation-instances 24 --test-instances 32 \
-  --epochs 8 \
-  --output-dir /models/cgf/noesis-maze-r1 \
-  --report /models/cgf/noesis-maze-r1/report.json \
-  --checkpoint-state /checkpoints/cgf/noesis-maze.state
+export D=/data/cgf/developer-v1
+cargo run --manifest-path research/jev-lab/Cargo.toml --bin developer_episode_prepare -- \
+  --input /data/cgf/episodes.json --output-dir "$D/split" \
+  --seed 20261215 --train-fraction 0.8 --validation-fraction 0.1
 ```
 
-Resume each run by supplying the corresponding `--resume-state` and the same run settings. Noesis generates bounded maze examples and Praxis samples its built-in orchestration environment; neither command consumes source repositories, code patches or tool-feedback trajectories.
+## RTX 3060 12 GB staged launch
 
-The byte decoder JSONL schema is `{"conditioning":[float,...],"target_utf8":"..."}` (or `target_bytes_hex`). Conditioning width must match the native cognitive vector at inference. Keep evaluation rows separate and repository-disjoint when the upstream data supports it.
+These commands use bounded memory settings intended for a 12 GB card; they are
+launch examples, not claims that every model/dataset fits. `--max-vram-mib`
+limits total observed device use, including other processes. The values below
+reserve 2 GiB at startup and stop if observed total usage exceeds 8 GiB.
+Lower microbatches or model widths if actual usage is higher. Build the CUDA
+feature once and keep the same executable feature set for the whole run.
 
 ```bash
-cargo run --manifest-path research/jev-lab/Cargo.toml --features cuda --bin native_decoder -- \
-  --dataset-jsonl /data/cgf/decoder-train.jsonl \
-  --eval-dataset-jsonl /data/cgf/decoder-heldout.jsonl \
-  --output-dir /models/cgf/byte-decoder-r1 \
-  --model-id cgf.decoder.byte --artifact-revision 1 \
-  --device cuda --gpu-index 0 \
-  --steps 1000 --learning-rate 0.0003 --seed 20261215 \
-  --hidden-width 64 --embedding-width 32 \
-  --checkpoint-state /checkpoints/cgf/byte-decoder.state
+export D=/data/cgf/developer-v1
+cargo build --manifest-path research/jev-lab/Cargo.toml --features cuda --bin developer_agent_train
+
+TRAIN="$D/split/train.json"
+VALIDATION="$D/split/validation.json"
+TEST="$D/split/test.json"
+COMMON="--train $TRAIN --validation $VALIDATION --test $TEST --device cuda --gpu-index 0 --max-vram-mib 8192 --startup-reserve-mib 2048 --precision f16-mixed --loss-scale 128 --activation-checkpointing --gradient-accumulation 4 --micro-batch-size 1 --learning-rate 0.0003 --seed 20261215 --encoder-width 128 --encoder-embedding-width 32 --encoder-hidden-width 128 --encoder-window 1024 --praxis-hidden-width 128 --praxis-message-width 64 --praxis-actions 8 --noesis-candidate-width 16 --noesis-hidden-width 128 --noesis-message-width 64 --noesis-candidates 8 --decoder-conditioning-width 256 --decoder-hidden-width 128 --decoder-embedding-width 32"
+
+# Stage 1: order-aware source encoder and decoder pretraining.
+research/jev-lab/target/debug/developer_agent_train $COMMON \
+  --output "$D/stage-1-encoder-decoder" --stage encoder-decoder --steps 10000
+
+# Stage 2: freeze encoder/decoder and train Praxis/Noesis plus latent bridges.
+research/jev-lab/target/debug/developer_agent_train $COMMON \
+  --output "$D/stage-2-cognitive" --stage cognitive --steps 10000 \
+  --init-from "$D/stage-1-encoder-decoder/joint-training.checkpoint"
+
+# Stage 3: unfreeze all modules for joint episode fine-tuning.
+research/jev-lab/target/debug/developer_agent_train $COMMON \
+  --output "$D/stage-3-joint" --stage joint --steps 10000 \
+  --init-from "$D/stage-2-cognitive/joint-training.checkpoint"
 ```
 
-Resume with `--resume-state /checkpoints/cgf/byte-decoder.state`, the same dataset and architecture pins, and a larger total `--steps` value.
+To resume a stage after interruption, rerun that exact stage command with the
+same output directory and settings, increase `--steps` to the intended total,
+and add `--resume`. Do not pass `--init-from` when resuming. For example:
 
-## Readiness boundary
+```bash
+research/jev-lab/target/debug/developer_agent_train $COMMON \
+  --output "$D/stage-3-joint" --stage joint --steps 20000 --resume
+```
 
-The byte-LSTM encoder replaces the lossy histogram for new artifacts; version-1 histogram artifacts remain loadable for compatibility. A passing fixture demonstrates order sensitivity and checkpoint/artifact wiring only. Before a developer-agent campaign, implement a repository-grouped episode schema, source/provenance retention through training, shared optimizer/checkpoint across encoder + Praxis + Noesis + decoder, code/tool-feedback objectives, strict repository-disjoint evaluation, mixed precision and a hard device memory budget. The above commands do not establish developer-agent competence.
+For CPU smoke validation, use the same schema with three or more distinct
+repository-family IDs, `--device cpu`, `--precision f32`, tiny model widths,
+and `--steps 1`. The regression fixture in
+`research/jev-lab/tests/developer_agent_training.rs` exercises split
+preparation, a multi-step patch/tool-feedback episode, a joint update, staged
+initialization, and full optimizer checkpoint recovery.
+
+## Evidence boundary
+
+The tiny fixtures validate architecture wiring, gradient flow, deterministic
+splits and checkpoint recovery. They do not measure developer competence or
+training quality. The repository-family relationship is curator-supplied; the
+preparer cannot infer undisclosed forks. CUDA VRAM monitoring is cooperative
+and device-global, not a hard allocation guarantee. Larger licensed datasets,
+independent held-out evaluation, and learned-competence claims remain separate
+research work.

@@ -38,14 +38,14 @@ fn main() -> Result<()> {
         .context("Read episode dataset")?;
     ensure!(source.len() <= MAX_DATASET_BYTES, "dataset exceeds 256 MiB");
     let source_sha256 = format!("{:x}", Sha256::digest(&source));
-    let (splits, (episode_counts, repository_counts, repository_assignments, hashes)) = prepare(
+    let prepared = prepare(
         &source,
         args.seed,
         args.train_fraction,
         args.validation_fraction,
     )?;
     fs::create_dir_all(&args.output_dir).context("Create output directory")?;
-    for (name, dataset) in &splits {
+    for (name, dataset) in &prepared.datasets {
         write_new(
             &args.output_dir.join(format!("{name}.json")),
             &serde_json::to_vec_pretty(dataset)?,
@@ -58,12 +58,12 @@ fn main() -> Result<()> {
         validation_fraction: args.validation_fraction,
         test_fraction: 1.0 - args.train_fraction - args.validation_fraction,
         source_sha256,
-        train_sha256: hashes["train"].clone(),
-        validation_sha256: hashes["validation"].clone(),
-        test_sha256: hashes["test"].clone(),
-        episode_counts,
-        repository_counts,
-        repository_assignments,
+        train_sha256: prepared.hashes["train"].clone(),
+        validation_sha256: prepared.hashes["validation"].clone(),
+        test_sha256: prepared.hashes["test"].clone(),
+        episode_counts: prepared.episode_counts,
+        repository_counts: prepared.repository_counts,
+        repository_assignments: prepared.repository_assignments,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     write_new(

@@ -526,6 +526,24 @@ mod tests {
         device.seed(20261215);
         let mut model = JointDeveloperModel::new(config(), &device).unwrap();
         let initial_record = model.checkpoint_bytes().unwrap();
+        let decoder_only = model.forward_episode(&episode(), &device).unwrap();
+        let mut decoder_gradients = decoder_only.decoder_bytes.backward();
+        assert!(
+            !GradientsParams::from_module(&mut decoder_gradients, &model.encoder).is_empty(),
+            "decoder loss must propagate through the encoder"
+        );
+        assert!(
+            !GradientsParams::from_module(&mut decoder_gradients, &model.praxis).is_empty(),
+            "decoder loss must propagate through Praxis conditioning"
+        );
+        assert!(
+            !GradientsParams::from_module(&mut decoder_gradients, &model.noesis).is_empty(),
+            "decoder loss must propagate through Noesis conditioning"
+        );
+        assert!(
+            !GradientsParams::from_module(&mut decoder_gradients, &model.decoder).is_empty(),
+            "decoder loss must update decoder parameters"
+        );
         let losses = model.forward_episode(&episode(), &device).unwrap();
         assert_eq!(losses.turns, 2);
         assert!(losses.total.clone().into_scalar::<f32>().is_finite());
@@ -560,20 +578,71 @@ mod tests {
     }
 
     #[test]
-    fn stage_freezing_excludes_requested_module_parameters_from_gradients() {
+    fn staged_freezing_blocks_only_selected_modules_and_joint_unfreeze_restores_gradients() {
         let device = cpu_device().autodiff();
-        device.seed(20261215);
-        let model = JointDeveloperModel::new(config(), &device)
-            .unwrap()
-            .set_trainability(ModuleTrainability {
+        let stages = [
+            ModuleTrainability {
                 encoder: false,
                 praxis: true,
                 noesis: true,
                 decoder: true,
-            });
+            },
+            ModuleTrainability {
+                encoder: true,
+                praxis: false,
+                noesis: true,
+                decoder: true,
+            },
+            ModuleTrainability {
+                encoder: true,
+                praxis: true,
+                noesis: false,
+                decoder: true,
+            },
+            ModuleTrainability {
+                encoder: true,
+                praxis: true,
+                noesis: true,
+                decoder: false,
+            },
+        ];
+        for stage in stages {
+            device.seed(20261215);
+            let model = JointDeveloperModel::new(config(), &device)
+                .unwrap()
+                .set_trainability(stage);
+            let loss = model.forward_episode(&episode(), &device).unwrap();
+            let mut gradients = loss.total.backward();
+            assert_eq!(
+                GradientsParams::from_module(&mut gradients, &model.encoder).is_empty(),
+                !stage.encoder,
+                "encoder gradient behavior did not follow stage mask"
+            );
+            assert_eq!(
+                GradientsParams::from_module(&mut gradients, &model.praxis).is_empty(),
+                !stage.praxis,
+                "Praxis gradient behavior did not follow stage mask"
+            );
+            assert_eq!(
+                GradientsParams::from_module(&mut gradients, &model.noesis).is_empty(),
+                !stage.noesis,
+                "Noesis gradient behavior did not follow stage mask"
+            );
+            assert_eq!(
+                GradientsParams::from_module(&mut gradients, &model.decoder).is_empty(),
+                !stage.decoder,
+                "decoder gradient behavior did not follow stage mask"
+            );
+        }
+
+        device.seed(20261215);
+        let model = JointDeveloperModel::new(config(), &device)
+            .unwrap()
+            .set_trainability(stages[0])
+            .set_trainability(ModuleTrainability::ALL);
         let loss = model.forward_episode(&episode(), &device).unwrap();
         let mut gradients = loss.total.backward();
-        assert!(GradientsParams::from_module(&mut gradients, &model.encoder).is_empty());
+        assert!(!GradientsParams::from_module(&mut gradients, &model.encoder).is_empty());
         assert!(!GradientsParams::from_module(&mut gradients, &model.praxis).is_empty());
         assert!(!GradientsParams::from_module(&mut gradients, &model.noesis).is_empty());
         assert!(!GradientsParams::from_module(&mut gradients, &model.decoder).is_empty());

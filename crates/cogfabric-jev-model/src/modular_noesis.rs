@@ -9,7 +9,7 @@ use burn::{
     module::Module,
     nn::{Linear, LinearConfig},
     store::ModuleRecord,
-    tensor::{activation, Bytes, Device, Tensor, TensorData},
+    tensor::{activation, Bytes, Device, FloatDType, Tensor, TensorData},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -476,7 +476,14 @@ impl ModularNoesisModel {
                 && memory.dims() == [1, self.hidden_width],
             "Noesis training tensors do not match model dimensions"
         );
-        let mask_values = attention_mask.clone().into_data().try_to_vec::<f32>()?;
+        // The F16 training device configures the mask tensor as F16 as well.
+        // Validation is host-side and must inspect its values as F32 without
+        // changing the original tensor dtype used by the attention operation.
+        let mask_values = attention_mask
+            .clone()
+            .cast(FloatDType::F32)
+            .into_data()
+            .try_to_vec::<f32>()?;
         ensure!(
             mask_values
                 .iter()
@@ -499,7 +506,10 @@ impl ModularNoesisModel {
             let query = self.query.forward(latent.clone());
             let key = self.key.forward(latent.clone());
             let scores = query.matmul(key.transpose()) / (self.hidden_width as f32).sqrt();
-            let scores = scores + (mask.ones_like() - mask.clone()) * -1.0e9;
+            // Keep the masked-logit penalty representable in F16. Using
+            // -1e9 overflows to -inf; multiplying an allowed position by zero
+            // then produces NaN (0 * -inf), contaminating every row.
+            let scores = scores + (mask.ones_like() - mask.clone()) * -1.0e4;
             let attended = activation::softmax(scores, 1).matmul(latent.clone());
             latent = activation::tanh(
                 self.relational

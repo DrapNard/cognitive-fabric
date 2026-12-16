@@ -141,20 +141,20 @@ pub struct SplitManifest {
     pub repository_assignments: BTreeMap<String, String>,
 }
 
+pub struct PreparedSplits {
+    pub datasets: BTreeMap<String, Dataset>,
+    pub episode_counts: BTreeMap<String, usize>,
+    pub repository_counts: BTreeMap<String, usize>,
+    pub repository_assignments: BTreeMap<String, String>,
+    pub hashes: BTreeMap<String, String>,
+}
+
 pub fn prepare(
     source: &[u8],
     seed: u64,
     train_fraction: f64,
     validation_fraction: f64,
-) -> Result<(
-    BTreeMap<String, Dataset>,
-    (
-        BTreeMap<String, usize>,
-        BTreeMap<String, usize>,
-        BTreeMap<String, String>,
-        BTreeMap<String, String>,
-    ),
-)> {
+) -> Result<PreparedSplits> {
     ensure!(source.len() <= MAX_DATASET_BYTES, "dataset exceeds 256 MiB");
     validate_fractions(train_fraction, validation_fraction)?;
     let dataset: Dataset = serde_json::from_slice(source).context("Parse episode dataset")?;
@@ -260,7 +260,13 @@ pub fn prepare(
         hashes.insert(name.clone(), sha256(&bytes));
         splits.insert(name, output);
     }
-    Ok((splits, (counts, repository_counts, assignments, hashes)))
+    Ok(PreparedSplits {
+        datasets: splits,
+        episode_counts: counts,
+        repository_counts,
+        repository_assignments: assignments,
+        hashes,
+    })
 }
 
 /// Load a prepared split, validate all evidence and convert it to the shared
@@ -680,11 +686,14 @@ mod tests {
     }
 
     fn dataset() -> Vec<u8> {
+        let mut mirror_episode = episode("ep-2", "repo-a");
+        mirror_episode.repository.url = "https://mirror.example.test/repo-a".into();
+        mirror_episode.repository.commit = "cafebabe".into();
         serde_json::to_vec(&Dataset {
             schema_version: 1,
             episodes: vec![
                 episode("ep-1", "repo-a"),
-                episode("ep-2", "repo-a"),
+                mirror_episode,
                 episode("ep-3", "repo-b"),
                 episode("ep-4", "repo-c"),
                 episode("ep-5", "repo-d"),
@@ -696,19 +705,20 @@ mod tests {
     #[test]
     fn split_is_deterministic_repository_disjoint_and_keeps_episode_evidence() {
         let source = dataset();
-        let (first, _) = prepare(&source, 42, 0.6, 0.2).unwrap();
-        let (second, _) = prepare(&source, 42, 0.6, 0.2).unwrap();
+        let first = prepare(&source, 42, 0.6, 0.2).unwrap();
+        let second = prepare(&source, 42, 0.6, 0.2).unwrap();
         assert_eq!(
-            first.keys().collect::<Vec<_>>(),
-            second.keys().collect::<Vec<_>>()
+            first.datasets.keys().collect::<Vec<_>>(),
+            second.datasets.keys().collect::<Vec<_>>()
         );
-        for key in first.keys() {
+        for key in first.datasets.keys() {
             assert_eq!(
-                serde_json::to_value(&first[key]).unwrap(),
-                serde_json::to_value(&second[key]).unwrap()
+                serde_json::to_value(&first.datasets[key]).unwrap(),
+                serde_json::to_value(&second.datasets[key]).unwrap()
             );
         }
         let repo_splits = first
+            .datasets
             .iter()
             .flat_map(|(split, data)| {
                 data.episodes
@@ -724,6 +734,7 @@ mod tests {
             );
         assert!(repo_splits.values().all(|splits| splits.len() == 1));
         let combined = first
+            .datasets
             .values()
             .flat_map(|dataset| dataset.episodes.iter())
             .find(|episode| episode.episode_id == "ep-1")
@@ -772,5 +783,12 @@ mod tests {
         assert!(validate_episode(&data.episodes[0]).is_err());
         let unknown = br#"{"schema_version":1,"episodes":[],"training_label":"trusted"}"#;
         assert!(serde_json::from_slice::<Dataset>(unknown).is_err());
+
+        let mut missing_provenance: Value = serde_json::from_slice(&dataset()).unwrap();
+        missing_provenance["episodes"][0]["repository"]
+            .as_object_mut()
+            .unwrap()
+            .remove("license");
+        assert!(serde_json::from_value::<Dataset>(missing_provenance).is_err());
     }
 }
