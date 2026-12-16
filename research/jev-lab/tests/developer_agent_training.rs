@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, path::PathBuf, process::Command};
+use std::{collections::BTreeSet, fs, path::PathBuf, process::Command};
 
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -119,6 +119,45 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
         .status()
         .unwrap();
     assert!(prepare.success());
+
+    let split_names = ["train", "validation", "test"];
+    let mut repository_sets = Vec::new();
+    let mut split_episodes = Vec::new();
+    for split_name in split_names {
+        let split: Value =
+            serde_json::from_slice(&fs::read(split.join(format!("{split_name}.json"))).unwrap())
+                .unwrap();
+        let episodes = split["episodes"].as_array().unwrap();
+        assert!(!episodes.is_empty());
+        repository_sets.push(
+            episodes
+                .iter()
+                .map(|episode| {
+                    episode["repository"]["repository_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<BTreeSet<_>>(),
+        );
+        split_episodes.extend(episodes.iter().cloned());
+    }
+    assert!(repository_sets[0].is_disjoint(&repository_sets[1]));
+    assert!(repository_sets[0].is_disjoint(&repository_sets[2]));
+    assert!(repository_sets[1].is_disjoint(&repository_sets[2]));
+    assert_eq!(split_episodes.len(), 5);
+    let recorded = &split_episodes[0];
+    assert_eq!(recorded["objective"], "Add a checked value helper");
+    assert!(recorded["source_context"][0]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("fn value_"));
+    let call_id = recorded["steps"][1]["target_tool_call"]["call_id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(recorded["steps"][0]["target_patch"]["path"], "src/lib.rs");
+    assert_eq!(recorded["steps"][2]["tool_results"][0]["call_id"], call_id);
+    assert_eq!(recorded["verification_outcomes"][0]["call_id"], call_id);
 
     let output = root.join("run");
     let trainer = env!("CARGO_BIN_EXE_developer_agent_train");

@@ -10,6 +10,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use std::{
+    env,
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -193,10 +194,20 @@ impl Drop for CudaVramMonitor {
 
 pub fn query_cuda_memory(gpu_index: u32) -> Result<CudaMemorySnapshot> {
     ensure!(gpu_index <= MAX_GPU_INDEX, "CUDA GPU index is out of range");
+    let visible_devices = env::var_os("CUDA_VISIBLE_DEVICES");
+    let visible_devices = visible_devices
+        .as_deref()
+        .map(|value| {
+            value
+                .to_str()
+                .context("CUDA_VISIBLE_DEVICES is not valid UTF-8")
+        })
+        .transpose()?;
+    let selector = physical_cuda_selector(gpu_index, visible_devices)?;
     let output = Command::new("nvidia-smi")
         .args([
             "--id",
-            &gpu_index.to_string(),
+            &selector,
             "--query-gpu=memory.total,memory.used,memory.free",
             "--format=csv,noheader,nounits",
         ])
@@ -211,6 +222,51 @@ pub fn query_cuda_memory(gpu_index: u32) -> Result<CudaMemorySnapshot> {
     parse_nvidia_smi_memory(
         &String::from_utf8(output.stdout).context("nvidia-smi output is not UTF-8")?,
     )
+}
+
+/// Resolve Burn's logical CUDA ordinal to the physical selector used by
+/// `nvidia-smi`. CUDA_VISIBLE_DEVICES preserves the caller's ordering while
+/// hiding and reindexing devices, so logical index N refers to entry N there.
+fn physical_cuda_selector(logical_index: u32, visible_devices: Option<&str>) -> Result<String> {
+    ensure!(
+        logical_index <= MAX_GPU_INDEX,
+        "CUDA GPU index is out of range"
+    );
+    let Some(visible_devices) = visible_devices else {
+        return Ok(logical_index.to_string());
+    };
+    ensure!(
+        !visible_devices.trim().is_empty(),
+        "CUDA_VISIBLE_DEVICES hides all CUDA devices"
+    );
+
+    let selector = visible_devices
+        .split(',')
+        .map(str::trim)
+        .nth(logical_index as usize)
+        .context("logical CUDA GPU index is absent from CUDA_VISIBLE_DEVICES")?;
+    ensure!(
+        !selector.is_empty(),
+        "CUDA_VISIBLE_DEVICES contains an empty device selector"
+    );
+
+    if let Ok(index) = selector.parse::<u32>() {
+        return Ok(index.to_string());
+    }
+
+    let uuid_body = selector
+        .strip_prefix("GPU-")
+        .or_else(|| selector.strip_prefix("MIG-"));
+    ensure!(
+        uuid_body.is_some_and(|body| {
+            !body.is_empty()
+                && body
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+        }),
+        "CUDA_VISIBLE_DEVICES contains an unsupported device selector"
+    );
+    Ok(selector.to_owned())
 }
 
 fn parse_nvidia_smi_memory(output: &str) -> Result<CudaMemorySnapshot> {
@@ -294,6 +350,31 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn maps_logical_cuda_ordinals_through_visible_device_list() {
+        assert_eq!(physical_cuda_selector(0, Some("2,0")).unwrap(), "2");
+        assert_eq!(physical_cuda_selector(1, Some("2,0")).unwrap(), "0");
+        assert_eq!(
+            physical_cuda_selector(0, Some("GPU-a1b2c3d4,MIG-0abc1234")).unwrap(),
+            "GPU-a1b2c3d4"
+        );
+        assert_eq!(
+            physical_cuda_selector(1, Some("GPU-a1b2c3d4,MIG-0abc1234")).unwrap(),
+            "MIG-0abc1234"
+        );
+        assert_eq!(physical_cuda_selector(3, None).unwrap(), "3");
+    }
+
+    #[test]
+    fn rejects_invalid_or_missing_visible_cuda_selectors() {
+        assert!(physical_cuda_selector(0, Some("")).is_err());
+        assert!(physical_cuda_selector(1, Some("0,,1")).is_err());
+        assert!(physical_cuda_selector(2, Some("1,0")).is_err());
+        assert!(physical_cuda_selector(0, Some("-1")).is_err());
+        assert!(physical_cuda_selector(0, Some("GPU-")).is_err());
+        assert!(physical_cuda_selector(0, Some("cuda:0")).is_err());
     }
 
     #[test]

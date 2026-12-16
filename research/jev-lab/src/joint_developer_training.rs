@@ -193,7 +193,9 @@ impl JointDeveloperModel {
     }
 
     /// Freeze/unfreeze the four existing model modules for staged pretraining
-    /// or joint fine-tuning. Bridge and verifier layers remain trainable.
+    /// or joint fine-tuning. Each bridge follows its receiving module, while
+    /// the verifier head trains whenever an encoder/cognitive feature source
+    /// is trainable.
     pub fn set_trainability(mut self, trainable: ModuleTrainability) -> Self {
         self.encoder = if trainable.encoder {
             self.encoder.unfreeze()
@@ -214,6 +216,31 @@ impl JointDeveloperModel {
             self.decoder.unfreeze()
         } else {
             self.decoder.freeze()
+        };
+        self.encoder_to_praxis_peer = if trainable.praxis {
+            self.encoder_to_praxis_peer.unfreeze()
+        } else {
+            self.encoder_to_praxis_peer.freeze()
+        };
+        self.noesis_to_praxis_peer = if trainable.praxis {
+            self.noesis_to_praxis_peer.unfreeze()
+        } else {
+            self.noesis_to_praxis_peer.freeze()
+        };
+        self.praxis_to_noesis_peer = if trainable.noesis {
+            self.praxis_to_noesis_peer.unfreeze()
+        } else {
+            self.praxis_to_noesis_peer.freeze()
+        };
+        self.joint_to_decoder = if trainable.decoder {
+            self.joint_to_decoder.unfreeze()
+        } else {
+            self.joint_to_decoder.freeze()
+        };
+        self.verifier = if trainable.encoder || trainable.praxis || trainable.noesis {
+            self.verifier.unfreeze()
+        } else {
+            self.verifier.freeze()
         };
         self
     }
@@ -256,17 +283,13 @@ impl JointDeveloperModel {
                 .praxis
                 .forward(encoded.clone(), praxis_state, praxis_peer)?;
             praxis_state = praxis.latent.clone();
-            action_losses.push(
-                praxis_loss
-                    .forward(
-                        praxis.action_logits,
-                        Tensor::from_data(
-                            TensorData::new(vec![turn.praxis_action as i32], [1]),
-                            device,
-                        ),
-                    )
-                    .cast(FloatDType::F32),
-            );
+            action_losses.push(praxis_loss.forward(
+                praxis.action_logits.cast(FloatDType::F32),
+                Tensor::from_data(
+                    TensorData::new(vec![turn.praxis_action as i32], [1]),
+                    device,
+                ),
+            ));
 
             let noesis_peer = self.praxis_to_noesis_peer.forward(praxis_state.clone());
             let candidate_features = Tensor::from_data(
@@ -288,52 +311,36 @@ impl JointDeveloperModel {
             noesis_latent = noesis.latent.clone();
             noesis_memory = noesis.memory.clone();
             noesis_peer_message = noesis.peer_message.clone();
-            candidate_losses.push(
-                noesis_loss
-                    .forward(
-                        noesis.candidate_logits,
-                        Tensor::from_data(
-                            TensorData::new(vec![turn.noesis_candidate_label as i32], [1]),
-                            device,
-                        ),
-                    )
-                    .cast(FloatDType::F32),
-            );
-            control_losses.push(
-                control_loss
-                    .forward(
-                        noesis.control_logits,
-                        Tensor::from_data(
-                            TensorData::new(vec![turn.noesis_control_label as i32], [1]),
-                            device,
-                        ),
-                    )
-                    .cast(FloatDType::F32),
-            );
+            candidate_losses.push(noesis_loss.forward(
+                noesis.candidate_logits.cast(FloatDType::F32),
+                Tensor::from_data(
+                    TensorData::new(vec![turn.noesis_candidate_label as i32], [1]),
+                    device,
+                ),
+            ));
+            control_losses.push(control_loss.forward(
+                noesis.control_logits.cast(FloatDType::F32),
+                Tensor::from_data(
+                    TensorData::new(vec![turn.noesis_control_label as i32], [1]),
+                    device,
+                ),
+            ));
 
             let joint = Tensor::cat(
                 vec![encoded.clone(), praxis_state.clone(), noesis_latent.clone()],
                 1,
             );
             let decoder_condition = self.joint_to_decoder.forward(joint.clone());
-            verifier_losses.push(
-                verification_loss
-                    .forward(
-                        self.verifier.forward(joint),
-                        Tensor::from_data(
-                            TensorData::new(
-                                vec![if turn.verification_succeeded {
-                                    1.0f32
-                                } else {
-                                    0.0
-                                }],
-                                [1, 1],
-                            ),
-                            device,
-                        ),
-                    )
-                    .cast(FloatDType::F32),
-            );
+            verifier_losses.push(verification_loss.forward(
+                self.verifier.forward(joint).cast(FloatDType::F32),
+                Tensor::<2, Int>::from_data(
+                    TensorData::new(
+                        vec![if turn.verification_succeeded { 1i32 } else { 0 }],
+                        [1, 1],
+                    ),
+                    device,
+                ),
+            ));
             let mut previous = NATIVE_DECODER_BOS as i32;
             for byte in turn
                 .output_target
@@ -349,14 +356,10 @@ impl JointDeveloperModel {
                     decoder_condition.clone(),
                 )?;
                 decoder_state = next_state;
-                decoder_losses.push(
-                    byte_loss
-                        .forward(
-                            logits,
-                            Tensor::from_data(TensorData::new(vec![byte], [1]), device),
-                        )
-                        .cast(FloatDType::F32),
-                );
+                decoder_losses.push(byte_loss.forward(
+                    logits.cast(FloatDType::F32),
+                    Tensor::from_data(TensorData::new(vec![byte], [1]), device),
+                ));
                 previous = byte;
             }
         }
@@ -544,6 +547,12 @@ mod tests {
             !GradientsParams::from_module(&mut decoder_gradients, &model.decoder).is_empty(),
             "decoder loss must update decoder parameters"
         );
+        let recurrent_exchange = model.forward_episode(&episode(), &device).unwrap();
+        let mut exchange_gradients = recurrent_exchange.praxis_action.backward();
+        assert!(
+            !GradientsParams::from_module(&mut exchange_gradients, &model.noesis).is_empty(),
+            "later Praxis actions must backpropagate through the prior-turn Noesis message"
+        );
         let losses = model.forward_episode(&episode(), &device).unwrap();
         assert_eq!(losses.turns, 2);
         assert!(losses.total.clone().into_scalar::<f32>().is_finite());
@@ -632,6 +641,34 @@ mod tests {
                 GradientsParams::from_module(&mut gradients, &model.decoder).is_empty(),
                 !stage.decoder,
                 "decoder gradient behavior did not follow stage mask"
+            );
+            assert_eq!(
+                GradientsParams::from_module(&mut gradients, &model.encoder_to_praxis_peer)
+                    .is_empty(),
+                !stage.praxis,
+                "Praxis input adapter must follow Praxis trainability"
+            );
+            assert_eq!(
+                GradientsParams::from_module(&mut gradients, &model.noesis_to_praxis_peer)
+                    .is_empty(),
+                !stage.praxis,
+                "Noesis-to-Praxis adapter must follow Praxis trainability"
+            );
+            assert_eq!(
+                GradientsParams::from_module(&mut gradients, &model.praxis_to_noesis_peer)
+                    .is_empty(),
+                !stage.noesis,
+                "Praxis-to-Noesis adapter must follow Noesis trainability"
+            );
+            assert_eq!(
+                GradientsParams::from_module(&mut gradients, &model.joint_to_decoder).is_empty(),
+                !stage.decoder,
+                "decoder-conditioning adapter must follow decoder trainability"
+            );
+            assert_eq!(
+                GradientsParams::from_module(&mut gradients, &model.verifier).is_empty(),
+                !(stage.encoder || stage.praxis || stage.noesis),
+                "verification head must follow trainable feature sources"
             );
         }
 
