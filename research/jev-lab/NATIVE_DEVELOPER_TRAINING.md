@@ -9,8 +9,9 @@ in one partition. The preparer rejects duplicate episodes and writes exact
 split hashes. Training independently rejects overlap among split repository
 IDs.
 
-The runner supports deterministic CPU or CUDA execution, encoder-decoder
-pretraining, frozen encoder/decoder cognitive training, joint fine-tuning,
+The runner supports deterministic CPU or CUDA execution, source-only
+continuation pretraining, encoder-decoder episode pretraining, frozen
+encoder/decoder cognitive training, joint fine-tuning,
 gradient accumulation, Burn autodiff activation checkpointing, validation and
 test evaluation, and atomic model-plus-Adam checkpoints after each optimizer
 update. Resume with the same data, architecture, stage, device, precision, seed,
@@ -70,9 +71,17 @@ VALIDATION="$D/split/validation.json"
 TEST="$D/split/test.json"
 COMMON="--train $TRAIN --validation $VALIDATION --test $TEST --device cuda --gpu-index 0 --max-vram-mib 8192 --startup-reserve-mib 2048 --precision f16-mixed --loss-scale 128 --activation-checkpointing --gradient-accumulation 4 --micro-batch-size 1 --learning-rate 0.0003 --seed 20261215 --encoder-width 128 --encoder-embedding-width 32 --encoder-hidden-width 128 --encoder-window 1024 --praxis-hidden-width 128 --praxis-message-width 64 --praxis-actions 8 --noesis-candidate-width 16 --noesis-hidden-width 128 --noesis-message-width 64 --noesis-candidates 8 --decoder-conditioning-width 256 --decoder-hidden-width 128 --decoder-embedding-width 32"
 
-# Stage 1: order-aware source encoder and decoder pretraining.
+# Stage 0: self-supervised continuation on reviewed acquired source documents.
+# The acquisition bundle emits reference.json (train), validation.json, and test.json.
+# Each example bounds the encoder prefix to 2 KiB and decoder target to 512 bytes.
+SOURCE_COMMON="--train $D/acquisition/source-pretraining/reference.json --validation $D/acquisition/source-pretraining/validation.json --test $D/acquisition/source-pretraining/test.json --device cuda --gpu-index 0 --max-vram-mib 8192 --startup-reserve-mib 2048 --precision f16-mixed --loss-scale 128 --activation-checkpointing --gradient-accumulation 4 --micro-batch-size 1 --learning-rate 0.0003 --seed 20261215 --encoder-width 128 --encoder-embedding-width 32 --encoder-hidden-width 128 --encoder-window 1024 --praxis-hidden-width 128 --praxis-message-width 64 --praxis-actions 8 --noesis-candidate-width 16 --noesis-hidden-width 128 --noesis-message-width 64 --noesis-candidates 8 --decoder-conditioning-width 256 --decoder-hidden-width 128 --decoder-embedding-width 32"
+research/jev-lab/target/debug/developer_agent_train $SOURCE_COMMON \
+  --output "$D/stage-0-source" --stage source-pretrain --steps 10000
+
+# Stage 1: supervised encoder/decoder episode training, initialized from stage 0.
 research/jev-lab/target/debug/developer_agent_train $COMMON \
-  --output "$D/stage-1-encoder-decoder" --stage encoder-decoder --steps 10000
+  --output "$D/stage-1-encoder-decoder" --stage encoder-decoder --steps 10000 \
+  --init-from "$D/stage-0-source/joint-training.checkpoint"
 
 # Stage 2: freeze encoder/decoder and train Praxis/Noesis plus latent bridges.
 research/jev-lab/target/debug/developer_agent_train $COMMON \
@@ -96,10 +105,11 @@ research/jev-lab/target/debug/developer_agent_train $COMMON \
 
 For CPU smoke validation, use the same schema with three or more distinct
 repository-family IDs, `--device cpu`, `--precision f32`, tiny model widths,
-and `--steps 1`. The regression fixture in
-`research/jev-lab/tests/developer_agent_training.rs` exercises split
+and `--steps 1`. The regression fixtures in
+`research/jev-lab/tests/developer_agent_training.rs` exercise split
 preparation, a multi-step patch/tool-feedback episode, one update in each of the
-three stages, and full model-plus-Adam checkpoint recovery. It also checks that
+three supervised stages, one source-continuation update and resume, and full
+model-plus-Adam checkpoint recovery. It also checks that
 resuming to two updates produces the same held-out losses as an uninterrupted
 two-update run. The runner rejects non-finite gradients after unscaling and
 before Adam can modify weights or the checkpoint.

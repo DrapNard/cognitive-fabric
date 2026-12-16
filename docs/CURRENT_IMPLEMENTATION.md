@@ -1,5 +1,22 @@
 # Current Rust implementation
 
+## Acquired-source continuation training — 2026-12-16
+
+Reviewed, hash-pinned catalog acquisitions now emit repository-family-disjoint
+`source-continuation/v1` prefix/target splits from the reference and held-out
+source bundles. The research `developer_agent_train --stage source-pretrain`
+consumes those exact split bytes and trains the existing ordered byte encoder,
+decoder conditioning bridge, and native byte decoder with teacher forcing. The
+cognitive latent slots are zero-filled and no Praxis/Noesis/action/tool/verifier
+labels are fabricated. Prefixes are bounded to 2 KiB and target chunks to 512
+bytes. The stage writes
+the same atomic model-plus-Adam checkpoint and evaluation report format, and
+supports same-stage resume and initialization of later supervised stages.
+
+A tiny CPU CLI fixture trains and resumes the source stage. This verifies the
+acquisition-data-to-trainer handoff only; it does not demonstrate useful source
+understanding, code competence, or successful autonomous expert evolution.
+
 ## Modality-aware native session inputs — 2026-12-15
 
 `src/native_input.rs` defines versioned opaque-byte envelopes for source code,

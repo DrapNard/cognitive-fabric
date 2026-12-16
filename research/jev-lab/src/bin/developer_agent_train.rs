@@ -15,10 +15,12 @@ use cogfabric_jev_lab::training_resources::CudaVramMonitor;
 use cogfabric_jev_lab::{
     developer_episode::load_training_episodes_bytes,
     joint_developer_training::{JointDeveloperModel, JointModelConfig, ModuleTrainability},
+    source_pretraining::{load_bytes as load_source_examples_bytes, SourceContinuationExample},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -114,6 +116,7 @@ struct Args {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Stage {
+    SourcePretrain,
     EncoderDecoder,
     Cognitive,
     #[default]
@@ -232,6 +235,10 @@ struct Report {
     micro_batch_size: usize,
     learning_rate: f64,
     seed: u64,
+    dataset_objective: &'static str,
+    train_source_examples: usize,
+    validation_source_examples: usize,
+    test_source_examples: usize,
     train_episodes: usize,
     validation_episodes: usize,
     test_episodes: usize,
@@ -244,6 +251,71 @@ struct Report {
     inference_yield_count: u64,
     inference_yield_elapsed_millis: u64,
     learned_competence_claimed: bool,
+}
+
+enum TrainingSplit {
+    DeveloperEpisodes(Vec<cogfabric_jev_lab::joint_developer_training::DeveloperEpisode>),
+    SourceContinuation(Vec<SourceContinuationExample>),
+}
+
+impl TrainingSplit {
+    fn len(&self) -> usize {
+        match self {
+            Self::DeveloperEpisodes(rows) => rows.len(),
+            Self::SourceContinuation(rows) => rows.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn source_count(&self) -> usize {
+        match self {
+            Self::DeveloperEpisodes(_) => 0,
+            Self::SourceContinuation(rows) => rows.len(),
+        }
+    }
+
+    fn episode_count(&self) -> usize {
+        match self {
+            Self::DeveloperEpisodes(rows) => rows.len(),
+            Self::SourceContinuation(_) => 0,
+        }
+    }
+
+    fn repository_families(&self) -> BTreeSet<String> {
+        match self {
+            Self::DeveloperEpisodes(rows) => {
+                rows.iter().map(|row| row.repository_id.clone()).collect()
+            }
+            Self::SourceContinuation(rows) => rows
+                .iter()
+                .map(|row| row.repository_family_id.clone())
+                .collect(),
+        }
+    }
+
+    fn loss(
+        &self,
+        model: &JointDeveloperModel,
+        index: usize,
+        device: &Device,
+    ) -> Result<Tensor<1>> {
+        match self {
+            Self::DeveloperEpisodes(rows) => Ok(model.forward_episode(&rows[index], device)?.total),
+            Self::SourceContinuation(rows) => {
+                let example = &rows[index];
+                Ok(model
+                    .forward_source_continuation(
+                        example.prefix_utf8.as_bytes(),
+                        example.target_utf8.as_bytes(),
+                        device,
+                    )?
+                    .total)
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -302,14 +374,27 @@ fn main() -> Result<()> {
     // Hash and parse the exact same bounded buffers. Reopening paths here
     // would allow a concurrent file replacement to make checkpoint hashes
     // describe different data from the episodes consumed by the trainer.
-    let train = load_training_episodes_bytes(&train_raw)?;
-    let validation = load_training_episodes_bytes(&validation_raw)?;
-    let test = load_training_episodes_bytes(&test_raw)?;
+    let (train, validation, test) = if args.stage == Stage::SourcePretrain {
+        (
+            TrainingSplit::SourceContinuation(load_source_examples_bytes(&train_raw, "train")?),
+            TrainingSplit::SourceContinuation(load_source_examples_bytes(
+                &validation_raw,
+                "validation",
+            )?),
+            TrainingSplit::SourceContinuation(load_source_examples_bytes(&test_raw, "test")?),
+        )
+    } else {
+        (
+            TrainingSplit::DeveloperEpisodes(load_training_episodes_bytes(&train_raw)?),
+            TrainingSplit::DeveloperEpisodes(load_training_episodes_bytes(&validation_raw)?),
+            TrainingSplit::DeveloperEpisodes(load_training_episodes_bytes(&test_raw)?),
+        )
+    };
     ensure!(
         !train.is_empty() && !validation.is_empty() && !test.is_empty(),
         "train, validation and test splits must all be nonempty"
     );
-    validate_repository_disjoint(&train, &validation, &test)?;
+    validate_training_splits_disjoint(&train, &validation, &test)?;
     let hashes = (
         sha256(&train_raw),
         sha256(&validation_raw),
@@ -369,12 +454,14 @@ fn main() -> Result<()> {
         model.restore_checkpoint(source.model)?;
     }
     model = match args.stage {
-        Stage::EncoderDecoder => model.set_trainability(ModuleTrainability {
-            encoder: true,
-            praxis: false,
-            noesis: false,
-            decoder: true,
-        }),
+        Stage::SourcePretrain | Stage::EncoderDecoder => {
+            model.set_trainability(ModuleTrainability {
+                encoder: true,
+                praxis: false,
+                noesis: false,
+                decoder: true,
+            })
+        }
         Stage::Cognitive => model.set_trainability(ModuleTrainability {
             encoder: false,
             praxis: true,
@@ -423,12 +510,14 @@ fn main() -> Result<()> {
         );
         model.restore_checkpoint(checkpoint.model)?;
         model = match args.stage {
-            Stage::EncoderDecoder => model.set_trainability(ModuleTrainability {
-                encoder: true,
-                praxis: false,
-                noesis: false,
-                decoder: true,
-            }),
+            Stage::SourcePretrain | Stage::EncoderDecoder => {
+                model.set_trainability(ModuleTrainability {
+                    encoder: true,
+                    praxis: false,
+                    noesis: false,
+                    decoder: true,
+                })
+            }
             Stage::Cognitive => model.set_trainability(ModuleTrainability {
                 encoder: false,
                 praxis: true,
@@ -456,15 +545,18 @@ fn main() -> Result<()> {
                 if let Some(monitor) = &monitor {
                     monitor.check()?;
                 }
-                let episode = &train[(start + micro * args.micro_batch_size + row) % train.len()];
-                let losses = model.forward_episode(episode, &device)?;
-                let raw_loss = losses.total.clone().into_scalar::<f32>();
+                let loss = train.loss(
+                    &model,
+                    (start + micro * args.micro_batch_size + row) % train.len(),
+                    &device,
+                )?;
+                let raw_loss = loss.clone().into_scalar::<f32>();
                 ensure!(
                     raw_loss.is_finite(),
                     "non-finite training loss; stop before optimizer update"
                 );
                 loss_total += f64::from(raw_loss);
-                let normalized = losses.total / batch_size as f32;
+                let normalized = loss / batch_size as f32;
                 let scaled = if args.precision == Precision::F16Mixed {
                     normalized * args.loss_scale
                 } else {
@@ -591,9 +683,17 @@ fn main() -> Result<()> {
         micro_batch_size: args.micro_batch_size,
         learning_rate: args.learning_rate,
         seed: args.seed,
-        train_episodes: train.len(),
-        validation_episodes: validation.len(),
-        test_episodes: test.len(),
+        dataset_objective: if args.stage == Stage::SourcePretrain {
+            "source-continuation/v1"
+        } else {
+            "developer-agent-episode/v1"
+        },
+        train_source_examples: train.source_count(),
+        validation_source_examples: validation.source_count(),
+        test_source_examples: test.source_count(),
+        train_episodes: train.episode_count(),
+        validation_episodes: validation.episode_count(),
+        test_episodes: test.episode_count(),
         train_dataset_sha256: hashes.0,
         validation_dataset_sha256: hashes.1,
         test_dataset_sha256: hashes.2,
@@ -615,40 +715,45 @@ fn main() -> Result<()> {
 
 fn evaluate(
     model: &JointDeveloperModel,
-    episodes: &[cogfabric_jev_lab::joint_developer_training::DeveloperEpisode],
+    examples: &TrainingSplit,
     device: &Device,
     check_device_memory: &mut dyn FnMut() -> Result<()>,
 ) -> Result<f64> {
     let model = model.clone().valid();
     let mut sum = 0.0;
-    for episode in episodes {
+    for index in 0..examples.len() {
         check_device_memory()?;
-        let loss = model
-            .forward_episode(episode, device)?
-            .total
-            .into_scalar::<f32>();
+        let loss = examples.loss(&model, index, device)?.into_scalar::<f32>();
         ensure!(loss.is_finite(), "non-finite evaluation loss");
         sum += f64::from(loss);
         check_device_memory()?;
     }
-    Ok(sum / episodes.len() as f64)
+    Ok(sum / examples.len() as f64)
 }
 
-fn validate_repository_disjoint(
-    train: &[cogfabric_jev_lab::joint_developer_training::DeveloperEpisode],
-    validation: &[cogfabric_jev_lab::joint_developer_training::DeveloperEpisode],
-    test: &[cogfabric_jev_lab::joint_developer_training::DeveloperEpisode],
+fn validate_training_splits_disjoint(
+    train: &TrainingSplit,
+    validation: &TrainingSplit,
+    test: &TrainingSplit,
 ) -> Result<()> {
-    use std::collections::BTreeSet;
-    let repos = |episodes: &[cogfabric_jev_lab::joint_developer_training::DeveloperEpisode]| {
-        episodes
-            .iter()
-            .map(|episode| episode.repository_id.clone())
-            .collect::<BTreeSet<_>>()
-    };
-    let train_repos = repos(train);
-    let validation_repos = repos(validation);
-    let test_repos = repos(test);
+    ensure!(
+        matches!(
+            (train, validation, test),
+            (
+                TrainingSplit::DeveloperEpisodes(_),
+                TrainingSplit::DeveloperEpisodes(_),
+                TrainingSplit::DeveloperEpisodes(_)
+            ) | (
+                TrainingSplit::SourceContinuation(_),
+                TrainingSplit::SourceContinuation(_),
+                TrainingSplit::SourceContinuation(_)
+            )
+        ),
+        "training, validation and test datasets must use one objective"
+    );
+    let train_repos = train.repository_families();
+    let validation_repos = validation.repository_families();
+    let test_repos = test.repository_families();
     ensure!(
         train_repos.is_disjoint(&validation_repos),
         "repository identities overlap between train and validation"

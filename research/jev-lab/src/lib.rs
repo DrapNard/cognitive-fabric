@@ -37,6 +37,7 @@ pub mod noesis_maze_snapshot;
 pub mod noesis_pair_evaluation;
 pub mod noesis_waypoint_planner_snapshot;
 pub mod praxis_maze_evaluation;
+pub mod source_pretraining;
 pub mod training_resources;
 pub use cogfabric_jev_model as jev_model;
 

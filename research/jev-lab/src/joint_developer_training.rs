@@ -135,6 +135,14 @@ pub struct JointEpisodeLoss {
     pub turns: usize,
 }
 
+/// Source-only continuation loss. Cognitive latent slots are zero-filled and
+/// no Praxis, Noesis, tool, action, or verification labels are consumed.
+pub struct SourceContinuationLoss {
+    pub total: Tensor<1>,
+    pub decoder_bytes: Tensor<1>,
+    pub target_bytes: usize,
+}
+
 impl JointDeveloperModel {
     pub fn new(config: JointModelConfig, device: &Device) -> Result<Self> {
         config.validate()?;
@@ -414,6 +422,60 @@ impl JointDeveloperModel {
         })
     }
 
+    /// Train source-prefix continuation through the existing encoder,
+    /// joint-to-decoder bridge, and native decoder. Praxis and Noesis slots
+    /// are bounded zero tensors, so no fabricated cognitive supervision or
+    /// gradients are introduced. Staged callers should select an encoder /
+    /// decoder trainability mask before invoking this objective.
+    pub fn forward_source_continuation(
+        &self,
+        prefix: &[u8],
+        target: &[u8],
+        device: &Device,
+    ) -> Result<SourceContinuationLoss> {
+        ensure!(
+            !prefix.is_empty() && prefix.len() <= MAX_TURN_CONTEXT_BYTES,
+            "source continuation prefix is empty or too large"
+        );
+        ensure!(
+            !target.is_empty() && target.len() <= MAX_TURN_TARGET_BYTES,
+            "source continuation target is empty or too large"
+        );
+
+        let encoded = self.encoder.forward_bytes(prefix, device)?;
+        let praxis_latent = Tensor::zeros([1, self.config.praxis_hidden_width], device);
+        let noesis_latent = Tensor::zeros([1, self.config.noesis_hidden_width], device);
+        let joint = Tensor::cat(vec![encoded, praxis_latent, noesis_latent], 1);
+        let decoder_condition = self.joint_to_decoder.forward(joint);
+        let loss = CrossEntropyLossConfig::new().init(device);
+        let mut decoder_state = self.decoder.initial_state(1, device)?;
+        let mut previous = NATIVE_DECODER_BOS as i32;
+        let mut losses = Vec::with_capacity(target.len() + 1);
+        for byte in target
+            .iter()
+            .map(|byte| i32::from(*byte))
+            .chain(std::iter::once(NATIVE_DECODER_EOS as i32))
+        {
+            let token_ids =
+                Tensor::<1, Int>::from_data(TensorData::new(vec![previous], [1]), device);
+            let (logits, next_state) =
+                self.decoder
+                    .forward_step(token_ids, decoder_state, decoder_condition.clone())?;
+            decoder_state = next_state;
+            losses.push(loss.forward(
+                logits.cast(FloatDType::F32),
+                Tensor::from_data(TensorData::new(vec![byte], [1]), device),
+            ));
+            previous = byte;
+        }
+        let decoder_bytes = mean(losses);
+        Ok(SourceContinuationLoss {
+            total: decoder_bytes.clone(),
+            decoder_bytes,
+            target_bytes: target.len(),
+        })
+    }
+
     pub fn checkpoint_bytes(&self) -> Result<Vec<u8>> {
         Ok(self.clone().into_record().into_bytes()?.to_vec())
     }
@@ -631,6 +693,52 @@ mod tests {
         restored.restore_checkpoint(updated_record.clone()).unwrap();
         assert_eq!(restored.checkpoint_bytes().unwrap(), updated_record);
         assert!(restored.forward_episode(&episode(), &device).is_ok());
+    }
+
+    #[test]
+    fn source_continuation_trains_encoder_and_decoder_without_cognitive_labels() {
+        let device = cpu_device().autodiff();
+        device.seed(20261216);
+        let model = JointDeveloperModel::new(config(), &device)
+            .unwrap()
+            .set_trainability(ModuleTrainability {
+                encoder: true,
+                praxis: false,
+                noesis: false,
+                decoder: true,
+            });
+        let loss = model
+            .forward_source_continuation(b"fn add(a: i32, b: i32) -> i32 {", b" a + b }", &device)
+            .unwrap();
+        assert_eq!(loss.target_bytes, b" a + b }".len());
+        assert!(loss.total.clone().into_scalar::<f32>().is_finite());
+        let mut gradients = loss.total.backward();
+        assert!(
+            !GradientsParams::from_module(&mut gradients, &model.encoder).is_empty(),
+            "source prefix loss must train the ordered byte encoder"
+        );
+        assert!(
+            !GradientsParams::from_module(&mut gradients, &model.decoder).is_empty(),
+            "teacher-forced continuation loss must train the native decoder"
+        );
+        assert!(
+            !GradientsParams::from_module(&mut gradients, &model.joint_to_decoder).is_empty(),
+            "source and zero cognitive slots must train the decoder conditioning bridge"
+        );
+        assert!(
+            GradientsParams::from_module(&mut gradients, &model.praxis).is_empty(),
+            "source-only continuation must not train Praxis without labels"
+        );
+        assert!(
+            GradientsParams::from_module(&mut gradients, &model.noesis).is_empty(),
+            "source-only continuation must not train Noesis without labels"
+        );
+        assert!(model
+            .forward_source_continuation(&[], b"target", &device)
+            .is_err());
+        assert!(model
+            .forward_source_continuation(b"prefix", &[], &device)
+            .is_err());
     }
 
     #[test]

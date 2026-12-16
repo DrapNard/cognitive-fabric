@@ -319,3 +319,109 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn source_pretraining_stage_consumes_pinned_splits_and_resumes() {
+    let root = temp_dir();
+    let source_dir = root.join("source-pretraining");
+    fs::create_dir(&source_dir).unwrap();
+    let write_split = |name: &str, split: &str, family: &str| {
+        let value = json!({
+            "format_version": 1,
+            "objective": "source-continuation/v1",
+            "split": split,
+            "examples": [{
+                "repository_family_id": family,
+                "source_id": format!("doc.{split}"),
+                "license": "MIT",
+                "normalized_source_sha256": "a".repeat(64),
+                "prefix_utf8": "fn value() -> u8 {",
+                "target_utf8": " 1 }"
+            }]
+        });
+        let path = source_dir.join(name);
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    write_split("reference.json", "train", "repo.train");
+    write_split("validation.json", "validation", "repo.validation");
+    write_split("test.json", "test", "repo.test");
+
+    let output = root.join("source-run");
+    let train_path = source_dir.join("reference.json");
+    let validation_path = source_dir.join("validation.json");
+    let test_path = source_dir.join("test.json");
+    let trainer = env!("CARGO_BIN_EXE_developer_agent_train");
+    let common = [
+        "--train",
+        train_path.to_str().unwrap(),
+        "--validation",
+        validation_path.to_str().unwrap(),
+        "--test",
+        test_path.to_str().unwrap(),
+        "--output",
+        output.to_str().unwrap(),
+        "--stage",
+        "source-pretrain",
+        "--device",
+        "cpu",
+        "--steps",
+        "1",
+        "--encoder-width",
+        "8",
+        "--encoder-embedding-width",
+        "2",
+        "--encoder-hidden-width",
+        "4",
+        "--encoder-window",
+        "16",
+        "--praxis-hidden-width",
+        "4",
+        "--praxis-message-width",
+        "1",
+        "--praxis-actions",
+        "2",
+        "--noesis-candidate-width",
+        "1",
+        "--noesis-hidden-width",
+        "4",
+        "--noesis-message-width",
+        "1",
+        "--noesis-candidates",
+        "2",
+        "--decoder-conditioning-width",
+        "16",
+        "--decoder-hidden-width",
+        "4",
+        "--decoder-embedding-width",
+        "2",
+        "--seed",
+        "7",
+    ];
+    assert!(Command::new(trainer)
+        .args(common)
+        .status()
+        .unwrap()
+        .success());
+    let first_report: Value =
+        serde_json::from_slice(&fs::read(output.join("evaluation-report.json")).unwrap()).unwrap();
+    assert_eq!(first_report["stage"], "source_pretrain");
+    assert_eq!(first_report["dataset_objective"], "source-continuation/v1");
+    assert_eq!(first_report["train_source_examples"], 1);
+    assert_eq!(first_report["train_episodes"], 0);
+    assert_eq!(first_report["learned_competence_claimed"], false);
+
+    let mut resume_args = common.to_vec();
+    let steps_index = resume_args.iter().position(|arg| *arg == "1").unwrap();
+    resume_args[steps_index] = "2";
+    resume_args.push("--resume");
+    assert!(Command::new(trainer)
+        .args(resume_args)
+        .status()
+        .unwrap()
+        .success());
+    let resumed_report: Value =
+        serde_json::from_slice(&fs::read(output.join("evaluation-report.json")).unwrap()).unwrap();
+    assert_eq!(resumed_report["completed_updates"], 2);
+    assert_eq!(resumed_report["train_source_examples"], 1);
+    fs::remove_dir_all(root).unwrap();
+}

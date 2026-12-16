@@ -50,6 +50,9 @@ struct CatalogSource {
     priority: u32,
     #[serde(default)]
     split: Option<acquisition::SourceSplit>,
+    /// Optional curator-supplied repository or mirror-family identity for disjoint training splits.
+    #[serde(default)]
+    repository_family_id: Option<String>,
 }
 
 struct SelectedSource {
@@ -60,6 +63,7 @@ struct SelectedSource {
     license: String,
     priority: u32,
     split: Option<acquisition::SourceSplit>,
+    repository_family_id: String,
 }
 
 /// A bounded acquisition-plan draft derived from a reviewed local catalog.
@@ -133,19 +137,21 @@ pub fn discover<'a>(
     let mut matches = validated
         .into_iter()
         .filter_map(|(source, url)| {
-            source
-                .capabilities
-                .iter()
-                .any(|entry| entry == capability)
-                .then_some(SelectedSource {
-                    id: source.id,
-                    url: url.to_string(),
-                    sha256: source.sha256,
-                    source: source.source,
-                    license: source.license,
-                    priority: source.priority,
-                    split: source.split,
-                })
+            if !source.capabilities.iter().any(|entry| entry == capability) {
+                return None;
+            }
+            let repository_family_id =
+                repository_family_id(source.repository_family_id.as_deref(), &url);
+            Some(SelectedSource {
+                id: source.id,
+                url: url.to_string(),
+                sha256: source.sha256,
+                source: source.source,
+                license: source.license,
+                priority: source.priority,
+                split: source.split,
+                repository_family_id,
+            })
         })
         .collect::<Vec<_>>();
     matches.sort_by(|left, right| {
@@ -385,6 +391,10 @@ async fn acquire_gap_v2_inner(
                 license: source.license.clone(),
                 priority: source.priority,
                 split: source.split,
+                repository_family_id: repository_family_id(
+                    source.repository_family_id.as_deref(),
+                    &url,
+                ),
             });
         }
     }
@@ -419,6 +429,16 @@ async fn acquire_gap_v2_inner(
     let unique_splits = split_policy.values().copied().collect::<BTreeSet<_>>();
     if selected_sources.len() < 3 || unique_splits.len() != 3 {
         bail!("Catalog gap selection must contain reference, validation and test sources")
+    }
+    let mut repository_splits = BTreeMap::new();
+    for source in &selected_sources {
+        let split = source.split.context("Reviewed source split is missing")?;
+        if let Some(previous) = repository_splits.insert(source.repository_family_id.clone(), split)
+        {
+            if previous != split {
+                bail!("Repository family is assigned across acquisition splits")
+            }
+        }
     }
 
     let plan = json!({
@@ -480,6 +500,20 @@ async fn acquire_gap_v2_inner(
     let prepared = preparation::prepare_for_evolution(&source_root, &manifest, &manifest_sha256)?;
     let prepared_root = output_bundle.join("prepared");
     let prepared_report = prepared.write(&prepared_root)?;
+    let source_families = selected_sources
+        .iter()
+        .map(|source| (source.id.clone(), source.repository_family_id.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let source_pretraining_report = super::source_pretraining::prepare(
+        &prepared_root,
+        &output_bundle.join("source-pretraining"),
+        &source_families,
+        task,
+        capability,
+        gap.gap_event_id,
+        &gap.gap_checksum,
+        expected_sha256,
+    )?;
 
     let current_gap = gaps::prepare_for_evolution(store, task, capability)?;
     if current_gap.gap_event_id != gap.gap_event_id
@@ -511,6 +545,10 @@ async fn acquire_gap_v2_inner(
         "prepared_report_sha256": sha256(&prepared_report_bytes),
         "reference_context_sha256": prepared_report["reference_context_sha256"],
         "reference_index": index,
+        "source_pretraining": source_pretraining_report,
+        "source_pretraining_examples_created": true,
+        "source_pretraining_objective":"source-continuation/v1",
+        "source_pretraining_learned_competence_claimed":false,
         "reference_context_ready_for_episode_conversion": true,
         "episodes_created": false,
         "episode_conversion_ready": false,
@@ -635,6 +673,13 @@ fn validate_catalog_entry(
     {
         bail!("Catalog provenance or license label exceeds its bounds")
     }
+    if source
+        .repository_family_id
+        .as_deref()
+        .is_some_and(|family| family.len() > 128 || !crate::registry::identifier(family))
+    {
+        bail!("Catalog repository-family identity is invalid")
+    }
     security::validate_provenance(&source.source, &source.license)?;
     let url = acquisition::parse_source_url(&source.url)?;
     if !urls.insert(url.as_str().to_owned()) {
@@ -650,6 +695,33 @@ fn validate_catalog_entry(
         }
     }
     Ok(url)
+}
+
+fn repository_family_id(supplied: Option<&str>, url: &Url) -> String {
+    let family = if let Some(supplied) = supplied {
+        format!("curated:{supplied}")
+    } else {
+        let host = url.host_str().unwrap_or("unknown").to_ascii_lowercase();
+        let segments = url
+            .path_segments()
+            .map(|parts| parts.filter(|part| !part.is_empty()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        if matches!(host.as_str(), "github.com" | "raw.githubusercontent.com")
+            && segments.len() >= 2
+        {
+            format!(
+                "github.com/{}/{}",
+                segments[0].to_ascii_lowercase(),
+                segments[1].trim_end_matches(".git").to_ascii_lowercase()
+            )
+        } else {
+            // Grouping unknown hosts at the host level is conservative: it can
+            // reduce training coverage, but cannot split a host's sources across
+            // train and held-out partitions without an explicit curator pin.
+            format!("host:{host}")
+        }
+    };
+    format!("repo-family.{}", &sha256(family.as_bytes())[..24])
 }
 
 #[cfg(test)]
