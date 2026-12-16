@@ -110,7 +110,9 @@ pub struct CompiledVerification {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryProvenance {
-    /// Stable repository or repository-family identifier used for grouping.
+    /// Stable split key. Curators must assign the same repository-family ID to
+    /// forks, mirrors, and renamed copies; URL-based family inference is not
+    /// reliable and is intentionally not attempted.
     pub repository_id: String,
     pub url: String,
     pub commit: String,
@@ -920,6 +922,21 @@ mod tests {
                 },
             );
         assert!(repo_splits.values().all(|splits| splits.len() == 1));
+        // Two revisions from the same curated repository family have different
+        // URLs and commits; they must remain together despite that variation.
+        let family_partition = |episode_id: &str| {
+            first
+                .datasets
+                .iter()
+                .find_map(|(split, data)| {
+                    data.episodes
+                        .iter()
+                        .any(|episode| episode.episode_id == episode_id)
+                        .then_some(split.as_str())
+                })
+                .unwrap()
+        };
+        assert_eq!(family_partition("ep-1"), family_partition("ep-2"));
         let combined = first
             .datasets
             .values()
@@ -927,6 +944,7 @@ mod tests {
             .find(|episode| episode.episode_id == "ep-1")
             .unwrap();
         assert_eq!(combined.source_context[0].content, "fn main() {}");
+        assert_eq!(combined.objective, "Add a small function");
         assert_eq!(
             combined.steps[0].target_patch.as_ref().unwrap().path,
             "src/main.rs"
@@ -935,7 +953,12 @@ mod tests {
             combined.steps[1].target_tool_call.as_ref().unwrap().call_id,
             combined.steps[2].tool_results[0].call_id
         );
+        assert_eq!(
+            combined.steps[2].tool_results[0].content,
+            serde_json::json!({"exit_code": 0})
+        );
         assert!(combined.verification_outcomes[0].passed);
+        assert_eq!(combined.verification_outcomes[0].details, "one test passed");
     }
 
     #[test]
