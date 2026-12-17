@@ -194,6 +194,10 @@ impl Server {
                 human_approve,
                 "Native Noesis reload requires startup approval"
             );
+            self.engine = self
+                .engine
+                .clone()
+                .with_empty_modular_noesis_registry(true)?;
         }
         self.allow_native_noesis_reload = enabled;
         Ok(self)

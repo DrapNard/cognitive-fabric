@@ -850,6 +850,11 @@ refusal, stale revision denial, inference unavailability after removal, and
 explicit reload from the retained pin. In-flight `Arc` snapshots may finish, so
 the endpoint does not claim physical memory release; baseline models cannot be
 unloaded through this route. Aggregate CPU/GPU residency budgets remain absent.
+An HTTP fixture now also starts with an empty registry, then cold-loads the
+exact current selection through the authenticated route before inference;
+this verifies reload after process startup without preloading the role. The
+route remains opt-in and does not provide automatic candidate ranking or
+population-wide residency management.
 
 **Guarded Praxis replacement: Implemented experimentally.** An opt-in
 authenticated loopback route loads one already-selected Praxis candidate at its

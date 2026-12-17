@@ -1305,10 +1305,6 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
             &artifact_root,
         )
         .unwrap();
-    let (_, registered_bundle) = store
-        .native_candidate_bundle(&candidate.id, &artifact_root)
-        .unwrap();
-
     let cfg = Config {
         home: root.clone(),
         max_cycles: 4,
@@ -1322,17 +1318,7 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
         exited: AtomicUsize::new(0),
     });
     let runtime = AgentRuntime::with_backend(cfg.clone(), store.clone(), fixture).unwrap();
-    let engine = Engine::new(cfg, store.clone())
-        .with_registered_modular_noesis_candidates(
-            [(
-                NoesisMechanism::Solver,
-                (candidate.clone(), registered_bundle),
-            )]
-            .into_iter()
-            .collect(),
-            true,
-        )
-        .unwrap();
+    let engine = Engine::new(cfg, store.clone());
     let server = Server::new(runtime, engine, KEY)
         .unwrap()
         .with_native_noesis_reload(true, true)
@@ -1344,6 +1330,22 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
         let _ = stopped.await;
     }));
     let client = reqwest::Client::new();
+    // The process starts with an empty registry and cold-loads only the
+    // currently selected, hash-pinned candidate through the approved API.
+    let cold_reload = client
+        .post(format!("{base}/v1/jev/noesis/reload"))
+        .bearer_auth(KEY)
+        .json(&json!({
+            "schema_version":1,
+            "capability":candidate.capability.clone(),
+            "mechanism":"solver",
+            "expected_selection_revision":selection.revision
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cold_reload.status(), reqwest::StatusCode::OK);
+
     let maze_url = format!("{base}/v1/tasks/maze4x4/solve");
     assert_eq!(
         client

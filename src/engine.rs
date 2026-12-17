@@ -2131,6 +2131,23 @@ impl Engine {
         Ok(self)
     }
 
+    /// Enable the durable native Noesis registry without loading a role.
+    /// This is used by explicitly approved server processes that cold-load an
+    /// exact operator-pinned candidate through the authenticated reload API.
+    pub fn with_empty_modular_noesis_registry(mut self, human_approve: bool) -> Result<Self> {
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Enabling the native Noesis registry requires explicit approval"
+        );
+        if self.modular_noesis_models.is_none() {
+            self.modular_noesis_models = Some(Arc::new(std::sync::RwLock::new(
+                std::collections::BTreeMap::new(),
+            )));
+        }
+        Ok(self)
+    }
+
     /// Load the exact two roles and contract from one approved inactive pair
     /// candidate. Pair requests must supply that registered contract digest.
     pub fn with_registered_modular_noesis_pair_candidate(
