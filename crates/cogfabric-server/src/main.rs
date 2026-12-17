@@ -421,23 +421,27 @@ async fn main() -> Result<()> {
             args.approve_native_noesis_candidates,
         )?
     } else {
-        let candidates = if args.native_noesis_candidate.is_empty() {
-            load_current_native_noesis_selections(
+        if args.native_noesis_candidate.is_empty() {
+            let population = load_current_native_noesis_selections(
                 &store,
                 &args.native_noesis_current_selection,
                 &native_candidate_root,
+            )?;
+            engine.with_registered_modular_noesis_expert_population(
+                population,
+                args.approve_native_noesis_candidates,
             )?
         } else {
-            load_native_noesis_candidates(
+            let candidates = load_native_noesis_candidates(
                 &store,
                 &args.native_noesis_candidate,
                 &native_candidate_root,
+            )?;
+            engine.with_registered_modular_noesis_candidates_with_selections(
+                candidates,
+                args.approve_native_noesis_candidates,
             )?
-        };
-        engine.with_registered_modular_noesis_candidates_with_selections(
-            candidates,
-            args.approve_native_noesis_candidates,
-        )?
+        }
     };
     let engine = if !has_native_praxis_selection {
         engine
@@ -645,6 +649,13 @@ type NativeNoesisStartupModels = std::collections::BTreeMap<
     ),
 >;
 
+type NativeNoesisStartupPopulation = Vec<(
+    cogfabric::jev_model::modular_noesis::NoesisMechanism,
+    cogfabric::store::native_candidates::NativeModelCandidate,
+    Vec<u8>,
+    cogfabric::store::native_candidates::NativeModelSelection,
+)>;
+
 fn load_native_noesis_candidates(
     store: &Store,
     selections: &[String],
@@ -695,16 +706,16 @@ fn load_current_native_noesis_selections(
     store: &Store,
     selections: &[String],
     artifact_root: &std::path::Path,
-) -> Result<NativeNoesisStartupModels> {
+) -> Result<NativeNoesisStartupPopulation> {
     use cogfabric::jev_model::modular_noesis::NoesisMechanism;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     anyhow::ensure!(
-        !selections.is_empty() && selections.len() <= 5,
-        "Select one to five current native Noesis pins"
+        !selections.is_empty() && selections.len() <= 32,
+        "Select one to thirty-two current native Noesis pins"
     );
     let mut keys = BTreeSet::new();
-    let mut models = BTreeMap::new();
+    let mut models = Vec::with_capacity(selections.len());
     for selector in selections {
         let (capability, role) = selector
             .split_once('@')
@@ -746,12 +757,7 @@ fn load_current_native_noesis_selections(
             "reflector" => NoesisMechanism::Reflector,
             _ => unreachable!("selection role was validated"),
         };
-        anyhow::ensure!(
-            models
-                .insert(mechanism, (candidate, bundle, Some(pin)))
-                .is_none(),
-            "Only one current candidate per Noesis mechanism may be loaded"
-        );
+        models.push((mechanism, candidate, bundle, pin));
     }
     Ok(models)
 }
