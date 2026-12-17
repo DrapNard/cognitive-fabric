@@ -439,6 +439,11 @@ pub struct NativeModelResidencySnapshot {
     /// not attributed to the native model roles listed above.
     pub host_process_memory: crate::telemetry::ProcessMemory,
     pub host_process_memory_scope: &'static str,
+    /// Optional whole-device GPU sample attached by the authenticated server
+    /// route. It is never attributed to these model roles and is not an
+    /// admission limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whole_device_gpu_telemetry: Option<serde_json::Value>,
     pub weight_size_estimator: &'static str,
     pub measurement_scope: &'static str,
     pub existing_resource_pool: Option<crate::resource_scheduler::Snapshot>,
@@ -1171,11 +1176,13 @@ mod ranked_workflow_fallback_tests {
 
         let attempts = run_ranked_workflow_fallback(
             &mut (),
-            &store,
-            &task_id,
-            &order,
-            &manifests,
-            &order,
+            RankedWorkflowFallbackPins {
+                store: &store,
+                task_id: &task_id,
+                order: &order,
+                manifests: &manifests,
+                selected_skills: &order,
+            },
             &mut context,
             |_state, manifest| {
                 invoked.lock().unwrap().push(manifest.id);
@@ -1231,11 +1238,13 @@ mod ranked_workflow_fallback_tests {
 
         let attempts = run_ranked_workflow_fallback(
             &mut (),
-            &store,
-            &task_id,
-            &order,
-            &manifests,
-            &order,
+            RankedWorkflowFallbackPins {
+                store: &store,
+                task_id: &task_id,
+                order: &order,
+                manifests: &manifests,
+                selected_skills: &order,
+            },
             &mut context,
             |_state, manifest| {
                 invoked.lock().unwrap().push(manifest.id);
@@ -5498,6 +5507,7 @@ impl Engine {
             physical_residency_measured: false,
             host_process_memory: crate::telemetry::process_memory(),
             host_process_memory_scope: "whole_process_not_model_attributed",
+            whole_device_gpu_telemetry: None,
             weight_size_estimator: "manifest.parameter_count * 4-byte f32; excludes activations and allocator overhead",
             measurement_scope: "current Praxis, Noesis, and joint developer registries; in-flight Arc snapshots may temporarily retain replaced weights",
             existing_resource_pool,
@@ -10177,11 +10187,13 @@ impl Engine {
                     let advice_context = context.clone();
                     run_ranked_workflow_fallback(
                         &mut session,
-                        &self.store,
-                        &id,
-                        &workflow_order,
-                        &pinned.manifests,
-                        &workflow_skill_ids,
+                        RankedWorkflowFallbackPins {
+                            store: &self.store,
+                            task_id: &id,
+                            order: &workflow_order,
+                            manifests: &pinned.manifests,
+                            selected_skills: &workflow_skill_ids,
+                        },
                         &mut context,
                         |session, manifest| {
                             let model = pinned.expert_models.get(&manifest.id).cloned();
@@ -10256,11 +10268,13 @@ impl Engine {
                         let advice_context = context.clone();
                         run_ranked_workflow_fallback(
                             &mut session,
-                            &self.store,
-                            &id,
-                            &workflow_order,
-                            &pinned.manifests,
-                            &workflow_skill_ids,
+                            RankedWorkflowFallbackPins {
+                                store: &self.store,
+                                task_id: &id,
+                                order: &workflow_order,
+                                manifests: &pinned.manifests,
+                                selected_skills: &workflow_skill_ids,
+                            },
                             &mut context,
                             |session, manifest| {
                                 let model = pinned.expert_models.get(&manifest.id).cloned();

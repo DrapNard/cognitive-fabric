@@ -72,6 +72,20 @@ async fn native_residency_endpoint_is_authenticated_and_distinguishes_population
         );
     }
     assert!(snapshot["weight_size_estimator"].as_str().is_some());
+    let gpu = &snapshot["whole_device_gpu_telemetry"];
+    assert!(matches!(
+        gpu["status"].as_str(),
+        Some("sampled" | "unavailable")
+    ));
+    assert_eq!(gpu["scope"], "whole_device");
+    assert!(!gpu["task_attributed"].as_bool().unwrap_or(true));
+    if gpu["status"] == "sampled" {
+        assert!(gpu["devices"]
+            .as_array()
+            .is_some_and(|devices| !devices.is_empty()));
+    } else {
+        assert!(gpu["devices"].is_null());
+    }
 
     let _ = stop.send(());
     task.await.unwrap().unwrap();

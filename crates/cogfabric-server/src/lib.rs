@@ -626,7 +626,23 @@ async fn models() -> Json<Value> {
 /// roles resident in this Engine. Size values remain estimates from manifests.
 async fn native_model_residency(State(server): State<Server>) -> Response {
     match server.engine.native_model_residency_snapshot() {
-        Ok(snapshot) => Json(snapshot).into_response(),
+        Ok(mut snapshot) => {
+            // This is a whole-device sample from the existing bounded GPU
+            // telemetry path. It must not be interpreted as model-attributed
+            // VRAM or as a hard admission guarantee.
+            snapshot.whole_device_gpu_telemetry =
+                Some(cogfabric::gpu::sample().await.unwrap_or_else(|_| {
+                    json!({
+                        "status": "unavailable",
+                        "devices": null,
+                        "reason": "GPU telemetry unavailable",
+                        "scope": "whole_device",
+                        "task_attributed": false,
+                        "energy_joules": null
+                    })
+                }));
+            Json(snapshot).into_response()
+        }
         Err(_) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Native model residency is unavailable",
