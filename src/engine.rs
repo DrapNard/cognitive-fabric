@@ -1747,14 +1747,16 @@ impl Engine {
         }
         let model = pinned.model.clone();
         let worker = tokio::task::spawn_blocking(move || {
-            model.infer_bounded(
+            let started = Instant::now();
+            let inference = model.infer_bounded(
                 &attention_mask,
                 &peer_message,
                 &input,
                 state,
                 max_steps,
                 halt_threshold,
-            )
+            );
+            (inference, started.elapsed().as_secs_f64() * 1000.0)
         });
         let started = Instant::now();
         let mut worker = worker;
@@ -1785,9 +1787,8 @@ impl Engine {
                 if cancelled { "cancelled" } else { "timed out" }
             );
         }
-        let output = result
-            .context("Noesis worker panicked")?
-            .context("Noesis inference failed")?;
+        let (output, backend_inference_ms) = result.context("Noesis worker panicked")?;
+        let output = output.context("Noesis inference failed")?;
         let elapsed = started.elapsed();
         self.store.event(
             &task,
@@ -1796,10 +1797,27 @@ impl Engine {
             json!({
                 "format_version":1,
                 "mechanism":mechanism.canonical_name(),
+                "model_id":pinned.model.manifest.model_id,
+                "artifact_sha256":pinned.artifact_sha256,
+                "native_candidate_id":pinned.native_candidate.as_ref().map(|candidate|candidate.0.as_str()),
+                "native_candidate_version":pinned.native_candidate.as_ref().map(|candidate|candidate.1),
+                "native_capability":pinned.native_capability,
+                "native_selection_id":pinned.native_selection.as_ref().map(|selection|selection.id.as_str()),
+                "native_selection_revision":pinned.native_selection.as_ref().map(|selection|selection.revision),
                 "cycle":output.state.cycle,
                 "steps":output.steps,
                 "halt_probability":output.halt_probability,
                 "state_sha256":crate::store::sha256(&serde_json::to_vec(&output.state)?),
+                "measurement":{
+                    "scope":"single_native_noesis_call",
+                    "device":"cpu",
+                    "backend_inference_ms":backend_inference_ms,
+                    "dispatch_to_result_ms":elapsed.as_secs_f64()*1000.0,
+                    "estimated_parameter_bytes":pinned.model.manifest.parameter_count.saturating_mul(std::mem::size_of::<f32>()),
+                    "estimated_working_set_bytes":estimated_bytes,
+                    "memory_is_process_attributed":false,
+                    "memory_is_physical_peak":false
+                },
                 "verified":false,
                 "provider_calls":0,
             }),

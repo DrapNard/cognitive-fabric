@@ -1451,6 +1451,23 @@ async fn registered_native_solver_candidate_runs_through_authenticated_http_rout
         dispatch["payload"]["native_candidate_version"],
         candidate.version
     );
+    let measurement = task["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "jev_modular_result")
+        .unwrap();
+    assert_eq!(measurement["payload"]["native_candidate_id"], candidate.id);
+    assert_eq!(measurement["payload"]["measurement"]["device"], "cpu");
+    assert!(
+        measurement["payload"]["measurement"]["backend_inference_ms"]
+            .as_f64()
+            .is_some_and(|elapsed| elapsed.is_finite() && elapsed >= 0.0)
+    );
+    assert_eq!(
+        measurement["payload"]["measurement"]["memory_is_process_attributed"],
+        false
+    );
     assert_eq!(
         store.native_model_candidates().unwrap()[0].state,
         "inactive"
