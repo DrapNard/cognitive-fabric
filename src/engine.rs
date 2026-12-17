@@ -5065,9 +5065,9 @@ impl Engine {
             .clone())
     }
 
-    /// Atomically replace one loaded Noesis role from the operator's current
-    /// candidate pin. In-flight calls retain their cloned model Arc. Durable
-    /// sessions must be closed before their role can be replaced.
+    /// Atomically load one capability-scoped Noesis expert from the operator's
+    /// current candidate pin and update the compatibility role alias. In-flight
+    /// calls retain their cloned model Arc; durable role sessions must be closed.
     pub fn reload_current_native_noesis_candidate(
         &self,
         capability: &str,
@@ -5134,15 +5134,15 @@ impl Engine {
         let mut models = registry
             .write()
             .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
-        if let Some(current) = models.get(&mechanism) {
-            anyhow::ensure!(
-                current.model.manifest.architecture_id == model.manifest.architecture_id
-                    && current.model.dimensions() == model.dimensions(),
-                "Noesis candidate dimensions are incompatible with this running role"
-            );
-        }
         let model_id = model.manifest.model_id.clone();
         let hidden_width = model.dimensions().hidden_width;
+        let loaded = LoadedNoesisMechanism {
+            model: Arc::new(model),
+            artifact_sha256: artifact_sha256.clone(),
+            native_candidate: Some((candidate.id.clone(), candidate.version)),
+            native_capability: Some(candidate.capability.clone()),
+            native_selection: Some(NativeSelectionIdentity::from(&selection)),
+        };
 
         let mut db = self.store.lock()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -5170,19 +5170,23 @@ impl Engine {
             active_sessions == 0,
             "Close active Noesis sessions before replacing this role"
         );
-        let previous = models.insert(
-            mechanism,
-            LoadedNoesisMechanism {
-                model: Arc::new(model),
-                artifact_sha256: artifact_sha256.clone(),
-                native_candidate: Some((candidate.id.clone(), candidate.version)),
-                native_capability: Some(candidate.capability.clone()),
-                native_selection: Some(NativeSelectionIdentity::from(&selection)),
-            },
-        );
+        let mut population = self
+            .native_noesis_expert_population
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis expert population lock poisoned"))?;
+        let previous = models.insert(mechanism, loaded.clone());
+        let population_key = (capability.to_owned(), mechanism);
+        let previous_population = population.insert(population_key.clone(), loaded);
         if let Err(error) = tx.commit() {
             if let Some(previous) = previous {
                 models.insert(mechanism, previous);
+            } else {
+                models.remove(&mechanism);
+            }
+            if let Some(previous) = previous_population {
+                population.insert(population_key, previous);
+            } else {
+                population.remove(&population_key);
             }
             return Err(error.into());
         }
@@ -5374,9 +5378,9 @@ impl Engine {
         })
     }
 
-    /// Remove one operator-selected native Noesis role from the Engine map.
-    /// New inference fails until the role is explicitly loaded again. In-flight
-    /// calls retain their own `Arc` snapshot and may finish after this returns.
+    /// Remove one operator-selected capability from the resident Noesis
+    /// population. Its compatibility role alias is also removed when it points
+    /// at this candidate. In-flight calls retain their Arc snapshot.
     pub fn unload_current_native_noesis_candidate(
         &self,
         capability: &str,
@@ -5418,14 +5422,25 @@ impl Engine {
         let mut models = registry
             .write()
             .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
-        let current = models
-            .get(&mechanism)
-            .context("Noesis role is not loaded in this Engine")?;
-        anyhow::ensure!(
-            current.native_candidate.as_ref()
-                == Some(&(selection.candidate_id.clone(), selection.candidate_version)),
-            "Loaded Noesis role does not match the current native selection"
-        );
+        let mut population = self
+            .native_noesis_expert_population
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis expert population lock poisoned"))?;
+        let population_key = (capability.to_owned(), mechanism);
+        let population_current = population.get(&population_key).cloned();
+        let role_current = models.get(&mechanism).cloned().filter(|current| {
+            current.native_capability.as_deref() == Some(capability)
+                && current.native_candidate.as_ref()
+                    == Some(&(selection.candidate_id.clone(), selection.candidate_version))
+        });
+        let loaded = population_current
+            .filter(|current| {
+                current.native_candidate.as_ref()
+                    == Some(&(selection.candidate_id.clone(), selection.candidate_version))
+                    && current.artifact_sha256 == selection.artifact_sha256
+            })
+            .or(role_current)
+            .context("Selected native Noesis expert is not resident in this Engine")?;
 
         let mut db = self.store.lock()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -5453,9 +5468,23 @@ impl Engine {
             active_sessions == 0,
             "Close active Noesis sessions before unloading this role"
         );
-        let loaded = models.remove(&mechanism).expect("loaded role was checked");
+        let removed_population = population.remove(&population_key);
+        let removed_role = if models.get(&mechanism).is_some_and(|current| {
+            current.native_capability.as_deref() == Some(capability)
+                && current.native_candidate.as_ref()
+                    == Some(&(selection.candidate_id.clone(), selection.candidate_version))
+        }) {
+            models.remove(&mechanism)
+        } else {
+            None
+        };
         if let Err(error) = tx.commit() {
-            models.insert(mechanism, loaded);
+            if let Some(removed_role) = removed_role {
+                models.insert(mechanism, removed_role);
+            }
+            if let Some(removed_population) = removed_population {
+                population.insert(population_key, removed_population);
+            }
             return Err(error.into());
         }
         Ok(ModularNoesisIdentity {
@@ -10923,6 +10952,7 @@ mod tests {
             .native_candidate_selection_current("maze.solve", "solver")
             .unwrap()
             .unwrap();
+        let path_selection_revision = path_selection.revision;
         let engine = Engine::new(Config::default(), store.clone())
             .with_registered_modular_noesis_expert_population(
                 vec![
@@ -10989,6 +11019,33 @@ mod tests {
             resident.native_capability.as_deref() == Some("maze.solve")
                 && resident.native_candidate.as_ref().unwrap().0 == maze_candidate.id
         }));
+
+        let unloaded = engine
+            .unload_current_native_noesis_candidate(
+                "path.solve",
+                NoesisMechanism::Solver,
+                path_selection_revision,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            unloaded.native_candidate.as_ref().unwrap().0,
+            path_candidate.id
+        );
+        assert!(engine
+            .loaded_native_noesis_expert("path.solve")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            engine
+                .loaded_native_noesis_expert("maze.solve")
+                .unwrap()
+                .unwrap()
+                .native_candidate
+                .unwrap()
+                .0,
+            maze_candidate.id
+        );
     }
 
     #[test]
