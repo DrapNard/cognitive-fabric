@@ -7,8 +7,9 @@ use anyhow::{ensure, Context, Result};
 use burn::tensor::Device;
 use clap::{Parser, ValueEnum};
 use cogfabric_jev_model::modality_encoder::{
-    decode_artifact_bundle, LoadedModalityEncoder,
+    decode_artifact_bundle,
     training::{train_checkpointed, EncoderTrainingCheckpoint, ModalityEncoderTrainingConfig},
+    LoadedModalityEncoder,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -247,7 +248,9 @@ fn main() -> Result<()> {
         );
         resume_checkpoint = Some(state);
         header.completed_updates
-    } else { 0 };
+    } else {
+        0
+    };
     let checkpoint_destination = args.checkpoint_state.as_deref();
     let mut persist_checkpoint = |state: &EncoderTrainingCheckpoint| {
         if let Some(path) = checkpoint_destination {
@@ -340,18 +343,47 @@ fn main() -> Result<()> {
             train_rows.is_disjoint(&eval_rows),
             "held-out dataset overlaps training rows"
         );
-        let eval_examples = eval_data.examples.iter().map(|row| row.payload.clone()).collect::<Vec<_>>();
-        let predictions = LoadedModalityEncoder::load_bytes(&bundle, runtime_device(args.device, args.cuda_device)?)?
-            .encode_batch(&eval_examples)?;
+        let eval_examples = eval_data
+            .examples
+            .iter()
+            .map(|row| row.payload.clone())
+            .collect::<Vec<_>>();
+        let predictions = LoadedModalityEncoder::load_bytes(
+            &bundle,
+            runtime_device(args.device, args.cuda_device)?,
+        )?
+        .encode_batch(&eval_examples)?;
         let dims = args.output_width as f64;
         let mut squared_error = 0.0f64;
         let mut cosine = 0.0f64;
         for (prediction, row) in predictions.iter().zip(&eval_data.examples) {
-            let dot = prediction.iter().zip(&row.target).map(|(a,b)| f64::from(*a) * f64::from(*b)).sum::<f64>();
-            let pred_norm = prediction.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt();
-            let target_norm = row.target.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt();
-            squared_error += prediction.iter().zip(&row.target).map(|(a,b)| (f64::from(*a) - f64::from(*b)).powi(2)).sum::<f64>() / dims;
-            cosine += if pred_norm > 0.0 && target_norm > 0.0 { dot / (pred_norm * target_norm) } else { 0.0 };
+            let dot = prediction
+                .iter()
+                .zip(&row.target)
+                .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                .sum::<f64>();
+            let pred_norm = prediction
+                .iter()
+                .map(|v| f64::from(*v).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let target_norm = row
+                .target
+                .iter()
+                .map(|v| f64::from(*v).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            squared_error += prediction
+                .iter()
+                .zip(&row.target)
+                .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
+                .sum::<f64>()
+                / dims;
+            cosine += if pred_norm > 0.0 && target_norm > 0.0 {
+                dot / (pred_norm * target_norm)
+            } else {
+                0.0
+            };
         }
         Some(EncoderEvaluation {
             dataset_sha256: sha256(&eval_bytes),
@@ -360,7 +392,9 @@ fn main() -> Result<()> {
             mean_cosine_similarity: cosine / eval_data.examples.len() as f64,
             learned_competence_claimed: false,
         })
-    } else { None };
+    } else {
+        None
+    };
     let report = TrainingReport {
         report_schema_version: 1,
         artifact_id: manifest.artifact_id.clone(),
@@ -402,28 +436,44 @@ fn runtime_device(device: Compute, cuda_device: usize) -> Result<Device> {
         Compute::Cpu => Device::flex(),
         Compute::Cuda => {
             #[cfg(feature = "cuda")]
-            { Device::cuda(cuda_device) }
+            {
+                Device::cuda(cuda_device)
+            }
             #[cfg(not(feature = "cuda"))]
-            { let _ = cuda_device; anyhow::bail!("CUDA requested without the cuda feature") }
+            {
+                let _ = cuda_device;
+                anyhow::bail!("CUDA requested without the cuda feature")
+            }
         }
     })
 }
 
-fn sha256(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     let file = fs::File::open(path)?;
     let mut bytes = Vec::new();
-    file
-        .take(u64::try_from(max_bytes)?.saturating_add(1))
+    file.take(u64::try_from(max_bytes)?.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= max_bytes, "{} exceeds byte limit", path.display());
+    ensure!(
+        bytes.len() <= max_bytes,
+        "{} exceeds byte limit",
+        path.display()
+    );
     Ok(bytes)
 }
 
-fn encode_checkpoint(header: &CheckpointHeader, state: &EncoderTrainingCheckpoint) -> Result<Vec<u8>> {
+fn encode_checkpoint(
+    header: &CheckpointHeader,
+    state: &EncoderTrainingCheckpoint,
+) -> Result<Vec<u8>> {
     let header_bytes = serde_json::to_vec(header)?;
-    ensure!(header_bytes.len() <= 16 * 1024, "encoder checkpoint header exceeds limit");
+    ensure!(
+        header_bytes.len() <= 16 * 1024,
+        "encoder checkpoint header exceeds limit"
+    );
     let mut out = Vec::new();
     out.extend_from_slice(CHECKPOINT_MAGIC);
     out.extend_from_slice(&u32::try_from(header_bytes.len())?.to_be_bytes());
@@ -432,42 +482,83 @@ fn encode_checkpoint(header: &CheckpointHeader, state: &EncoderTrainingCheckpoin
     out.extend_from_slice(&state.model_state);
     out.extend_from_slice(&u64::try_from(state.optimizer_state.len())?.to_be_bytes());
     out.extend_from_slice(&state.optimizer_state);
-    ensure!(out.len() <= MAX_CHECKPOINT_BYTES, "encoder checkpoint exceeds limit");
+    ensure!(
+        out.len() <= MAX_CHECKPOINT_BYTES,
+        "encoder checkpoint exceeds limit"
+    );
     Ok(out)
 }
 
 fn decode_checkpoint(bytes: &[u8]) -> Result<(CheckpointHeader, EncoderTrainingCheckpoint)> {
-    ensure!(bytes.len() <= MAX_CHECKPOINT_BYTES && bytes.starts_with(CHECKPOINT_MAGIC), "invalid encoder checkpoint framing");
+    ensure!(
+        bytes.len() <= MAX_CHECKPOINT_BYTES && bytes.starts_with(CHECKPOINT_MAGIC),
+        "invalid encoder checkpoint framing"
+    );
     let mut offset = CHECKPOINT_MAGIC.len();
     let read_u32 = |bytes: &[u8], offset: &mut usize| -> Result<u32> {
         ensure!(*offset + 4 <= bytes.len(), "truncated encoder checkpoint");
-        let value = u32::from_be_bytes(bytes[*offset..*offset + 4].try_into()?); *offset += 4; Ok(value)
+        let value = u32::from_be_bytes(bytes[*offset..*offset + 4].try_into()?);
+        *offset += 4;
+        Ok(value)
     };
     let read_u64 = |bytes: &[u8], offset: &mut usize| -> Result<u64> {
         ensure!(*offset + 8 <= bytes.len(), "truncated encoder checkpoint");
-        let value = u64::from_be_bytes(bytes[*offset..*offset + 8].try_into()?); *offset += 8; Ok(value)
+        let value = u64::from_be_bytes(bytes[*offset..*offset + 8].try_into()?);
+        *offset += 8;
+        Ok(value)
     };
     let header_len = read_u32(bytes, &mut offset)? as usize;
-    ensure!(header_len > 0 && header_len <= 16 * 1024 && offset + header_len <= bytes.len(), "invalid encoder checkpoint header length");
-    let header: CheckpointHeader = serde_json::from_slice(&bytes[offset..offset + header_len])?; offset += header_len;
+    ensure!(
+        header_len > 0 && header_len <= 16 * 1024 && offset + header_len <= bytes.len(),
+        "invalid encoder checkpoint header length"
+    );
+    let header: CheckpointHeader = serde_json::from_slice(&bytes[offset..offset + header_len])?;
+    offset += header_len;
     let model_len = usize::try_from(read_u64(bytes, &mut offset)?)?;
-    ensure!(model_len > 0 && offset.checked_add(model_len).is_some_and(|end| end <= bytes.len()), "invalid encoder model checkpoint length");
-    let model_state = bytes[offset..offset + model_len].to_vec(); offset += model_len;
+    ensure!(
+        model_len > 0
+            && offset
+                .checked_add(model_len)
+                .is_some_and(|end| end <= bytes.len()),
+        "invalid encoder model checkpoint length"
+    );
+    let model_state = bytes[offset..offset + model_len].to_vec();
+    offset += model_len;
     let optimizer_len = usize::try_from(read_u64(bytes, &mut offset)?)?;
-    ensure!(optimizer_len > 0 && offset.checked_add(optimizer_len) == Some(bytes.len()), "invalid encoder optimizer checkpoint length");
+    ensure!(
+        optimizer_len > 0 && offset.checked_add(optimizer_len) == Some(bytes.len()),
+        "invalid encoder optimizer checkpoint length"
+    );
     let optimizer_state = bytes[offset..].to_vec();
-    ensure!(header.model_sha256 == sha256(&model_state) && header.optimizer_sha256 == sha256(&optimizer_state), "encoder checkpoint digest mismatch");
-    let state = EncoderTrainingCheckpoint { completed_updates: header.completed_updates, model_state, optimizer_state };
+    ensure!(
+        header.model_sha256 == sha256(&model_state)
+            && header.optimizer_sha256 == sha256(&optimizer_state),
+        "encoder checkpoint digest mismatch"
+    );
+    let state = EncoderTrainingCheckpoint {
+        completed_updates: header.completed_updates,
+        model_state,
+        optimizer_state,
+    };
     Ok((header, state))
 }
 
 fn write_checkpoint_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let parent = path.parent().context("checkpoint has no parent directory")?;
+    let parent = path
+        .parent()
+        .context("checkpoint has no parent directory")?;
     ensure!(parent.is_dir(), "checkpoint parent directory must exist");
-    let name = path.file_name().context("checkpoint has no filename")?.to_string_lossy();
+    let name = path
+        .file_name()
+        .context("checkpoint has no filename")?
+        .to_string_lossy();
     let temp_path = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp_path)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp_path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(&temp_path, path)?;
@@ -509,26 +600,14 @@ mod tests {
             }),
         )
         .unwrap();
-        let uninterrupted = train_checkpointed(
-            config(2),
-            &examples,
-            &targets,
-            device.clone(),
-            None,
-            None,
-        )
-        .unwrap()
-        .0;
-        let resumed = train_checkpointed(
-            config(2),
-            &examples,
-            &targets,
-            device,
-            first_update,
-            None,
-        )
-        .unwrap()
-        .0;
+        let uninterrupted =
+            train_checkpointed(config(2), &examples, &targets, device.clone(), None, None)
+                .unwrap()
+                .0;
+        let resumed =
+            train_checkpointed(config(2), &examples, &targets, device, first_update, None)
+                .unwrap()
+                .0;
         let uninterrupted = LoadedModalityEncoder::load_bytes(&uninterrupted, Device::flex())
             .unwrap()
             .encode_batch(&examples)
@@ -538,7 +617,10 @@ mod tests {
             .encode_batch(&examples)
             .unwrap();
         for (left, right) in uninterrupted.iter().flatten().zip(resumed.iter().flatten()) {
-            assert!((left - right).abs() <= 1e-6, "resume diverged: {left} vs {right}");
+            assert!(
+                (left - right).abs() <= 1e-6,
+                "resume diverged: {left} vs {right}"
+            );
         }
     }
 

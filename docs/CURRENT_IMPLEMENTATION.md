@@ -1,5 +1,19 @@
 # Current Rust implementation
 
+## Native candidate derivation lineage — 2026-12-17
+
+Store schema v50 records append-only parent links for native candidates. Durable
+joint developer jobs now carry one exact parent candidate ID, version, and
+artifact SHA-256 in their immutable trainer configuration. Job creation checks
+the retained candidate and matching model dimensions; the worker reloads the
+content-addressed artifact and verifies the pin before passing it to the
+trainer. The trainer checks the artifact hash and architecture, initializes
+model weights from it with a fresh optimizer, and binds the parent pin into
+resumable checkpoint identity. Candidate registration derives its lineage from
+the completed job configuration. Candidates remain inactive and
+operator-gated. Other candidate families retain the generic up-to-four-parent
+registration API, which records provenance but does not attest weight loading.
+
 ## Acquired-source continuation training — 2026-12-16
 
 Reviewed, hash-pinned catalog acquisitions now emit repository-family-disjoint
@@ -17,29 +31,115 @@ A tiny CPU CLI fixture trains and resumes the source stage. This verifies the
 acquisition-data-to-trainer handoff only; it does not demonstrate useful source
 understanding, code competence, or successful autonomous expert evolution.
 
+When a reviewed catalog separately opts into automatic training, the durable
+acquisition worker stores the exact three splits in an immutable, hash-pinned
+pretraining job after gap revalidation and reference indexing. The handoff is
+fenced by the live acquisition lease and is idempotent across retries. The
+existing supervised training worker runs the source stage from those snapshots,
+checkpoints and resumes the complete model+Adam state, and explicitly excludes
+source-pretraining artifacts from executable candidate registration. Durable
+source jobs currently run on CPU. On 2026-12-17, the opt-in pinned-public-source
+fixture completed acquisition, source split validation, durable handoff,
+8-update training, checkpoint persistence, held-out report validation, and job
+completion. The resulting pretraining artifact was not registered as a
+candidate; the evaluation is same-runner and makes no competence claim.
+
+The current one-example source-stage smoke reduced held-out loss from 5.81170
+to 5.80894 over two resumed updates. The two invocations reported 24.35 and
+27.42 optimizer updates/second on CPU. This is a pipeline and timing fixture;
+it is not evidence of code competence or a generalization gain.
+
 ## Repository-disjoint developer-agent episode training — 2026-12-16
 
-Schema-v1/v2 episode preparation validates required source context, objectives,
-patches or other output targets, correlated tool calls/results, verifier
-outcomes, and curated repository-family provenance before deterministic
-repository-disjoint splitting. The `developer_training` CLI exposes `prepare`
-and delegates `train --` to the existing staged trainer. Episode training has
+Schema-v1/v2/v3 episode preparation validates required source context,
+objectives, patches or other output targets, correlated tool calls/results,
+verifier outcomes, and curated repository-family provenance before deterministic
+repository-disjoint splitting. Schema v3 also preserves opt-in native agent
+traces with optional cognitive labels. `developer_training prepare-verified`
+checks pinned source, report, binding, and Store-export hashes before
+conversion and splitting; the `developer_training` CLI delegates `train --`
+to the existing staged trainer. Episode training has
 joint encoder→Praxis↔Noesis→decoder gradients, configurable frozen stages,
 gradient accumulation, activation checkpointing, atomic model+Adam update
 checkpoints and exact split/training-setting resume identity. Aggregate context
 and generated-target byte bounds are checked for every split before training.
+Joint fine-tuning can explicitly select top-level trainable modules; the
+canonical selection is pinned into checkpoints and reports, and latent bridges
+follow their owning module's freeze setting.
+Checkpoint format v3 also binds the exact running trainer executable SHA-256;
+manual resume rejects replaced binaries, and the durable worker verifies the
+same pin against its approved runner.
 CUDA admission uses physical `nvidia-smi` polling; each metadata process has a
-bounded timeout and output capture.
+bounded timeout and output capture. Training stops if the monitor worker exits
+unexpectedly or its telemetry state becomes unavailable.
 
 Minimal fixtures exercise required-field rejection, staged and joint gradients,
 repository-disjoint training, dtype conversion, F32 gradient accumulation and
 Adam state, and resume equivalence against an uninterrupted two-update run.
+Each invocation records both pre-update and post-update validation/test loss,
+optimizer-update wall time and updates per second, so local held-out movement
+and learning latency are visible without being labeled independent competence
+evidence. CPU-side sample preparation now runs in one bounded FIFO producer;
+prepared-row memory estimates cap queue/producer/consumer storage at 112 MiB and
+resume reconstructs the same global sample order. Prefetch pauses at inference
+demand update boundaries; loaded datasets and allocator overhead are outside
+that estimate.
 F16 CUDA execution uses FP32 master weights and optimizer state with a fixed
 loss scale; dynamic scaling remains unsupported. One three-split CUDA update
-with activation checkpointing completed on the RTX 3060 under physical memory
-admission (1,659 MiB initial, 1,781 MiB peak/final against an 8,192 MiB ceiling).
-The physical memory ceiling is monitored rather than allocator-enforced.
+with activation checkpointing completed on the RTX 3060 (1,659 MiB initial,
+1,781 MiB peak/final; the historical command configured an 8,192 MiB ceiling).
+Manual trainer admission accepts observed-use ceilings up to 8,192 MiB on the
+12 GiB target and checks the selected device physical total/free memory. The
+physical memory ceiling is monitored rather than allocator-enforced.
+On 2026-12-16, a one-example source-pretraining CUDA smoke completed one F16
+mixed update with activation checkpointing, accumulation 1, and a 4,096 MiB
+ceiling. `nvidia-smi` monitoring recorded 1,896 MiB initial and 2,015 MiB
+peak/final global device use (12,288 MiB total); this invocation took 8.715 s.
+Test loss moved from 5.90997 to 5.90856. The fixture verifies the configured
+device path and resource monitor, not learning quality or inference overhead.
 Fixture training does not establish developer-agent competence.
+
+Durable developer episode jobs now attach hash-pinned repository-disjoint
+splits to approved Store jobs. The background worker runs the exact registered
+CPU trainer under the existing process supervisor, saves complete model and
+Adam checkpoints at update boundaries, and resumes from the latest Store
+snapshot after worker/runner loss. A tiny real-trainer CLI fixture simulates a
+crash after update 1, resumes update 2, validates the final report and artifact,
+and registers the candidate as inactive. Running checkpoints advance a fenced
+job revision without changing the job out of `running`; orphan recovery still
+requires the child lease to be released before restart.
+
+`developer_episode_assemble --store-backed --watch` can poll current eligible
+curated bindings, idle until three repository families are available, and
+queue a new immutable joint-training snapshot when the canonical binding set
+changes. Unchanged snapshots are skipped in-process and exact Store identity
+makes process restarts idempotent. The watcher writes no local dataset files
+and stops at a configured job count; the existing approved `training-job work`
+process runs queued jobs separately and yields at update boundaries to inference
+demand. Repository/context bindings and the training profile remain operator-curated.
+Migration v49 stores a profile-pinned cohort watermark; creation of the immutable
+dataset/job and cursor receipt is atomic, and exact retries recover their job.
+Incomplete cohorts below three repository families are rescanned until ready; a
+changed template/seed/split profile starts from the beginning. The approved
+`training-job work` process is still a separate command and is not launched by
+the watcher.
+
+The production Engine loads an explicitly selected joint developer candidate
+and persists artifact-pinned recurrent sessions. The server exposes
+`cogfabric-developer` through its OpenAI-compatible endpoint. Code and
+structured tool-result inputs on `cogfabric-agent` select that native route
+when a joint candidate is loaded; the route makes no provider call or fallback.
+It returns tool calls only after checking generated JSON against declared tool
+schemas, and accepts a result only when its call ID and assistant call match the
+stored generation. The client executes tools. Tool arguments are buffered
+until validation, decoder output is not grammar-constrained, and
+`response_format` schemas are not supported. Candidate selection still needs
+explicit operator approval.
+
+The trainer reports same-runner held-out loss, labeled as non-independent;
+this evidence does not establish developer competence or justify promotion.
+No complete HTTP tool roundtrip against a trained candidate or independent
+semantic evaluator has been verified.
 
 ## Modality-aware native session inputs — 2026-12-15
 
@@ -58,10 +158,12 @@ route maps these heterogeneous inputs into the loaded roles' observation widths
 and executes one ordinary persisted native graph cycle. Correlated OpenCode tool
 results can target Noesis entities directly. The route makes zero provider or
 LLM calls and returns native role outputs plus provenance and encoded-receipt
-digests. The original source envelopes remain in memory through inference, but
-raw payloads and encoded vectors are not yet persisted with the session after
-the call. The default structural encoder is CPU-only; trainable artifact loading,
-an encoder trainer, real GPU dispatch and a general OpenCode adapter remain open.
+digests. Successful cycles persist original payload bytes, provenance, encoded
+representations, and cognitive outputs in the session data ledger. The default
+structural hash encoder remains CPU-only and untrained. Versioned learned encoder
+bundles have a lazy runtime adapter and an existing trainer; CUDA dispatch is
+feature-gated and physical encoder GPU inference remains unverified. Automatic
+forwarding from an OpenCode client into this paired native session remains open.
 Fixture tests cover all nine modalities and the OpenCode-shaped tool-result path;
 they establish integration only, not learned competence.
 
@@ -471,9 +573,10 @@ reports, pins the exact role/schema/trainer/parameter budget, validates runner
 identity, checkpoints, report counts and artifact manifest, and supports
 registration as an inactive native candidate. Candidate bundle loading checks
 the Explorer schema; its capability-gap requirement binds to the matching
-`path.explore` event. Explorer execution remains a bounded fallback after a
-compiled Solver proposal fails verification, and the compiled path checker
-remains authoritative.
+`path.explore` event. During solving, Praxis may delegate after a dead-end or
+low legal-successor margin, at most twice per task with each Explorer call
+limited to two reasoning cycles. Calls remain bound by the shared task
+call/deadline budgets. The compiled path checker remains authoritative.
 
 A real CPU lifecycle used seed 88119, 8/4/4 generated graphs, one epoch and 8
 updates. The 12,755-parameter artifact recorded a 4/8 (0.5) same-runner held-out

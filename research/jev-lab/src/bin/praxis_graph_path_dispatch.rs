@@ -303,22 +303,26 @@ fn example(seed: u64, desired: GraphExecutorAction) -> Result<TrainingExample> {
         start: 0,
         goal: node_count - 1,
     };
-    let (solver_available, pair_available, remaining_calls, call_limit, remaining_cycles, cycle_limit) =
-        match desired {
-            GraphExecutorAction::NativeSolver if rng.next_u32() % 2 == 0 => {
-                (true, false, 2, 8, 2, 8)
-            }
-            GraphExecutorAction::NativeSolver | GraphExecutorAction::SolverCriticPair => (
-                true,
-                true,
-                3 + (rng.next_u32() % 6) as u8,
-                8,
-                3 + (rng.next_u32() % 6) as u8,
-                8,
-            ),
-            GraphExecutorAction::Reject if reject_unavailable => (false, false, 0, 8, 0, 8),
-            GraphExecutorAction::Reject => (true, true, 4, 8, 4, 8),
-        };
+    let (
+        solver_available,
+        pair_available,
+        remaining_calls,
+        call_limit,
+        remaining_cycles,
+        cycle_limit,
+    ) = match desired {
+        GraphExecutorAction::NativeSolver if rng.next_u32() % 2 == 0 => (true, false, 2, 8, 2, 8),
+        GraphExecutorAction::NativeSolver | GraphExecutorAction::SolverCriticPair => (
+            true,
+            true,
+            3 + (rng.next_u32() % 6) as u8,
+            8,
+            3 + (rng.next_u32() % 6) as u8,
+            8,
+        ),
+        GraphExecutorAction::Reject if reject_unavailable => (false, false, 0, 8, 0, 8),
+        GraphExecutorAction::Reject => (true, true, 4, 8, 4, 8),
+    };
     let observation = GraphExecutorObservation::from_task(
         &task,
         solver_available,
@@ -563,21 +567,15 @@ fn write_training_checkpoint(
 }
 
 fn preparation(args: &Args, updates: u32, rate: u32) -> Result<PreparationReport> {
-    let train_action_counts = ActionCounts::from_examples(&split(
-        args.seed,
-        0x0054_5241_494e,
-        args.train_examples,
-    )?)?;
+    let train_action_counts =
+        ActionCounts::from_examples(&split(args.seed, 0x0054_5241_494e, args.train_examples)?)?;
     let validation_action_counts = ActionCounts::from_examples(&split(
         args.seed,
         0x0056_414c_4944,
         args.validation_examples,
     )?)?;
-    let test_action_counts = ActionCounts::from_examples(&split(
-        args.seed,
-        0x5445_5354,
-        args.test_examples,
-    )?)?;
+    let test_action_counts =
+        ActionCounts::from_examples(&split(args.seed, 0x5445_5354, args.test_examples)?)?;
     ensure!(
         train_action_counts.total() as usize == args.train_examples
             && validation_action_counts.total() as usize == args.validation_examples
@@ -655,7 +653,10 @@ fn action_metrics(
 fn total_accuracy(metrics: &[ActionMetric]) -> Result<f64> {
     let support: u32 = metrics.iter().map(|metric| metric.support).sum();
     let correct: u32 = metrics.iter().map(|metric| metric.correct).sum();
-    ensure!(support > 0, "Praxis evaluation split has no action examples");
+    ensure!(
+        support > 0,
+        "Praxis evaluation split has no action examples"
+    );
     Ok(correct as f64 / support as f64)
 }
 
@@ -985,7 +986,14 @@ mod tests {
     fn action_metrics_report_support_per_route() {
         let examples = split(20261215, 0x5445_5354, 8).unwrap();
         let counts = ActionCounts::from_examples(&examples).unwrap();
-        assert_eq!(counts, ActionCounts { native_solver: 3, solver_critic_pair: 3, reject: 2 });
+        assert_eq!(
+            counts,
+            ActionCounts {
+                native_solver: 3,
+                solver_critic_pair: 3,
+                reject: 2
+            }
+        );
         let device = cpu_device();
         let model = PraxisModel::new(
             OBSERVATION_WIDTH,

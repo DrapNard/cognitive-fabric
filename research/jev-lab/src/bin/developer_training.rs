@@ -38,6 +38,26 @@ enum Operation {
         #[arg(long, default_value_t = 0.1)]
         validation_fraction: f64,
     },
+    /// Convert a Store export of compiled-verified tasks and opt-in traces
+    /// together with the exact prepared source bundle, then split by repository.
+    PrepareVerified {
+        #[arg(long)]
+        prepared_dir: PathBuf,
+        #[arg(long)]
+        prepared_report_sha256: String,
+        #[arg(long)]
+        experiences: PathBuf,
+        #[arg(long)]
+        experiences_sha256: String,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long, default_value_t = 20261216)]
+        seed: u64,
+        #[arg(long, default_value_t = 0.8)]
+        train_fraction: f64,
+        #[arg(long, default_value_t = 0.1)]
+        validation_fraction: f64,
+    },
     /// Run one existing trainer stage. All flags after `--` are passed verbatim.
     ///
     /// Example: developer_training train -- --train train.json --validation val.json
@@ -72,6 +92,36 @@ fn run(args: Args) -> Result<ExitCode> {
             vec![
                 OsString::from("--input"),
                 input.into_os_string(),
+                OsString::from("--output-dir"),
+                output_dir.into_os_string(),
+                OsString::from("--seed"),
+                seed.to_string().into(),
+                OsString::from("--train-fraction"),
+                train_fraction.to_string().into(),
+                OsString::from("--validation-fraction"),
+                validation_fraction.to_string().into(),
+            ],
+        ),
+        Operation::PrepareVerified {
+            prepared_dir,
+            prepared_report_sha256,
+            experiences,
+            experiences_sha256,
+            output_dir,
+            seed,
+            train_fraction,
+            validation_fraction,
+        } => (
+            "developer_episode_convert",
+            vec![
+                OsString::from("--prepared-dir"),
+                prepared_dir.into_os_string(),
+                OsString::from("--prepared-report-sha256"),
+                prepared_report_sha256.into(),
+                OsString::from("--experiences"),
+                experiences.into_os_string(),
+                OsString::from("--experiences-sha256"),
+                experiences_sha256.into(),
                 OsString::from("--output-dir"),
                 output_dir.into_os_string(),
                 OsString::from("--seed"),
@@ -178,7 +228,41 @@ mod tests {
                     .map(OsString::from)
                     .collect::<Vec<_>>()
             ),
-            Operation::Prepare { .. } => panic!("expected train operation"),
+            Operation::Prepare { .. } | Operation::PrepareVerified { .. } => {
+                panic!("expected train operation")
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_verified_requires_exact_export_and_source_pins() {
+        let args = Args::try_parse_from([
+            "developer_training",
+            "prepare-verified",
+            "--prepared-dir",
+            "prepared",
+            "--prepared-report-sha256",
+            &"a".repeat(64),
+            "--experiences",
+            "experiences.json",
+            "--experiences-sha256",
+            &"b".repeat(64),
+            "--output-dir",
+            "episodes",
+        ])
+        .unwrap();
+        match args.command {
+            Operation::PrepareVerified {
+                prepared_report_sha256,
+                experiences_sha256,
+                seed,
+                ..
+            } => {
+                assert_eq!(prepared_report_sha256, "a".repeat(64));
+                assert_eq!(experiences_sha256, "b".repeat(64));
+                assert_eq!(seed, 20261216);
+            }
+            _ => panic!("expected verified preparation operation"),
         }
     }
 }

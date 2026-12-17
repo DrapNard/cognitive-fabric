@@ -15,7 +15,7 @@ const MAX_DATASET_BYTES: usize = 256 * 1024 * 1024;
 #[derive(Debug, Parser)]
 #[command(about = "Validate and split developer-agent episodes by repository")]
 struct Args {
-    /// JSON dataset with schema_version=1 or 2 and an episodes array.
+    /// JSON dataset with schema_version=1, 2 or 3 and an episodes array.
     #[arg(long)]
     input: PathBuf,
     /// Output directory must be new or empty; files are never overwritten.

@@ -1,6 +1,8 @@
 //! Reviewed paired outcomes for optional workflow ranking, never permissions.
 use super::workflow::hash;
-use super::{Descriptor, ExpertRouter, Request, TagRouter, WorkflowRequest};
+use super::{
+    Descriptor, ExpertRouter, Request, TagRouter, WorkflowDiscoveryRequest, WorkflowRequest,
+};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -89,9 +91,13 @@ pub struct Summary {
     pub max_extra_calls: u32,
     pub max_extra_output_tokens: u32,
     pub max_extra_prompt_bytes: u32,
+    /// Worst positive increase in authorized tool calls across paired cases.
+    /// This is a conservative budget estimate, not a permission grant.
+    pub max_extra_tool_calls: u32,
     pub max_extra_ms: u64,
 }
 impl Summary {
+    #[cfg(test)]
     fn net(&self) -> u32 {
         self.wins.saturating_sub(self.regressions)
     }
@@ -222,6 +228,7 @@ impl EvidenceRouter {
                     max_extra_calls: 0,
                     max_extra_output_tokens: 0,
                     max_extra_prompt_bytes: 0,
+                    max_extra_tool_calls: 0,
                     max_extra_ms: 0,
                 };
                 for pair in &study.pairs {
@@ -243,6 +250,11 @@ impl EvidenceRouter {
                         pair.expert
                             .prompt_bytes
                             .saturating_sub(pair.baseline.prompt_bytes),
+                    );
+                    summary.max_extra_tool_calls = summary.max_extra_tool_calls.max(
+                        pair.expert
+                            .tool_calls
+                            .saturating_sub(pair.baseline.tool_calls),
                     );
                     summary.max_extra_ms = summary.max_extra_ms.max(
                         pair.expert
@@ -272,6 +284,64 @@ impl ExpertRouter for EvidenceRouter {
     }
     fn select(&self, request: Request<'_>) -> Result<Vec<String>> {
         TagRouter.select(request)
+    }
+    fn discover_workflows(&self, request: WorkflowDiscoveryRequest<'_>) -> Result<Vec<String>> {
+        if request.mode != self.evidence.mode {
+            return Ok(Vec::new());
+        }
+        let criterion = match crate::verification::Criterion::from_query(request.objective) {
+            Ok(Some(criterion)) => criterion.name(),
+            Ok(None) | Err(_) => return Ok(Vec::new()),
+        };
+        if criterion != self.evidence.criterion {
+            return Ok(Vec::new());
+        }
+        let words = request
+            .objective
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let mut ranked = request
+            .skills
+            .iter()
+            .filter(|skill| skill.enabled && !request.selected.contains(&skill.id))
+            .filter_map(|skill| {
+                let version = skill.manifest_version.as_deref()?;
+                let summary = self.summaries.iter().find(|summary| {
+                    summary.workflow_id == skill.id && summary.workflow_version == version
+                })?;
+                let tag_matches = skill
+                    .tags
+                    .iter()
+                    .filter(|tag| words.contains(&tag.to_ascii_lowercase()))
+                    .count();
+                if tag_matches == 0
+                    || summary.pairs < self.thresholds.min_pairs
+                    || summary.conservative_net() < self.thresholds.min_net_successes
+                    || u128::from(summary.conservative_net_successes) * 1000
+                        < u128::from(self.thresholds.min_net_gain_per_mille)
+                            * u128::from(summary.pairs)
+                {
+                    return None;
+                }
+                let minimum_output = u64::from(summary.pairs) * 192;
+                let cost = summary.extra_output_tokens.max(minimum_output);
+                Some((summary, tag_matches, cost))
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by(|(a, a_tags, a_cost), (b, b_tags, b_cost)| {
+            (u128::from(b.conservative_net()) * u128::from(*a_cost))
+                .cmp(&(u128::from(a.conservative_net()) * u128::from(*b_cost)))
+                .then_with(|| b_tags.cmp(a_tags))
+                .then_with(|| a.max_extra_ms.cmp(&b.max_extra_ms))
+                .then_with(|| a.workflow_id.cmp(&b.workflow_id))
+        });
+        Ok(ranked
+            .into_iter()
+            .take(request.max_candidates)
+            .map(|(summary, _, _)| summary.workflow_id.clone())
+            .collect())
     }
     fn rank_workflows(&self, request: &WorkflowRequest) -> Result<Vec<String>> {
         request.validate()?;
@@ -314,6 +384,7 @@ impl ExpertRouter for EvidenceRouter {
                 || request.remaining_prompt_bytes
                     < (summary.max_extra_prompt_bytes as usize)
                         .saturating_add(request.main_prompt_bytes)
+                || request.remaining_tool_calls < summary.max_extra_tool_calls
                 || request.remaining_ms
                     < summary
                         .max_extra_ms

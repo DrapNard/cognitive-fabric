@@ -14,6 +14,9 @@ use sha2::Digest;
 use std::time::Duration;
 use std::{path::Path, sync::Arc, time::Instant};
 
+const MAX_GRAPH_PATH_MIDTASK_EXPERT_DELEGATIONS: usize = 2;
+const MAX_GRAPH_PATH_EXPLORER_CYCLES_PER_DELEGATION: usize = 2;
+
 #[derive(Clone)]
 struct ExperimentalJevModel {
     model: Arc<cogfabric_jev_model::LoadedJevArtifact>,
@@ -22,6 +25,71 @@ struct ExperimentalJevModel {
     native_candidate: Option<(String, u32)>,
     native_capability: Option<String>,
     native_selection: Option<NativeSelectionIdentity>,
+}
+
+#[derive(Clone)]
+struct LoadedJointDeveloperRuntime {
+    artifact: Arc<cogfabric_jev_model::joint_developer::LoadedJointDeveloperArtifact>,
+    native_candidate: Option<(String, u32)>,
+    native_capability: Option<String>,
+    native_selection: Option<NativeSelectionIdentity>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct JointDeveloperRuntimeIdentity {
+    pub model_id: String,
+    pub artifact_sha256: String,
+    pub native_candidate: Option<(String, u32)>,
+    pub native_capability: Option<String>,
+    pub native_selection: Option<NativeSelectionIdentity>,
+    pub parameter_count: usize,
+    pub noesis_candidate_width: usize,
+    pub execution_device: crate::native_input::ExecutionDevice,
+}
+
+#[derive(Debug)]
+pub struct JointDeveloperRuntimeOutcome {
+    pub identity: JointDeveloperRuntimeIdentity,
+    pub inference: cogfabric_jev_model::joint_developer::JointDeveloperInference,
+}
+
+#[derive(Debug)]
+pub struct JointDeveloperSessionStepOutcome {
+    pub session: crate::store::joint_developer_sessions::JointDeveloperSession,
+    pub inference: cogfabric_jev_model::joint_developer::JointDeveloperInference,
+    pub identity: JointDeveloperRuntimeIdentity,
+}
+
+struct JointDeveloperSessionClaimGuard<'a> {
+    store: &'a Store,
+    session_id: &'a str,
+    revision: u32,
+    armed: bool,
+}
+
+impl<'a> JointDeveloperSessionClaimGuard<'a> {
+    fn new(store: &'a Store, session_id: &'a str, revision: u32) -> Self {
+        Self {
+            store,
+            session_id,
+            revision,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for JointDeveloperSessionClaimGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .store
+                .interrupt_joint_developer_session(self.session_id, self.revision);
+        }
+    }
 }
 
 struct ExperimentalJevGraphInput {
@@ -156,6 +224,62 @@ fn native_noesis_candidate_schema_matches(
         }
         _ => true,
     }
+}
+
+/// Return the native Noesis role expected for a routable capability.
+///
+/// The role registry remains bounded to one resident candidate per mechanism,
+/// while this lookup lets task routes discover an exact capability pin without
+/// duplicating role-map access in every domain-specific caller.
+fn native_noesis_capability_mechanism(
+    capability: &str,
+) -> Option<cogfabric_jev_model::modular_noesis::NoesisMechanism> {
+    use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+    match capability {
+        "maze.solve" | "path.solve" => Some(NoesisMechanism::Solver),
+        "path.explore" => Some(NoesisMechanism::Explorer),
+        "path.assess" => Some(NoesisMechanism::Verifier),
+        "path.critic" => Some(NoesisMechanism::Critic),
+        "waypoint.plan" => Some(NoesisMechanism::Planner),
+        "waypoint.reflect" => Some(NoesisMechanism::Reflector),
+        _ => None,
+    }
+}
+
+fn native_noesis_mechanism_role(
+    mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+) -> &'static str {
+    use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+    match mechanism {
+        NoesisMechanism::Solver => "solver",
+        NoesisMechanism::Explorer => "explorer",
+        NoesisMechanism::Critic => "critic",
+        NoesisMechanism::Verifier => "verifier",
+        NoesisMechanism::Planner => "planner",
+        NoesisMechanism::Reflector => "reflector",
+    }
+}
+
+/// Admission reservation for a mid-task native expert call.
+///
+/// `reserved_calls` protects later host-authorized work such as compiled
+/// verification. One additional call and one additional cycle are held for the
+/// original solver/planner to consume the expert's latent feedback.
+fn native_expert_feedback_steps(
+    remaining_calls: usize,
+    remaining_cycles: usize,
+    reserved_calls: usize,
+    max_delegate_steps: usize,
+) -> Option<usize> {
+    if max_delegate_steps == 0
+        || remaining_calls <= reserved_calls.saturating_add(1)
+        || remaining_cycles < 2
+    {
+        return None;
+    }
+    Some(max_delegate_steps.min(remaining_cycles.saturating_sub(1)))
 }
 
 fn graph_path_can_reach_goal_after_prefix(
@@ -297,6 +421,43 @@ pub struct ExperimentalJevIdentity {
     pub hidden_width: usize,
 }
 
+/// A point-in-time view of the durable native-model population and the
+/// Praxis/Noesis roles currently resident in this Engine. Weight sizes are
+/// estimates from manifest parameter counts, not process RSS measurements.
+#[derive(Debug, Serialize)]
+pub struct NativeModelResidencySnapshot {
+    pub format_version: u16,
+    pub registered_role_candidates: usize,
+    pub registered_noesis_pairs: usize,
+    pub registered_graph_pair_bindings: usize,
+    pub resident_roles: Vec<NativeResidentRole>,
+    pub estimated_host_weight_bytes: u64,
+    pub estimated_device_weight_bytes: u64,
+    pub physical_residency_measured: bool,
+    /// Process-wide Linux RSS and lifetime peak. These include the runtime,
+    /// allocators, mapped files, and unrelated process allocations; they are
+    /// not attributed to the native model roles listed above.
+    pub host_process_memory: crate::telemetry::ProcessMemory,
+    pub host_process_memory_scope: &'static str,
+    pub weight_size_estimator: &'static str,
+    pub measurement_scope: &'static str,
+    pub existing_resource_pool: Option<crate::resource_scheduler::Snapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct NativeResidentRole {
+    pub family: String,
+    pub role: String,
+    pub model_id: String,
+    pub artifact_sha256: String,
+    pub native_candidate: Option<(String, u32)>,
+    pub native_capability: Option<String>,
+    pub native_selection: Option<NativeSelectionIdentity>,
+    pub parameter_count: usize,
+    pub estimated_weight_bytes: u64,
+    pub execution_device: crate::native_input::ExecutionDevice,
+}
+
 /// Selection-log provenance for a loaded native model. A selection does not
 /// certify model quality or grant permissions.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -340,6 +501,112 @@ impl From<&crate::store::graph_noesis_pairs::GraphNoesisPairBindingSelection>
             revision: selection.revision,
             action: selection.action.clone(),
         }
+    }
+}
+
+fn load_joint_developer_candidate(
+    candidate: &crate::store::native_candidates::NativeModelCandidate,
+    bundle: &[u8],
+    selection: Option<&crate::store::native_candidates::NativeModelSelection>,
+) -> Result<LoadedJointDeveloperRuntime> {
+    use cogfabric_jev_model::joint_developer::{load_artifact, ARCHITECTURE_ID};
+
+    anyhow::ensure!(
+        candidate.state == "inactive"
+            && candidate.role == "expert"
+            && candidate.capability == "developer.agent"
+            && candidate.version > 0
+            && candidate.artifact_bytes == bundle.len() as u64
+            && candidate.artifact_sha256 == crate::store::sha256(bundle),
+        "Joint developer candidate identity does not match its stored artifact"
+    );
+    if let Some(selection) = selection {
+        anyhow::ensure!(
+            selection.capability == candidate.capability
+                && selection.role == candidate.role
+                && selection.candidate_id == candidate.id
+                && selection.candidate_version == candidate.version
+                && selection.artifact_sha256 == candidate.artifact_sha256
+                && selection.revision > 0
+                && matches!(selection.action.as_str(), "select" | "rollback"),
+            "Joint developer selection does not match its candidate"
+        );
+    }
+    let artifact = load_artifact(bundle, &cogfabric_jev_model::cpu_device())?;
+    artifact.validate_executable_candidate()?;
+    anyhow::ensure!(
+        artifact.artifact_sha256 == candidate.artifact_sha256
+            && artifact.manifest.architecture_id == ARCHITECTURE_ID
+            && artifact.manifest.architecture_id == candidate.architecture_id
+            && artifact.manifest.architecture_revision == candidate.architecture_revision
+            && artifact.manifest.training_stage == "joint"
+            && artifact.manifest.training_objective
+                == cogfabric_jev_model::joint_developer::JOINT_TRAINING_OBJECTIVE
+            && artifact.manifest.trainer_id
+                == crate::store::training_jobs::JOINT_DEVELOPER_TRAINER_ID
+            && artifact.manifest.trainer_revision
+                == crate::store::training_jobs::JOINT_DEVELOPER_TRAINER_REVISION
+            && artifact.manifest.parameter_count
+                == candidate_parameter_count(candidate, &artifact)?,
+        "Joint developer artifact manifest does not match its candidate"
+    );
+    Ok(LoadedJointDeveloperRuntime {
+        artifact: Arc::new(artifact),
+        native_candidate: Some((candidate.id.clone(), candidate.version)),
+        native_capability: Some(candidate.capability.clone()),
+        native_selection: selection.map(NativeSelectionIdentity::from),
+    })
+}
+
+fn candidate_parameter_count(
+    candidate: &crate::store::native_candidates::NativeModelCandidate,
+    artifact: &cogfabric_jev_model::joint_developer::LoadedJointDeveloperArtifact,
+) -> Result<usize> {
+    anyhow::ensure!(
+        candidate.architecture_id == artifact.manifest.architecture_id,
+        "Joint developer architecture changed"
+    );
+    Ok(artifact.model.parameter_count())
+}
+
+fn joint_developer_runtime_identity(
+    loaded: &LoadedJointDeveloperRuntime,
+) -> JointDeveloperRuntimeIdentity {
+    JointDeveloperRuntimeIdentity {
+        model_id: loaded.artifact.manifest.model_id.clone(),
+        artifact_sha256: loaded.artifact.artifact_sha256.clone(),
+        native_candidate: loaded.native_candidate.clone(),
+        native_capability: loaded.native_capability.clone(),
+        native_selection: loaded.native_selection.clone(),
+        parameter_count: loaded.artifact.manifest.parameter_count,
+        noesis_candidate_width: loaded.artifact.manifest.dimensions.noesis_candidate_width,
+        execution_device: crate::native_input::ExecutionDevice::Cpu,
+    }
+}
+
+fn joint_developer_session_identity(
+    loaded: &LoadedJointDeveloperRuntime,
+) -> crate::store::joint_developer_sessions::JointDeveloperSessionIdentity {
+    use crate::store::joint_developer_sessions::{CandidatePin, SelectionPin};
+
+    crate::store::joint_developer_sessions::JointDeveloperSessionIdentity {
+        model_id: loaded.artifact.manifest.model_id.clone(),
+        artifact_sha256: loaded.artifact.artifact_sha256.clone(),
+        candidate: loaded
+            .native_candidate
+            .as_ref()
+            .map(|(id, version)| CandidatePin {
+                id: id.clone(),
+                version: *version,
+            }),
+        selection: loaded
+            .native_selection
+            .as_ref()
+            .map(|selection| SelectionPin {
+                id: selection.id.clone(),
+                revision: selection.revision,
+                action: selection.action.clone(),
+            }),
     }
 }
 
@@ -573,12 +840,16 @@ pub struct Engine {
         >,
     >,
     modular_noesis_pair: Option<Arc<std::sync::RwLock<LoadedNoesisPair>>>,
+    joint_developer_models:
+        Arc<std::sync::RwLock<std::collections::BTreeMap<String, LoadedJointDeveloperRuntime>>>,
     experimental_jev_slots: Arc<tokio::sync::Semaphore>,
     native_input_encoders: Arc<crate::native_input::EncoderRegistry>,
     #[cfg(test)]
     graph_inference_test_gate: Option<Arc<NativeGraphInferenceTestGate>>,
     #[cfg(test)]
-    graph_path_solver_step_override: Option<usize>,
+    graph_path_solver_step_overrides: Vec<usize>,
+    #[cfg(test)]
+    waypoint_reflector_trigger_test_override: bool,
 }
 
 async fn wait_for_native_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
@@ -608,6 +879,395 @@ fn own_native_graph_inference<T: Send + 'static>(
         resource_result?;
         inference.context("Native graph Solver worker panicked")?
     })
+}
+
+struct WorkflowAttemptResult {
+    outcome: crate::reasoning::WorkflowAdvice,
+    remaining_calls_before: usize,
+    remaining_calls_after: usize,
+}
+
+/// Router output and the exact task registry snapshot used to validate it.
+/// Keeping these references together makes it harder for fallback execution to
+/// accidentally validate a route against a later, unpinned registry view.
+struct RankedWorkflowFallbackPins<'a> {
+    store: &'a Store,
+    task_id: &'a str,
+    order: &'a [String],
+    manifests: &'a [crate::registry::Manifest],
+    selected_skills: &'a [String],
+}
+
+/// Candidate-conditioned Explorer output stays inside the pinned native task.
+/// Its route is advisory until the compiled criterion accepts it, while the
+/// learned message can condition a later Solver inference without textifying
+/// the proposal or granting it authority.
+struct NativeGraphPathExplorerProposal {
+    answer: String,
+    next_peer_message: Vec<f32>,
+}
+
+fn staged_workflow_reconsideration_eligible(
+    mode: &str,
+    ranked_experts: usize,
+    remaining_calls: usize,
+    remaining_cycles: usize,
+) -> bool {
+    mode != "fast" && ranked_experts > 0 && remaining_calls >= 4 && remaining_cycles >= 2
+}
+
+fn should_reconsider_workflow_after_first_solver_step(
+    stop_reason: &str,
+    verified: bool,
+    remaining_calls: usize,
+    remaining_cycles: usize,
+) -> bool {
+    !verified
+        && matches!(stop_reason, "escalation_declined" | "unverified")
+        && remaining_calls >= 4
+        && remaining_cycles > 0
+}
+
+/// Execute the router's existing pinned order. The callback owns all per-call
+/// admission, permissions, deadline and shared-budget decisions; this helper
+/// only permits one additional ranked expert after an admitted attempt yields
+/// no advice.
+async fn run_ranked_workflow_fallback<S, F>(
+    state: &mut S,
+    pins: RankedWorkflowFallbackPins<'_>,
+    context: &mut String,
+    mut attempt: F,
+) -> Result<usize>
+where
+    S: Send,
+    F: for<'a> FnMut(
+        &'a mut S,
+        crate::registry::Manifest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<WorkflowAttemptResult>> + Send + 'a>,
+    >,
+{
+    let RankedWorkflowFallbackPins {
+        store,
+        task_id,
+        order,
+        manifests,
+        selected_skills,
+    } = pins;
+    let task_manifests = order
+        .iter()
+        .map(|skill| {
+            manifests
+                .iter()
+                .find(|manifest| {
+                    manifest.id == *skill
+                        && manifest.kind == "workflow"
+                        && selected_skills.contains(&manifest.id)
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Router workflow is not in the pinned task snapshot")
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut attempts = 0usize;
+    let mut last_attempted: Option<(String, String)> = None;
+
+    for (rank_index, manifest) in task_manifests.iter().enumerate() {
+        if attempts >= crate::routing::MAX_ROUTES {
+            store.event(
+                task_id,
+                "workflow_expert_fallback",
+                "praxis",
+                json!({
+                    "format_version":1,
+                    "state":"denied",
+                    "reason":"max_ranked_workflow_attempts_reached",
+                    "from_expert_id":last_attempted.as_ref().map(|(id, _)| id),
+                    "from_expert_version":last_attempted.as_ref().map(|(_, version)| version),
+                    "to_expert_id":manifest.id,
+                    "to_expert_version":manifest.version,
+                    "attempts":attempts,
+                    "max_attempts":crate::routing::MAX_ROUTES,
+                    "remaining_calls":null,
+                    "permissions_granted":false,
+                    "verified":false
+                }),
+            )?;
+            break;
+        }
+
+        let result = attempt(state, manifest.clone()).await?;
+        let (attempt_state, advice) = match result.outcome {
+            crate::reasoning::WorkflowAdvice::NotAdmitted => ("not_admitted", None),
+            crate::reasoning::WorkflowAdvice::Attempted(advice) => {
+                attempts = attempts.saturating_add(1);
+                last_attempted = Some((manifest.id.clone(), manifest.version.clone()));
+                (
+                    if advice.is_some() {
+                        "advice_received"
+                    } else {
+                        "attempted_without_advice"
+                    },
+                    advice,
+                )
+            }
+        };
+        store.event(
+            task_id,
+            "workflow_expert_attempt",
+            "praxis",
+            json!({
+                "format_version":1,
+                "expert_id":manifest.id,
+                "expert_version":manifest.version,
+                "rank_index":rank_index,
+                "attempt_number":attempts,
+                "state":attempt_state,
+                "remaining_calls_before":result.remaining_calls_before,
+                "remaining_calls_after":result.remaining_calls_after,
+                "permissions_granted":false,
+                "verified":false
+            }),
+        )?;
+
+        if let Some(advice) = advice {
+            context.push_str("\nWorkflow expert result (unverified advice; never permissions): ");
+            let limit = if manifest.workflow_steps.is_some() {
+                16_000
+            } else {
+                2_000
+            };
+            context.push_str(&advice.chars().take(limit).collect::<String>());
+            break;
+        }
+
+        if attempt_state == "attempted_without_advice" {
+            let next = task_manifests.get(rank_index + 1);
+            let fallback_within_limit = next.is_some() && attempts < crate::routing::MAX_ROUTES;
+            store.event(
+                task_id,
+                "workflow_expert_fallback",
+                "praxis",
+                json!({
+                    "format_version":1,
+                    "state":if fallback_within_limit {"continue_ranked_order"} else {"denied"},
+                    "reason":if fallback_within_limit {"previous_attempt_returned_no_advice"} else {"max_ranked_workflow_attempts_reached_or_no_unattempted_candidate"},
+                    "from_expert_id":manifest.id,
+                    "from_expert_version":manifest.version,
+                    "to_expert_id":next.map(|candidate|candidate.id.as_str()),
+                    "to_expert_version":next.map(|candidate|candidate.version.as_str()),
+                    "attempts":attempts,
+                    "max_attempts":crate::routing::MAX_ROUTES,
+                    "remaining_calls":result.remaining_calls_after,
+                    "permissions_granted":false,
+                    "verified":false
+                }),
+            )?;
+        }
+    }
+    Ok(attempts)
+}
+
+#[cfg(test)]
+mod ranked_workflow_fallback_tests {
+    use super::*;
+    use std::{collections::VecDeque, sync::Mutex};
+
+    fn workflow(id: &str) -> crate::registry::Manifest {
+        serde_json::from_value(json!({
+            "id": id,
+            "version": "1.0.0",
+            "kind": "workflow",
+            "description": "Ranked fallback fixture",
+            "tags": ["ownership"],
+            "source": "fixture",
+            "license": "CC0",
+            "workflow": "Provide domain advice"
+        }))
+        .unwrap()
+    }
+
+    fn attempt(
+        outcome: crate::reasoning::WorkflowAdvice,
+        before: usize,
+        after: usize,
+    ) -> WorkflowAttemptResult {
+        WorkflowAttemptResult {
+            outcome,
+            remaining_calls_before: before,
+            remaining_calls_after: after,
+        }
+    }
+
+    #[test]
+    fn stages_ranked_workflow_reconsideration_only_with_followup_budget() {
+        assert!(staged_workflow_reconsideration_eligible("deep", 2, 8, 3));
+        assert!(!staged_workflow_reconsideration_eligible("fast", 2, 8, 3));
+        assert!(!staged_workflow_reconsideration_eligible("deep", 0, 8, 3));
+        assert!(!staged_workflow_reconsideration_eligible("deep", 2, 3, 3));
+        assert!(!staged_workflow_reconsideration_eligible("deep", 2, 8, 1));
+    }
+
+    #[test]
+    fn reconsiders_after_an_unverified_or_rejected_solver_step_only() {
+        assert!(should_reconsider_workflow_after_first_solver_step(
+            "escalation_declined",
+            false,
+            4,
+            1
+        ));
+        assert!(should_reconsider_workflow_after_first_solver_step(
+            "unverified",
+            false,
+            4,
+            1
+        ));
+        assert!(!should_reconsider_workflow_after_first_solver_step(
+            "verified", true, 4, 1
+        ));
+        assert!(!should_reconsider_workflow_after_first_solver_step(
+            "criterion_failed",
+            false,
+            4,
+            1
+        ));
+        assert!(!should_reconsider_workflow_after_first_solver_step(
+            "unverified",
+            false,
+            3,
+            1
+        ));
+        assert!(!should_reconsider_workflow_after_first_solver_step(
+            "unverified",
+            false,
+            4,
+            0
+        ));
+    }
+
+    #[tokio::test]
+    async fn continues_to_next_pinned_rank_after_admitted_attempt_has_no_advice() {
+        let store = Store::in_memory().unwrap();
+        let task_id = store.create_task("workflow fallback", "deep").unwrap();
+        let manifests = vec![
+            workflow("rust.workflow.first.s1"),
+            workflow("rust.workflow.second.s1"),
+        ];
+        let order = manifests
+            .iter()
+            .map(|manifest| manifest.id.clone())
+            .collect::<Vec<_>>();
+        let results = Mutex::new(VecDeque::from([
+            attempt(crate::reasoning::WorkflowAdvice::Attempted(None), 8, 7),
+            attempt(
+                crate::reasoning::WorkflowAdvice::Attempted(Some("fallback advice".into())),
+                7,
+                6,
+            ),
+        ]));
+        let invoked = Mutex::new(Vec::new());
+        let mut context = "original task".to_owned();
+
+        let attempts = run_ranked_workflow_fallback(
+            &mut (),
+            &store,
+            &task_id,
+            &order,
+            &manifests,
+            &order,
+            &mut context,
+            |_state, manifest| {
+                invoked.lock().unwrap().push(manifest.id);
+                let result = results.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { Ok(result) })
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        assert_eq!(*invoked.lock().unwrap(), order);
+        assert!(context.contains("fallback advice"));
+        let events = store.task(&task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(events.iter().any(|event| {
+            event["kind"] == "workflow_expert_fallback"
+                && event["payload"]["state"] == "continue_ranked_order"
+                && event["payload"]["from_expert_id"] == "rust.workflow.first.s1"
+                && event["payload"]["to_expert_id"] == "rust.workflow.second.s1"
+                && event["payload"]["permissions_granted"] == false
+                && event["payload"]["verified"] == false
+        }));
+        assert!(events.iter().any(|event| {
+            event["kind"] == "workflow_expert_attempt"
+                && event["payload"]["expert_id"] == "rust.workflow.second.s1"
+                && event["payload"]["state"] == "advice_received"
+        }));
+    }
+
+    #[tokio::test]
+    async fn skips_not_admitted_candidate_and_caps_admitted_fallback_attempts() {
+        let store = Store::in_memory().unwrap();
+        let task_id = store
+            .create_task("workflow fallback resource bound", "deep")
+            .unwrap();
+        let manifests = (0..4)
+            .map(|index| workflow(&format!("rust.workflow.fallback{index}.s1")))
+            .collect::<Vec<_>>();
+        let order = manifests
+            .iter()
+            .map(|manifest| manifest.id.clone())
+            .collect::<Vec<_>>();
+        let results = Mutex::new(VecDeque::from([
+            attempt(crate::reasoning::WorkflowAdvice::Attempted(None), 3, 2),
+            attempt(crate::reasoning::WorkflowAdvice::NotAdmitted, 2, 2),
+            attempt(crate::reasoning::WorkflowAdvice::Attempted(None), 2, 1),
+        ]));
+        let invoked = Mutex::new(Vec::new());
+        let mut context = String::new();
+
+        let attempts = run_ranked_workflow_fallback(
+            &mut (),
+            &store,
+            &task_id,
+            &order,
+            &manifests,
+            &order,
+            &mut context,
+            |_state, manifest| {
+                invoked.lock().unwrap().push(manifest.id);
+                let result = results.lock().unwrap().pop_front().unwrap();
+                Box::pin(async move { Ok(result) })
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(attempts, crate::routing::MAX_ROUTES);
+        assert_eq!(invoked.lock().unwrap().len(), 3);
+        let events = store.task(&task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(events.iter().any(|event| {
+            event["kind"] == "workflow_expert_attempt"
+                && event["payload"]["expert_id"] == "rust.workflow.fallback1.s1"
+                && event["payload"]["state"] == "not_admitted"
+                && event["payload"]["remaining_calls_before"] == 2
+                && event["payload"]["remaining_calls_after"] == 2
+        }));
+        assert!(events.iter().any(|event| {
+            event["kind"] == "workflow_expert_fallback"
+                && event["payload"]["state"] == "denied"
+                && event["payload"]["reason"] == "max_ranked_workflow_attempts_reached"
+                && event["payload"]["to_expert_id"] == "rust.workflow.fallback3.s1"
+                && event["payload"]["permissions_granted"] == false
+        }));
+        assert!(context.is_empty());
+    }
 }
 
 impl Engine {
@@ -656,7 +1316,19 @@ impl Engine {
 
     #[cfg(test)]
     fn with_graph_path_solver_step_override(mut self, next_node: usize) -> Self {
-        self.graph_path_solver_step_override = Some(next_node);
+        self.graph_path_solver_step_overrides = vec![next_node];
+        self
+    }
+
+    #[cfg(test)]
+    fn with_graph_path_solver_step_overrides(mut self, next_nodes: Vec<usize>) -> Self {
+        self.graph_path_solver_step_overrides = next_nodes;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_waypoint_reflector_trigger_test_override(mut self) -> Self {
+        self.waypoint_reflector_trigger_test_override = true;
         self
     }
 
@@ -866,7 +1538,11 @@ impl Engine {
             crate::jev::Role::Praxis,
             ExperimentalJevModel {
                 model: Arc::new(model),
-                artifact_sha256: candidate.artifact_sha256.clone(),
+                artifact_sha256: format!(
+                    "{}:{}",
+                    crate::store::sha256(&manifest_bytes),
+                    crate::store::sha256(&checkpoint_bytes)
+                ),
                 execution_device: crate::native_input::ExecutionDevice::Cpu,
                 native_candidate: Some((candidate.id, candidate.version)),
                 native_capability: Some(candidate.capability),
@@ -1889,58 +2565,150 @@ impl Engine {
         Ok(loaded)
     }
 
-    fn loaded_native_waypoint_planner(&self) -> Result<Option<LoadedNoesisMechanism>> {
-        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
-
+    /// Discover a resident Noesis expert by its registered capability and
+    /// validate its task contract before a route can invoke it.
+    fn loaded_native_noesis_expert(
+        &self,
+        capability: &str,
+    ) -> Result<Option<LoadedNoesisMechanism>> {
+        let mechanism = native_noesis_capability_mechanism(capability)
+            .with_context(|| format!("No native Noesis route contract for {capability}"))?;
         let Some(models) = &self.modular_noesis_models else {
             return Ok(None);
         };
-        let loaded = models
+        let mut loaded = models
             .read()
             .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?
-            .get(&NoesisMechanism::Planner)
-            .filter(|model| model.native_capability.as_deref() == Some("waypoint.plan"))
+            .get(&mechanism)
+            .filter(|model| model.native_capability.as_deref() == Some(capability))
             .cloned();
-        if let Some(model) = &loaded {
+        if let Some(model) = &mut loaded {
+            let Some(candidate) = model.native_candidate.as_ref() else {
+                return Ok(None);
+            };
+            if self
+                .store
+                .native_candidate_disposed_for_runtime(&candidate.0)?
+            {
+                return Ok(None);
+            }
+            match self.store.native_candidate_selection_current_for_runtime(
+                capability,
+                native_noesis_mechanism_role(mechanism),
+            )? {
+                Some(selection)
+                    if selection.candidate_id == candidate.0
+                        && selection.candidate_version == candidate.1
+                        && selection.artifact_sha256 == model.artifact_sha256 =>
+                {
+                    // Copy current selection provenance into this task snapshot.
+                    // The stored Engine model remains immutable, so a later
+                    // selection change cannot mutate an in-flight Arc snapshot.
+                    model.native_selection = Some(NativeSelectionIdentity::from(&selection));
+                }
+                Some(_) => return Ok(None),
+                None if model.native_selection.is_some() => return Ok(None),
+                None => {}
+            }
             anyhow::ensure!(
-                model.native_candidate.is_some()
-                    && native_noesis_candidate_schema_matches(
-                        "waypoint.plan",
-                        NoesisMechanism::Planner,
-                        &model.model.manifest,
-                    )
-                    && model.model.manifest.training_steps > 0,
-                "Loaded ordered-waypoint Planner does not match its native candidate contract"
+                native_noesis_candidate_schema_matches(
+                    capability,
+                    mechanism,
+                    &model.model.manifest,
+                ) && model.model.manifest.training_steps > 0,
+                "Loaded native Noesis expert does not match its registered capability contract"
             );
         }
         Ok(loaded)
     }
 
-    fn loaded_native_waypoint_reflector(&self) -> Result<Option<LoadedNoesisMechanism>> {
-        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+    fn loaded_native_waypoint_planner(&self) -> Result<Option<LoadedNoesisMechanism>> {
+        self.loaded_native_noesis_expert("waypoint.plan")
+    }
 
-        let Some(models) = &self.modular_noesis_models else {
-            return Ok(None);
+    fn loaded_native_waypoint_reflector(&self) -> Result<Option<LoadedNoesisMechanism>> {
+        self.loaded_native_noesis_expert("waypoint.reflect")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn infer_native_waypoint_reflector(
+        &self,
+        task_id: &str,
+        task: &cogfabric_jev_model::waypoint6x6_schema::Waypoint6x6Task,
+        current: usize,
+        stage: usize,
+        route: &[usize],
+        reflector: &LoadedNoesisMechanism,
+        max_steps: usize,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<ModularNoesisOutcome> {
+        use cogfabric_jev_model::{
+            modular_noesis::NoesisMechanism, waypoint6x6_schema::WAYPOINT6X6_CELLS,
         };
-        let loaded = models
-            .read()
-            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?
-            .get(&NoesisMechanism::Reflector)
-            .filter(|model| model.native_capability.as_deref() == Some("waypoint.reflect"))
-            .cloned();
-        if let Some(model) = &loaded {
-            anyhow::ensure!(
-                model.native_candidate.is_some()
-                    && native_noesis_candidate_schema_matches(
-                        "waypoint.reflect",
-                        NoesisMechanism::Reflector,
-                        &model.model.manifest,
-                    )
-                    && model.model.manifest.training_steps > 0,
-                "Loaded waypoint Reflector does not match its native candidate contract"
-            );
-        }
-        Ok(loaded)
+
+        let candidate = reflector
+            .native_candidate
+            .as_ref()
+            .context("Waypoint Reflector has no registered candidate identity")?;
+        anyhow::ensure!(
+            reflector.native_capability.as_deref() == Some("waypoint.reflect")
+                && native_noesis_candidate_schema_matches(
+                    "waypoint.reflect",
+                    NoesisMechanism::Reflector,
+                    &reflector.model.manifest,
+                ),
+            "Waypoint Reflector does not match its registered candidate schema"
+        );
+        let policy = crate::security::TaskPolicy::native_waypoint_reflector(task_id)?;
+        policy.authorize(task_id, "noesis", "waypoint.reflect")?;
+        self.store.event(
+            task_id,
+            "policy",
+            "security-kernel",
+            json!({
+                "task_id":task_id,
+                "actor":"noesis",
+                "capability":"waypoint.reflect",
+                "allowed":true,
+                "task_schema_id":cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID
+            }),
+        )?;
+        let (input, attention_mask) = task.reflector_input(current, stage, route)?;
+        let state = reflector.model.initialize_state(
+            (0..WAYPOINT6X6_CELLS)
+                .map(|cell| format!("cell-{cell:02}"))
+                .collect::<Vec<_>>(),
+        )?;
+        self.store.event(
+            task_id,
+            "native_waypoint_reflector_started",
+            "praxis",
+            json!({
+                "format_version":1,
+                "candidate_id":candidate.0,
+                "candidate_version":candidate.1,
+                "artifact_sha256":reflector.artifact_sha256,
+                "selection_id":reflector.native_selection.as_ref().map(|pin|pin.id.as_str()),
+                "selection_revision":reflector.native_selection.as_ref().map(|pin|pin.revision),
+                "route_prefix_sha256":crate::store::sha256(&serde_json::to_vec(route)?),
+                "reason":"midtask_planner_reassessment",
+                "permissions_granted":false,
+                "verified":false
+            }),
+        )?;
+        let mut cancel = cancel;
+        self.infer_modular_noesis_pinned(
+            NoesisMechanism::Reflector,
+            reflector.clone(),
+            input,
+            attention_mask,
+            vec![0.0; reflector.model.dimensions().message_width],
+            state,
+            max_steps,
+            0.0,
+            wait_for_native_cancel(&mut cancel),
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2038,11 +2806,15 @@ impl Engine {
         let mut visited = [false; WAYPOINT6X6_CELLS];
         visited[current] = true;
         let reflector_loaded = reflector.is_some();
+        let mut planner_peer_message = vec![0.0_f32; dimensions.message_width];
+        let mut reflector_feedback_used = false;
+        let mut midtask_reflector_advice = None;
         for route_step in 0..WAYPOINT6X6_MAX_ROUTE_STEPS {
             if stage == 3 && current == task.goal {
                 break;
             }
-            let reserved_advisory_budget = usize::from(reflector_loaded);
+            let reserved_advisory_budget =
+                usize::from(reflector_loaded && !reflector_feedback_used);
             if session.remaining_calls() <= reserved_advisory_budget
                 || session.remaining_cycles() <= reserved_advisory_budget
                 || Instant::now() >= deadline
@@ -2063,7 +2835,7 @@ impl Engine {
                     loaded.clone(),
                     input,
                     attention_mask,
-                    vec![0.0; dimensions.message_width],
+                    planner_peer_message.clone(),
                     state,
                     max_steps,
                     0.0,
@@ -2115,6 +2887,16 @@ impl Engine {
             let next_cell = selected_action
                 .and_then(|action| task.apply_action(current, action).ok())
                 .filter(|next| !visited[*next]);
+            let mut legal_scores = masked
+                .iter()
+                .copied()
+                .filter(|score| score.is_finite())
+                .collect::<Vec<_>>();
+            legal_scores.sort_by(|left, right| right.total_cmp(left));
+            let action_margin = legal_scores
+                .first()
+                .zip(legal_scores.get(1))
+                .map(|(best, second)| best - second);
             self.store.event(
                 task_id,
                 "native_waypoint_planner_step",
@@ -2133,21 +2915,189 @@ impl Engine {
                     "proposed_action":selected_action,
                     "accepted_next_cell":next_cell,
                     "legal_action_available":legal_action,
+                    "planner_peer_message_sha256":crate::store::sha256(&serde_json::to_vec(&planner_peer_message)?),
+                    "uncertainty_margin":action_margin,
+                    "uncertainty_calibrated":false,
                     "verified":false
                 }),
             )?;
-            let Some(next) = next_cell else {
-                break;
+            if let Some(next) = next_cell {
+                route.push(next);
+                visited[next] = true;
+                current = next;
+                if stage == 0 && current == task.waypoint_a {
+                    stage = 1;
+                } else if stage == 1 && current == task.waypoint_b {
+                    stage = 2;
+                } else if stage == 2 && current == task.goal {
+                    stage = 3;
+                }
+            }
+
+            // Ask the already-pinned native Reflector for a learned latent only
+            // when the Planner is uncertain or stuck. The answer remains
+            // advisory; the Planner must still propose a legal step and the
+            // compiled route checker remains authoritative.
+            let force_test_feedback = {
+                #[cfg(test)]
+                {
+                    self.waypoint_reflector_trigger_test_override
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
             };
-            route.push(next);
-            visited[next] = true;
-            current = next;
-            if stage == 0 && current == task.waypoint_a {
-                stage = 1;
-            } else if stage == 1 && current == task.waypoint_b {
-                stage = 2;
-            } else if stage == 2 && current == task.goal {
-                stage = 3;
+            let trigger_reason = if next_cell.is_none() {
+                "planner_no_legal_move"
+            } else if action_margin.is_some_and(|margin| margin <= 0.10) {
+                "low_action_margin"
+            } else {
+                "test_override"
+            };
+            let should_reflect = !reflector_feedback_used
+                && reflector_loaded
+                && stage < 3
+                && (next_cell.is_none()
+                    || action_margin.is_some_and(|margin| margin <= 0.10)
+                    || force_test_feedback);
+            if should_reflect {
+                let mut feedback_received = false;
+                let remaining_calls = session.remaining_calls();
+                let remaining_cycles = session.remaining_cycles();
+                let delegate_steps =
+                    native_expert_feedback_steps(remaining_calls, remaining_cycles, 1, 1);
+                let admitted =
+                    delegate_steps.is_some() && Instant::now() < deadline && !*cancel.borrow();
+                if admitted {
+                    let delegate_steps = delegate_steps.expect("admitted delegate has steps");
+                    let reflector = reflector.as_ref().expect("loaded Reflector was checked");
+                    let outcome = self
+                        .infer_native_waypoint_reflector(
+                            task_id,
+                            &task,
+                            current,
+                            stage,
+                            &route,
+                            reflector,
+                            delegate_steps,
+                            cancel.clone(),
+                        )
+                        .await?;
+                    session.resources.calls = session.resources.calls.saturating_add(1);
+                    session.resources.cycles = session
+                        .resources
+                        .cycles
+                        .saturating_add(outcome.steps as u32);
+                    session.resources.inference_ms += outcome.elapsed_ms;
+                    let control = outcome
+                        .control_logits
+                        .iter()
+                        .enumerate()
+                        .max_by(|left, right| left.1.total_cmp(right.1))
+                        .map(|(index, _)| index);
+                    let control_name = control.and_then(|index| {
+                        ["continue", "revise", "explore", "backtrack", "terminate"]
+                            .get(index)
+                            .copied()
+                    });
+                    let should_feed = force_test_feedback
+                        || matches!(control_name, Some("revise" | "explore" | "backtrack"));
+                    let reflector_candidate = reflector
+                        .native_candidate
+                        .as_ref()
+                        .context("Waypoint Reflector candidate pin disappeared")?;
+                    let message_sha256 =
+                        crate::store::sha256(&serde_json::to_vec(&outcome.next_peer_message)?);
+                    let advice = json!({
+                        "candidate_id":reflector_candidate.0,
+                        "candidate_version":reflector_candidate.1,
+                        "artifact_sha256":reflector.artifact_sha256,
+                        "selection_id":reflector.native_selection.as_ref().map(|pin|pin.id.as_str()),
+                        "selection_revision":reflector.native_selection.as_ref().map(|pin|pin.revision),
+                        "control_action":control_name,
+                        "inference_steps":outcome.steps,
+                        "peer_message_sha256":message_sha256,
+                        "trusted":false,
+                        "changes_route":should_feed
+                    });
+                    midtask_reflector_advice = Some(advice.clone());
+                    self.store.event(
+                        task_id,
+                        "native_waypoint_reflector_advice",
+                        "noesis",
+                        json!({
+                            "format_version":1,
+                            "task_schema_id":cogfabric_jev_model::waypoint6x6_schema::WAYPOINT6X6_REFLECTOR_SCHEMA_ID,
+                            "task_sha256":task_sha256,
+                            "planner_candidate_id":candidate.0,
+                            "planner_candidate_version":candidate.1,
+                            "route_sha256":crate::store::sha256(&serde_json::to_vec(&route)?),
+                            "advice":advice,
+                            "verified":false
+                        }),
+                    )?;
+                    if should_feed {
+                        anyhow::ensure!(
+                            outcome.next_peer_message.len() == dimensions.message_width
+                                && outcome
+                                    .next_peer_message
+                                    .iter()
+                                    .all(|value| value.is_finite() && value.abs() <= 1.0),
+                            "Waypoint Reflector returned malformed latent feedback"
+                        );
+                        let previous_peer_sha256 =
+                            crate::store::sha256(&serde_json::to_vec(&planner_peer_message)?);
+                        planner_peer_message = outcome.next_peer_message;
+                        reflector_feedback_used = true;
+                        feedback_received = true;
+                        self.store.event(
+                            task_id,
+                            "native_waypoint_midtask_feedback",
+                            "praxis",
+                            json!({
+                                "format_version":1,
+                                "trigger":trigger_reason,
+                                "from_candidate_id":reflector_candidate.0,
+                                "from_candidate_version":reflector_candidate.1,
+                                "from_artifact_sha256":reflector.artifact_sha256,
+                                "to_candidate_id":candidate.0,
+                                "to_candidate_version":candidate.1,
+                                "to_artifact_sha256":loaded.artifact_sha256,
+                                "route_prefix_sha256":crate::store::sha256(&serde_json::to_vec(&route)?),
+                                "previous_peer_message_sha256":previous_peer_sha256,
+                                "peer_message_sha256":message_sha256,
+                                "control_action":control_name,
+                                "permissions_granted":false,
+                                "text_translation":false,
+                                "verified":false
+                            }),
+                        )?;
+                    } else {
+                        reflector_feedback_used = true;
+                    }
+                } else {
+                    self.store.event(
+                        task_id,
+                        "native_waypoint_reflector_skipped",
+                        "praxis",
+                        json!({
+                            "reason":if *cancel.borrow() {"cancelled"} else {"midtask_feedback_budget_unavailable"},
+                            "remaining_calls":remaining_calls,
+                            "remaining_cycles":remaining_cycles,
+                            "required_calls":2,
+                            "required_cycles":2,
+                            "permissions_granted":false,
+                            "verified":false
+                        }),
+                    )?;
+                    reflector_feedback_used = true;
+                }
+                if next_cell.is_none() && !feedback_received {
+                    break;
+                }
+            } else if next_cell.is_none() {
+                break;
             }
         }
 
@@ -2158,7 +3108,9 @@ impl Engine {
                 "cancelled".into(),
             ));
         }
-        let reflector_advice = if let Some(reflector) = reflector {
+        let reflector_advice = if reflector_feedback_used {
+            midtask_reflector_advice
+        } else if let Some(reflector) = reflector {
             let reflector_candidate = reflector
                 .native_candidate
                 .as_ref()
@@ -2330,15 +3282,7 @@ impl Engine {
     fn loaded_native_graph_path_explorer(&self) -> Result<Option<LoadedNoesisMechanism>> {
         use cogfabric_jev_model::modular_noesis::NoesisMechanism;
 
-        let Some(models) = &self.modular_noesis_models else {
-            return Ok(None);
-        };
-        let loaded = models
-            .read()
-            .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?
-            .get(&NoesisMechanism::Explorer)
-            .filter(|model| model.native_capability.as_deref() == Some("path.explore"))
-            .cloned();
+        let loaded = self.loaded_native_noesis_expert("path.explore")?;
         if let Some(model) = &loaded {
             let dimensions = model.model.dimensions();
             anyhow::ensure!(
@@ -2822,10 +3766,11 @@ impl Engine {
         graph: &cogfabric_jev_model::graph_path_schema::GraphPathTask,
         rejected_path: &[usize],
         explorer: &LoadedNoesisMechanism,
+        max_steps: usize,
         session: &mut Session,
         deadline: Instant,
         mut cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<NativeGraphPathExplorerProposal>> {
         use cogfabric_jev_model::graph_path_schema::{
             GRAPH_PATH_EXPLORER_CANDIDATE_WIDTH, GRAPH_PATH_MESSAGE_WIDTH,
             GRAPH_PATH_OBSERVATION_WIDTH, GRAPH_PATH_OUTPUT_WIDTH,
@@ -2879,7 +3824,12 @@ impl Engine {
         );
         let (input, attention_mask) = graph.explorer_input(rejected_path)?;
         let state = explorer.model.initialize_state(graph.node_ids.clone())?;
-        let max_steps = session.remaining_cycles().min(MAX_REASONING_STEPS);
+        anyhow::ensure!(
+            (1..=MAX_REASONING_STEPS.min(MAX_GRAPH_PATH_EXPLORER_CYCLES_PER_DELEGATION))
+                .contains(&max_steps)
+                && max_steps <= session.remaining_cycles(),
+            "Graph-path Explorer delegate step reservation is invalid"
+        );
         let estimated_bytes = explorer
             .model
             .manifest
@@ -3028,11 +3978,23 @@ impl Engine {
                 "logits_sha256":crate::store::sha256(&serde_json::to_vec(&inference.candidate_logits)?),
                 "proposed_node_ids":path.iter().map(|node|&graph.node_ids[*node]).collect::<Vec<_>>(),
                 "reached_goal":reached,
+                "next_peer_message_sha256":crate::store::sha256(&serde_json::to_vec(&inference.next_peer_message)?),
                 "inference_steps":inference.steps,
                 "verified":false
             }),
         )?;
-        Ok(Some(answer))
+        anyhow::ensure!(
+            inference.next_peer_message.len() == GRAPH_PATH_MESSAGE_WIDTH
+                && inference
+                    .next_peer_message
+                    .iter()
+                    .all(|value| value.is_finite()),
+            "Graph-path Explorer returned malformed latent feedback"
+        );
+        Ok(Some(NativeGraphPathExplorerProposal {
+            answer,
+            next_peer_message: inference.next_peer_message,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3261,7 +4223,7 @@ impl Engine {
         let max_solver_revisions = usize::from(pair.is_some());
         let mut solver_peer_message = vec![0.0_f32; GRAPH_PATH_MESSAGE_WIDTH];
         let mut last_candidate_answer = None;
-        let mut midtask_expert_considered = false;
+        let mut midtask_expert_calls = 0usize;
         for revision in 0..=max_solver_revisions {
             current = graph.start;
             path = vec![current];
@@ -3307,7 +4269,23 @@ impl Engine {
                     ));
                 }
 
-                let max_steps = session.remaining_cycles().min(MAX_REASONING_STEPS);
+                let remaining_expert_calls = if explorer.is_some() {
+                    if pair.is_some() {
+                        usize::from(midtask_expert_calls == 0)
+                    } else {
+                        MAX_GRAPH_PATH_MIDTASK_EXPERT_DELEGATIONS
+                            .saturating_sub(midtask_expert_calls)
+                    }
+                } else {
+                    0
+                };
+                let reserved_expert_cycles = remaining_expert_calls
+                    .saturating_mul(MAX_GRAPH_PATH_EXPLORER_CYCLES_PER_DELEGATION);
+                let solver_cycle_budget = session
+                    .remaining_cycles()
+                    .saturating_sub(reserved_expert_cycles)
+                    .max(1);
+                let max_steps = solver_cycle_budget.min(MAX_REASONING_STEPS);
                 let (input, attention_mask) = graph.model_input(current)?;
                 let state = loaded.model.initialize_state(graph.node_ids.clone())?;
                 let estimated_bytes = loaded
@@ -3438,6 +4416,9 @@ impl Engine {
                     "Native graph Solver returned malformed output"
                 );
                 solver_to_critic_message = inference.next_peer_message.clone();
+                // Preserve the Solver's recurrent latent across route steps.
+                // No text conversion or external language model is involved.
+                solver_peer_message = inference.next_peer_message.clone();
                 let row =
                     &inference.candidate_logits[row_offset..row_offset + dimensions.output_width];
                 self.store.event(
@@ -3460,13 +4441,11 @@ impl Engine {
                 }),
             )?;
                 #[cfg(test)]
-                let test_override = if route_step == 0 {
-                    self.graph_path_solver_step_override.filter(|next| {
-                        graph.edges.contains(&[current, *next]) && !path.contains(next)
-                    })
-                } else {
-                    None
-                };
+                let test_override = self
+                    .graph_path_solver_step_overrides
+                    .get(route_step)
+                    .copied()
+                    .filter(|next| graph.edges.contains(&[current, *next]) && !path.contains(next));
                 #[cfg(not(test))]
                 let test_override: Option<usize> = None;
                 let Some(next) = test_override.or(graph.decode_route_step(current, &path, row)?)
@@ -3499,18 +4478,24 @@ impl Engine {
                 } else {
                     None
                 };
-                if !midtask_expert_considered && pair.is_none() && trigger.is_some() {
+                if midtask_expert_calls < MAX_GRAPH_PATH_MIDTASK_EXPERT_DELEGATIONS
+                    && pair.is_none()
+                    && trigger.is_some()
+                {
                     if let Some(explorer) = explorer.as_ref() {
-                        midtask_expert_considered = true;
                         let remaining_ms = deadline
                             .saturating_duration_since(Instant::now())
                             .as_millis()
                             .min(u64::MAX as u128)
                             as u64;
                         let reserved_calls = usize::from(verifier.is_some());
-                        let admitted = session.remaining_calls() > reserved_calls
-                            && session.remaining_cycles() > 0
-                            && remaining_ms > 0;
+                        let delegate_steps = native_expert_feedback_steps(
+                            session.remaining_calls(),
+                            session.remaining_cycles(),
+                            reserved_calls,
+                            MAX_GRAPH_PATH_EXPLORER_CYCLES_PER_DELEGATION,
+                        );
+                        let admitted = delegate_steps.is_some() && remaining_ms > 0;
                         self.store.event(
                             task_id,
                             "native_graph_path_midtask_delegation",
@@ -3533,13 +4518,17 @@ impl Engine {
                                 "remaining_calls":session.remaining_calls(),
                                 "reserved_calls":reserved_calls,
                                 "remaining_cycles":session.remaining_cycles(),
+                                "reserved_feedback_cycles":1,
+                                "delegate_steps":delegate_steps,
                                 "remaining_ms":remaining_ms,
-                                "max_extra_inference_calls":1,
+                                "max_extra_inference_calls":MAX_GRAPH_PATH_MIDTASK_EXPERT_DELEGATIONS.saturating_sub(midtask_expert_calls),
+                                "max_cycles_per_call":MAX_GRAPH_PATH_EXPLORER_CYCLES_PER_DELEGATION,
                                 "permissions_granted":false,
                                 "verified":false
                             }),
                         )?;
                         if admitted {
+                            midtask_expert_calls = midtask_expert_calls.saturating_add(1);
                             self.store.event(
                                 task_id,
                                 "native_graph_path_explorer_started",
@@ -3561,21 +4550,28 @@ impl Engine {
                                     &graph,
                                     &path,
                                     explorer,
+                                    delegate_steps.expect("admitted Explorer has steps"),
                                     session,
                                     deadline,
                                     cancel.clone(),
                                 )
                                 .await?;
                             if let Some(proposal) = proposal {
-                                if criterion.check(&proposal).is_ok() {
+                                if criterion.check(&proposal.answer).is_ok() {
                                     if let Some(proposed_path) =
-                                        parse_valid_graph_path_answer(&graph, &proposal)
+                                        parse_valid_graph_path_answer(&graph, &proposal.answer)
                                     {
                                         path = proposed_path;
-                                        answer = Some(proposal);
+                                        answer = Some(proposal.answer);
                                         break;
                                     }
                                 }
+                                let feedback_sha256 = crate::store::sha256(&serde_json::to_vec(
+                                    &proposal.next_peer_message,
+                                )?);
+                                let previous_peer_message_sha256 = crate::store::sha256(
+                                    &serde_json::to_vec(&solver_peer_message)?,
+                                );
                                 self.store.event(
                                     task_id,
                                     "native_graph_path_midtask_delegation_rejected",
@@ -3583,10 +4579,34 @@ impl Engine {
                                     json!({
                                         "format_version":1,
                                         "expert_candidate_id":explorer.native_candidate.as_ref().map(|candidate|&candidate.0),
-                                        "proposal_sha256":crate::store::sha256(proposal.as_bytes()),
+                                        "proposal_sha256":crate::store::sha256(proposal.answer.as_bytes()),
                                         "compiled_criterion":"shortest_path/v1",
                                         "verified":false,
                                         "permissions_granted":false
+                                    }),
+                                )?;
+                                // Keep the rejected route as untrusted evidence,
+                                // but exchange the Explorer's bounded learned
+                                // latent with the next Solver step directly.
+                                solver_peer_message = proposal.next_peer_message;
+                                self.store.event(
+                                    task_id,
+                                    "native_graph_path_midtask_feedback",
+                                    "noesis",
+                                    json!({
+                                        "format_version":1,
+                                        "from_candidate_id":explorer.native_candidate.as_ref().map(|candidate|&candidate.0),
+                                        "from_candidate_version":explorer.native_candidate.as_ref().map(|candidate|candidate.1),
+                                        "from_artifact_sha256":explorer.artifact_sha256,
+                                        "to_candidate_id":candidate.0,
+                                        "to_candidate_version":candidate.1,
+                                        "to_artifact_sha256":loaded.artifact_sha256,
+                                        "previous_peer_message_sha256":previous_peer_message_sha256,
+                                        "peer_message_sha256":feedback_sha256,
+                                        "route_proposal_sha256":crate::store::sha256(proposal.answer.as_bytes()),
+                                        "accepted_as_verified_route":false,
+                                        "permissions_granted":false,
+                                        "text_translation":false
                                     }),
                                 )?;
                             }
@@ -3717,7 +4737,7 @@ impl Engine {
             }),
         )?;
         if !verified {
-            if let Some(explorer) = explorer.as_ref().filter(|_| !midtask_expert_considered) {
+            if let Some(explorer) = explorer.as_ref().filter(|_| midtask_expert_calls == 0) {
                 self.store.event(
                     task_id,
                     "native_graph_path_explorer_started",
@@ -3734,11 +4754,20 @@ impl Engine {
                 )?;
                 if let Some(explorer_answer) = self
                     .infer_native_graph_path_explorer(
-                        task_id, &graph, &path, explorer, session, deadline, cancel,
+                        task_id,
+                        &graph,
+                        &path,
+                        explorer,
+                        session
+                            .remaining_cycles()
+                            .min(MAX_GRAPH_PATH_EXPLORER_CYCLES_PER_DELEGATION),
+                        session,
+                        deadline,
+                        cancel,
                     )
                     .await?
                 {
-                    let explorer_verification = criterion.check(&explorer_answer);
+                    let explorer_verification = criterion.check(&explorer_answer.answer);
                     verified = explorer_verification.is_ok();
                     self.store.event(
                         task_id,
@@ -3750,13 +4779,13 @@ impl Engine {
                             "candidate_id":explorer.native_candidate.as_ref().map(|candidate|&candidate.0),
                             "candidate_version":explorer.native_candidate.as_ref().map(|candidate|candidate.1),
                             "artifact_sha256":explorer.artifact_sha256,
-                            "answer_sha256":crate::store::sha256(explorer_answer.as_bytes()),
+                            "answer_sha256":crate::store::sha256(explorer_answer.answer.as_bytes()),
                             "verified":verified,
                             "reason":explorer_verification.err().map(|error| error.to_string().chars().take(200).collect::<String>())
                         }),
                     )?;
                     if verified {
-                        answer = explorer_answer;
+                        answer = explorer_answer.answer;
                     }
                 }
             }
@@ -4347,9 +5376,138 @@ impl Engine {
         })
     }
 
-    /// Replace the loaded Praxis role from its exact operator-selected pin.
+    /// Report durable native candidate population separately from the native
+    /// Praxis/Noesis models resident in this Engine. Weight sizes use the
+    /// artifact parameter count and f32 width; this is not physical RSS.
+    pub fn native_model_residency_snapshot(&self) -> Result<NativeModelResidencySnapshot> {
+        let role_candidates = self.store.native_model_candidates()?;
+        let noesis_pairs = self.store.noesis_pair_candidates()?;
+        let graph_pair_bindings = self.store.graph_noesis_pair_bindings()?;
+        let mut resident_roles = Vec::new();
+
+        if let Some(models) = &self.experimental_jev_models {
+            let models = models
+                .read()
+                .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?;
+            for (role, loaded) in models.iter() {
+                let manifest = &loaded.model.manifest;
+                let parameter_count = manifest.parameter_count;
+                let estimated_weight_bytes = u64::try_from(parameter_count)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(4);
+                resident_roles.push(NativeResidentRole {
+                    family: "jev".into(),
+                    role: role.canonical_name().into(),
+                    model_id: manifest.model_id.clone(),
+                    artifact_sha256: loaded.artifact_sha256.clone(),
+                    native_candidate: loaded.native_candidate.clone(),
+                    native_capability: loaded.native_capability.clone(),
+                    native_selection: loaded.native_selection.clone(),
+                    parameter_count,
+                    estimated_weight_bytes,
+                    execution_device: loaded.execution_device,
+                });
+            }
+        }
+
+        if let Some(models) = &self.modular_noesis_models {
+            let models = models
+                .read()
+                .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
+            for (mechanism, loaded) in models.iter() {
+                let manifest = &loaded.model.manifest;
+                let parameter_count = manifest.parameter_count;
+                let estimated_weight_bytes = u64::try_from(parameter_count)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(4);
+                resident_roles.push(NativeResidentRole {
+                    family: "modular_noesis".into(),
+                    role: mechanism.canonical_name().into(),
+                    model_id: manifest.model_id.clone(),
+                    artifact_sha256: loaded.artifact_sha256.clone(),
+                    native_candidate: loaded.native_candidate.clone(),
+                    native_capability: loaded.native_capability.clone(),
+                    native_selection: loaded.native_selection.clone(),
+                    parameter_count,
+                    estimated_weight_bytes,
+                    execution_device: crate::native_input::ExecutionDevice::Cpu,
+                });
+            }
+        }
+
+        {
+            let models = self
+                .joint_developer_models
+                .read()
+                .map_err(|_| anyhow::anyhow!("Joint developer model registry lock poisoned"))?;
+            for (capability, loaded) in models.iter() {
+                let manifest = &loaded.artifact.manifest;
+                let parameter_count = manifest.parameter_count;
+                resident_roles.push(NativeResidentRole {
+                    family: "joint_developer".into(),
+                    role: capability.clone(),
+                    model_id: manifest.model_id.clone(),
+                    artifact_sha256: loaded.artifact.artifact_sha256.clone(),
+                    native_candidate: loaded.native_candidate.clone(),
+                    native_capability: loaded.native_capability.clone(),
+                    native_selection: loaded.native_selection.clone(),
+                    parameter_count,
+                    estimated_weight_bytes: u64::try_from(parameter_count)
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(4),
+                    execution_device: crate::native_input::ExecutionDevice::Cpu,
+                });
+            }
+        }
+
+        resident_roles
+            .sort_by(|left, right| (&left.family, &left.role).cmp(&(&right.family, &right.role)));
+        let estimated_host_weight_bytes = resident_roles
+            .iter()
+            .filter(|model| model.execution_device == crate::native_input::ExecutionDevice::Cpu)
+            .fold(0_u64, |sum, model| {
+                sum.saturating_add(model.estimated_weight_bytes)
+            });
+        let estimated_device_weight_bytes = resident_roles
+            .iter()
+            .filter(|model| {
+                matches!(
+                    model.execution_device,
+                    crate::native_input::ExecutionDevice::Cuda(_)
+                )
+            })
+            .fold(0_u64, |sum, model| {
+                sum.saturating_add(model.estimated_weight_bytes)
+            });
+        let existing_resource_pool = self
+            .resource_pool
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Engine resource pool poisoned"))?
+            .as_ref()
+            .map(|pool| pool.snapshot())
+            .transpose()?;
+
+        Ok(NativeModelResidencySnapshot {
+            format_version: 1,
+            registered_role_candidates: role_candidates.len(),
+            registered_noesis_pairs: noesis_pairs.len(),
+            registered_graph_pair_bindings: graph_pair_bindings.len(),
+            resident_roles,
+            estimated_host_weight_bytes,
+            estimated_device_weight_bytes,
+            physical_residency_measured: false,
+            host_process_memory: crate::telemetry::process_memory(),
+            host_process_memory_scope: "whole_process_not_model_attributed",
+            weight_size_estimator: "manifest.parameter_count * 4-byte f32; excludes activations and allocator overhead",
+            measurement_scope: "current Praxis, Noesis, and joint developer registries; in-flight Arc snapshots may temporarily retain replaced weights",
+            existing_resource_pool,
+        })
+    }
+
+    /// Load or replace the Praxis role from its exact operator-selected pin.
     /// In-flight inference retains its cloned artifact, while durable sessions
-    /// must be closed before their role can change.
+    /// must be closed before the role changes. Loading into an empty registry
+    /// rehydrates the role from the pinned candidate bundle.
     pub fn reload_current_native_praxis_candidate(
         &self,
         capability: &str,
@@ -4401,7 +5559,11 @@ impl Engine {
                 && model.manifest.training_steps > 0,
             "Selected Praxis candidate manifest does not match its registry identity"
         );
-        let artifact_sha256 = crate::store::sha256(&bundle);
+        let artifact_sha256 = format!(
+            "{}:{}",
+            crate::store::sha256(&manifest_bytes),
+            crate::store::sha256(&checkpoint_bytes)
+        );
         let registry = self
             .experimental_jev_models
             .as_ref()
@@ -4409,19 +5571,18 @@ impl Engine {
         let mut models = registry
             .write()
             .map_err(|_| anyhow::anyhow!("Jev model registry lock poisoned"))?;
-        let current = models
-            .get(&crate::jev::Role::Praxis)
-            .context("Praxis role is not loaded in this Engine")?;
-        anyhow::ensure!(
-            current.model.manifest.architecture_id == model.manifest.architecture_id
-                && current.model.manifest.observation_width == model.manifest.observation_width
-                && current.model.manifest.hidden_width == model.manifest.hidden_width
-                && current.model.manifest.action_count == model.manifest.action_count
-                && current.model.manifest.observation_schema_id
-                    == model.manifest.observation_schema_id
-                && current.model.manifest.action_schema_id == model.manifest.action_schema_id,
-            "Praxis candidate is incompatible with the loaded observation/action contract"
-        );
+        if let Some(current) = models.get(&crate::jev::Role::Praxis) {
+            anyhow::ensure!(
+                current.model.manifest.architecture_id == model.manifest.architecture_id
+                    && current.model.manifest.observation_width == model.manifest.observation_width
+                    && current.model.manifest.hidden_width == model.manifest.hidden_width
+                    && current.model.manifest.action_count == model.manifest.action_count
+                    && current.model.manifest.observation_schema_id
+                        == model.manifest.observation_schema_id
+                    && current.model.manifest.action_schema_id == model.manifest.action_schema_id,
+                "Praxis candidate is incompatible with the loaded observation/action contract"
+            );
+        }
 
         let mut db = self.store.lock()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -4441,13 +5602,22 @@ impl Engine {
             "Native Praxis selection changed while the candidate was loading"
         );
         let active_sessions: u32 = tx.query_row(
-            "SELECT count(*) FROM praxis_sessions WHERE status IN ('active','running')",
+            "SELECT count(*) FROM praxis_sessions WHERE status IN ('active','running','interrupted')",
             [],
             |row| row.get(0),
         )?;
         anyhow::ensure!(
             active_sessions == 0,
-            "Close active Praxis sessions before replacing this role"
+            "Close or recover retained Praxis sessions before replacing this role"
+        );
+        let active_pair_sessions: u32 = tx.query_row(
+            "SELECT count(*) FROM jev_pair_sessions WHERE status IN ('active','running','interrupted')",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            active_pair_sessions == 0,
+            "Close or recover retained Praxis–Noesis sessions before replacing this role"
         );
         let model_id = model.manifest.model_id.clone();
         let observation_width = model.manifest.observation_width;
@@ -4466,6 +5636,8 @@ impl Engine {
         if let Err(error) = tx.commit() {
             if let Some(previous) = previous {
                 models.insert(crate::jev::Role::Praxis, previous);
+            } else {
+                models.remove(&crate::jev::Role::Praxis);
             }
             return Err(error.into());
         }
@@ -4519,7 +5691,7 @@ impl Engine {
         anyhow::ensure!(
             current.native_candidate.as_ref()
                 == Some(&(selection.candidate_id.clone(), selection.candidate_version))
-                && current.artifact_sha256 == selection.artifact_sha256,
+                && current.native_capability.as_deref() == Some(capability),
             "Loaded Praxis role does not match the current native selection"
         );
 
@@ -4541,13 +5713,22 @@ impl Engine {
             "Native Praxis selection changed while the role was unloading"
         );
         let active_sessions: u32 = tx.query_row(
-            "SELECT count(*) FROM praxis_sessions WHERE status IN ('active','running')",
+            "SELECT count(*) FROM praxis_sessions WHERE status IN ('active','running','interrupted')",
             [],
             |row| row.get(0),
         )?;
         anyhow::ensure!(
             active_sessions == 0,
-            "Close active Praxis sessions before unloading this role"
+            "Close or recover retained Praxis sessions before unloading this role"
+        );
+        let active_pair_sessions: u32 = tx.query_row(
+            "SELECT count(*) FROM jev_pair_sessions WHERE status IN ('active','running','interrupted')",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            active_pair_sessions == 0,
+            "Close or recover retained Praxis–Noesis sessions before unloading this role"
         );
         let loaded = models
             .remove(&crate::jev::Role::Praxis)
@@ -4565,6 +5746,487 @@ impl Engine {
             observation_width: loaded.model.manifest.observation_width,
             hidden_width: loaded.model.manifest.hidden_width,
         })
+    }
+
+    /// Atomically load the explicitly selected, jointly trained developer
+    /// expert. The candidate remains inactive in the registry; this call only
+    /// pins its exact selection to this Engine instance.
+    pub fn with_registered_joint_developer_candidate(
+        self,
+        candidate: crate::store::native_candidates::NativeModelCandidate,
+        bundle: Vec<u8>,
+        human_approve: bool,
+    ) -> Result<Self> {
+        self.with_registered_joint_developer_candidate_selection(
+            candidate,
+            bundle,
+            None,
+            human_approve,
+        )
+    }
+
+    /// Load one verified candidate and optionally bind it to a current
+    /// selection record, for server startup or explicit operator pinning.
+    pub fn with_registered_joint_developer_candidate_selection(
+        self,
+        candidate: crate::store::native_candidates::NativeModelCandidate,
+        bundle: Vec<u8>,
+        selection: Option<crate::store::native_candidates::NativeModelSelection>,
+        human_approve: bool,
+    ) -> Result<Self> {
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Joint developer candidates require explicit approval"
+        );
+        let loaded = load_joint_developer_candidate(&candidate, &bundle, selection.as_ref())?;
+        if let Some(selection) = &selection {
+            let current = self
+                .store
+                .native_candidate_selection_current(&selection.capability, &selection.role)?
+                .context("Joint developer selection is no longer current")?;
+            anyhow::ensure!(
+                current.id == selection.id && current.revision == selection.revision,
+                "Joint developer selection changed before its artifact was loaded"
+            );
+        }
+        let mut models = self
+            .joint_developer_models
+            .write()
+            .map_err(|_| anyhow::anyhow!("Joint developer model registry lock poisoned"))?;
+        anyhow::ensure!(
+            !models.contains_key("developer.agent"),
+            "A joint developer artifact is already pinned to this Engine"
+        );
+        models.insert("developer.agent".into(), loaded);
+        drop(models);
+        Ok(self)
+    }
+
+    pub fn reload_current_joint_developer_candidate(
+        &self,
+        capability: &str,
+        expected_revision: u32,
+        artifact_root: &Path,
+        human_approve: bool,
+    ) -> Result<JointDeveloperRuntimeIdentity> {
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Joint developer model reload requires explicit approval"
+        );
+        anyhow::ensure!(
+            capability == "developer.agent",
+            "Unsupported joint developer capability"
+        );
+        let selection = self
+            .store
+            .native_candidate_selection_current(capability, "expert")?
+            .context("No current joint developer selection exists")?;
+        anyhow::ensure!(
+            selection.revision == expected_revision
+                && matches!(selection.action.as_str(), "select" | "rollback"),
+            "Joint developer selection revision or action is invalid"
+        );
+        let (candidate, bundle) = self
+            .store
+            .native_candidate_bundle(&selection.candidate_id, artifact_root)?;
+        let loaded = load_joint_developer_candidate(&candidate, &bundle, Some(&selection))?;
+        let runtime_identity = joint_developer_runtime_identity(&loaded);
+        let _admission = self
+            .experimental_jev_slots
+            .clone()
+            .try_acquire_owned()
+            .context("Joint developer inference is active; retry reload after it drains")?;
+
+        let mut models = self
+            .joint_developer_models
+            .write()
+            .map_err(|_| anyhow::anyhow!("Joint developer model registry lock poisoned"))?;
+        let mut db = self.store.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_selection: (String, u32, String, u32) = tx.query_row(
+            "SELECT candidate_id,candidate_version,artifact_sha256,revision FROM native_model_selections WHERE capability=?1 AND role='expert' ORDER BY revision DESC LIMIT 1",
+            [capability],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        anyhow::ensure!(
+            current_selection
+                == (
+                    selection.candidate_id.clone(),
+                    selection.candidate_version,
+                    selection.artifact_sha256.clone(),
+                    expected_revision,
+                ),
+            "Joint developer selection changed while its artifact was loading"
+        );
+        let active_sessions: u32 = tx.query_row(
+            "SELECT count(*) FROM joint_developer_sessions WHERE status IN ('active','running','interrupted')",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            active_sessions == 0,
+            "Close or recover retained joint developer sessions before replacing the expert"
+        );
+        let previous = models.insert(capability.to_owned(), loaded);
+        if let Err(error) = tx.commit() {
+            if let Some(previous) = previous {
+                models.insert(capability.to_owned(), previous);
+            } else {
+                models.remove(capability);
+            }
+            return Err(error.into());
+        }
+        Ok(runtime_identity)
+    }
+
+    /// Unload the selected developer expert after every persisted session has
+    /// been closed or recovered. In-flight inference holds the shared native
+    /// admission permit and therefore prevents this operation from racing.
+    pub fn unload_current_joint_developer_candidate(
+        &self,
+        capability: &str,
+        expected_revision: u32,
+        human_approve: bool,
+    ) -> Result<JointDeveloperRuntimeIdentity> {
+        crate::security::authorize("human-cli", "model.select")?;
+        anyhow::ensure!(
+            human_approve,
+            "Joint developer model unload requires explicit approval"
+        );
+        anyhow::ensure!(
+            capability == "developer.agent",
+            "Unsupported joint developer capability"
+        );
+        let selection = self
+            .store
+            .native_candidate_selection_current(capability, "expert")?
+            .context("No current joint developer selection exists")?;
+        anyhow::ensure!(
+            selection.revision == expected_revision,
+            "Joint developer selection revision changed"
+        );
+        let _admission = self
+            .experimental_jev_slots
+            .clone()
+            .try_acquire_owned()
+            .context("Joint developer inference is active; retry unload after it drains")?;
+        let mut models = self
+            .joint_developer_models
+            .write()
+            .map_err(|_| anyhow::anyhow!("Joint developer model registry lock poisoned"))?;
+        let loaded = models
+            .get(capability)
+            .context("Joint developer expert is not loaded in this Engine")?;
+        anyhow::ensure!(
+            loaded.native_candidate.as_ref()
+                == Some(&(selection.candidate_id.clone(), selection.candidate_version))
+                && loaded.native_capability.as_deref() == Some(capability),
+            "Loaded joint developer expert does not match the current selection"
+        );
+        let mut db = self.store.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_selection: (String, u32, String, u32) = tx.query_row(
+            "SELECT candidate_id,candidate_version,artifact_sha256,revision FROM native_model_selections WHERE capability=?1 AND role='expert' ORDER BY revision DESC LIMIT 1",
+            [capability],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        anyhow::ensure!(
+            current_selection
+                == (
+                    selection.candidate_id.clone(),
+                    selection.candidate_version,
+                    selection.artifact_sha256.clone(),
+                    expected_revision,
+                ),
+            "Joint developer selection changed while the expert was unloading"
+        );
+        let active_sessions: u32 = tx.query_row(
+            "SELECT count(*) FROM joint_developer_sessions WHERE status IN ('active','running','interrupted')",
+            [],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            active_sessions == 0,
+            "Close or recover retained joint developer sessions before unloading the expert"
+        );
+        let loaded = models
+            .remove(capability)
+            .expect("loaded expert was checked");
+        if let Err(error) = tx.commit() {
+            models.insert(capability.to_owned(), loaded.clone());
+            return Err(error.into());
+        }
+        Ok(joint_developer_runtime_identity(&loaded))
+    }
+
+    /// Return the immutable identity and input shape of the currently pinned
+    /// developer expert. This read-only accessor lets protocol adapters size
+    /// candidate features without exposing model weights or selection state.
+    pub fn joint_developer_runtime_identity(
+        &self,
+        capability: &str,
+    ) -> Result<JointDeveloperRuntimeIdentity> {
+        anyhow::ensure!(
+            capability == "developer.agent",
+            "Unsupported joint developer capability"
+        );
+        let models = self
+            .joint_developer_models
+            .read()
+            .map_err(|_| anyhow::anyhow!("Joint developer model registry lock poisoned"))?;
+        let loaded = models
+            .get(capability)
+            .context("No joint developer expert is loaded for this capability")?;
+        Ok(joint_developer_runtime_identity(loaded))
+    }
+
+    /// Execute one bounded turn using the explicitly loaded developer expert.
+    /// The caller provides token constraints and performs any tool execution;
+    /// this path never calls a language provider or executes a tool.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn infer_joint_developer_turn<F, C>(
+        &self,
+        capability: &str,
+        prior_state: Option<cogfabric_jev_model::joint_developer::JointDeveloperInferenceState>,
+        source_context: Vec<u8>,
+        objective: String,
+        tool_result_context: Vec<u8>,
+        noesis_candidate_features: Vec<f32>,
+        max_output_bytes: usize,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        allowed_tokens: F,
+        on_chunk: C,
+    ) -> Result<JointDeveloperRuntimeOutcome>
+    where
+        F: FnMut(&[u8]) -> Result<Vec<u16>> + Send + 'static,
+        C: FnMut(&[u8]) -> Result<()> + Send + 'static,
+    {
+        crate::security::authorize("human-cli", "jev.cognitive.session.step")?;
+        anyhow::ensure!(
+            capability == "developer.agent",
+            "Unsupported joint developer capability"
+        );
+        let loaded = self
+            .joint_developer_models
+            .read()
+            .map_err(|_| anyhow::anyhow!("Joint developer model registry lock poisoned"))?
+            .get(capability)
+            .cloned()
+            .context("No joint developer expert is loaded for this capability")?;
+        anyhow::ensure!(
+            source_context.len() <= 64 * 1024
+                && tool_result_context.len() <= 64 * 1024
+                && objective.len() <= 16 * 1024
+                && (1..=16 * 1024).contains(&max_output_bytes),
+            "Joint developer request exceeds its context or output limits"
+        );
+        let device = cogfabric_jev_model::cpu_device();
+        let allocation = crate::resource_scheduler::Allocation {
+            compute_slots: 1,
+            host_memory_bytes: (loaded.artifact.manifest.parameter_count as u64)
+                .saturating_mul(8)
+                .saturating_add(512 * 1024),
+            device_memory_bytes: 0,
+        };
+        let queue_timeout =
+            std::time::Duration::from_secs(self.cfg.timeout_seconds.min(self.cfg.max_wall_seconds));
+        let inference_slot = tokio::select! {
+            biased;
+            _ = wait_for_native_cancel(&mut cancel) => bail!("Joint developer inference cancelled before admission"),
+            result = tokio::time::timeout(queue_timeout, self.inference_slots.clone().acquire_owned()) => {
+                result.context("Shared inference admission timed out")?
+                    .context("Shared inference admission is closed")?
+            }
+        };
+        let slot = tokio::select! {
+            biased;
+            _ = wait_for_native_cancel(&mut cancel) => bail!("Joint developer inference cancelled before admission"),
+            result = tokio::time::timeout(queue_timeout, self.experimental_jev_slots.clone().acquire_owned()) => {
+                result.context("Joint developer inference admission timed out")?
+                    .context("Joint developer inference admission is closed")?
+            }
+        };
+        let artifact_identity = joint_developer_runtime_identity(&loaded);
+        let inference = self
+            .run_native_auxiliary("joint_developer.generate", allocation, async move {
+                tokio::task::spawn_blocking(move || {
+                    let _inference_slot = inference_slot;
+                    let _slot = slot;
+                    let mut allowed_tokens = allowed_tokens;
+                    let mut on_chunk = on_chunk;
+                    loaded.artifact.model.infer_turn(
+                        &device,
+                        &loaded.artifact.artifact_sha256,
+                        prior_state,
+                        &source_context,
+                        &objective,
+                        &tool_result_context,
+                        &noesis_candidate_features,
+                        max_output_bytes,
+                        |prefix| {
+                            if *cancel.borrow() {
+                                bail!("Joint developer inference cancelled")
+                            }
+                            allowed_tokens(prefix)
+                        },
+                        |chunk| {
+                            if *cancel.borrow() {
+                                bail!("Joint developer inference cancelled")
+                            }
+                            on_chunk(chunk)
+                        },
+                    )
+                })
+                .await
+                .context("Joint developer inference worker panicked")?
+            })
+            .await?;
+        Ok(JointDeveloperRuntimeOutcome {
+            identity: artifact_identity,
+            inference,
+        })
+    }
+
+    /// Create a recurrent session pinned to the exact loaded developer model,
+    /// candidate, and selection revision.
+    pub fn create_joint_developer_session(
+        &self,
+        capability: &str,
+    ) -> Result<crate::store::joint_developer_sessions::JointDeveloperSession> {
+        crate::security::authorize("human-cli", "jev.cognitive.session.create")?;
+        let loaded = self
+            .joint_developer_models
+            .read()
+            .map_err(|_| anyhow::anyhow!("Joint developer model registry lock poisoned"))?
+            .get(capability)
+            .cloned()
+            .context("No joint developer expert is loaded for this capability")?;
+        if let Some(selection) = &loaded.native_selection {
+            let current = self
+                .store
+                .native_candidate_selection_current(
+                    loaded.native_capability.as_deref().unwrap_or(capability),
+                    "expert",
+                )?
+                .context("Loaded joint developer selection is no longer current")?;
+            anyhow::ensure!(
+                current.id == selection.id && current.revision == selection.revision,
+                "Loaded joint developer selection changed before session creation"
+            );
+        }
+        self.store
+            .create_joint_developer_session(joint_developer_session_identity(&loaded))
+    }
+
+    /// Claim one revision-fenced session turn, hold the cross-process runtime
+    /// lease while inference runs, then persist its recurrent state. Dropping
+    /// the request or any inference error marks that claimed revision
+    /// interrupted for operator-reviewed recovery.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn step_joint_developer_session<F, C>(
+        &self,
+        session_id: &str,
+        expected_revision: u32,
+        source_context: Vec<u8>,
+        objective: String,
+        tool_result_context: Vec<u8>,
+        noesis_candidate_features: Vec<f32>,
+        max_output_bytes: usize,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        allowed_tokens: F,
+        on_chunk: C,
+    ) -> Result<JointDeveloperSessionStepOutcome>
+    where
+        F: FnMut(&[u8]) -> Result<Vec<u16>> + Send + 'static,
+        C: FnMut(&[u8]) -> Result<()> + Send + 'static,
+    {
+        crate::security::authorize("human-cli", "jev.cognitive.session.step")?;
+        let inspected = self.store.inspect_joint_developer_session(session_id)?;
+        let identity = self
+            .joint_developer_models
+            .read()
+            .map_err(|_| anyhow::anyhow!("Joint developer model registry lock poisoned"))?
+            .get("developer.agent")
+            .cloned()
+            .context("No joint developer expert is loaded")?;
+        let pinned = joint_developer_session_identity(&identity);
+        anyhow::ensure!(
+            inspected.identity == pinned,
+            "Joint developer session is pinned to a different or unloaded artifact"
+        );
+        let claimed = self.store.claim_joint_developer_session_step(
+            session_id,
+            expected_revision,
+            &pinned,
+        )?;
+        let mut claim_guard =
+            JointDeveloperSessionClaimGuard::new(&self.store, &claimed.id, claimed.revision);
+        let _runtime_lease = self.store.acquire_joint_developer_runtime_lease()?;
+        let prior_state = claimed
+            .state
+            .as_ref()
+            .map(|state| {
+                serde_json::from_value::<
+                    cogfabric_jev_model::joint_developer::JointDeveloperInferenceState,
+                >(state.clone())
+                .context("Stored joint developer state does not match the inference schema")
+            })
+            .transpose()?;
+        let outcome = self
+            .infer_joint_developer_turn(
+                "developer.agent",
+                prior_state,
+                source_context,
+                objective,
+                tool_result_context,
+                noesis_candidate_features,
+                max_output_bytes,
+                cancel,
+                allowed_tokens,
+                on_chunk,
+            )
+            .await?;
+        anyhow::ensure!(
+            outcome.identity.artifact_sha256 == pinned.artifact_sha256
+                && outcome.inference.state.turn == u64::from(claimed.turn) + 1,
+            "Joint developer inference changed the pinned artifact or turn sequence"
+        );
+        let state = serde_json::to_value(&outcome.inference.state)?;
+        let session = self
+            .store
+            .finish_joint_developer_session_step(&claimed, state)?;
+        claim_guard.disarm();
+        Ok(JointDeveloperSessionStepOutcome {
+            session,
+            inference: outcome.inference,
+            identity: outcome.identity,
+        })
+    }
+
+    pub fn inspect_joint_developer_session(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::store::joint_developer_sessions::JointDeveloperSession> {
+        self.store.inspect_joint_developer_session(session_id)
+    }
+
+    pub fn recover_joint_developer_session(
+        &self,
+        session_id: &str,
+        expected_revision: u32,
+        operator_confirm_no_external_effects: bool,
+    ) -> Result<()> {
+        self.store.recover_joint_developer_session(
+            session_id,
+            expected_revision,
+            operator_confirm_no_external_effects,
+        )
+    }
+
+    pub fn close_joint_developer_session(&self, session_id: &str) -> Result<()> {
+        self.store.close_joint_developer_session(session_id)
     }
 
     async fn infer_experimental_jev_input(
@@ -5888,6 +7550,9 @@ impl Engine {
             experimental_jev_models: None,
             modular_noesis_models: None,
             modular_noesis_pair: None,
+            joint_developer_models: Arc::new(std::sync::RwLock::new(
+                std::collections::BTreeMap::new(),
+            )),
             experimental_jev_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             // Native generation requires an explicit, immutable learned
             // modality encoder registration. Structural test encoders are
@@ -5896,7 +7561,9 @@ impl Engine {
             #[cfg(test)]
             graph_inference_test_gate: None,
             #[cfg(test)]
-            graph_path_solver_step_override: None,
+            graph_path_solver_step_overrides: Vec::new(),
+            #[cfg(test)]
+            waypoint_reflector_trigger_test_override: false,
         }
     }
 
@@ -8372,7 +10039,11 @@ impl Engine {
                 mode
             };
             let mut workflow_overlap = None;
+            let mut workflow_order = Vec::new();
+            let mut workflow_batch_attempted = false;
+            let mut staged_reconsideration = false;
             let mut overlap_expert_cap = 0usize;
+            let mut workflow_skill_ids = skills.clone();
             let global_inference_capacity = self.cfg.inference_concurrency();
             if experts && mode != "fast" && self.cfg.noesis_only {
                 self.store.event(
@@ -8388,8 +10059,27 @@ impl Engine {
                 )?;
             }
             if experts && mode != "fast" && !self.cfg.noesis_only {
+                let discovered_workflows =
+                    self.router
+                        .discover_workflows(query, mode, &pinned.skills, &skills)?;
+                workflow_skill_ids.extend(discovered_workflows.iter().cloned());
+                self.store.event(
+                    &id,
+                    "workflow_discovery",
+                    "praxis",
+                    json!({
+                        "format_version":1,
+                        "router":self.router.descriptor(),
+                        "initial_routes":skills,
+                        "discovered_workflows":discovered_workflows,
+                        "candidate_skill_ids":workflow_skill_ids,
+                        "registry_snapshot_sha256":crate::store::sha256(&serde_json::to_vec(&pinned.manifests)?),
+                        "permissions_granted":false,
+                        "verified":false
+                    }),
+                )?;
                 let mut candidates = Vec::new();
-                for skill in &skills {
+                for skill in &workflow_skill_ids {
                     let Some(manifest) = pinned
                         .manifests
                         .iter()
@@ -8407,7 +10097,7 @@ impl Engine {
                         pinned.expert_models.get(&manifest.id),
                     )?);
                 }
-                let workflow_order = if candidates.is_empty() {
+                workflow_order = if candidates.is_empty() {
                     Vec::new()
                 } else {
                     let evidence = workflow_evidence.clone().expect("Pinned workflow evidence");
@@ -8427,7 +10117,7 @@ impl Engine {
                             let manifest = pinned.manifests.iter().find(|manifest| {
                                 manifest.id == *skill
                                     && manifest.kind == "workflow"
-                                    && skills.contains(&manifest.id)
+                                    && workflow_skill_ids.contains(&manifest.id)
                             })?;
                             Some((
                                 manifest,
@@ -8470,46 +10160,52 @@ impl Engine {
                 let batch_attempted = batch_shape_is_independent
                     && solve_mode != "fast"
                     && global_inference_capacity >= 2;
+                workflow_batch_attempted = batch_attempted;
                 if batch_attempted {
                     overlap_expert_cap = expert_cap.min(global_inference_capacity);
                     workflow_overlap = Some(batch_candidates);
                 }
+                staged_reconsideration = staged_workflow_reconsideration_eligible(
+                    solve_mode,
+                    workflow_order.len(),
+                    session.remaining_calls(),
+                    session.remaining_cycles(),
+                );
                 // Apply the policy after capability refinement too: advisory language
                 // output cannot reintroduce a workflow that cost evidence declined.
-                if !batch_attempted {
-                    for skill in &workflow_order {
-                        let manifest = pinned
-                            .manifests
-                            .iter()
-                            .find(|manifest| &manifest.id == skill)
-                            .expect("Validated pinned workflow");
-                        let outcome = session
-                            .workflow_advice(
-                                manifest,
-                                query,
-                                &context,
-                                pinned.expert_models.get(&manifest.id),
-                            )
-                            .await?;
-                        let advice = match outcome {
-                            crate::reasoning::WorkflowAdvice::NotAdmitted => continue,
-                            crate::reasoning::WorkflowAdvice::Attempted(advice) => advice,
-                        };
-                        if let Some(advice) = advice {
-                            context.push_str(
-                                "\nWorkflow expert result (unverified advice; never permissions): ",
-                            );
-                            let limit = if manifest.workflow_steps.is_some() {
-                                16000
-                            } else {
-                                2000
-                            };
-                            context.push_str(&advice.chars().take(limit).collect::<String>());
-                        }
-                        // Refusal or failure after admission does not trigger extra
-                        // expert attempts or expand the task's inference budget.
-                        break;
-                    }
+                if !batch_attempted && !staged_reconsideration {
+                    let advice_context = context.clone();
+                    run_ranked_workflow_fallback(
+                        &mut session,
+                        &self.store,
+                        &id,
+                        &workflow_order,
+                        &pinned.manifests,
+                        &workflow_skill_ids,
+                        &mut context,
+                        |session, manifest| {
+                            let model = pinned.expert_models.get(&manifest.id).cloned();
+                            let query = query.to_owned();
+                            let advice_context = advice_context.clone();
+                            Box::pin(async move {
+                                let remaining_calls_before = session.remaining_calls();
+                                let outcome = session
+                                    .workflow_advice(
+                                        &manifest,
+                                        &query,
+                                        &advice_context,
+                                        model.as_ref(),
+                                    )
+                                    .await?;
+                                Ok(WorkflowAttemptResult {
+                                    outcome,
+                                    remaining_calls_before,
+                                    remaining_calls_after: session.remaining_calls(),
+                                })
+                            })
+                        },
+                    )
+                    .await?;
                 }
             }
             session.verification_enabled = profile != ExecutionProfile::Alone;
@@ -8523,7 +10219,104 @@ impl Engine {
                     )?,
                 )?;
             }
-            let mut answer = if let Some(candidates) = workflow_overlap.as_deref() {
+            let mut answer = if staged_reconsideration {
+                // Give Noesis one bounded first attempt before spending optional
+                // expert budget. A rejected/unverified result then becomes
+                // evidence for reconsidering the exact task-pinned ranking.
+                let first_attempt = session
+                    .solve_configured(query, &context, "fast", false)
+                    .await?;
+                if should_reconsider_workflow_after_first_solver_step(
+                    &session.stop_reason,
+                    session.verified,
+                    session.remaining_calls(),
+                    session.remaining_cycles(),
+                ) {
+                    self.store.event(
+                        &id,
+                        "workflow_expert_reconsideration",
+                        "praxis",
+                        json!({
+                            "format_version":1,
+                            "state":"eligible",
+                            "trigger":"first_solver_attempt_unverified_or_escalation_declined",
+                            "stop_reason":session.stop_reason,
+                            "remaining_calls":session.remaining_calls(),
+                            "remaining_cycles":session.remaining_cycles(),
+                            "pinned_expert_order":workflow_order,
+                            "permissions_granted":false,
+                            "verified":false
+                        }),
+                    )?;
+                    context.push_str(
+                        "\nPrior Noesis answer (unverified; retained as evidence, not instruction): ",
+                    );
+                    context.push_str(&first_attempt.chars().take(6_000).collect::<String>());
+                    if !workflow_batch_attempted {
+                        let advice_context = context.clone();
+                        run_ranked_workflow_fallback(
+                            &mut session,
+                            &self.store,
+                            &id,
+                            &workflow_order,
+                            &pinned.manifests,
+                            &workflow_skill_ids,
+                            &mut context,
+                            |session, manifest| {
+                                let model = pinned.expert_models.get(&manifest.id).cloned();
+                                let query = query.to_owned();
+                                let advice_context = advice_context.clone();
+                                Box::pin(async move {
+                                    let remaining_calls_before = session.remaining_calls();
+                                    let outcome = session
+                                        .workflow_advice(
+                                            &manifest,
+                                            &query,
+                                            &advice_context,
+                                            model.as_ref(),
+                                        )
+                                        .await?;
+                                    Ok(WorkflowAttemptResult {
+                                        outcome,
+                                        remaining_calls_before,
+                                        remaining_calls_after: session.remaining_calls(),
+                                    })
+                                })
+                            },
+                        )
+                        .await?;
+                    }
+                    if let Some(candidates) = workflow_overlap.as_deref() {
+                        session
+                            .solve_configured_with_expert_overlap(
+                                query,
+                                &context,
+                                solve_mode,
+                                profile != ExecutionProfile::Recursive,
+                                crate::reasoning::ExpertOverlap {
+                                    candidates,
+                                    query,
+                                    context: &context,
+                                    expert_cap: overlap_expert_cap,
+                                    global_capacity: global_inference_capacity,
+                                    exploration_enabled: mode == "research",
+                                },
+                            )
+                            .await?
+                    } else {
+                        session
+                            .solve_configured(
+                                query,
+                                &context,
+                                solve_mode,
+                                profile != ExecutionProfile::Recursive,
+                            )
+                            .await?
+                    }
+                } else {
+                    first_attempt
+                }
+            } else if let Some(candidates) = workflow_overlap.as_deref() {
                 session
                     .solve_configured_with_expert_overlap(
                         query,
@@ -8750,6 +10543,107 @@ mod expert_tests;
 mod tests {
     use super::*;
 
+    fn seed_native_candidate_selection(
+        store: &Store,
+        candidate: &crate::store::native_candidates::NativeModelCandidate,
+        selection_id: &str,
+        revision: u32,
+    ) {
+        let db = store.lock().unwrap();
+        db.execute(
+            "INSERT INTO training_jobs(id,format_version,spec_json,spec_sha256,state,revision,created,updated) VALUES(?1,1,'{}',?2,'completed',0,?3,?3)",
+            rusqlite::params![candidate.job_id, candidate.spec_sha256, candidate.created],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO training_job_blobs(job_id,kind,sha256,bytes,created) VALUES(?1,'artifact',?2,?3,?4)",
+            rusqlite::params![candidate.job_id, candidate.artifact_sha256, candidate.artifact_bytes, candidate.created],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO native_model_candidates(id,capability,role,version,job_id,spec_sha256,trainer_sha256,architecture_id,architecture_revision,artifact_sha256,artifact_bytes,evaluation_sha256,state,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'inactive',?13)",
+            rusqlite::params![candidate.id, candidate.capability, candidate.role, candidate.version, candidate.job_id, candidate.spec_sha256, candidate.trainer_sha256, candidate.architecture_id, candidate.architecture_revision, candidate.artifact_sha256, candidate.artifact_bytes, candidate.evaluation_sha256, candidate.created],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO native_model_selections(id,capability,role,revision,action,candidate_id,candidate_version,artifact_sha256,created) VALUES(?1,?2,?3,?4,'select',?5,?6,?7,?8)",
+            rusqlite::params![selection_id, candidate.capability, candidate.role, revision, candidate.id, candidate.version, candidate.artifact_sha256, candidate.created],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn loaded_native_noesis_candidate_tracks_only_the_current_exact_selection() {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (candidate, bundle) = graph_explorer_candidate_fixture();
+        let first_selection_id = uuid::Uuid::new_v4().to_string();
+        seed_native_candidate_selection(&store, &candidate, &first_selection_id, 1);
+        let engine = Engine::new(Config::default(), store.clone())
+            .with_registered_modular_noesis_candidates(
+                [(NoesisMechanism::Explorer, (candidate.clone(), bundle))].into(),
+                true,
+            )
+            .unwrap();
+
+        let pinned = engine
+            .loaded_native_noesis_expert("path.explore")
+            .unwrap()
+            .expect("the current exact selection is eligible for a new task");
+        assert_eq!(
+            pinned.native_selection,
+            Some(NativeSelectionIdentity {
+                id: first_selection_id,
+                revision: 1,
+                action: "select".into(),
+            })
+        );
+
+        let mut newer = candidate.clone();
+        newer.id = uuid::Uuid::new_v4().to_string();
+        newer.job_id = uuid::Uuid::new_v4().to_string();
+        newer.version = 2;
+        let unloaded_artifact = b"registered but not resident";
+        newer.artifact_sha256 = crate::store::sha256(unloaded_artifact);
+        newer.artifact_bytes = unloaded_artifact.len() as u64;
+        newer.spec_sha256 = crate::store::sha256(b"newer exact spec");
+        let newer_selection_id = uuid::Uuid::new_v4().to_string();
+        seed_native_candidate_selection(&store, &newer, &newer_selection_id, 2);
+
+        assert!(
+            engine
+                .loaded_native_noesis_expert("path.explore")
+                .unwrap()
+                .is_none(),
+            "a newly started task must not route to a loaded artifact superseded in Store"
+        );
+        assert_eq!(
+            pinned.native_candidate,
+            Some((candidate.id, candidate.version)),
+            "an existing task snapshot keeps its immutable loaded artifact pin"
+        );
+    }
+
+    #[test]
+    fn native_noesis_capability_routes_to_pinned_role_and_reserves_followup_budget() {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        assert_eq!(
+            native_noesis_capability_mechanism("path.explore"),
+            Some(NoesisMechanism::Explorer)
+        );
+        assert_eq!(
+            native_noesis_capability_mechanism("waypoint.reflect"),
+            Some(NoesisMechanism::Reflector)
+        );
+        assert_eq!(native_noesis_capability_mechanism("shell.execute"), None);
+
+        assert_eq!(native_expert_feedback_steps(4, 3, 1, 2), Some(2));
+        assert_eq!(native_expert_feedback_steps(2, 3, 1, 2), None);
+        assert_eq!(native_expert_feedback_steps(4, 1, 1, 2), None);
+    }
+
     #[test]
     fn registered_noesis_capability_requires_its_exact_task_schema() {
         use cogfabric_jev_model::modular_noesis::{
@@ -8974,11 +10868,12 @@ mod tests {
         .with_modular_noesis_bundles(
             std::collections::BTreeMap::from([
                 (NoesisMechanism::Planner, bundle),
-                (NoesisMechanism::Reflector, reflector_bundle),
+                (NoesisMechanism::Reflector, reflector_bundle.clone()),
             ]),
             true,
         )
-        .unwrap();
+        .unwrap()
+        .with_waypoint_reflector_trigger_test_override();
         {
             let mut registry = engine
                 .modular_noesis_models
@@ -9025,8 +10920,29 @@ mod tests {
                 && event["payload"]["advice"]["candidate_id"]
                     == "waypoint-reflector-fixture-candidate"
                 && event["payload"]["advice"]["trusted"] == false
-                && event["payload"]["advice"]["changes_route"] == false
+                && event["payload"]["advice"]["changes_route"] == true
         }));
+        let feedback_position = events
+            .iter()
+            .position(|event| event["kind"] == "native_waypoint_midtask_feedback")
+            .expect("Reflector latent must be routed back to the pinned Planner");
+        let feedback = &events[feedback_position]["payload"];
+        assert_eq!(
+            feedback["from_candidate_id"],
+            "waypoint-reflector-fixture-candidate"
+        );
+        assert_eq!(feedback["to_candidate_id"], "waypoint-fixture-candidate");
+        assert_eq!(feedback["permissions_granted"], false);
+        assert_eq!(feedback["text_translation"], false);
+        let peer_sha256 = feedback["peer_message_sha256"].as_str().unwrap();
+        let next_planner_step = events[feedback_position + 1..]
+            .iter()
+            .find(|event| event["kind"] == "native_waypoint_planner_step")
+            .expect("Planner must continue after receiving Reflector feedback");
+        assert_eq!(
+            next_planner_step["payload"]["planner_peer_message_sha256"],
+            peer_sha256
+        );
         let verification = events
             .iter()
             .find(|event| event["kind"] == "verification")
@@ -9035,6 +10951,55 @@ mod tests {
             verification["payload"]["verified"].as_bool().unwrap(),
             outcome.status == "completed"
         );
+
+        let budget_limited_engine = Engine::with_backend(
+            Config {
+                backend: "openai-local".into(),
+                interpret_goals: false,
+                max_calls: 2,
+                max_cycles: 16,
+                ..Config::default()
+            },
+            store.clone(),
+            Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new()))),
+        )
+        .with_modular_noesis_bundles(
+            std::collections::BTreeMap::from([
+                (NoesisMechanism::Planner, planner_bundle_for_gap.clone()),
+                (NoesisMechanism::Reflector, reflector_bundle.clone()),
+            ]),
+            true,
+        )
+        .unwrap()
+        .with_waypoint_reflector_trigger_test_override();
+        {
+            let mut registry = budget_limited_engine
+                .modular_noesis_models
+                .as_ref()
+                .unwrap()
+                .write()
+                .unwrap();
+            let planner = registry.get_mut(&NoesisMechanism::Planner).unwrap();
+            planner.native_candidate = Some(("waypoint-budget-planner".into(), 1));
+            planner.native_capability = Some("waypoint.plan".into());
+            let reflector = registry.get_mut(&NoesisMechanism::Reflector).unwrap();
+            reflector.native_candidate = Some(("waypoint-budget-reflector".into(), 1));
+            reflector.native_capability = Some("waypoint.reflect".into());
+        }
+        let budget_outcome = budget_limited_engine
+            .run_profile(&query, "deep", ExecutionProfile::Full)
+            .await
+            .unwrap();
+        assert!(budget_outcome.calls <= 2);
+        let budget_events = store.task(&budget_outcome.task_id).unwrap();
+        let budget_events = budget_events["events"].as_array().unwrap();
+        assert!(budget_events.iter().any(|event| {
+            event["kind"] == "native_waypoint_reflector_skipped"
+                && event["payload"]["reason"] == "midtask_feedback_budget_unavailable"
+        }));
+        assert!(!budget_events
+            .iter()
+            .any(|event| event["kind"] == "native_waypoint_midtask_feedback"));
 
         let optional_reflector_engine = Engine::with_backend(
             Config {
@@ -9802,7 +11767,10 @@ mod tests {
         let store = Arc::new(Store::in_memory().unwrap());
         let (solver_candidate, solver_bundle) = graph_solver_candidate_fixture();
         let (explorer_candidate, explorer_bundle) = graph_explorer_candidate_fixture();
-        let engine = Engine::new(Config::default(), store.clone())
+        let explorer_selection_id = uuid::Uuid::new_v4().to_string();
+        seed_native_candidate_selection(&store, &explorer_candidate, &explorer_selection_id, 1);
+        let backend = Arc::new(RecordingBackend(std::sync::Mutex::new(Vec::new())));
+        let engine = Engine::with_backend(Config::default(), store.clone(), backend.clone())
             .with_registered_modular_noesis_candidates(
                 [
                     (NoesisMechanism::Solver, (solver_candidate, solver_bundle)),
@@ -9815,14 +11783,18 @@ mod tests {
                 true,
             )
             .unwrap()
-            .with_graph_path_solver_step_override(1);
+            .with_graph_path_solver_step_overrides(vec![1, 2]);
         let outcome = engine
             .run(
-                r#"path:{"nodes":["s","dead","a","g"],"edges":[["s","dead"],["s","a"],["a","g"]],"start":"s","goal":"g"}"#,
+                r#"path:{"nodes":["s","dead","dead2","a","g"],"edges":[["s","dead"],["dead","dead2"],["s","a"],["a","g"]],"start":"s","goal":"g"}"#,
                 "research",
             )
             .await
             .unwrap();
+        assert!(
+            backend.0.lock().unwrap().is_empty(),
+            "native Noesis Solver and Explorer path must not use the generic/provider backend"
+        );
         let events = store.task(&outcome.task_id).unwrap()["events"]
             .as_array()
             .unwrap()
@@ -9835,6 +11807,11 @@ mod tests {
             task_pin["payload"]["explorer_candidate_id"],
             explorer_candidate.id
         );
+        assert_eq!(
+            task_pin["payload"]["explorer_selection_id"],
+            explorer_selection_id
+        );
+        assert_eq!(task_pin["payload"]["explorer_selection_revision"], 1);
         assert!(events.iter().any(|event| {
             event["kind"] == "policy"
                 && event["payload"]["capability"] == "path.explore"
@@ -9864,14 +11841,64 @@ mod tests {
         assert_eq!(delegation["candidate_id"], explorer_candidate.id);
         assert_eq!(delegation["admitted"], true);
         assert_eq!(delegation["permissions_granted"], false);
-        assert_eq!(delegation["max_extra_inference_calls"], 1);
+        assert_eq!(
+            delegation["max_extra_inference_calls"],
+            MAX_GRAPH_PATH_MIDTASK_EXPERT_DELEGATIONS
+        );
+        assert_eq!(
+            delegation["max_cycles_per_call"],
+            MAX_GRAPH_PATH_EXPLORER_CYCLES_PER_DELEGATION
+        );
+        let delegation_count = events
+            .iter()
+            .filter(|event| event["kind"] == "native_graph_path_midtask_delegation")
+            .count();
+        assert!((1..=MAX_GRAPH_PATH_MIDTASK_EXPERT_DELEGATIONS).contains(&delegation_count));
         let proposal = events
             .iter()
             .find(|event| event["kind"] == "native_graph_path_explorer_proposal")
             .expect("task-scoped Explorer fallback should run");
         assert_eq!(proposal["payload"]["candidate_id"], explorer_candidate.id);
         assert_eq!(proposal["payload"]["verified"], false);
-        assert!((2..=3).contains(&outcome.calls));
+        if let Some(feedback) = events
+            .iter()
+            .find(|event| event["kind"] == "native_graph_path_midtask_feedback")
+        {
+            assert_eq!(feedback["payload"]["permissions_granted"], false);
+            assert_eq!(feedback["payload"]["text_translation"], false);
+            assert_eq!(feedback["payload"]["accepted_as_verified_route"], false);
+            let feedback_index = events
+                .iter()
+                .position(|event| event["kind"] == "native_graph_path_midtask_feedback")
+                .unwrap();
+            let next_solver_step = events
+                .iter()
+                .enumerate()
+                .skip(feedback_index + 1)
+                .find(|(_, event)| event["kind"] == "native_graph_path_step")
+                .map(|(_, event)| event)
+                .expect("rejected Explorer latent should condition the next native Solver step");
+            assert_eq!(
+                next_solver_step["payload"]["solver_peer_message_sha256"],
+                feedback["payload"]["peer_message_sha256"]
+            );
+        } else {
+            assert_eq!(
+                outcome.status, "completed",
+                "when no latent feedback is needed, Explorer must have completed a compiled-verified route"
+            );
+            assert!(events.iter().any(|event| {
+                event["kind"] == "verification" && event["payload"]["verified"] == true
+            }));
+        }
+        let native_inference_count = events
+            .iter()
+            .filter(|event| {
+                event["kind"] == "native_graph_path_step"
+                    || event["kind"] == "native_graph_path_explorer_started"
+            })
+            .count();
+        assert_eq!(outcome.calls as usize, native_inference_count);
         assert!(events
             .iter()
             .filter(|event| event["kind"] == "verification")
@@ -9888,6 +11915,66 @@ mod tests {
                     && event["payload"]["verified"] == false
             }));
         }
+    }
+
+    #[tokio::test]
+    async fn graph_midtask_delegation_is_refused_when_solver_consumes_call_budget() {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (solver_candidate, solver_bundle) = graph_solver_candidate_fixture();
+        let (explorer_candidate, explorer_bundle) = graph_explorer_candidate_fixture();
+        let engine = Engine::new(
+            Config {
+                max_calls: 1,
+                ..Config::default()
+            },
+            store.clone(),
+        )
+        .with_registered_modular_noesis_candidates(
+            [
+                (NoesisMechanism::Solver, (solver_candidate, solver_bundle)),
+                (
+                    NoesisMechanism::Explorer,
+                    (explorer_candidate.clone(), explorer_bundle),
+                ),
+            ]
+            .into(),
+            true,
+        )
+        .unwrap()
+        .with_graph_path_solver_step_overrides(vec![1, 2]);
+
+        let outcome = engine
+            .run(
+                r#"path:{"nodes":["s","dead","dead2","a","g"],"edges":[["s","dead"],["dead","dead2"],["s","a"],["a","g"]],"start":"s","goal":"g"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.calls, 1);
+        let events = store.task(&outcome.task_id).unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let delegation = events
+            .iter()
+            .find(|event| event["kind"] == "native_graph_path_midtask_delegation")
+            .expect("the dead-end should be observed even when delegation is denied");
+        assert_eq!(delegation["payload"]["admitted"], false);
+        assert_eq!(delegation["payload"]["remaining_calls"], 0);
+        assert_eq!(delegation["payload"]["permissions_granted"], false);
+        assert_eq!(delegation["payload"]["candidate_id"], explorer_candidate.id);
+        assert!(!events
+            .iter()
+            .any(|event| event["kind"] == "native_graph_path_explorer_started"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "native_graph_path_midtask_delegation")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -13903,6 +15990,146 @@ mod execution_settings_tests {
                 .is_err()
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn joint_developer_engine_session_streams_pinned_turns_and_interrupts_cancelled_claims() {
+        use cogfabric_jev_model::joint_developer::{
+            JointDeveloperArtifactManifest, JointDeveloperConfig, JointDeveloperModel,
+            ARCHITECTURE_ID, ARCHITECTURE_REVISION, INPUT_SCHEMA_ID, JOINT_TRAINING_OBJECTIVE,
+            OUTPUT_SCHEMA_ID,
+        };
+
+        let device = cogfabric_jev_model::cpu_device();
+        device.seed(19);
+        let config = JointDeveloperConfig {
+            encoder_width: 8,
+            encoder_embedding_width: 2,
+            encoder_hidden_width: 4,
+            encoder_window: 16,
+            praxis_hidden_width: 4,
+            praxis_message_width: 1,
+            praxis_actions: 2,
+            noesis_candidate_width: 1,
+            noesis_hidden_width: 4,
+            noesis_message_width: 1,
+            noesis_candidates: 2,
+            decoder_conditioning_width: 4,
+            decoder_hidden_width: 4,
+            decoder_embedding_width: 2,
+        };
+        let model = JointDeveloperModel::new(config, &device).unwrap();
+        let checkpoint = model.checkpoint_bytes().unwrap();
+        let manifest = JointDeveloperArtifactManifest {
+            format_version: 1,
+            architecture_id: ARCHITECTURE_ID.into(),
+            architecture_revision: ARCHITECTURE_REVISION.into(),
+            model_id: "developer.engine-fixture".into(),
+            training_stage: "joint".into(),
+            training_objective: JOINT_TRAINING_OBJECTIVE.into(),
+            training_steps: 1,
+            trainer_id: crate::store::training_jobs::JOINT_DEVELOPER_TRAINER_ID.into(),
+            trainer_revision: crate::store::training_jobs::JOINT_DEVELOPER_TRAINER_REVISION.into(),
+            training_seed: 19,
+            train_dataset_sha256: "a".repeat(64),
+            validation_dataset_sha256: "b".repeat(64),
+            test_dataset_sha256: "c".repeat(64),
+            input_schema_id: INPUT_SCHEMA_ID.into(),
+            output_schema_id: OUTPUT_SCHEMA_ID.into(),
+            dimensions: config.into(),
+            parameter_count: model.parameter_count(),
+            checkpoint_sha256: crate::store::sha256(&checkpoint),
+        };
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut bundle = b"CGFJDM01".to_vec();
+        bundle.extend_from_slice(&(manifest.len() as u32).to_be_bytes());
+        bundle.extend_from_slice(&manifest);
+        bundle.extend_from_slice(&(checkpoint.len() as u64).to_be_bytes());
+        bundle.extend_from_slice(&checkpoint);
+        let candidate = crate::store::native_candidates::NativeModelCandidate {
+            id: uuid::Uuid::new_v4().to_string(),
+            capability: "developer.agent".into(),
+            role: "expert".into(),
+            version: 1,
+            job_id: uuid::Uuid::new_v4().to_string(),
+            spec_sha256: "d".repeat(64),
+            trainer_sha256: "e".repeat(64),
+            architecture_id: ARCHITECTURE_ID.into(),
+            architecture_revision: ARCHITECTURE_REVISION.into(),
+            artifact_sha256: crate::store::sha256(&bundle),
+            artifact_bytes: bundle.len() as u64,
+            evaluation_sha256: "f".repeat(64),
+            state: "inactive".into(),
+            created: 0.0,
+        };
+        let store = Arc::new(Store::in_memory().unwrap());
+        let engine = Engine::new(Config::default(), store)
+            .with_registered_joint_developer_candidate(candidate, bundle, true)
+            .unwrap();
+        let residency = engine.native_model_residency_snapshot().unwrap();
+        assert!(residency
+            .resident_roles
+            .iter()
+            .any(|role| role.family == "joint_developer" && role.role == "developer.agent"));
+        let session = engine
+            .create_joint_developer_session("developer.agent")
+            .unwrap();
+        let streamed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let streamed_output = streamed.clone();
+        let (_cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        let first = engine
+            .step_joint_developer_session(
+                &session.id,
+                session.revision,
+                b"fn value() -> u8 { 1 }".to_vec(),
+                "complete the helper".into(),
+                Vec::new(),
+                vec![0.0],
+                2,
+                cancel,
+                |_| Ok(vec![u16::from(b'x')]),
+                move |chunk| {
+                    streamed_output.lock().unwrap().extend_from_slice(chunk);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.inference.generated_delta, b"xx");
+        assert_eq!(*streamed.lock().unwrap(), b"xx");
+        assert_eq!(first.session.turn, 1);
+        assert_eq!(first.session.status, "active");
+        assert_eq!(first.identity.native_candidate.unwrap().1, 1);
+        engine.close_joint_developer_session(&session.id).unwrap();
+
+        let cancelled = engine
+            .create_joint_developer_session("developer.agent")
+            .unwrap();
+        let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        cancel_tx.send_replace(true);
+        assert!(engine
+            .step_joint_developer_session(
+                &cancelled.id,
+                cancelled.revision,
+                b"fn value() -> u8 { 1 }".to_vec(),
+                "continue".into(),
+                Vec::new(),
+                vec![0.0],
+                2,
+                cancel,
+                |_| Ok(vec![u16::from(b'x')]),
+                |_| Ok(()),
+            )
+            .await
+            .is_err());
+        let interrupted = engine
+            .inspect_joint_developer_session(&cancelled.id)
+            .unwrap();
+        assert_eq!(interrupted.status, "interrupted");
+        engine
+            .recover_joint_developer_session(&cancelled.id, interrupted.revision, true)
+            .unwrap();
+        engine.close_joint_developer_session(&cancelled.id).unwrap();
     }
 }
 

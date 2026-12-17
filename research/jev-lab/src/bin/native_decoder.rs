@@ -213,14 +213,23 @@ fn main() -> Result<()> {
             "held-out dataset exceeds 64 MiB"
         );
         let rows = load_examples(Some(path))?;
-        ensure!(rows.iter().all(|row| row.conditioning.len() == conditioning_width), "held-out conditioning width differs from training data");
+        ensure!(
+            rows.iter()
+                .all(|row| row.conditioning.len() == conditioning_width),
+            "held-out conditioning width differs from training data"
+        );
         let eval_rows = rows
             .iter()
             .map(serde_json::to_vec)
             .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-        ensure!(train_rows.is_disjoint(&eval_rows), "held-out dataset overlaps training rows");
+        ensure!(
+            train_rows.is_disjoint(&eval_rows),
+            "held-out dataset overlaps training rows"
+        );
         Some((rows, sha256(&eval_bytes)))
-    } else { None };
+    } else {
+        None
+    };
     fs::create_dir_all(&args.output_dir)?;
 
     let device = match args.device {
@@ -369,11 +378,21 @@ fn main() -> Result<()> {
             let generated = loaded.generate_incremental(
                 &row.conditioning,
                 target.len().clamp(1, MAX_SEQUENCE_BYTES),
-                |_| Ok((0u16..=255).chain(std::iter::once(NATIVE_DECODER_EOS)).collect()),
+                |_| {
+                    Ok((0u16..=255)
+                        .chain(std::iter::once(NATIVE_DECODER_EOS))
+                        .collect())
+                },
                 |_| Ok(()),
             )?;
-            if generated == target { exact += 1; }
-            matched_bytes += generated.iter().zip(&target).filter(|(a, b)| a == b).count();
+            if generated == target {
+                exact += 1;
+            }
+            matched_bytes += generated
+                .iter()
+                .zip(&target)
+                .filter(|(a, b)| a == b)
+                .count();
             total_bytes += target.len();
         }
         Some(DecoderEvaluation {
@@ -383,7 +402,9 @@ fn main() -> Result<()> {
             positionwise_byte_accuracy: matched_bytes as f64 / total_bytes as f64,
             learned_competence_claimed: false,
         })
-    } else { None };
+    } else {
+        None
+    };
     let report = FixtureReport {
         format_version: 1,
         trainer_id: TRAINER_ID,
@@ -646,10 +667,13 @@ fn sha256(bytes: &[u8]) -> String {
 fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     let file = fs::File::open(path)?;
     let mut bytes = Vec::new();
-    file
-        .take(u64::try_from(max_bytes)?.saturating_add(1))
+    file.take(u64::try_from(max_bytes)?.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= max_bytes, "{} exceeds byte limit", path.display());
+    ensure!(
+        bytes.len() <= max_bytes,
+        "{} exceeds byte limit",
+        path.display()
+    );
     Ok(bytes)
 }
 

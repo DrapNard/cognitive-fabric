@@ -4,7 +4,7 @@
 //! decoder. It defines an objective and leaves dataset I/O, optimizer policy,
 //! checkpoint envelopes and hardware admission to the training runner.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use burn::{
     module::Module,
     nn::{
@@ -20,14 +20,157 @@ use cogfabric_jev_model::{
     PraxisModel,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 
 const MAX_EPISODE_TURNS: usize = 64;
-const MAX_TURN_CONTEXT_BYTES: usize = 64 * 1024;
+pub const MAX_TURN_CONTEXT_BYTES: usize = 64 * 1024;
 const MAX_TURN_TARGET_BYTES: usize = 16 * 1024;
 const EPISODE_OUTCOME_CLASSES: usize = 3;
 const MAX_INFERENCE_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_INFERENCE_STATE_BYTES: usize = 2 * 1024 * 1024;
 const JOINT_INFERENCE_STATE_VERSION: u16 = 1;
+
+/// Bounded in-memory cache for representations produced by a frozen encoder.
+/// Entries are keyed by encoder artifact digest, source provenance and exact
+/// input digest. Values stay on CPU so one cache can serve either CPU or CUDA
+/// training without retaining device allocations.
+#[derive(Debug)]
+pub struct FrozenEncoderRepresentationCache {
+    capacity_bytes: usize,
+    resident_bytes: usize,
+    next_generation: u64,
+    entries: HashMap<FrozenEncoderCacheKey, FrozenEncoderCacheEntry>,
+    eviction_order: VecDeque<(FrozenEncoderCacheKey, u64)>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct FrozenEncoderCacheKey {
+    encoder_artifact_sha256: String,
+    source_provenance: String,
+    input_sha256: String,
+}
+
+#[derive(Debug)]
+struct FrozenEncoderCacheEntry {
+    values: Vec<f32>,
+    resident_bytes: usize,
+    generation: u64,
+}
+
+impl FrozenEncoderRepresentationCache {
+    pub fn new(capacity_bytes: usize) -> Self {
+        Self {
+            capacity_bytes,
+            resident_bytes: 0,
+            next_generation: 0,
+            entries: HashMap::new(),
+            eviction_order: VecDeque::new(),
+        }
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        self.resident_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn key(
+        encoder_artifact_sha256: &str,
+        source_provenance: &str,
+        input: &[u8],
+    ) -> Result<FrozenEncoderCacheKey> {
+        ensure!(
+            is_sha256(encoder_artifact_sha256),
+            "frozen encoder cache requires a lowercase artifact SHA-256"
+        );
+        ensure!(
+            !source_provenance.trim().is_empty() && source_provenance.len() <= 4096,
+            "frozen encoder cache source provenance is empty or too long"
+        );
+        Ok(FrozenEncoderCacheKey {
+            encoder_artifact_sha256: encoder_artifact_sha256.to_owned(),
+            source_provenance: source_provenance.to_owned(),
+            input_sha256: sha256_hex(input),
+        })
+    }
+
+    fn get(
+        &self,
+        encoder_artifact_sha256: &str,
+        source_provenance: &str,
+        input: &[u8],
+    ) -> Result<Option<&[f32]>> {
+        let key = Self::key(encoder_artifact_sha256, source_provenance, input)?;
+        Ok(self.entries.get(&key).map(|entry| entry.values.as_slice()))
+    }
+
+    fn insert(
+        &mut self,
+        encoder_artifact_sha256: &str,
+        source_provenance: &str,
+        input: &[u8],
+        values: Vec<f32>,
+    ) -> Result<()> {
+        ensure!(
+            !values.is_empty() && values.iter().all(|value| value.is_finite()),
+            "frozen encoder cache representation is empty or non-finite"
+        );
+        let key = Self::key(encoder_artifact_sha256, source_provenance, input)?;
+        let resident_bytes = values
+            .len()
+            .checked_mul(std::mem::size_of::<f32>())
+            .and_then(|bytes| bytes.checked_add(key.source_provenance.len()))
+            .and_then(|bytes| bytes.checked_add(key.encoder_artifact_sha256.len()))
+            .and_then(|bytes| bytes.checked_add(key.input_sha256.len()))
+            .context("frozen encoder cache size estimate overflow")?;
+        if resident_bytes > self.capacity_bytes || self.capacity_bytes == 0 {
+            return Ok(());
+        }
+
+        if let Some(previous) = self.entries.remove(&key) {
+            self.resident_bytes = self.resident_bytes.saturating_sub(previous.resident_bytes);
+        }
+        while self.resident_bytes.saturating_add(resident_bytes) > self.capacity_bytes {
+            let Some((oldest_key, generation)) = self.eviction_order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&oldest_key)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                if let Some(removed) = self.entries.remove(&oldest_key) {
+                    self.resident_bytes =
+                        self.resident_bytes.saturating_sub(removed.resident_bytes);
+                }
+            }
+        }
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.resident_bytes = self.resident_bytes.saturating_add(resident_bytes);
+        self.entries.insert(
+            key.clone(),
+            FrozenEncoderCacheEntry {
+                values,
+                resident_bytes,
+                generation,
+            },
+        );
+        self.eviction_order.push_back((key, generation));
+        Ok(())
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct JointModelConfig {
@@ -70,7 +213,7 @@ impl JointModelConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ModuleTrainability {
     pub encoder: bool,
     pub praxis: bool,
@@ -105,11 +248,177 @@ pub struct DeveloperTurn {
     pub tool_result_context: Vec<u8>,
     /// Teacher-forced text, code, patch, or serialized tool call.
     pub output_target: Vec<u8>,
-    pub praxis_action: usize,
-    pub noesis_candidate_features: Vec<f32>,
-    pub noesis_candidate_label: usize,
-    pub noesis_control_label: usize,
-    pub verification_succeeded: bool,
+    pub praxis_action: Option<usize>,
+    pub noesis_candidate_features: Option<Vec<f32>>,
+    pub noesis_candidate_label: Option<usize>,
+    pub noesis_control_label: Option<usize>,
+    pub verification_succeeded: Option<bool>,
+}
+
+/// CPU-prepared representation for bounded asynchronous trainer prefetch.
+/// The byte context and decoder token IDs are independent of model parameters;
+/// preparation preserves the exact ordering and labels of the source episode.
+#[derive(Clone, Debug)]
+pub struct PreparedDeveloperEpisode {
+    repository_id: String,
+    outcome_label: usize,
+    turns: Vec<PreparedDeveloperTurn>,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedDeveloperTurn {
+    context: Vec<u8>,
+    output_tokens: Vec<u16>,
+    praxis_action: Option<usize>,
+    noesis_candidate_features: Option<Vec<f32>>,
+    noesis_candidate_label: Option<usize>,
+    noesis_control_label: Option<usize>,
+    verification_succeeded: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedSourceContinuation {
+    prefix: Vec<u8>,
+    target_tokens: Vec<u16>,
+    target_bytes: usize,
+}
+
+impl PreparedDeveloperEpisode {
+    pub fn repository_id(&self) -> &str {
+        &self.repository_id
+    }
+
+    /// Includes owned context, token, repository and cognitive-feature buffers.
+    pub fn storage_bytes(&self) -> Result<usize> {
+        self.turns.iter().try_fold(
+            std::mem::size_of::<Self>()
+                .checked_add(self.repository_id.capacity())
+                .and_then(|bytes| {
+                    self.turns
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<PreparedDeveloperTurn>())
+                        .and_then(|turns| bytes.checked_add(turns))
+                })
+                .context("prepared episode storage estimate overflow")?,
+            |total, turn| {
+                total
+                    .checked_add(turn.context.capacity())
+                    .and_then(|bytes| {
+                        turn.output_tokens
+                            .capacity()
+                            .checked_mul(std::mem::size_of::<u16>())
+                            .and_then(|tokens| bytes.checked_add(tokens))
+                    })
+                    .and_then(|bytes| {
+                        let feature_bytes = turn
+                            .noesis_candidate_features
+                            .as_ref()
+                            .map_or(Some(0), |features| {
+                                features.capacity().checked_mul(std::mem::size_of::<f32>())
+                            })?;
+                        bytes.checked_add(feature_bytes)
+                    })
+                    .context("prepared episode storage estimate overflow")
+            },
+        )
+    }
+}
+
+impl PreparedSourceContinuation {
+    pub fn prefix_bytes(&self) -> &[u8] {
+        &self.prefix
+    }
+
+    pub fn target_tokens(&self) -> &[u16] {
+        &self.target_tokens
+    }
+
+    pub fn storage_bytes(&self) -> Result<usize> {
+        let tokens_bytes = self
+            .target_tokens
+            .capacity()
+            .checked_mul(std::mem::size_of::<u16>())
+            .context("prepared source sample storage estimate overflow")?;
+        let buffers_bytes = self
+            .prefix
+            .capacity()
+            .checked_add(tokens_bytes)
+            .context("prepared source sample storage estimate overflow")?;
+        std::mem::size_of::<Self>()
+            .checked_add(buffers_bytes)
+            .context("prepared source sample storage estimate overflow")
+    }
+}
+
+/// Prepare non-parameterized CPU inputs for one episode. Train and resumed
+/// runs call this from a bounded producer thread; prepared queue contents are
+/// reconstructed from the deterministic global sample slot after recovery.
+pub fn prepare_developer_episode(
+    episode: &DeveloperEpisode,
+    config: &JointModelConfig,
+) -> Result<PreparedDeveloperEpisode> {
+    config.validate()?;
+    validate_episode(episode, config)?;
+    let turns = episode
+        .turns
+        .iter()
+        .enumerate()
+        .map(|(index, turn)| {
+            let context = compose_native_turn_context(
+                &turn.source_context,
+                &turn.objective,
+                &turn.tool_result_context,
+            );
+            ensure!(
+                context.len() <= MAX_TURN_CONTEXT_BYTES,
+                "turn {index} composed source/objective/tool context exceeds native inference limit"
+            );
+            let mut output_tokens = turn
+                .output_target
+                .iter()
+                .map(|byte| u16::from(*byte))
+                .collect::<Vec<_>>();
+            output_tokens.push(NATIVE_DECODER_EOS);
+            Ok(PreparedDeveloperTurn {
+                context,
+                output_tokens,
+                praxis_action: turn.praxis_action,
+                noesis_candidate_features: turn.noesis_candidate_features.clone(),
+                noesis_candidate_label: turn.noesis_candidate_label,
+                noesis_control_label: turn.noesis_control_label,
+                verification_succeeded: turn.verification_succeeded,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(PreparedDeveloperEpisode {
+        repository_id: episode.repository_id.clone(),
+        outcome_label: episode.outcome_label,
+        turns,
+    })
+}
+
+pub fn prepare_source_continuation(
+    prefix: &[u8],
+    target: &[u8],
+) -> Result<PreparedSourceContinuation> {
+    ensure!(
+        !prefix.is_empty() && prefix.len() <= MAX_TURN_CONTEXT_BYTES,
+        "source continuation prefix is empty or too large"
+    );
+    ensure!(
+        !target.is_empty() && target.len() <= MAX_TURN_TARGET_BYTES,
+        "source continuation target is empty or too large"
+    );
+    let mut target_tokens = target
+        .iter()
+        .map(|byte| u16::from(*byte))
+        .collect::<Vec<_>>();
+    target_tokens.push(NATIVE_DECODER_EOS);
+    Ok(PreparedSourceContinuation {
+        prefix: prefix.to_vec(),
+        target_tokens,
+        target_bytes: target.len(),
+    })
 }
 
 #[derive(Module, Debug)]
@@ -374,7 +683,81 @@ impl JointDeveloperModel {
         episode: &DeveloperEpisode,
         device: &Device,
     ) -> Result<JointEpisodeLoss> {
-        validate_episode(episode, &self.config)?;
+        let prepared = prepare_developer_episode(episode, &self.config)?;
+        self.forward_prepared_episode(&prepared, device)
+    }
+
+    /// Execute the exact shared objective from CPU-prepared context/token
+    /// buffers. This is equivalent to `forward_episode` and keeps all
+    /// parameter-dependent computation on the selected Burn device.
+    pub fn forward_prepared_episode(
+        &self,
+        episode: &PreparedDeveloperEpisode,
+        device: &Device,
+    ) -> Result<JointEpisodeLoss> {
+        self.forward_prepared_episode_inner(episode, device, None)
+    }
+
+    /// Execute an episode with a bounded representation cache for an encoder
+    /// stage that the caller has frozen. The encoder artifact identity must
+    /// name the exact immutable weights used for this invocation.
+    pub fn forward_prepared_episode_cached(
+        &self,
+        episode: &PreparedDeveloperEpisode,
+        device: &Device,
+        encoder_artifact_sha256: &str,
+        cache: &mut FrozenEncoderRepresentationCache,
+    ) -> Result<JointEpisodeLoss> {
+        ensure!(
+            is_sha256(encoder_artifact_sha256),
+            "frozen encoder cache requires a lowercase artifact SHA-256"
+        );
+        self.forward_prepared_episode_inner(episode, device, Some((encoder_artifact_sha256, cache)))
+    }
+
+    fn forward_prepared_episode_inner(
+        &self,
+        episode: &PreparedDeveloperEpisode,
+        device: &Device,
+        mut frozen_encoder_cache: Option<(&str, &mut FrozenEncoderRepresentationCache)>,
+    ) -> Result<JointEpisodeLoss> {
+        ensure!(
+            !episode.repository_id.trim().is_empty()
+                && episode.outcome_label < EPISODE_OUTCOME_CLASSES
+                && (1..=MAX_EPISODE_TURNS).contains(&episode.turns.len()),
+            "prepared developer episode identity, outcome, or turn count is invalid"
+        );
+        for (index, turn) in episode.turns.iter().enumerate() {
+            ensure!(
+                !turn.context.is_empty()
+                    && turn.context.len() <= MAX_TURN_CONTEXT_BYTES
+                    && turn.output_tokens.len() >= 2
+                    && turn.output_tokens.len() <= MAX_TURN_TARGET_BYTES + 1
+                    && turn.output_tokens.last() == Some(&NATIVE_DECODER_EOS)
+                    && turn.output_tokens[..turn.output_tokens.len() - 1]
+                        .iter()
+                        .all(|token| *token < NATIVE_DECODER_EOS)
+                    && turn
+                        .praxis_action
+                        .is_none_or(|action| action < self.config.praxis_actions)
+                    && turn
+                        .noesis_candidate_features
+                        .as_ref()
+                        .is_none_or(|features| {
+                            features.len() == self.config.noesis_candidate_width
+                                && features.iter().all(|feature| feature.is_finite())
+                        })
+                    && (turn.noesis_candidate_features.is_some()
+                        == turn.noesis_candidate_label.is_some())
+                    && turn
+                        .noesis_candidate_label
+                        .is_none_or(|label| { label < self.config.noesis_candidates })
+                    && turn
+                        .noesis_control_label
+                        .is_none_or(|label| { label < ModularNoesisModel::CONTROL_ACTIONS }),
+                "prepared developer turn {index} violates the model contract"
+            );
+        }
         let praxis_loss = CrossEntropyLossConfig::new().init(device);
         let noesis_loss = CrossEntropyLossConfig::new().init(device);
         let control_loss = CrossEntropyLossConfig::new().init(device);
@@ -397,26 +780,38 @@ impl JointDeveloperModel {
         let mut final_joint = None;
 
         for turn in &episode.turns {
-            let source = turn_context(turn);
-            let encoded = self.encoder.forward_bytes(&source, device)?;
+            let encoded = if let Some((encoder_sha256, cache)) = frozen_encoder_cache.as_mut() {
+                frozen_encoder_encode(
+                    &self.encoder,
+                    &turn.context,
+                    &episode.repository_id,
+                    encoder_sha256,
+                    cache,
+                    self.config.encoder_width,
+                    device,
+                )?
+            } else {
+                self.encoder.forward_bytes(&turn.context, device)?
+            };
             let praxis_peer = self.encoder_to_praxis_peer.forward(encoded.clone())
                 + self.noesis_to_praxis_peer.forward(noesis_peer_message);
             let praxis = self
                 .praxis
                 .forward(encoded.clone(), praxis_state, praxis_peer)?;
             praxis_state = praxis.latent.clone();
-            action_losses.push(praxis_loss.forward(
-                praxis.action_logits.cast(FloatDType::F32),
-                Tensor::from_data(
-                    TensorData::new(vec![turn.praxis_action as i32], [1]),
-                    device,
-                ),
-            ));
+            if let Some(action) = turn.praxis_action {
+                action_losses.push(praxis_loss.forward(
+                    praxis.action_logits.clone().cast(FloatDType::F32),
+                    Tensor::from_data(TensorData::new(vec![action as i32], [1]), device),
+                ));
+            }
 
             let noesis_peer = self.praxis_to_noesis_peer.forward(praxis_state.clone());
             let candidate_features = Tensor::from_data(
                 TensorData::new(
-                    turn.noesis_candidate_features.clone(),
+                    turn.noesis_candidate_features
+                        .clone()
+                        .unwrap_or_else(|| vec![0.0; self.config.noesis_candidate_width]),
                     [1, self.config.noesis_candidate_width],
                 ),
                 device,
@@ -433,20 +828,18 @@ impl JointDeveloperModel {
             noesis_latent = noesis.latent.clone();
             noesis_memory = noesis.memory.clone();
             noesis_peer_message = noesis.peer_message.clone();
-            candidate_losses.push(noesis_loss.forward(
-                noesis.candidate_logits.cast(FloatDType::F32),
-                Tensor::from_data(
-                    TensorData::new(vec![turn.noesis_candidate_label as i32], [1]),
-                    device,
-                ),
-            ));
-            control_losses.push(control_loss.forward(
-                noesis.control_logits.cast(FloatDType::F32),
-                Tensor::from_data(
-                    TensorData::new(vec![turn.noesis_control_label as i32], [1]),
-                    device,
-                ),
-            ));
+            if let Some(candidate_label) = turn.noesis_candidate_label {
+                candidate_losses.push(noesis_loss.forward(
+                    noesis.candidate_logits.clone().cast(FloatDType::F32),
+                    Tensor::from_data(TensorData::new(vec![candidate_label as i32], [1]), device),
+                ));
+            }
+            if let Some(control_label) = turn.noesis_control_label {
+                control_losses.push(control_loss.forward(
+                    noesis.control_logits.clone().cast(FloatDType::F32),
+                    Tensor::from_data(TensorData::new(vec![control_label as i32], [1]), device),
+                ));
+            }
 
             let joint = Tensor::cat(
                 vec![encoded.clone(), praxis_state.clone(), noesis_latent.clone()],
@@ -454,23 +847,17 @@ impl JointDeveloperModel {
             );
             final_joint = Some(joint.clone());
             let decoder_condition = self.joint_to_decoder.forward(joint.clone());
-            verifier_losses.push(verification_loss.forward(
-                self.verifier.forward(joint).cast(FloatDType::F32),
-                Tensor::<2, Int>::from_data(
-                    TensorData::new(
-                        vec![if turn.verification_succeeded { 1i32 } else { 0 }],
-                        [1, 1],
+            if let Some(verified) = turn.verification_succeeded {
+                verifier_losses.push(verification_loss.forward(
+                    self.verifier.forward(joint.clone()).cast(FloatDType::F32),
+                    Tensor::<2, Int>::from_data(
+                        TensorData::new(vec![if verified { 1i32 } else { 0 }], [1, 1]),
+                        device,
                     ),
-                    device,
-                ),
-            ));
+                ));
+            }
             let mut previous = NATIVE_DECODER_BOS as i32;
-            for byte in turn
-                .output_target
-                .iter()
-                .map(|byte| i32::from(*byte))
-                .chain(std::iter::once(NATIVE_DECODER_EOS as i32))
-            {
+            for byte in turn.output_tokens.iter().map(|token| i32::from(*token)) {
                 let token_ids =
                     Tensor::<1, Int>::from_data(TensorData::new(vec![previous], [1]), device);
                 let (logits, next_state) = self.decoder.forward_step(
@@ -487,11 +874,11 @@ impl JointDeveloperModel {
             }
         }
 
-        let action = mean(action_losses);
-        let candidate = mean(candidate_losses);
-        let control = mean(control_losses);
+        let action = mean_or_zero(action_losses, device);
+        let candidate = mean_or_zero(candidate_losses, device);
+        let control = mean_or_zero(control_losses, device);
         let decoder = mean(decoder_losses);
-        let verification = mean(verifier_losses);
+        let verification = mean_or_zero(verifier_losses, device);
         let episode_outcome = episode_outcome_loss.forward(
             self.episode_outcome
                 .forward(final_joint.expect("validated non-empty episode"))
@@ -530,16 +917,24 @@ impl JointDeveloperModel {
         target: &[u8],
         device: &Device,
     ) -> Result<SourceContinuationLoss> {
-        ensure!(
-            !prefix.is_empty() && prefix.len() <= MAX_TURN_CONTEXT_BYTES,
-            "source continuation prefix is empty or too large"
-        );
-        ensure!(
-            !target.is_empty() && target.len() <= MAX_TURN_TARGET_BYTES,
-            "source continuation target is empty or too large"
-        );
+        let prepared = prepare_source_continuation(prefix, target)?;
+        self.forward_prepared_source_continuation(&prepared, device)
+    }
 
-        let encoded = self.encoder.forward_bytes(prefix, device)?;
+    pub fn forward_prepared_source_continuation(
+        &self,
+        sample: &PreparedSourceContinuation,
+        device: &Device,
+    ) -> Result<SourceContinuationLoss> {
+        ensure!(
+            !sample.prefix.is_empty()
+                && sample.prefix.len() <= MAX_TURN_CONTEXT_BYTES
+                && sample.target_tokens.len() >= 2
+                && sample.target_tokens.len() <= MAX_TURN_TARGET_BYTES + 1
+                && sample.target_tokens.last() == Some(&NATIVE_DECODER_EOS),
+            "prepared source continuation is invalid"
+        );
+        let encoded = self.encoder.forward_bytes(&sample.prefix, device)?;
         let praxis_latent = Tensor::zeros([1, self.config.praxis_hidden_width], device);
         let noesis_latent = Tensor::zeros([1, self.config.noesis_hidden_width], device);
         let joint = Tensor::cat(vec![encoded, praxis_latent, noesis_latent], 1);
@@ -547,12 +942,8 @@ impl JointDeveloperModel {
         let loss = CrossEntropyLossConfig::new().init(device);
         let mut decoder_state = self.decoder.initial_state(1, device)?;
         let mut previous = NATIVE_DECODER_BOS as i32;
-        let mut losses = Vec::with_capacity(target.len() + 1);
-        for byte in target
-            .iter()
-            .map(|byte| i32::from(*byte))
-            .chain(std::iter::once(NATIVE_DECODER_EOS as i32))
-        {
+        let mut losses = Vec::with_capacity(sample.target_tokens.len());
+        for byte in sample.target_tokens.iter().map(|token| i32::from(*token)) {
             let token_ids =
                 Tensor::<1, Int>::from_data(TensorData::new(vec![previous], [1]), device);
             let (logits, next_state) =
@@ -569,7 +960,7 @@ impl JointDeveloperModel {
         Ok(SourceContinuationLoss {
             total: decoder_bytes.clone(),
             decoder_bytes,
-            target_bytes: target.len(),
+            target_bytes: sample.target_bytes,
         })
     }
 
@@ -652,7 +1043,7 @@ impl JointDeveloperModel {
         state.decoder_previous_token = NATIVE_DECODER_BOS;
         state.decoder_finished = false;
 
-        let context = inference_turn_context(source_context, objective, tool_result_context);
+        let context = compose_native_turn_context(source_context, objective, tool_result_context);
         ensure!(
             context.len() <= MAX_TURN_CONTEXT_BYTES,
             "serialized native inference context exceeds its byte bound"
@@ -807,6 +1198,13 @@ impl JointDeveloperModel {
         Ok(self.clone().into_record().into_bytes()?.to_vec())
     }
 
+    /// Return a deterministic identity for the encoder's exact parameter
+    /// record. Frozen-cache callers should capture this once before training.
+    pub fn encoder_artifact_sha256(&self) -> Result<String> {
+        let bytes = self.encoder.clone().into_record().into_bytes()?;
+        Ok(sha256_hex(&bytes))
+    }
+
     pub fn restore_checkpoint(&mut self, bytes: Vec<u8>) -> Result<()> {
         *self = self
             .clone()
@@ -817,7 +1215,49 @@ impl JointDeveloperModel {
     }
 }
 
-fn inference_turn_context(
+fn frozen_encoder_encode(
+    encoder: &OrderedByteSequenceEncoder,
+    input: &[u8],
+    source_provenance: &str,
+    encoder_artifact_sha256: &str,
+    cache: &mut FrozenEncoderRepresentationCache,
+    width: usize,
+    device: &Device,
+) -> Result<Tensor<2>> {
+    if let Some(values) = cache.get(encoder_artifact_sha256, source_provenance, input)? {
+        ensure!(
+            values.len() == width,
+            "cached frozen encoder representation width does not match model"
+        );
+        return Ok(Tensor::from_data(
+            TensorData::new(values.to_vec(), [1, width]),
+            device,
+        ));
+    }
+    let values = encoder
+        .forward_bytes(input, device)?
+        .into_data()
+        .try_to_vec::<f32>()?;
+    ensure!(
+        values.len() == width && values.iter().all(|value| value.is_finite()),
+        "frozen encoder produced an invalid representation"
+    );
+    cache.insert(
+        encoder_artifact_sha256,
+        source_provenance,
+        input,
+        values.clone(),
+    )?;
+    Ok(Tensor::from_data(
+        TensorData::new(values, [1, width]),
+        device,
+    ))
+}
+
+/// Compose exactly the bounded source/objective/tool-result input used by both
+/// training and native inference. Dataset preparation calls the same function
+/// so a trainable turn cannot exceed the runtime context contract.
+pub fn compose_native_turn_context(
     source_context: &[u8],
     objective: &str,
     tool_result_context: &[u8],
@@ -830,14 +1270,6 @@ fn inference_turn_context(
         bytes.extend_from_slice(tool_result_context);
     }
     bytes
-}
-
-fn turn_context(turn: &DeveloperTurn) -> Vec<u8> {
-    inference_turn_context(
-        &turn.source_context,
-        &turn.objective,
-        &turn.tool_result_context,
-    )
 }
 
 fn argmax_tensor(tensor: Tensor<2>) -> Result<usize> {
@@ -879,6 +1311,11 @@ fn validate_episode(episode: &DeveloperEpisode, config: &JointModelConfig) -> Re
         "episode turn count is outside its bound"
     );
     for (index, turn) in episode.turns.iter().enumerate() {
+        let composed_context = compose_native_turn_context(
+            &turn.source_context,
+            &turn.objective,
+            &turn.tool_result_context,
+        );
         ensure!(
             !turn.source_context.is_empty() && turn.source_context.len() <= MAX_TURN_CONTEXT_BYTES,
             "turn {index} source context is empty or too large"
@@ -892,28 +1329,46 @@ fn validate_episode(episode: &DeveloperEpisode, config: &JointModelConfig) -> Re
             "turn {index} tool result is too large"
         );
         ensure!(
+            composed_context.len() <= MAX_TURN_CONTEXT_BYTES,
+            "turn {index} composed source/objective/tool context exceeds native inference limit"
+        );
+        ensure!(
             !turn.output_target.is_empty() && turn.output_target.len() <= MAX_TURN_TARGET_BYTES,
             "turn {index} output target is empty or too large"
         );
         ensure!(
-            turn.praxis_action < config.praxis_actions,
+            turn.praxis_action
+                .is_none_or(|action| action < config.praxis_actions),
             "turn {index} Praxis action is out of range"
         );
         ensure!(
-            turn.noesis_candidate_features.len() == config.noesis_candidate_width
-                && turn
-                    .noesis_candidate_features
-                    .iter()
-                    .all(|value| value.is_finite()),
+            turn.noesis_candidate_features
+                .as_ref()
+                .is_none_or(|features| {
+                    features.len() == config.noesis_candidate_width
+                        && features.iter().all(|value| value.is_finite())
+                })
+                && (turn.noesis_candidate_features.is_some()
+                    == turn.noesis_candidate_label.is_some()),
             "turn {index} Noesis candidate features are invalid"
         );
         ensure!(
-            turn.noesis_candidate_label < config.noesis_candidates,
+            turn.noesis_candidate_label
+                .is_none_or(|label| label < config.noesis_candidates),
             "turn {index} Noesis candidate label is out of range"
         );
         ensure!(
-            turn.noesis_control_label < ModularNoesisModel::CONTROL_ACTIONS,
+            turn.noesis_control_label
+                .is_none_or(|label| label < ModularNoesisModel::CONTROL_ACTIONS),
             "turn {index} Noesis control label is out of range"
+        );
+        ensure!(
+            turn.praxis_action.is_some()
+                || turn.noesis_candidate_label.is_some()
+                || turn.noesis_control_label.is_some()
+                || turn.verification_succeeded.is_some()
+                || !turn.output_target.is_empty(),
+            "turn {index} has no available training objective"
         );
     }
     Ok(())
@@ -926,9 +1381,18 @@ fn mean(losses: Vec<Tensor<1>>) -> Tensor<1> {
     iter.fold(first, |sum, loss| sum + loss) / count
 }
 
+fn mean_or_zero(losses: Vec<Tensor<1>>, device: &Device) -> Tensor<1> {
+    if losses.is_empty() {
+        Tensor::zeros([1], device)
+    } else {
+        mean(losses)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burn::module::{ModuleVisitor, Param};
     use burn::optim::{AdamConfig, GradientsParams};
     use cogfabric_jev_model::cpu_device;
 
@@ -961,11 +1425,11 @@ mod tests {
                     objective: "add an overflow check".into(),
                     tool_result_context: vec![],
                     output_target: b"tool:patch".to_vec(),
-                    praxis_action: 0,
-                    noesis_candidate_features: vec![0.5],
-                    noesis_candidate_label: 1,
-                    noesis_control_label: 0,
-                    verification_succeeded: false,
+                    praxis_action: Some(0),
+                    noesis_candidate_features: Some(vec![0.5]),
+                    noesis_candidate_label: Some(1),
+                    noesis_control_label: Some(0),
+                    verification_succeeded: Some(false),
                 },
                 DeveloperTurn {
                     source_context: b"fn add(a: i32, b: i32) -> i32 { a.checked_add(b).unwrap() }"
@@ -973,14 +1437,168 @@ mod tests {
                     objective: "finish with the verified patch".into(),
                     tool_result_context: b"cargo test: passed".to_vec(),
                     output_target: b"Done; patch verified.".to_vec(),
-                    praxis_action: 1,
-                    noesis_candidate_features: vec![1.0],
-                    noesis_candidate_label: 0,
-                    noesis_control_label: 4,
-                    verification_succeeded: true,
+                    praxis_action: Some(1),
+                    noesis_candidate_features: Some(vec![1.0]),
+                    noesis_candidate_label: Some(0),
+                    noesis_control_label: Some(4),
+                    verification_succeeded: Some(true),
                 },
             ],
         }
+    }
+
+    #[test]
+    fn frozen_encoder_cache_pins_encoder_provenance_content_and_capacity() {
+        let encoder_a = "a".repeat(64);
+        let encoder_b = "b".repeat(64);
+        let mut cache = FrozenEncoderRepresentationCache::new(220);
+        cache
+            .insert(
+                &encoder_a,
+                "repo-one@commit:1234",
+                b"source",
+                vec![0.25, 0.5],
+            )
+            .unwrap();
+        assert_eq!(
+            cache
+                .get(&encoder_a, "repo-one@commit:1234", b"source")
+                .unwrap(),
+            Some([0.25, 0.5].as_slice())
+        );
+        assert!(cache
+            .get(&encoder_b, "repo-one@commit:1234", b"source")
+            .unwrap()
+            .is_none());
+        assert!(cache
+            .get(&encoder_a, "repo-two@commit:1234", b"source")
+            .unwrap()
+            .is_none());
+        assert!(cache
+            .get(&encoder_a, "repo-one@commit:1234", b"changed")
+            .unwrap()
+            .is_none());
+
+        cache
+            .insert(
+                &encoder_a,
+                "repo-two@commit:1234",
+                b"other-source",
+                vec![1.0; 8],
+            )
+            .unwrap();
+        assert!(cache.resident_bytes() <= 220);
+        assert!(cache.len() <= 1, "bounded cache should evict the older row");
+        assert!(cache
+            .get(&encoder_a, "repo-two@commit:1234", b"other-source")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn cached_frozen_encoder_episode_reuses_exact_contexts_and_separates_repositories() {
+        let device = cpu_device();
+        let model = JointDeveloperModel::new(config(), &device)
+            .unwrap()
+            .set_trainability(ModuleTrainability {
+                encoder: false,
+                ..ModuleTrainability::ALL
+            });
+        let prepared = prepare_developer_episode(&episode(), &config()).unwrap();
+        let encoder_identity = model.encoder_artifact_sha256().unwrap();
+        let mut cache = FrozenEncoderRepresentationCache::new(1024 * 1024);
+        let first = model
+            .forward_prepared_episode_cached(&prepared, &device, &encoder_identity, &mut cache)
+            .unwrap()
+            .total
+            .into_scalar::<f32>();
+        let entries_after_first = cache.len();
+        assert_eq!(entries_after_first, prepared.turns.len());
+        let second = model
+            .forward_prepared_episode_cached(&prepared, &device, &encoder_identity, &mut cache)
+            .unwrap()
+            .total
+            .into_scalar::<f32>();
+        assert_eq!(first, second);
+        assert_eq!(cache.len(), entries_after_first);
+
+        let mut other_repository = prepared.clone();
+        other_repository.repository_id.push_str("-other");
+        model
+            .forward_prepared_episode_cached(
+                &other_repository,
+                &device,
+                &encoder_identity,
+                &mut cache,
+            )
+            .unwrap();
+        assert_eq!(cache.len(), entries_after_first * 2);
+    }
+
+    #[test]
+    fn episode_preparation_preserves_turn_order_context_labels_and_targets() {
+        let source = episode();
+        let prepared = prepare_developer_episode(&source, &config()).unwrap();
+        assert_eq!(prepared.repository_id(), source.repository_id);
+        assert_eq!(prepared.turns.len(), source.turns.len());
+        for (original, prepared) in source.turns.iter().zip(&prepared.turns) {
+            assert_eq!(
+                prepared.context,
+                compose_native_turn_context(
+                    &original.source_context,
+                    &original.objective,
+                    &original.tool_result_context,
+                )
+            );
+            let mut expected = original
+                .output_target
+                .iter()
+                .map(|byte| u16::from(*byte))
+                .collect::<Vec<_>>();
+            expected.push(NATIVE_DECODER_EOS);
+            assert_eq!(prepared.output_tokens, expected);
+            assert_eq!(prepared.praxis_action, original.praxis_action);
+            assert_eq!(
+                prepared.noesis_candidate_features,
+                original.noesis_candidate_features
+            );
+            assert_eq!(
+                prepared.noesis_candidate_label,
+                original.noesis_candidate_label
+            );
+            assert_eq!(prepared.noesis_control_label, original.noesis_control_label);
+            assert_eq!(
+                prepared.verification_succeeded,
+                original.verification_succeeded
+            );
+        }
+        assert!(prepared.storage_bytes().unwrap() < 64 * 1024);
+    }
+
+    #[test]
+    fn source_preparation_is_bounded_and_appends_decoder_eos() {
+        let prepared = prepare_source_continuation(b"prefix", b"target").unwrap();
+        assert_eq!(prepared.prefix_bytes(), b"prefix");
+        assert_eq!(
+            prepared.target_tokens(),
+            &[
+                u16::from(b't'),
+                u16::from(b'a'),
+                u16::from(b'r'),
+                u16::from(b'g'),
+                u16::from(b'e'),
+                u16::from(b't'),
+                NATIVE_DECODER_EOS
+            ]
+        );
+        assert_eq!(
+            prepared.storage_bytes().unwrap(),
+            std::mem::size_of::<PreparedSourceContinuation>()
+                + prepared.prefix.capacity()
+                + prepared.target_tokens.capacity() * std::mem::size_of::<u16>()
+        );
+        assert!(prepare_source_continuation(b"", b"target").is_err());
+        assert!(prepare_source_continuation(b"prefix", b"").is_err());
     }
 
     #[test]
@@ -1006,6 +1624,24 @@ mod tests {
         assert!(
             !GradientsParams::from_module(&mut decoder_gradients, &model.decoder).is_empty(),
             "decoder loss must update decoder parameters"
+        );
+        let noesis_only = model.forward_episode(&episode(), &device).unwrap();
+        let mut noesis_gradients = noesis_only.noesis_candidate.backward();
+        assert!(
+            !GradientsParams::from_module(&mut noesis_gradients, &model.encoder).is_empty(),
+            "Noesis candidate loss must propagate through source encoding"
+        );
+        assert!(
+            !GradientsParams::from_module(&mut noesis_gradients, &model.praxis).is_empty(),
+            "Noesis candidate loss must propagate through the current Praxis peer message"
+        );
+        assert!(
+            !GradientsParams::from_module(&mut noesis_gradients, &model.noesis).is_empty(),
+            "Noesis candidate loss must update Noesis parameters"
+        );
+        assert!(
+            GradientsParams::from_module(&mut noesis_gradients, &model.decoder).is_empty(),
+            "Noesis candidate loss must not depend on the decoder"
         );
         let outcome_only = model.forward_episode(&episode(), &device).unwrap();
         let mut outcome_gradients = outcome_only.episode_outcome.backward();
@@ -1106,10 +1742,172 @@ mod tests {
     }
 
     #[test]
+    fn stage_optimizer_updates_trainable_modules_and_preserves_frozen_weights() {
+        fn record<M: Module>(module: &M) -> Vec<u8> {
+            module.clone().into_record().into_bytes().unwrap().to_vec()
+        }
+
+        for (trainability, expected_trainable) in [
+            (
+                ModuleTrainability {
+                    encoder: true,
+                    praxis: false,
+                    noesis: false,
+                    decoder: true,
+                },
+                [true, false, false, true],
+            ),
+            (
+                ModuleTrainability {
+                    encoder: false,
+                    praxis: true,
+                    noesis: true,
+                    decoder: false,
+                },
+                [false, true, true, false],
+            ),
+        ] {
+            let device = cpu_device().autodiff();
+            device.seed(20261221);
+            let model = JointDeveloperModel::new(config(), &device)
+                .unwrap()
+                .set_trainability(trainability);
+            let before = [
+                record(&model.encoder),
+                record(&model.praxis),
+                record(&model.noesis),
+                record(&model.decoder),
+            ];
+            let loss = model.forward_episode(&episode(), &device).unwrap().total;
+            let gradients = GradientsParams::from_grads(loss.backward(), &model);
+            let mut optimizer = AdamConfig::new().init();
+            let updated = optimizer.step(0.001, model, gradients);
+            let after = [
+                record(&updated.encoder),
+                record(&updated.praxis),
+                record(&updated.noesis),
+                record(&updated.decoder),
+            ];
+            for index in 0..before.len() {
+                assert_eq!(
+                    before[index] != after[index],
+                    expected_trainable[index],
+                    "module {index} update did not match the selected stage mask"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn activation_checkpointing_matches_ordinary_episode_loss_and_update() {
+        fn parameter_values<M: Module>(module: &M) -> Vec<Vec<f32>> {
+            struct Collect(Vec<Vec<f32>>);
+            impl ModuleVisitor for Collect {
+                fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<D>>) {
+                    self.0
+                        .push(parameter.val().into_data().try_to_vec::<f32>().unwrap());
+                }
+            }
+            let mut values = Collect(Vec::new());
+            module.visit(&mut values);
+            values.0
+        }
+
+        fn assert_parameters_close(left: &[Vec<f32>], right: &[Vec<f32>]) {
+            assert_eq!(left.len(), right.len());
+            for (left, right) in left.iter().zip(right) {
+                assert_eq!(left.len(), right.len());
+                for (left, right) in left.iter().zip(right) {
+                    assert!((left - right).abs() <= 1e-6, "{left} != {right}");
+                }
+            }
+        }
+
+        let standard_device = cpu_device().autodiff();
+        standard_device.seed(20261222);
+        let standard = JointDeveloperModel::new(config(), &standard_device).unwrap();
+        let standard_record = standard.checkpoint_bytes().unwrap();
+
+        let checkpoint_device = cpu_device().autodiff().gradient_checkpointing();
+        let mut checkpointed = JointDeveloperModel::new(config(), &checkpoint_device).unwrap();
+        checkpointed.restore_checkpoint(standard_record).unwrap();
+        assert_parameters_close(
+            &parameter_values(&standard),
+            &parameter_values(&checkpointed),
+        );
+
+        let standard_loss = standard
+            .forward_episode(&episode(), &standard_device)
+            .unwrap()
+            .total;
+        let checkpoint_loss = checkpointed
+            .forward_episode(&episode(), &checkpoint_device)
+            .unwrap()
+            .total;
+        let standard_loss_value = standard_loss.clone().into_scalar::<f32>();
+        let checkpoint_loss_value = checkpoint_loss.clone().into_scalar::<f32>();
+        assert!((standard_loss_value - checkpoint_loss_value).abs() <= 1e-6);
+
+        let mut standard_optimizer = AdamConfig::new().init();
+        let standard_gradients = GradientsParams::from_grads(standard_loss.backward(), &standard);
+        let standard_updated = standard_optimizer.step(0.001, standard, standard_gradients);
+        let mut checkpoint_optimizer = AdamConfig::new().init();
+        let checkpoint_gradients =
+            GradientsParams::from_grads(checkpoint_loss.backward(), &checkpointed);
+        let checkpoint_updated =
+            checkpoint_optimizer.step(0.001, checkpointed, checkpoint_gradients);
+        assert_parameters_close(
+            &parameter_values(&standard_updated),
+            &parameter_values(&checkpoint_updated),
+        );
+    }
+
+    #[test]
+    fn trace_episode_masks_missing_cognitive_labels_but_trains_from_output_and_verified_outcome() {
+        let device = cpu_device().autodiff();
+        device.seed(20261218);
+        let model = JointDeveloperModel::new(config(), &device).unwrap();
+        let mut trace_episode = episode();
+        for turn in &mut trace_episode.turns {
+            turn.praxis_action = None;
+            turn.noesis_candidate_features = None;
+            turn.noesis_candidate_label = None;
+            turn.noesis_control_label = None;
+            turn.verification_succeeded = None;
+        }
+        // Only the compiled-verified final completion has a known verifier label.
+        trace_episode
+            .turns
+            .last_mut()
+            .unwrap()
+            .verification_succeeded = Some(true);
+
+        let losses = model.forward_episode(&trace_episode, &device).unwrap();
+        assert_eq!(losses.praxis_action.clone().into_scalar::<f32>(), 0.0);
+        assert_eq!(losses.noesis_candidate.clone().into_scalar::<f32>(), 0.0);
+        assert_eq!(losses.noesis_control.clone().into_scalar::<f32>(), 0.0);
+        assert!(losses.decoder_bytes.clone().into_scalar::<f32>() > 0.0);
+        assert!(losses.verification.clone().into_scalar::<f32>().is_finite());
+        assert!(losses.episode_outcome.clone().into_scalar::<f32>() > 0.0);
+
+        let mut output_gradients = losses.decoder_bytes.backward();
+        assert!(!GradientsParams::from_module(&mut output_gradients, &model.encoder).is_empty());
+        assert!(!GradientsParams::from_module(&mut output_gradients, &model.praxis).is_empty());
+        assert!(!GradientsParams::from_module(&mut output_gradients, &model.noesis).is_empty());
+        assert!(!GradientsParams::from_module(&mut output_gradients, &model.decoder).is_empty());
+
+        let outcome_losses = model.forward_episode(&trace_episode, &device).unwrap();
+        let mut outcome_gradients = outcome_losses.episode_outcome.backward();
+        assert!(!GradientsParams::from_module(&mut outcome_gradients, &model.encoder).is_empty());
+        assert!(!GradientsParams::from_module(&mut outcome_gradients, &model.praxis).is_empty());
+        assert!(!GradientsParams::from_module(&mut outcome_gradients, &model.noesis).is_empty());
+    }
+
+    #[test]
     fn joint_dimensions_and_episode_labels_are_validated() {
         assert!(config().validate().is_ok());
         let mut bad = episode();
-        bad.turns[0].praxis_action = 9;
+        bad.turns[0].praxis_action = Some(9);
         let device = cpu_device().autodiff();
         device.seed(20261215);
         let model = JointDeveloperModel::new(config(), &device).unwrap();

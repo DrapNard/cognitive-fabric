@@ -9,7 +9,7 @@ use crate::{
     security,
     store::{sha256, Store},
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -39,7 +39,25 @@ struct Catalog {
     catalog_reviewed: bool,
     #[serde(default)]
     automatic_acquisition_approved: bool,
+    /// Separate authorization: acquisition approval alone does not start training.
+    #[serde(default)]
+    automatic_training_approved: bool,
+    /// Optional exact lineage for catalogs finalized from public discovery.
+    /// Older operator-authored catalogs remain compatible without this field.
+    #[serde(default)]
+    discovery_binding: Option<DiscoveryCatalogBinding>,
     sources: Vec<CatalogSource>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiscoveryCatalogBinding {
+    task_id: String,
+    capability: String,
+    gap_event_id: i64,
+    gap_checksum: String,
+    draft_sha256: String,
+    draft_result_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -269,6 +287,8 @@ pub async fn acquire_gap_v2(
     security::authorize("human-cli", "knowledge.ingest")?;
     acquire_gap_v2_inner(
         store,
+        None,
+        None,
         task,
         capability,
         catalog,
@@ -283,8 +303,14 @@ pub async fn acquire_gap_v2(
 /// catalog and output directory from operator configuration; models cannot
 /// supply either value. Catalog contents still have to explicitly authorize
 /// automatic acquisition and pin every source/split.
+// Keep the job/lease, task-gap, catalog, output and skill pins explicit at this
+// trusted worker boundary; combining them would hide distinct authorization
+// and provenance inputs in an opaque request object.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn acquire_gap_v2_for_evolution(
     store: &Store,
+    acquisition_job_id: &str,
+    acquisition_lease_token: &str,
     task: &str,
     capability: &str,
     catalog: &Path,
@@ -294,6 +320,8 @@ pub(crate) async fn acquire_gap_v2_for_evolution(
 ) -> Result<Value> {
     acquire_gap_v2_inner(
         store,
+        Some(acquisition_job_id),
+        Some(acquisition_lease_token),
         task,
         capability,
         catalog,
@@ -323,6 +351,8 @@ pub async fn execute_next_gap_acquisition_job(
         .context("Claimed acquisition job has no lease token")?;
     let acquired = acquire_gap_v2_for_evolution(
         store,
+        &job.id,
+        lease_token,
         &job.task_id,
         &job.capability,
         Path::new(&job.catalog_path),
@@ -345,8 +375,57 @@ pub async fn execute_next_gap_acquisition_job(
     }
 }
 
+/// Return capabilities named by an exact reviewed catalog that explicitly
+/// allows automatic acquisition. Every catalog row is validated before its
+/// capabilities can be used to queue a gap; this performs no network access.
+pub fn automatic_catalog_capabilities(
+    catalog_path: &Path,
+    expected_sha256: &str,
+) -> Result<BTreeSet<String>> {
+    if !acquisition::valid_sha256(expected_sha256) {
+        bail!("Catalog hash must be lowercase SHA-256")
+    }
+    let bytes = security::read_regular_bytes(catalog_path, MAX_CATALOG_BYTES)?;
+    ensure!(
+        sha256(&bytes) == expected_sha256,
+        "Reviewed catalog hash mismatch"
+    );
+    let parsed: Catalog =
+        serde_json::from_value(crate::strict_json::value(&bytes, MAX_CATALOG_BYTES)?)
+            .context("Catalog must use the strict versioned source schema")?;
+    validate_catalog_header(&parsed)?;
+    ensure!(
+        parsed.format_version == 2 && parsed.automatic_acquisition_approved,
+        "Automatic gap scanning requires a reviewed, preapproved version-2 catalog"
+    );
+
+    let mut ids = BTreeSet::new();
+    let mut urls = BTreeSet::new();
+    let mut capabilities = BTreeSet::new();
+    for source in &parsed.sources {
+        validate_catalog_entry(source, &mut ids, &mut urls)?;
+        capabilities.extend(source.capabilities.iter().cloned());
+    }
+    if let Some(binding) = parsed.discovery_binding {
+        ensure!(
+            uuid::Uuid::parse_str(&binding.task_id).is_ok()
+                && crate::registry::identifier(&binding.capability)
+                && binding.gap_event_id > 0
+                && acquisition::valid_sha256(&binding.gap_checksum)
+                && acquisition::valid_sha256(&binding.draft_sha256)
+                && acquisition::valid_sha256(&binding.draft_result_sha256)
+                && capabilities.contains(&binding.capability),
+            "Catalog discovery lineage is malformed or does not include its capability"
+        );
+    }
+    Ok(capabilities)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn acquire_gap_v2_inner(
     store: &Store,
+    acquisition_job_id: Option<&str>,
+    acquisition_lease_token: Option<&str>,
     task: &str,
     capability: &str,
     catalog_path: &Path,
@@ -359,6 +438,8 @@ async fn acquire_gap_v2_inner(
     let result = async {
         let report = acquire_gap_v2_staged(
             store,
+            acquisition_job_id,
+            acquisition_lease_token,
             task,
             capability,
             catalog_path,
@@ -377,8 +458,11 @@ async fn acquire_gap_v2_inner(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn acquire_gap_v2_staged(
     store: &Store,
+    acquisition_job_id: Option<&str>,
+    acquisition_lease_token: Option<&str>,
     task: &str,
     capability: &str,
     catalog_path: &Path,
@@ -411,6 +495,11 @@ async fn acquire_gap_v2_staged(
     validate_catalog_header(&parsed)?;
     if parsed.format_version != 2 || !parsed.automatic_acquisition_approved {
         bail!("Automatic acquisition requires a reviewed version-2 catalog authorization")
+    }
+    if parsed.automatic_training_approved
+        && (parsed.format_version != 2 || !parsed.automatic_acquisition_approved)
+    {
+        bail!("Automatic source pretraining requires a separate reviewed training opt-in")
     }
 
     let mut ids = BTreeSet::new();
@@ -524,6 +613,7 @@ async fn acquire_gap_v2_staged(
             catalog_sha256: expected_sha256.to_owned(),
             reviewer: parsed.reviewer.clone(),
             automatic_acquisition_approved: parsed.automatic_acquisition_approved,
+            automatic_training_approved: parsed.automatic_training_approved,
             task_id: task.to_owned(),
             gap_event_id: gap.gap_event_id,
             gap_checksum: gap.gap_checksum.clone(),
@@ -548,9 +638,9 @@ async fn acquire_gap_v2_staged(
         capability,
         gap.gap_event_id,
         &gap.gap_checksum,
+        parsed.automatic_training_approved,
         expected_sha256,
     )?;
-
     let current_gap = gaps::prepare_for_evolution(store, task, capability)?;
     if current_gap.gap_event_id != gap.gap_event_id
         || current_gap.gap_checksum != gap.gap_checksum
@@ -565,6 +655,25 @@ async fn acquire_gap_v2_staged(
         &manifest,
         &manifest_sha256,
     )?;
+    let source_training = match (parsed.automatic_training_approved, acquisition_job_id) {
+        (true, Some(acquisition_job_id)) => Some(enqueue_source_pretraining(
+            store,
+            acquisition_job_id,
+            acquisition_lease_token
+                .context("Automatic source pretraining requires an acquisition lease")?,
+            expected_sha256,
+            gap.gap_event_id,
+            &gap.gap_checksum,
+            &output_bundle.join("source-pretraining"),
+            &source_pretraining_report,
+        )?),
+        (true, None) => Some(json!({
+            "state":"not_enqueued",
+            "reason":"durable_acquisition_job_required",
+            "learned_competence_claimed":false
+        })),
+        (false, _) => None,
+    };
     let prepared_report_bytes = serde_json::to_vec_pretty(&prepared_report)?;
     let report = json!({
         "format_version": 1,
@@ -585,9 +694,12 @@ async fn acquire_gap_v2_staged(
         "source_pretraining_examples_created": true,
         "source_pretraining_objective":"source-continuation/v1",
         "source_pretraining_learned_competence_claimed":false,
+        "automatic_training_approved": parsed.automatic_training_approved,
+        "source_pretraining_job": source_training,
         "reference_context_ready_for_episode_conversion": true,
         "episodes_created": false,
         "episode_conversion_ready": false,
+        "episode_conversion": source_episode_conversion_status(),
         "candidate_created": false,
         "model_promoted": false,
         "permissions_granted": false,
@@ -603,6 +715,128 @@ async fn acquire_gap_v2_staged(
         &report_bytes,
     )?;
     Ok(report)
+}
+
+/// Explain why acquired reference text is not emitted as developer-agent
+/// episodes. Source continuation has no truthful tool result, verified
+/// completion, or Praxis/Noesis action labels, and must not manufacture them.
+fn source_episode_conversion_status() -> Value {
+    json!({
+        "status": "not_created",
+        "reason_code": "verified_agent_experience_required",
+        "source_continuation_is_developer_episode": false,
+        "message": "Acquired source text is prepared only for source-continuation/v1. Developer-agent episodes require verified agent experience or curator-supplied cognitive labels; source text alone provides neither."
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_source_pretraining(
+    store: &Store,
+    acquisition_job_id: &str,
+    acquisition_lease_token: &str,
+    catalog_sha256: &str,
+    gap_event_id: i64,
+    gap_checksum: &str,
+    source_directory: &Path,
+    preparation_report: &Value,
+) -> Result<Value> {
+    use crate::store::{
+        source_pretraining_datasets::SourceContinuationTrainingSplits,
+        training_jobs::{joint_developer_parameter_count, TrainingJobConfig, TrainingJobSpec},
+    };
+
+    let read = |name: &str, limit: usize| -> Result<Vec<u8>> {
+        security::read_regular_bytes(&source_directory.join(name), limit)
+    };
+    let splits = SourceContinuationTrainingSplits {
+        train: read("reference.json", 64 * 1024 * 1024)?,
+        validation: read("validation.json", 64 * 1024 * 1024)?,
+        test: read("test.json", 64 * 1024 * 1024)?,
+        manifest: read("manifest.json", 1024 * 1024)?,
+    };
+    let counts = preparation_report["split_example_counts"]
+        .as_object()
+        .context("Source continuation report has no split counts")?;
+    let examples = |name: &str| -> Result<u32> {
+        u32::try_from(
+            counts[name]
+                .as_u64()
+                .context("Source continuation count is not an integer")?,
+        )
+        .context("Source continuation count exceeds u32")
+    };
+    let dimensions = cogfabric_jev_model::joint_developer::JointDeveloperDimensions {
+        encoder_width: 16,
+        encoder_embedding_width: 16,
+        encoder_hidden_width: 32,
+        encoder_window: 64,
+        praxis_hidden_width: 32,
+        praxis_message_width: 16,
+        praxis_actions: 8,
+        noesis_candidate_width: 2,
+        noesis_hidden_width: 32,
+        noesis_message_width: 16,
+        noesis_candidates: 8,
+        decoder_conditioning_width: 64,
+        decoder_hidden_width: 32,
+        decoder_embedding_width: 16,
+    };
+    let parameter_count = joint_developer_parameter_count(&dimensions)?;
+    let source = format!("catalog:{catalog_sha256}");
+    let license = format!("see-source-manifest-sha256:{}", sha256(&splits.manifest));
+    let manifest: Value = crate::strict_json::value(&splits.manifest, 1024 * 1024)?;
+    ensure!(
+        manifest["verified_agent_labels_present"] == false
+            && manifest["learned_competence_claimed"] == false
+            && manifest["objective"] == "source-continuation/v1",
+        "Source continuation manifest contains unsupported labels or objective"
+    );
+    let spec = TrainingJobSpec {
+        format_version: 2,
+        capability: "developer.agent.pretraining".into(),
+        role: "pretraining".into(),
+        architecture_id: cogfabric_jev_model::joint_developer::ARCHITECTURE_ID.into(),
+        architecture_revision: cogfabric_jev_model::joint_developer::ARCHITECTURE_REVISION.into(),
+        trainer_id: crate::store::training_jobs::JOINT_DEVELOPER_TRAINER_ID.into(),
+        trainer_revision: crate::store::training_jobs::JOINT_DEVELOPER_TRAINER_REVISION.into(),
+        trainer_config: Some(TrainingJobConfig::SourceContinuation {
+            train_examples: examples("reference")?,
+            validation_examples: examples("validation")?,
+            test_examples: examples("test")?,
+            learning_rate_micros: 300,
+            dimensions,
+        }),
+        dataset_sha256: sha256(&splits.manifest),
+        train_split_sha256: sha256(&splits.train),
+        validation_split_sha256: sha256(&splits.validation),
+        test_split_sha256: sha256(&splits.test),
+        source,
+        license,
+        seed: 20261216,
+        max_epochs: 1,
+        max_updates: 8,
+        max_trainable_parameters: u32::try_from(parameter_count)?,
+        max_wall_seconds: 900,
+        max_cuda_vram_bytes: 0,
+    };
+    let job = store.create_source_continuation_training_job_for_acquisition(
+        acquisition_job_id,
+        acquisition_lease_token,
+        catalog_sha256,
+        gap_event_id,
+        gap_checksum,
+        spec,
+        splits,
+    )?;
+    Ok(json!({
+        "job_id":job.id,
+        "state":job.state,
+        "objective":"source-continuation/v1",
+        "automatic":true,
+        "executable_candidate":false,
+        "verified_agent_labels_present":false,
+        "learned_competence_claimed":false
+    }))
 }
 
 fn create_private_output(path: &Path) -> Result<()> {
@@ -775,6 +1009,11 @@ fn validate_catalog_header(catalog: &Catalog) -> Result<()> {
     {
         bail!("Catalog lacks bounded operator review or source entries")
     }
+    if catalog.automatic_training_approved
+        && (catalog.format_version != 2 || !catalog.automatic_acquisition_approved)
+    {
+        bail!("Automatic source pretraining requires a reviewed version-2 training opt-in")
+    }
     if catalog.format_version == 2 && catalog.sources.iter().any(|source| source.split.is_none()) {
         bail!("Version 2 catalog requires an explicit source split policy")
     }
@@ -856,6 +1095,175 @@ fn repository_family_id(supplied: Option<&str>, url: &Url) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_acquisition_sources_are_pinned_into_a_non_executable_training_job() {
+        use crate::store::evolution_acquisition_jobs::EvolutionAcquisitionJobSpec;
+        use serde_json::json;
+
+        let store = Store::in_memory().unwrap();
+        crate::store::bootstrap(&store).unwrap();
+        store
+            .ensure_skill(
+                "developer.agent",
+                "Developer source references",
+                &["rust".into()],
+            )
+            .unwrap();
+        let task = store
+            .create_task("Acquire developer source material", "standard")
+            .unwrap();
+        let gap_event_id = store
+            .event_with_id(
+                &task,
+                "capability_gap",
+                "praxis",
+                json!({"missing":["developer.agent"]}),
+            )
+            .unwrap() as i64;
+        let gap_payload: String = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload FROM events WHERE id=?1",
+                [gap_event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let gap_checksum = sha256(gap_payload.as_bytes());
+        let catalog_sha256 = "a".repeat(64);
+        let root =
+            std::env::temp_dir().join(format!("cgf-source-handoff-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let acquisition = store
+            .create_evolution_acquisition_job(EvolutionAcquisitionJobSpec {
+                task_id: task.clone(),
+                capability: "developer.agent".into(),
+                gap_event_id,
+                gap_checksum: gap_checksum.clone(),
+                catalog_path: root.join("catalog.json").to_string_lossy().into_owned(),
+                catalog_sha256: catalog_sha256.clone(),
+                output_bundle: root.join("bundle").to_string_lossy().into_owned(),
+                skill: "developer.agent".into(),
+            })
+            .unwrap();
+        let claimed = store
+            .claim_evolution_acquisition_job("test.acquisition.worker", 300)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, acquisition.id);
+        let lease_token = claimed.lease_token.unwrap();
+
+        let prepared = root.join("prepared");
+        fs::create_dir(&prepared).unwrap();
+        let source_rows = [
+            (
+                "reference",
+                "reference",
+                "Reference text for source continuation.",
+            ),
+            (
+                "validation",
+                "validation",
+                "Validation text for source continuation.",
+            ),
+            (
+                "test",
+                "test",
+                "Held-out test text for source continuation.",
+            ),
+        ];
+        let reference_bytes = serde_json::to_vec(&json!({
+            "format_version":1,
+            "sources":[{"id":"reference","body":source_rows[0].2}]
+        }))
+        .unwrap();
+        let held_out_bytes = serde_json::to_vec(&json!({
+            "validation":source_rows[1].2,
+            "test":source_rows[2].2
+        }))
+        .unwrap();
+        fs::write(prepared.join("reference-context.json"), &reference_bytes).unwrap();
+        fs::write(prepared.join("held-out.json"), &held_out_bytes).unwrap();
+        let acquisition_report = json!({
+            "untrusted_data":true,
+            "catalog_binding":{
+                "task_id":task,
+                "capability":"developer.agent",
+                "gap_event_id":gap_event_id,
+                "gap_checksum":gap_checksum,
+                "automatic_training_approved":true,
+                "catalog_sha256":catalog_sha256
+            }
+        });
+        let report = json!({
+            "format_version":3,
+            "untrusted_data":true,
+            "candidate_created":false,
+            "model_promoted":false,
+            "reference_context_sha256":sha256(&reference_bytes),
+            "held_out_sha256":sha256(&held_out_bytes),
+            "sources":source_rows.iter().map(|(id, split, body)| json!({
+                "id":id,
+                "split":split,
+                "license":"CC0-1.0",
+                "normalized_sha256":sha256(body.as_bytes()),
+                "duplicate_of":null
+            })).collect::<Vec<_>>(),
+            "acquisition":{"report_json":acquisition_report.to_string()}
+        });
+        fs::write(
+            prepared.join("report.json"),
+            serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        let families = BTreeMap::from([
+            ("reference".to_owned(), "family.reference".to_owned()),
+            ("validation".to_owned(), "family.validation".to_owned()),
+            ("test".to_owned(), "family.test".to_owned()),
+        ]);
+        let source_dir = root.join("source-pretraining");
+        let preparation_report = crate::evolution::source_pretraining::prepare(
+            &prepared,
+            &source_dir,
+            &families,
+            &acquisition.task_id,
+            &acquisition.capability,
+            gap_event_id,
+            &gap_checksum,
+            true,
+            &catalog_sha256,
+        )
+        .unwrap();
+        let training = enqueue_source_pretraining(
+            &store,
+            &acquisition.id,
+            &lease_token,
+            &catalog_sha256,
+            gap_event_id,
+            &gap_checksum,
+            &source_dir,
+            &preparation_report,
+        )
+        .unwrap();
+        let job_id = training["job_id"].as_str().unwrap();
+        let job = store.training_job(job_id).unwrap();
+        assert_eq!(training["state"], "queued");
+        assert_eq!(training["executable_candidate"], false);
+        assert_eq!(job.spec.role, "pretraining");
+        assert_eq!(job.spec.capability, "developer.agent.pretraining");
+        assert!(job.expert_requirement.is_none());
+        let splits = store.source_continuation_training_splits(job_id).unwrap();
+        let manifest: Value = serde_json::from_slice(&splits.manifest).unwrap();
+        assert_eq!(manifest["automatic_training_approved"], true);
+        assert_eq!(manifest["verified_agent_labels_present"], false);
+        assert_eq!(manifest["learned_competence_claimed"], false);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&splits.train).unwrap()["examples"][0]["source_id"],
+            "reference"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn interrupted_acquisition_staging_does_not_block_retry_publication() {
@@ -946,6 +1354,15 @@ mod tests {
         let parsed: Catalog = serde_json::from_value(approved.clone()).unwrap();
         assert!(validate_catalog_header(&parsed).is_ok());
 
+        let mut training_opted_in = approved.clone();
+        training_opted_in["automatic_training_approved"] = true.into();
+        let parsed: Catalog = serde_json::from_value(training_opted_in.clone()).unwrap();
+        assert!(validate_catalog_header(&parsed).is_ok());
+
+        training_opted_in["automatic_acquisition_approved"] = false.into();
+        let parsed: Catalog = serde_json::from_value(training_opted_in).unwrap();
+        assert!(validate_catalog_header(&parsed).is_err());
+
         let mut no_automatic_approval = approved.clone();
         no_automatic_approval["automatic_acquisition_approved"] = false.into();
         let parsed: Catalog = serde_json::from_value(no_automatic_approval).unwrap();
@@ -958,5 +1375,17 @@ mod tests {
             .remove("split");
         let parsed: Catalog = serde_json::from_value(no_declared_split).unwrap();
         assert!(validate_catalog_header(&parsed).is_err());
+    }
+
+    #[test]
+    fn source_only_acquisition_never_claims_verified_developer_episodes() {
+        let status = source_episode_conversion_status();
+        assert_eq!(status["status"], "not_created");
+        assert_eq!(status["reason_code"], "verified_agent_experience_required");
+        assert_eq!(status["source_continuation_is_developer_episode"], false);
+        assert!(status["message"]
+            .as_str()
+            .unwrap()
+            .contains("source text alone provides neither"));
     }
 }

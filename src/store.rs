@@ -14,13 +14,19 @@ use uuid::Uuid;
 #[path = "store/agent_sessions_migration_tests.rs"]
 mod agent_sessions_migration_tests;
 pub mod agent_training_traces;
+pub mod developer_episode_bindings;
 pub mod developer_experiences;
+#[cfg(test)]
+#[path = "store/document_skill_references_migration_tests.rs"]
+mod document_skill_references_migration_tests;
 pub mod evolution_acquisition_jobs;
 pub mod expert_factory;
 pub mod expert_requirements;
 pub mod graph_noesis_pairs;
 pub mod graph_outcome_evaluations;
 pub mod jev_pair_sessions;
+pub mod joint_developer_datasets;
+pub mod joint_developer_sessions;
 pub mod native_candidates;
 pub mod native_session_data;
 pub mod noesis_pair_candidates;
@@ -30,6 +36,7 @@ pub mod praxis_candidate_evaluations;
 pub mod praxis_sessions;
 #[cfg(test)]
 mod skill_inventory_tests;
+pub mod source_pretraining_datasets;
 pub mod training_jobs;
 pub mod verified_episode_lessons;
 
@@ -71,7 +78,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 42;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 52;
 
 const JEV_PAIR_SESSIONS_SCHEMA_V39: &str = r#"
 CREATE TABLE jev_pair_sessions (
@@ -1213,7 +1220,7 @@ BEFORE UPDATE ON training_jobs
 WHEN NEW.revision != OLD.revision + 1
   OR NOT (
     (OLD.state='queued' AND NEW.state IN ('running','cancelled'))
-    OR (OLD.state='running' AND NEW.state IN ('checkpointed','interrupted','completed','failed','cancelled'))
+    OR (OLD.state='running' AND NEW.state IN ('running','checkpointed','interrupted','completed','failed','cancelled'))
     OR (OLD.state='checkpointed' AND NEW.state IN ('running','failed','cancelled'))
     OR (OLD.state='interrupted' AND NEW.state IN ('running','failed','cancelled'))
   )
@@ -1274,7 +1281,7 @@ BEFORE UPDATE ON training_jobs
 WHEN NEW.revision != OLD.revision + 1
   OR NOT (
     (OLD.state='queued' AND NEW.state IN ('running','cancelled'))
-    OR (OLD.state='running' AND NEW.state IN ('checkpointed','interrupted','completed','failed','cancelled'))
+    OR (OLD.state='running' AND NEW.state IN ('running','checkpointed','interrupted','completed','failed','cancelled'))
     OR (OLD.state='checkpointed' AND NEW.state IN ('running','completed','failed','cancelled'))
     OR (OLD.state='interrupted' AND NEW.state IN ('running','failed','cancelled'))
   )
@@ -2218,6 +2225,448 @@ impl Store {
                 tx.pragma_update(None, "user_version", 42)?;
             }
         }
+        if version < 43 {
+            let schema_objects: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='joint_developer_sessions'),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='joint_developer_sessions_status_updated'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('joint_developer_sessions_quota','joint_developer_sessions_update_quota'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0) | (1, 1, 2)),
+                "Joint developer session migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE joint_developer_sessions (
+                        id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+                        identity_json TEXT NOT NULL CHECK(length(CAST(identity_json AS BLOB)) BETWEEN 2 AND 8192),
+                        state_json TEXT CHECK(state_json IS NULL OR length(CAST(state_json AS BLOB)) BETWEEN 2 AND 2097152),
+                        turn INTEGER NOT NULL CHECK(turn BETWEEN 0 AND 4096),
+                        revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 1000000),
+                        steps INTEGER NOT NULL CHECK(steps BETWEEN 0 AND 64),
+                        status TEXT NOT NULL CHECK(status IN ('active','running','interrupted','closed')),
+                        created REAL NOT NULL,
+                        updated REAL NOT NULL
+                    );
+                    CREATE INDEX joint_developer_sessions_status_updated ON joint_developer_sessions(status,updated);
+                    CREATE TRIGGER joint_developer_sessions_quota BEFORE INSERT ON joint_developer_sessions
+                    WHEN (SELECT count(*) FROM joint_developer_sessions)>=4096
+                      OR (SELECT coalesce(sum(length(identity_json)+coalesce(length(state_json),0)),0) FROM joint_developer_sessions)+length(NEW.identity_json)+coalesce(length(NEW.state_json),0)>67108864
+                    BEGIN SELECT RAISE(ABORT,'Joint developer session capacity exhausted'); END;
+                    CREATE TRIGGER joint_developer_sessions_update_quota BEFORE UPDATE OF identity_json,state_json ON joint_developer_sessions
+                    WHEN (SELECT coalesce(sum(length(identity_json)+coalesce(length(state_json),0)),0) FROM joint_developer_sessions)-length(OLD.identity_json)-coalesce(length(OLD.state_json),0)+length(NEW.identity_json)+coalesce(length(NEW.state_json),0)>67108864
+                    BEGIN SELECT RAISE(ABORT,'Joint developer session capacity exhausted'); END;
+                    PRAGMA user_version=43;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 43)?;
+            }
+        }
+        if version < 44 {
+            let schema_objects: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='joint_developer_episode_datasets'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('joint_developer_episode_datasets_quota','joint_developer_episode_datasets_no_update','joint_developer_episode_datasets_no_delete')),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='joint_developer_episode_datasets_created')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0) | (1, 3, 1)),
+                "Joint developer dataset migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE joint_developer_episode_datasets (
+                        job_id TEXT PRIMARY KEY REFERENCES training_jobs(id) ON DELETE RESTRICT,
+                        train_json BLOB NOT NULL CHECK(length(train_json) BETWEEN 2 AND 67108864),
+                        validation_json BLOB NOT NULL CHECK(length(validation_json) BETWEEN 2 AND 67108864),
+                        test_json BLOB NOT NULL CHECK(length(test_json) BETWEEN 2 AND 67108864),
+                        manifest_json BLOB NOT NULL CHECK(length(manifest_json) BETWEEN 2 AND 1048576),
+                        train_sha256 TEXT NOT NULL CHECK(length(train_sha256)=64 AND train_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        validation_sha256 TEXT NOT NULL CHECK(length(validation_sha256)=64 AND validation_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        test_sha256 TEXT NOT NULL CHECK(length(test_sha256)=64 AND test_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64 AND manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        train_episodes INTEGER NOT NULL CHECK(train_episodes BETWEEN 1 AND 10000),
+                        validation_episodes INTEGER NOT NULL CHECK(validation_episodes BETWEEN 1 AND 10000),
+                        test_episodes INTEGER NOT NULL CHECK(test_episodes BETWEEN 1 AND 10000),
+                        repository_counts_json TEXT NOT NULL CHECK(length(CAST(repository_counts_json AS BLOB)) BETWEEN 2 AND 1048576),
+                        created REAL NOT NULL
+                    );
+                    CREATE INDEX joint_developer_episode_datasets_created ON joint_developer_episode_datasets(created,job_id);
+                    CREATE TRIGGER joint_developer_episode_datasets_quota BEFORE INSERT ON joint_developer_episode_datasets
+                    WHEN (SELECT count(*) FROM joint_developer_episode_datasets)>=1024
+                      OR (SELECT coalesce(sum(length(train_json)+length(validation_json)+length(test_json)+length(manifest_json)+length(repository_counts_json)),0) FROM joint_developer_episode_datasets)
+                        +length(NEW.train_json)+length(NEW.validation_json)+length(NEW.test_json)+length(NEW.manifest_json)+length(NEW.repository_counts_json)>268435456
+                    BEGIN SELECT RAISE(ABORT,'Joint developer dataset capacity exhausted'); END;
+                    CREATE TRIGGER joint_developer_episode_datasets_no_update BEFORE UPDATE ON joint_developer_episode_datasets
+                    BEGIN SELECT RAISE(ABORT,'Joint developer dataset snapshots are immutable'); END;
+                    CREATE TRIGGER joint_developer_episode_datasets_no_delete BEFORE DELETE ON joint_developer_episode_datasets
+                    BEGIN SELECT RAISE(ABORT,'Joint developer dataset snapshots are immutable'); END;
+                    PRAGMA user_version=44;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 44)?;
+            }
+        }
+        if version < 45 {
+            let trigger_count: i64 = tx.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name='training_jobs_revision_guard'",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(trigger_count == 1, "Training job revision guard is missing");
+            tx.execute_batch(
+                "DROP TRIGGER training_jobs_revision_guard;
+                 CREATE TRIGGER training_jobs_revision_guard
+                 BEFORE UPDATE ON training_jobs
+                 WHEN NEW.revision != OLD.revision + 1
+                   OR NOT (
+                     (OLD.state='queued' AND NEW.state IN ('running','cancelled'))
+                     OR (OLD.state='running' AND NEW.state IN ('running','checkpointed','interrupted','completed','failed','cancelled'))
+                     OR (OLD.state='checkpointed' AND NEW.state IN ('running','completed','failed','cancelled'))
+                     OR (OLD.state='interrupted' AND NEW.state IN ('running','failed','cancelled'))
+                   )
+                 BEGIN SELECT RAISE(ABORT,'invalid training job transition'); END;",
+            )?;
+            tx.pragma_update(None, "user_version", 45)?;
+        }
+        if version < 46 {
+            let schema_objects: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='source_continuation_datasets'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('source_continuation_datasets_quota','source_continuation_datasets_no_update','source_continuation_datasets_no_delete')),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='source_continuation_datasets_created')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0) | (1, 3, 1)),
+                "Source continuation dataset migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE source_continuation_datasets (
+                        acquisition_job_id TEXT PRIMARY KEY REFERENCES evolution_acquisition_jobs(id) ON DELETE RESTRICT,
+                        job_id TEXT NOT NULL UNIQUE REFERENCES training_jobs(id) ON DELETE RESTRICT,
+                        catalog_sha256 TEXT NOT NULL CHECK(length(catalog_sha256)=64 AND catalog_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        gap_event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE RESTRICT,
+                        gap_checksum TEXT NOT NULL CHECK(length(gap_checksum)=64 AND gap_checksum NOT GLOB '*[^0-9a-f]*'),
+                        train_json BLOB NOT NULL CHECK(length(train_json) BETWEEN 2 AND 67108864),
+                        validation_json BLOB NOT NULL CHECK(length(validation_json) BETWEEN 2 AND 67108864),
+                        test_json BLOB NOT NULL CHECK(length(test_json) BETWEEN 2 AND 67108864),
+                        manifest_json BLOB NOT NULL CHECK(length(manifest_json) BETWEEN 2 AND 1048576),
+                        train_sha256 TEXT NOT NULL CHECK(length(train_sha256)=64 AND train_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        validation_sha256 TEXT NOT NULL CHECK(length(validation_sha256)=64 AND validation_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        test_sha256 TEXT NOT NULL CHECK(length(test_sha256)=64 AND test_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64 AND manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        train_examples INTEGER NOT NULL CHECK(train_examples BETWEEN 1 AND 100000),
+                        validation_examples INTEGER NOT NULL CHECK(validation_examples BETWEEN 1 AND 100000),
+                        test_examples INTEGER NOT NULL CHECK(test_examples BETWEEN 1 AND 100000),
+                        created REAL NOT NULL
+                    );
+                    CREATE INDEX source_continuation_datasets_created ON source_continuation_datasets(created,job_id);
+                    CREATE TRIGGER source_continuation_datasets_quota BEFORE INSERT ON source_continuation_datasets
+                    WHEN (SELECT count(*) FROM source_continuation_datasets)>=1024
+                      OR (SELECT coalesce(sum(length(train_json)+length(validation_json)+length(test_json)+length(manifest_json)),0) FROM source_continuation_datasets)
+                        +length(NEW.train_json)+length(NEW.validation_json)+length(NEW.test_json)+length(NEW.manifest_json)>67108864
+                    BEGIN SELECT RAISE(ABORT,'Source continuation dataset capacity exhausted'); END;
+                    CREATE TRIGGER source_continuation_datasets_no_update BEFORE UPDATE ON source_continuation_datasets
+                    BEGIN SELECT RAISE(ABORT,'Source continuation dataset snapshots are immutable'); END;
+                    CREATE TRIGGER source_continuation_datasets_no_delete BEFORE DELETE ON source_continuation_datasets
+                    BEGIN SELECT RAISE(ABORT,'Source continuation dataset snapshots are immutable'); END;
+                    PRAGMA user_version=46;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 46)?;
+            }
+        }
+        if version < 47 {
+            let schema_objects: (i64, i64, i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='developer_episode_bindings'),(SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='developer_episode_binding_revocations'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('developer_episode_bindings_quota','developer_episode_bindings_no_update','developer_episode_bindings_no_delete','developer_episode_binding_revocations_no_update','developer_episode_binding_revocations_no_delete')),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='developer_episode_bindings_task_acquisition'),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='developer_episode_binding_revocations_binding')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0, 0, 0) | (1, 1, 5, 1, 1)),
+                "Curated developer episode binding migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE developer_episode_bindings (
+                        id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+                        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+                        acquisition_job_id TEXT NOT NULL REFERENCES evolution_acquisition_jobs(id) ON DELETE RESTRICT,
+                        binding_json BLOB NOT NULL CHECK(length(binding_json) BETWEEN 2 AND 16384),
+                        binding_sha256 TEXT NOT NULL CHECK(length(binding_sha256)=64 AND binding_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        prepared_report_sha256 TEXT NOT NULL CHECK(length(prepared_report_sha256)=64 AND prepared_report_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        reference_context_sha256 TEXT NOT NULL CHECK(length(reference_context_sha256)=64 AND reference_context_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        catalog_sha256 TEXT NOT NULL CHECK(length(catalog_sha256)=64 AND catalog_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        reviewer TEXT NOT NULL CHECK(length(CAST(reviewer AS BLOB)) BETWEEN 1 AND 100),
+                        created REAL NOT NULL,
+                        UNIQUE(task_id,acquisition_job_id)
+                    );
+                    CREATE INDEX developer_episode_bindings_task_acquisition ON developer_episode_bindings(task_id,acquisition_job_id,created);
+                    CREATE TRIGGER developer_episode_bindings_quota BEFORE INSERT ON developer_episode_bindings
+                    WHEN (SELECT count(*) FROM developer_episode_bindings)>=4096
+                      OR (SELECT coalesce(sum(length(binding_json)),0) FROM developer_episode_bindings)+length(NEW.binding_json)>16777216
+                    BEGIN SELECT RAISE(ABORT,'Curated developer episode binding capacity exhausted'); END;
+                    CREATE TRIGGER developer_episode_bindings_no_update BEFORE UPDATE ON developer_episode_bindings
+                    BEGIN SELECT RAISE(ABORT,'Curated developer episode bindings are immutable'); END;
+                    CREATE TRIGGER developer_episode_bindings_no_delete BEFORE DELETE ON developer_episode_bindings
+                    BEGIN SELECT RAISE(ABORT,'Curated developer episode bindings are retained'); END;
+                    CREATE TABLE developer_episode_binding_revocations (
+                        id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+                        binding_id TEXT NOT NULL UNIQUE REFERENCES developer_episode_bindings(id) ON DELETE RESTRICT,
+                        reviewer TEXT NOT NULL CHECK(length(CAST(reviewer AS BLOB)) BETWEEN 1 AND 100),
+                        reason_code TEXT NOT NULL CHECK(length(CAST(reason_code AS BLOB)) BETWEEN 1 AND 64),
+                        created REAL NOT NULL
+                    );
+                    CREATE INDEX developer_episode_binding_revocations_binding ON developer_episode_binding_revocations(binding_id,created);
+                    CREATE TRIGGER developer_episode_binding_revocations_no_update BEFORE UPDATE ON developer_episode_binding_revocations
+                    BEGIN SELECT RAISE(ABORT,'Curated developer episode revocations are immutable'); END;
+                    CREATE TRIGGER developer_episode_binding_revocations_no_delete BEFORE DELETE ON developer_episode_binding_revocations
+                    BEGIN SELECT RAISE(ABORT,'Curated developer episode revocations are retained'); END;
+                    PRAGMA user_version=47;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 47)?;
+            }
+        }
+        if version < 48 {
+            let schema_objects: (i64, i64, i64, i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='joint_developer_candidate_evaluation_receipts'),(SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='joint_developer_candidate_evaluation_events'),(SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='joint_developer_candidate_selection_evaluations'),(SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='joint_developer_candidate_selection_legacy'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('joint_developer_candidate_evaluation_receipts_quota','joint_developer_candidate_evaluation_receipts_no_update','joint_developer_candidate_evaluation_receipts_no_delete','joint_developer_candidate_evaluation_events_no_update','joint_developer_candidate_evaluation_events_no_delete','joint_developer_candidate_selection_evaluations_no_update','joint_developer_candidate_selection_evaluations_no_delete','joint_developer_candidate_selection_legacy_no_update','joint_developer_candidate_selection_legacy_no_delete')),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='joint_developer_candidate_evaluation_receipts_candidate')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0, 0, 0, 0) | (1, 1, 1, 1, 9, 1)),
+                "Joint developer evaluation receipt migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0, 0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE joint_developer_candidate_evaluation_receipts (
+                        id TEXT PRIMARY KEY CHECK(length(CAST(id AS BLOB))=36),
+                        candidate_id TEXT NOT NULL REFERENCES native_model_candidates(id) ON DELETE RESTRICT,
+                        candidate_version INTEGER NOT NULL CHECK(candidate_version BETWEEN 1 AND 1000000),
+                        candidate_artifact_sha256 TEXT NOT NULL CHECK(length(candidate_artifact_sha256)=64 AND candidate_artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        baseline_candidate_id TEXT NOT NULL REFERENCES native_model_candidates(id) ON DELETE RESTRICT,
+                        baseline_candidate_version INTEGER NOT NULL CHECK(baseline_candidate_version BETWEEN 1 AND 1000000),
+                        baseline_artifact_sha256 TEXT NOT NULL CHECK(length(baseline_artifact_sha256)=64 AND baseline_artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        evaluator_sha256 TEXT NOT NULL CHECK(length(evaluator_sha256)=64 AND evaluator_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        dataset_sha256 TEXT NOT NULL CHECK(length(dataset_sha256)=64 AND dataset_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        split_manifest_sha256 TEXT NOT NULL CHECK(length(split_manifest_sha256)=64 AND split_manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        report_sha256 TEXT NOT NULL CHECK(length(report_sha256)=64 AND report_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        report_bytes BLOB NOT NULL CHECK(length(report_bytes) BETWEEN 1 AND 2000000),
+                        device TEXT NOT NULL CHECK(device='cpu'),
+                        comparison_mode TEXT NOT NULL CHECK(comparison_mode IN ('bootstrap','incumbent')),
+                        passed INTEGER NOT NULL CHECK(passed IN (0,1)),
+                        independent_evaluation INTEGER NOT NULL CHECK(independent_evaluation=0),
+                        created REAL NOT NULL,
+                        CHECK(candidate_id<>baseline_candidate_id),
+                        UNIQUE(candidate_id,baseline_candidate_id,report_sha256)
+                    );
+                    CREATE INDEX joint_developer_candidate_evaluation_receipts_candidate
+                      ON joint_developer_candidate_evaluation_receipts(candidate_id,created,id);
+                    CREATE TRIGGER joint_developer_candidate_evaluation_receipts_quota BEFORE INSERT ON joint_developer_candidate_evaluation_receipts
+                    WHEN (SELECT count(*) FROM joint_developer_candidate_evaluation_receipts)>=4096
+                      OR (SELECT coalesce(sum(length(report_bytes)),0) FROM joint_developer_candidate_evaluation_receipts)+length(NEW.report_bytes)>64000000
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation receipt capacity exhausted'); END;
+                    CREATE TRIGGER joint_developer_candidate_evaluation_receipts_no_update BEFORE UPDATE ON joint_developer_candidate_evaluation_receipts
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation receipts are append-only'); END;
+                    CREATE TRIGGER joint_developer_candidate_evaluation_receipts_no_delete BEFORE DELETE ON joint_developer_candidate_evaluation_receipts
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation receipts are retained'); END;
+                    CREATE TABLE joint_developer_candidate_evaluation_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        evaluation_id TEXT NOT NULL REFERENCES joint_developer_candidate_evaluation_receipts(id) ON DELETE RESTRICT,
+                        kind TEXT NOT NULL CHECK(kind='evaluation_recorded'),
+                        payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB)) BETWEEN 2 AND 4096),
+                        created REAL NOT NULL
+                    );
+                    CREATE TRIGGER joint_developer_candidate_evaluation_events_no_update BEFORE UPDATE ON joint_developer_candidate_evaluation_events
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation events are append-only'); END;
+                    CREATE TRIGGER joint_developer_candidate_evaluation_events_no_delete BEFORE DELETE ON joint_developer_candidate_evaluation_events
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation events are retained'); END;
+                    CREATE TABLE joint_developer_candidate_selection_evaluations (
+                        selection_id TEXT PRIMARY KEY REFERENCES native_model_selections(id) ON DELETE RESTRICT,
+                        evaluation_id TEXT NOT NULL REFERENCES joint_developer_candidate_evaluation_receipts(id) ON DELETE RESTRICT,
+                        created REAL NOT NULL
+                    );
+                    CREATE TRIGGER joint_developer_candidate_selection_evaluations_no_update BEFORE UPDATE ON joint_developer_candidate_selection_evaluations
+                    BEGIN SELECT RAISE(ABORT,'Joint developer selection receipt pins are immutable'); END;
+                    CREATE TRIGGER joint_developer_candidate_selection_evaluations_no_delete BEFORE DELETE ON joint_developer_candidate_selection_evaluations
+                    BEGIN SELECT RAISE(ABORT,'Joint developer selection receipt pins are retained'); END;
+                    CREATE TABLE joint_developer_candidate_selection_legacy (
+                        selection_id TEXT PRIMARY KEY REFERENCES native_model_selections(id) ON DELETE RESTRICT,
+                        compatibility_reason TEXT NOT NULL CHECK(compatibility_reason='pre_v48_exact_selection_preserved'),
+                        recorded REAL NOT NULL
+                    );
+                    INSERT INTO joint_developer_candidate_selection_legacy(selection_id,compatibility_reason,recorded)
+                      SELECT id,'pre_v48_exact_selection_preserved',created FROM native_model_selections
+                      WHERE capability='developer.agent' AND role='expert';
+                    CREATE TRIGGER joint_developer_candidate_selection_legacy_no_update BEFORE UPDATE ON joint_developer_candidate_selection_legacy
+                    BEGIN SELECT RAISE(ABORT,'Legacy joint developer selection records are immutable'); END;
+                    CREATE TRIGGER joint_developer_candidate_selection_legacy_no_delete BEFORE DELETE ON joint_developer_candidate_selection_legacy
+                    BEGIN SELECT RAISE(ABORT,'Legacy joint developer selection records are retained'); END;
+                    PRAGMA user_version=48;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 48)?;
+            }
+        }
+        if version < 49 {
+            let schema_objects: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='developer_episode_assembly_watermarks'),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='developer_episode_assembly_watermarks_profile'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('developer_episode_assembly_watermarks_quota','developer_episode_assembly_watermarks_no_update','developer_episode_assembly_watermarks_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0) | (1, 1, 3)),
+                "Developer episode assembly watermark migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE developer_episode_assembly_watermarks (
+                        profile_sha256 TEXT NOT NULL CHECK(length(profile_sha256)=64 AND profile_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        generation INTEGER NOT NULL CHECK(generation BETWEEN 1 AND 1000000),
+                        cursor_created REAL NOT NULL,
+                        cursor_binding_id TEXT NOT NULL REFERENCES developer_episode_bindings(id) ON DELETE RESTRICT CHECK(length(CAST(cursor_binding_id AS BLOB))=36),
+                        job_id TEXT NOT NULL REFERENCES training_jobs(id) ON DELETE RESTRICT CHECK(length(CAST(job_id AS BLOB))=36),
+                        spec_sha256 TEXT NOT NULL CHECK(length(spec_sha256)=64 AND spec_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        dataset_sha256 TEXT NOT NULL CHECK(length(dataset_sha256)=64 AND dataset_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        created REAL NOT NULL,
+                        PRIMARY KEY(profile_sha256,generation),
+                        UNIQUE(profile_sha256,cursor_created,cursor_binding_id)
+                    );
+                    CREATE INDEX developer_episode_assembly_watermarks_profile ON developer_episode_assembly_watermarks(profile_sha256,generation DESC);
+                    CREATE TRIGGER developer_episode_assembly_watermarks_quota BEFORE INSERT ON developer_episode_assembly_watermarks
+                    WHEN (SELECT count(*) FROM developer_episode_assembly_watermarks)>=10000
+                    BEGIN SELECT RAISE(ABORT,'Developer episode assembly watermark capacity exhausted'); END;
+                    CREATE TRIGGER developer_episode_assembly_watermarks_no_update BEFORE UPDATE ON developer_episode_assembly_watermarks
+                    BEGIN SELECT RAISE(ABORT,'Developer episode assembly watermarks are immutable'); END;
+                    CREATE TRIGGER developer_episode_assembly_watermarks_no_delete BEFORE DELETE ON developer_episode_assembly_watermarks
+                    BEGIN SELECT RAISE(ABORT,'Developer episode assembly watermarks are retained'); END;
+                    PRAGMA user_version=49;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 49)?;
+            }
+        }
+        if version < 50 {
+            let schema_objects: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='native_model_candidate_lineage'),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='native_model_candidate_lineage_parent'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('native_model_candidate_lineage_quota','native_model_candidate_lineage_no_update','native_model_candidate_lineage_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0) | (1, 1, 3)),
+                "Native candidate lineage migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE native_model_candidate_lineage (
+                        child_id TEXT NOT NULL REFERENCES native_model_candidates(id) ON DELETE RESTRICT CHECK(length(CAST(child_id AS BLOB))=36),
+                        parent_id TEXT NOT NULL CHECK(length(CAST(parent_id AS BLOB))=36),
+                        parent_version INTEGER NOT NULL CHECK(parent_version BETWEEN 1 AND 1000000),
+                        parent_artifact_sha256 TEXT NOT NULL CHECK(length(parent_artifact_sha256)=64 AND parent_artifact_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        derivation_kind TEXT NOT NULL CHECK(derivation_kind IN ('specialization','fine_tuning','distillation','merge')),
+                        created REAL NOT NULL,
+                        PRIMARY KEY(child_id,parent_id),
+                        CHECK(child_id<>parent_id),
+                        FOREIGN KEY(parent_id,parent_version,parent_artifact_sha256)
+                          REFERENCES native_model_candidates(id,version,artifact_sha256) ON DELETE RESTRICT
+                    );
+                    CREATE INDEX native_model_candidate_lineage_parent
+                      ON native_model_candidate_lineage(parent_id,parent_version,parent_artifact_sha256);
+                    CREATE TRIGGER native_model_candidate_lineage_quota BEFORE INSERT ON native_model_candidate_lineage
+                    WHEN (SELECT count(*) FROM native_model_candidate_lineage)>=4096
+                    BEGIN SELECT RAISE(ABORT,'native model candidate lineage capacity exhausted'); END;
+                    CREATE TRIGGER native_model_candidate_lineage_no_update BEFORE UPDATE ON native_model_candidate_lineage BEGIN
+                      SELECT RAISE(ABORT,'native candidate lineage is immutable');
+                    END;
+                    CREATE TRIGGER native_model_candidate_lineage_no_delete BEFORE DELETE ON native_model_candidate_lineage BEGIN
+                      SELECT RAISE(ABORT,'native candidate lineage is retained');
+                    END;
+                    PRAGMA user_version=50;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 50)?;
+            }
+        }
+        if version < 51 {
+            let schema_objects: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='document_skill_references'),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='document_skill_references_skill'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('document_skill_references_quota','document_skill_references_no_update','document_skill_references_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0) | (1, 1, 3)),
+                "Document skill-reference migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE document_skill_references (
+                        document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE RESTRICT,
+                        skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE RESTRICT,
+                        title TEXT NOT NULL CHECK(length(CAST(title AS BLOB)) BETWEEN 1 AND 500),
+                        source TEXT NOT NULL CHECK(length(CAST(source AS BLOB)) BETWEEN 1 AND 1000),
+                        license TEXT NOT NULL CHECK(length(CAST(license AS BLOB)) BETWEEN 1 AND 128),
+                        PRIMARY KEY(document_id,skill_id)
+                    );
+                    CREATE INDEX document_skill_references_skill
+                      ON document_skill_references(skill_id,document_id);
+                    CREATE TRIGGER document_skill_references_quota BEFORE INSERT ON document_skill_references
+                    WHEN (SELECT count(*) FROM document_skill_references)>=100000
+                      OR (SELECT coalesce(sum(length(title)+length(source)+length(license)),0) FROM document_skill_references)
+                         +length(NEW.title)+length(NEW.source)+length(NEW.license)>64000000
+                    BEGIN SELECT RAISE(ABORT,'Document skill-reference capacity exhausted'); END;
+                    CREATE TRIGGER document_skill_references_no_update BEFORE UPDATE ON document_skill_references
+                    BEGIN SELECT RAISE(ABORT,'Document skill references are immutable'); END;
+                    CREATE TRIGGER document_skill_references_no_delete BEFORE DELETE ON document_skill_references
+                    BEGIN SELECT RAISE(ABORT,'Document skill references are retained'); END;
+                    INSERT INTO document_skill_references(document_id,skill_id,title,source,license)
+                      SELECT id,skill_id,title,source,license FROM documents;
+                    PRAGMA user_version=51;",
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT OR IGNORE INTO document_skill_references(document_id,skill_id,title,source,license)
+                     SELECT id,skill_id,title,source,license FROM documents",
+                    [],
+                )?;
+                tx.pragma_update(None, "user_version", 51)?;
+            }
+        }
+        if version < 52 {
+            let schema_objects: (i64, i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='native_model_candidate_dispositions'),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='native_model_candidate_dispositions_kind'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('native_model_candidate_dispositions_quota','native_model_candidate_dispositions_no_update','native_model_candidate_dispositions_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0, 0) | (1, 1, 3)),
+                "Native candidate disposition migration is partially applied"
+            );
+            if schema_objects == (0, 0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE native_model_candidate_dispositions (
+                        candidate_id TEXT PRIMARY KEY REFERENCES native_model_candidates(id) ON DELETE RESTRICT,
+                        disposition TEXT NOT NULL CHECK(disposition IN ('rejected','retired')),
+                        reason TEXT NOT NULL CHECK(length(CAST(reason AS BLOB)) BETWEEN 1 AND 512),
+                        authorized_by TEXT NOT NULL CHECK(authorized_by='human-cli'),
+                        created REAL NOT NULL
+                    );
+                    CREATE INDEX native_model_candidate_dispositions_kind
+                      ON native_model_candidate_dispositions(disposition,created,candidate_id);
+                    CREATE TRIGGER native_model_candidate_dispositions_quota BEFORE INSERT ON native_model_candidate_dispositions
+                    WHEN (SELECT count(*) FROM native_model_candidate_dispositions)>=4096
+                    BEGIN SELECT RAISE(ABORT,'native candidate disposition capacity exhausted'); END;
+                    CREATE TRIGGER native_model_candidate_dispositions_no_update BEFORE UPDATE ON native_model_candidate_dispositions BEGIN
+                      SELECT RAISE(ABORT,'native candidate dispositions are immutable');
+                    END;
+                    CREATE TRIGGER native_model_candidate_dispositions_no_delete BEFORE DELETE ON native_model_candidate_dispositions BEGIN
+                      SELECT RAISE(ABORT,'native candidate dispositions are retained');
+                    END;
+                    PRAGMA user_version=52;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 52)?;
+            }
+        }
         tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
@@ -3113,19 +3562,66 @@ impl Store {
         {
             bail!("Document exceeds metadata or content bounds")
         }
-        let result = self.lock()?.execute(
-            "INSERT OR IGNORE INTO documents VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                doc.id,
-                doc.skill_id,
-                doc.title,
-                doc.body,
-                doc.source,
-                doc.license,
-                sha256(doc.body.as_bytes())
-            ],
-        )?;
-        Ok(result != 0)
+        let mut db = self.lock()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (associated, _) = Self::add_document_tx(&tx, doc)?;
+        tx.commit()?;
+        Ok(associated)
+    }
+
+    /// Insert or reuse one content-addressed document and attach immutable
+    /// per-skill provenance. The document body is stored and indexed only once
+    /// even when the same reviewed source applies to multiple skills.
+    pub(crate) fn add_document_tx(
+        tx: &rusqlite::Transaction<'_>,
+        doc: &Document,
+    ) -> Result<(bool, String)> {
+        crate::security::validate_provenance(&doc.source, &doc.license)?;
+        if doc.body.trim().is_empty()
+            || doc.body.len() > 256_000
+            || doc.title.is_empty()
+            || doc.title.len() > 500
+            || doc.source.is_empty()
+            || doc.source.len() > 1000
+            || doc.license.is_empty()
+            || doc.license.len() > 128
+        {
+            bail!("Document exceeds metadata or content bounds")
+        }
+        let content_hash = sha256(doc.body.as_bytes());
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id,body FROM documents WHERE sha256=?1",
+                [&content_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let document_id = if let Some((id, body)) = existing {
+            if body != doc.body || sha256(body.as_bytes()) != content_hash {
+                bail!("Stored document failed content-addressed integrity verification")
+            }
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO documents VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    doc.id,
+                    doc.skill_id,
+                    doc.title,
+                    doc.body,
+                    doc.source,
+                    doc.license,
+                    content_hash
+                ],
+            )?;
+            doc.id.clone()
+        };
+        let associated = tx.execute(
+            "INSERT OR IGNORE INTO document_skill_references(document_id,skill_id,title,source,license)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![document_id, doc.skill_id, doc.title, doc.source, doc.license],
+        )? != 0;
+        Ok((associated, document_id))
     }
     pub fn search(&self, query: &str, skill: Option<&str>, limit: usize) -> Result<Vec<Document>> {
         let db = self.lock()?;
@@ -3230,15 +3726,21 @@ impl Store {
             return Ok(Vec::new());
         }
         let match_query = tokens.join(" OR ");
-        let statement = "SELECT d.id,d.skill_id,d.title,d.body,d.source,d.license,d.sha256 \
+        let statement = "SELECT d.id,ds.skill_id,ds.title,d.body,ds.source,ds.license,d.sha256 \
            FROM document_index JOIN documents d ON d.rowid=document_index.rowid \
-           WHERE document_index MATCH ?1 AND (?2 IS NULL OR d.skill_id=?2) \
-           AND EXISTS(SELECT 1 FROM skills enabled_skill WHERE enabled_skill.id=d.skill_id AND enabled_skill.enabled=1) \
-           AND (?4=1 OR NOT EXISTS(SELECT 1 FROM candidate_documents memory_cd WHERE memory_cd.document_id=d.id)) \
-           AND (NOT EXISTS(SELECT 1 FROM candidate_documents cd WHERE cd.document_id=d.id) \
+           JOIN document_skill_references ds ON ds.document_id=d.id \
+           WHERE document_index MATCH ?1 AND (?2 IS NULL OR ds.skill_id=?2) \
+           AND EXISTS(SELECT 1 FROM skills enabled_skill WHERE enabled_skill.id=ds.skill_id AND enabled_skill.enabled=1) \
+           AND (?2 IS NOT NULL OR ds.skill_id=(SELECT min(global_ref.skill_id) FROM document_skill_references global_ref \
+                JOIN skills global_skill ON global_skill.id=global_ref.skill_id AND global_skill.enabled=1 \
+                WHERE global_ref.document_id=d.id)) \
+           AND (?4=1 OR NOT EXISTS(SELECT 1 FROM candidate_documents memory_cd JOIN candidates memory_c ON memory_c.id=memory_cd.candidate_id \
+                WHERE memory_cd.document_id=d.id AND memory_c.skill_id=ds.skill_id)) \
+           AND (NOT EXISTS(SELECT 1 FROM candidate_documents cd JOIN candidates candidate ON candidate.id=cd.candidate_id \
+                    WHERE cd.document_id=d.id AND candidate.skill_id=ds.skill_id) \
                 OR EXISTS(SELECT 1 FROM candidate_documents cd JOIN candidates c ON c.id=cd.candidate_id \
                     JOIN skills s ON s.id=c.skill_id WHERE cd.document_id=d.id \
-                    AND c.status='approved' AND c.version=s.active_version)) \
+                    AND c.skill_id=ds.skill_id AND c.status='approved' AND c.version=s.active_version)) \
            ORDER BY bm25(document_index) LIMIT ?3";
         let mut stmt = db.prepare(statement)?;
         let rows = stmt
@@ -3623,29 +4125,24 @@ impl Store {
                 }
             }
         }
-        tx.execute(
-            "INSERT OR IGNORE INTO documents VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                Uuid::new_v4().to_string(),
-                candidate.skill_id,
-                Path::new(&candidate.artifact)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("artifact"),
-                body,
-                candidate.source,
-                candidate.license,
-                candidate.checksum
-            ],
+        let candidate_document = Document {
+            id: Uuid::new_v4().to_string(),
+            skill_id: candidate.skill_id.clone(),
+            title: Path::new(&candidate.artifact)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("artifact")
+                .to_owned(),
+            body: body.to_owned(),
+            source: candidate.source.clone(),
+            license: candidate.license.clone(),
+        };
+        let (_, document_id) = Self::add_document_tx(&tx, &candidate_document)?;
+        let stored_body: String = tx.query_row(
+            "SELECT body FROM documents WHERE id=?1",
+            [&document_id],
+            |row| row.get(0),
         )?;
-        let (document_id, document_skill, stored_body): (String, String, String) = tx.query_row(
-            "SELECT id,skill_id,body FROM documents WHERE sha256=?1",
-            [&candidate.checksum],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        if document_skill != candidate.skill_id {
-            bail!("Document hash belongs to another skill")
-        }
         if sha256(stored_body.as_bytes()) != candidate.checksum {
             bail!("Stored document failed integrity verification")
         }
@@ -3780,6 +4277,138 @@ pub fn route(skills: &[Skill], query: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_forty_nine_adds_immutable_episode_assembly_watermarks_on_upgrade() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        let task = store.create_task("migration fixture", "fast").unwrap();
+        drop(store);
+
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER developer_episode_assembly_watermarks_no_delete;
+             DROP TRIGGER developer_episode_assembly_watermarks_no_update;
+             DROP TRIGGER developer_episode_assembly_watermarks_quota;
+             DROP INDEX developer_episode_assembly_watermarks_profile;
+             DROP TABLE developer_episode_assembly_watermarks;
+             PRAGMA user_version=48;",
+        )
+        .unwrap();
+        drop(db);
+
+        let upgraded = Store::open(&path).unwrap();
+        assert!(upgraded.task(&task).is_ok());
+        let db = upgraded.lock().unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        let schema_objects: (i64, i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='developer_episode_assembly_watermarks'),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='developer_episode_assembly_watermarks_profile'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('developer_episode_assembly_watermarks_quota','developer_episode_assembly_watermarks_no_update','developer_episode_assembly_watermarks_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(schema_objects, (1, 1, 3));
+        drop(db);
+        drop(upgraded);
+        let read_only = Store::open_existing_read_only(&path).unwrap();
+        assert!(read_only.task(&task).is_ok());
+        drop(read_only);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_forty_nine_rejects_partially_applied_watermark_schema() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP INDEX developer_episode_assembly_watermarks_profile;
+             PRAGMA user_version=48;",
+        )
+        .unwrap();
+        drop(db);
+        assert!(Store::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            48
+        );
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_fifty_adds_immutable_native_candidate_lineage_on_upgrade() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        let task = store
+            .create_task("lineage migration fixture", "fast")
+            .unwrap();
+        drop(store);
+
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER native_model_candidate_lineage_no_delete;
+             DROP TRIGGER native_model_candidate_lineage_no_update;
+             DROP TRIGGER native_model_candidate_lineage_quota;
+             DROP INDEX native_model_candidate_lineage_parent;
+             DROP TABLE native_model_candidate_lineage;
+             PRAGMA user_version=49;",
+        )
+        .unwrap();
+        drop(db);
+
+        let upgraded = Store::open(&path).unwrap();
+        assert!(upgraded.task(&task).is_ok());
+        let db = upgraded.lock().unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            50
+        );
+        let schema_objects: (i64, i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='native_model_candidate_lineage'),(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='native_model_candidate_lineage_parent'),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('native_model_candidate_lineage_quota','native_model_candidate_lineage_no_update','native_model_candidate_lineage_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(schema_objects, (1, 1, 3));
+        drop(db);
+        drop(upgraded);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_fifty_rejects_partially_applied_native_candidate_lineage() {
+        let path = database_path();
+        let store = Store::open(&path).unwrap();
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP INDEX native_model_candidate_lineage_parent;
+             PRAGMA user_version=49;",
+        )
+        .unwrap();
+        drop(db);
+        assert!(Store::open(&path).is_err());
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            49
+        );
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn audit_pages_bound_reads_preserve_order_and_isolate_tasks() {
         let store = Store::in_memory().unwrap();

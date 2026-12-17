@@ -226,6 +226,26 @@ struct Entry {
     notify: Arc<Notify>,
     priority: u8,
     bypasses: u16,
+    queued_at: Instant,
+    reserved_at: Option<Instant>,
+    dispatched_at: Option<Instant>,
+}
+
+/// Content-free timing captured at the resource-pool boundary. A dispatched
+/// interval ends when the caller releases or abandons its lease; it is not a
+/// measurement of model execution inside the backend.
+struct TimingSample {
+    task: String,
+    reservation_id: String,
+    allocation: Allocation,
+    queue_wait_ms: u64,
+    reservation_ms: Option<u64>,
+    dispatch_interval_ms: Option<u64>,
+    outcome: &'static str,
+}
+
+fn elapsed_ms(start: Instant, end: Instant) -> u64 {
+    u64::try_from(end.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX)
 }
 #[derive(Default)]
 struct State {
@@ -771,6 +791,7 @@ impl ResourcePool {
                 .expect("Selected resource entry exists");
             state.used.add(entry.allocation);
             entry.phase = Phase::Reserved;
+            entry.reserved_at = Some(Instant::now());
             entry.notify.notify_one();
             state.queue.remove(index);
         }
@@ -786,6 +807,30 @@ impl ResourcePool {
             self.pump(state);
         }
     }
+
+    fn record_timing(&self, sample: TimingSample) {
+        // Metrics are best-effort audit metadata: observability must never
+        // alter admission, release, or quarantine behavior.
+        let _ = self.store.event(
+            &sample.task,
+            "resource_inference_timing",
+            "resource_pool",
+            json!({
+                "format_version": 1,
+                "pool_id": self.id,
+                "reservation_id": sample.reservation_id,
+                "allocation": sample.allocation,
+                "queue_wait_ms": sample.queue_wait_ms,
+                "reservation_to_dispatch_ms": sample.reservation_ms,
+                // This measures dispatch until lease release/drop at the wrapper
+                // boundary; it is not a backend-only model execution measurement.
+                "dispatch_to_release_or_quarantine_ms": sample.dispatch_interval_ms,
+                "outcome": sample.outcome,
+                "content_free": true,
+            }),
+        );
+    }
+
     #[cfg(test)]
     async fn acquire(
         self: &Arc<Self>,
@@ -834,6 +879,9 @@ impl ResourcePool {
                     notify: notify.clone(),
                     priority,
                     bypasses: 0,
+                    queued_at: Instant::now(),
+                    reserved_at: None,
+                    dispatched_at: None,
                 },
             );
             state.queue.push_back(id.clone());
@@ -954,11 +1002,37 @@ impl Lease {
             bail!("Resource reservation is not ready")
         }
         entry.phase = Phase::Dispatched;
+        entry.dispatched_at = Some(Instant::now());
         Ok(())
     }
     fn release(mut self) -> Result<()> {
-        self.pool.remove(&mut *self.pool.lock()?, &self.id);
+        let sample = {
+            let mut state = self.pool.lock()?;
+            let now = Instant::now();
+            let sample = state.entries.get(&self.id).map(|entry| TimingSample {
+                task: entry.task.clone(),
+                reservation_id: self.id.clone(),
+                allocation: entry.allocation,
+                queue_wait_ms: elapsed_ms(entry.queued_at, entry.reserved_at.unwrap_or(now)),
+                reservation_ms: entry
+                    .reserved_at
+                    .map(|reserved| elapsed_ms(reserved, entry.dispatched_at.unwrap_or(now))),
+                dispatch_interval_ms: entry
+                    .dispatched_at
+                    .map(|dispatched| elapsed_ms(dispatched, now)),
+                outcome: if entry.dispatched_at.is_some() {
+                    "released"
+                } else {
+                    "released_before_dispatch"
+                },
+            });
+            self.pool.remove(&mut state, &self.id);
+            sample
+        };
         self.live = false;
+        if let Some(sample) = sample {
+            self.pool.record_timing(sample);
+        }
         Ok(())
     }
 }
@@ -967,19 +1041,42 @@ impl Drop for Lease {
         if !self.live {
             return;
         }
-        if let Ok(mut state) = self.pool.lock() {
+        let sample = if let Ok(mut state) = self.pool.lock() {
             if state
                 .entries
                 .get(&self.id)
                 .is_some_and(|entry| entry.phase == Phase::Dispatched)
             {
-                state.entries.get_mut(&self.id).unwrap().phase = Phase::Quarantined;
+                let now = Instant::now();
+                let entry = state.entries.get_mut(&self.id).unwrap();
+                entry.phase = Phase::Quarantined;
+                Some(TimingSample {
+                    task: entry.task.clone(),
+                    reservation_id: self.id.clone(),
+                    allocation: entry.allocation,
+                    queue_wait_ms: elapsed_ms(entry.queued_at, entry.reserved_at.unwrap_or(now)),
+                    reservation_ms: entry
+                        .reserved_at
+                        .map(|reserved| elapsed_ms(reserved, entry.dispatched_at.unwrap_or(now))),
+                    dispatch_interval_ms: entry
+                        .dispatched_at
+                        .map(|dispatched| elapsed_ms(dispatched, now)),
+                    outcome: "quarantined_on_drop",
+                })
             } else {
                 self.pool.remove(&mut state, &self.id);
+                None
             }
+        } else {
+            None
+        };
+        if let Some(sample) = sample {
+            self.pool.record_timing(sample);
         }
     }
 }
 
 #[cfg(test)]
 mod priority_tests;
+#[cfg(test)]
+mod timing_tests;

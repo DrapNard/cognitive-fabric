@@ -90,6 +90,15 @@ struct Args {
     /// Permit authenticated live replacement or unload of the current Praxis pin.
     #[arg(long, requires_all = ["approve_native_praxis_candidates", "native_praxis_current_selection"])]
     allow_native_praxis_reload: bool,
+    /// Load the persisted `developer.agent@expert` selection into this process.
+    #[arg(long, requires = "approve_native_joint_developer_candidate")]
+    native_joint_developer_current_selection: bool,
+    /// Explicitly approve loading the pinned joint developer candidate.
+    #[arg(long)]
+    approve_native_joint_developer_candidate: bool,
+    /// Permit authenticated live replacement or unload of the current joint developer pin.
+    #[arg(long, requires_all = ["approve_native_joint_developer_candidate", "native_joint_developer_current_selection"])]
+    allow_native_joint_developer_reload: bool,
     /// Load an experimental shared Jev artifact as ROLE=MANIFEST (Praxis or Noesis).
     #[arg(long = "experimental-jev-artifact", value_name = "ROLE=MANIFEST", action = clap::ArgAction::Append, requires = "approve_experimental_jev_artifacts", conflicts_with_all = ["native_praxis_candidate", "native_praxis_current_selection"])]
     experimental_jev_artifact: Vec<String>,
@@ -182,6 +191,9 @@ async fn main() -> Result<()> {
             || args.native_praxis_candidate.is_some()
             || args.native_praxis_current_selection.is_some()
             || args.approve_native_praxis_candidates
+            || args.native_joint_developer_current_selection
+            || args.approve_native_joint_developer_candidate
+            || args.allow_native_joint_developer_reload
             || !args.experimental_jev_artifact.is_empty()
             || args.approve_experimental_jev_artifacts
             || args.native_decoder_artifact.is_some()
@@ -255,6 +267,13 @@ async fn main() -> Result<()> {
         args.native_praxis_candidate.is_some() || args.native_praxis_current_selection.is_some();
     if has_native_praxis_selection != args.approve_native_praxis_candidates {
         anyhow::bail!("Native Praxis loading requires a pinned candidate and explicit approval")
+    }
+    if args.native_joint_developer_current_selection
+        != args.approve_native_joint_developer_candidate
+    {
+        anyhow::bail!(
+            "Joint developer loading requires the current selection and explicit approval"
+        )
     }
     if args.experimental_jev_artifact.is_empty() == args.approve_experimental_jev_artifacts {
         anyhow::bail!("Experimental Jev artifact loading requires explicit operator approval")
@@ -442,6 +461,25 @@ async fn main() -> Result<()> {
             args.approve_native_praxis_candidates,
         )?
     };
+    let engine = if !args.native_joint_developer_current_selection {
+        engine
+    } else {
+        let selection = store
+            .native_candidate_selection_current("developer.agent", "expert")?
+            .ok_or_else(|| anyhow::anyhow!("No current joint developer selection exists"))?;
+        anyhow::ensure!(
+            matches!(selection.action.as_str(), "select" | "rollback"),
+            "Current joint developer selection has an unsupported action"
+        );
+        let (candidate, bundle) =
+            store.native_candidate_bundle(&selection.candidate_id, &native_candidate_root)?;
+        engine.with_registered_joint_developer_candidate_selection(
+            candidate,
+            bundle,
+            Some(selection),
+            args.approve_native_joint_developer_candidate,
+        )?
+    };
     let engine = if args.experimental_jev_artifact.is_empty() {
         engine
     } else {
@@ -528,6 +566,10 @@ async fn main() -> Result<()> {
         .with_native_praxis_reload(
             args.allow_native_praxis_reload,
             args.approve_native_praxis_candidates,
+        )?
+        .with_joint_developer_reload(
+            args.allow_native_joint_developer_reload,
+            args.approve_native_joint_developer_candidate,
         )?;
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     eprintln!(
@@ -775,5 +817,44 @@ mod experimental_jev_startup_tests {
             "planner=/models/noesis.json".into(),
         ])
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod joint_developer_startup_tests {
+    use super::Args;
+    use clap::Parser;
+
+    #[test]
+    fn current_joint_developer_selection_requires_explicit_approval() {
+        assert!(Args::try_parse_from([
+            "cogfabric-server",
+            "--native-joint-developer-current-selection"
+        ])
+        .is_err());
+        let args = Args::try_parse_from([
+            "cogfabric-server",
+            "--native-joint-developer-current-selection",
+            "--approve-native-joint-developer-candidate",
+        ])
+        .unwrap();
+        assert!(args.native_joint_developer_current_selection);
+        assert!(args.approve_native_joint_developer_candidate);
+    }
+
+    #[test]
+    fn joint_developer_live_reload_requires_a_approved_current_selection() {
+        assert!(Args::try_parse_from([
+            "cogfabric-server",
+            "--allow-native-joint-developer-reload"
+        ])
+        .is_err());
+        assert!(Args::try_parse_from([
+            "cogfabric-server",
+            "--native-joint-developer-current-selection",
+            "--approve-native-joint-developer-candidate",
+            "--allow-native-joint-developer-reload"
+        ])
+        .is_ok());
     }
 }

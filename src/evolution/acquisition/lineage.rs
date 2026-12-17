@@ -31,6 +31,25 @@ pub(crate) struct Evidence {
     pub report_json: String,
 }
 
+/// Hash-bound approval context for acquisition from a reviewed capability
+/// catalog. The approved acquisition plan/report still contain the exact
+/// source metadata and hashes; this binding identifies the catalog decision
+/// and the exact missing-capability event that caused the acquisition.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CatalogBinding {
+    pub format_version: u32,
+    pub catalog_sha256: String,
+    pub reviewer: String,
+    pub automatic_acquisition_approved: bool,
+    #[serde(default)]
+    pub automatic_training_approved: bool,
+    pub task_id: String,
+    pub gap_event_id: i64,
+    pub gap_checksum: String,
+    pub capability: String,
+}
+
 /// Acquisition metadata associated with one source in the approved plan.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +95,8 @@ struct Report {
     untrusted_data: bool,
     candidate_created: bool,
     model_promoted: bool,
+    #[serde(default)]
+    catalog_binding: Option<CatalogBinding>,
     sources: Vec<ReportSource>,
 }
 
@@ -181,6 +202,10 @@ fn validate_payloads(plan_bytes: &[u8], report_bytes: &[u8]) -> Result<Vec<Origi
         || !report.untrusted_data
         || report.candidate_created
         || report.model_promoted
+        || report
+            .catalog_binding
+            .as_ref()
+            .is_some_and(|binding| !valid_catalog_binding(binding))
         || report.sources.len() != plan.sources.len()
     {
         bail!("Acquisition report does not match its approved plan")
@@ -232,4 +257,17 @@ fn validate_payloads(plan_bytes: &[u8], report_bytes: &[u8]) -> Result<Vec<Origi
         bail!("Acquisition report total byte count is inconsistent")
     }
     Ok(origins)
+}
+
+fn valid_catalog_binding(binding: &CatalogBinding) -> bool {
+    binding.format_version == 1
+        && valid_sha256(&binding.catalog_sha256)
+        && !binding.reviewer.trim().is_empty()
+        && binding.reviewer.len() <= 100
+        && binding.automatic_acquisition_approved
+        && (!binding.automatic_training_approved || binding.automatic_acquisition_approved)
+        && uuid::Uuid::parse_str(&binding.task_id).is_ok()
+        && binding.gap_event_id > 0
+        && valid_sha256(&binding.gap_checksum)
+        && crate::registry::identifier(&binding.capability)
 }

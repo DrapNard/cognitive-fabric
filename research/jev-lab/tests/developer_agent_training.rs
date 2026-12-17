@@ -160,6 +160,13 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
     assert_eq!(recorded["verification_outcomes"][0]["call_id"], call_id);
 
     let output = root.join("run");
+    let replay_path = root.join("replay.json");
+    let mut replay_dataset = raw_dataset();
+    let mut replay_episode = replay_dataset["episodes"][0].clone();
+    replay_episode["repository"]["repository_id"] = json!("repo-historical-replay");
+    replay_episode["repository"]["url"] = json!("https://example.test/replay");
+    replay_dataset["episodes"] = json!([replay_episode]);
+    fs::write(&replay_path, serde_json::to_vec(&replay_dataset).unwrap()).unwrap();
     let trainer = env!("CARGO_BIN_EXE_developer_agent_train");
     let train_path = split.join("train.json");
     let validation_path = split.join("validation.json");
@@ -213,7 +220,15 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
         "1",
         "--seed",
         "7",
-    ];
+    ]
+    .into_iter()
+    .chain([
+        "--replay-train",
+        replay_path.to_str().unwrap(),
+        "--replay-interval",
+        "2",
+    ])
+    .collect::<Vec<_>>();
     let rejected_output = root.join("rejected-by-episode-cap");
     let mut over_limit_args = common.to_vec();
     let output_index = over_limit_args
@@ -252,7 +267,11 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
         .unwrap()
         + 1;
     encoder_args[stage_index] = "encoder-decoder";
-    let first = Command::new(trainer).args(encoder_args).status().unwrap();
+    let first = Command::new(env!("CARGO_BIN_EXE_developer_training"))
+        .args(["train", "--"])
+        .args(encoder_args)
+        .status()
+        .unwrap();
     assert!(first.success());
     let first_report: Value =
         serde_json::from_slice(&fs::read(encoder_output.join("evaluation-report.json")).unwrap())
@@ -260,6 +279,10 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
     assert_eq!(first_report["completed_updates"], 1);
     assert_eq!(first_report["stage"], "encoder_decoder");
     assert_eq!(first_report["learned_competence_claimed"], false);
+    assert!(first_report["update_wall_millis"].as_u64().is_some());
+    assert!(first_report["updates_per_second"]
+        .as_f64()
+        .is_some_and(|rate| rate.is_finite() && rate >= 0.0));
     assert!(
         encoder_output
             .join("joint-training.checkpoint")
@@ -293,19 +316,89 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
     joint_args.extend(["--init-from", cognitive_checkpoint.to_str().unwrap()]);
     let joint = Command::new(trainer).args(&joint_args).status().unwrap();
     assert!(joint.success());
+
+    let mut mismatched_job_pin_args = common.to_vec();
+    let dataset_pin = "a".repeat(64);
+    let trainer_pin = "b".repeat(64);
+    mismatched_job_pin_args.extend([
+        "--job-dataset-sha256",
+        &dataset_pin,
+        "--job-trainer-sha256",
+        &trainer_pin,
+        "--resume",
+    ]);
+    let mismatched_resume = Command::new(trainer)
+        .args(mismatched_job_pin_args)
+        .output()
+        .unwrap();
+    assert!(!mismatched_resume.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatched_resume.stderr)
+            .contains("joint checkpoint identity does not match"),
+        "changing durable pins must reject checkpoint recovery: {}",
+        String::from_utf8_lossy(&mismatched_resume.stderr)
+    );
+
     let joint_report: Value =
         serde_json::from_slice(&fs::read(output.join("evaluation-report.json")).unwrap()).unwrap();
     assert_eq!(joint_report["stage"], "joint");
+    assert_eq!(joint_report["replay_episodes"], 1);
+    assert_eq!(joint_report["replay_interval"], 2);
+    assert_eq!(
+        joint_report["replay_dataset_sha256"],
+        sha(&fs::read(&replay_path).unwrap())
+    );
+
+    let mut changed_replay_settings = common.clone();
+    let interval_index = changed_replay_settings
+        .iter()
+        .position(|arg| *arg == "--replay-interval")
+        .unwrap()
+        + 1;
+    changed_replay_settings[interval_index] = "3";
+    changed_replay_settings.push("--resume");
+    let settings_rejected = Command::new(trainer)
+        .args(changed_replay_settings)
+        .output()
+        .unwrap();
+    assert!(!settings_rejected.status.success());
+    assert!(String::from_utf8_lossy(&settings_rejected.stderr)
+        .contains("joint checkpoint identity does not match"));
+
+    let mut changed_replay_bytes = replay_dataset.clone();
+    changed_replay_bytes["episodes"][0]["objective"] = json!("Changed historical objective");
+    fs::write(
+        &replay_path,
+        serde_json::to_vec(&changed_replay_bytes).unwrap(),
+    )
+    .unwrap();
+    let mut changed_replay_args = common.clone();
+    changed_replay_args.push("--resume");
+    let bytes_rejected = Command::new(trainer)
+        .args(changed_replay_args)
+        .output()
+        .unwrap();
+    assert!(!bytes_rejected.status.success());
+    assert!(String::from_utf8_lossy(&bytes_rejected.stderr)
+        .contains("joint checkpoint identity does not match"));
+    fs::write(&replay_path, serde_json::to_vec(&replay_dataset).unwrap()).unwrap();
 
     let mut resume_args = common.to_vec();
     let steps_index = resume_args.iter().position(|arg| *arg == "1").unwrap();
     resume_args[steps_index] = "2";
     resume_args.push("--resume");
-    let resumed = Command::new(trainer).args(resume_args).status().unwrap();
+    let resumed = Command::new(trainer)
+        .args(resume_args.clone())
+        .status()
+        .unwrap();
     assert!(resumed.success());
     let resumed_report: Value =
         serde_json::from_slice(&fs::read(output.join("evaluation-report.json")).unwrap()).unwrap();
     assert_eq!(resumed_report["completed_updates"], 2);
+    assert!(resumed_report["initial_validation_loss"].is_number());
+    assert!(resumed_report["initial_test_loss"].is_number());
+    assert!(resumed_report["validation_loss"].is_number());
+    assert!(resumed_report["test_loss"].is_number());
     let inference_artifact = output.join("joint-developer-model.cgf");
     let inference_artifact_bytes = fs::read(&inference_artifact).unwrap();
     assert!(!inference_artifact_bytes.is_empty());
@@ -321,6 +414,16 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
     .unwrap();
     assert_eq!(
         runtime_artifact.artifact_sha256,
+        resumed_report["model_artifact_sha256"]
+    );
+    let production_artifact = cogfabric_jev_model::joint_developer::load_artifact(
+        &inference_artifact_bytes,
+        &cogfabric_jev_model::cpu_device(),
+    )
+    .unwrap();
+    production_artifact.validate_executable_candidate().unwrap();
+    assert_eq!(
+        production_artifact.artifact_sha256,
         resumed_report["model_artifact_sha256"]
     );
     let generated = runtime_artifact
@@ -387,9 +490,36 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
     assert_eq!(resumed_header["precision"], "f32");
     assert_eq!(resumed_header["gradient_accumulation"], 2);
     assert_eq!(resumed_header["micro_batch_size"], 1);
+    assert_eq!(resumed_header["format_version"], 3);
+    assert!(resumed_header["trainer_executable_sha256"].is_string());
+    assert_eq!(
+        resumed_report["trainer_executable_sha256"],
+        resumed_header["trainer_executable_sha256"]
+    );
     assert!(resumed_header["model_sha256"].is_string());
     assert!(resumed_header["optimizer_sha256"].is_string());
     assert!(uninterrupted_header["optimizer_sha256"].is_string());
+
+    // The full model and optimizer payloads remain valid, but a different
+    // executable pin must refuse same-stage recovery.
+    let mut mismatched_checkpoint = fs::read(&resumed_checkpoint).unwrap();
+    let header_size = u32::from_be_bytes(mismatched_checkpoint[8..12].try_into().unwrap()) as usize;
+    let header_end = 12 + header_size;
+    let mut header: Value = serde_json::from_slice(&mismatched_checkpoint[12..header_end]).unwrap();
+    let trainer_hash = header["trainer_executable_sha256"].as_str().unwrap();
+    let replacement_hash = if trainer_hash.starts_with('0') {
+        format!("1{}", &trainer_hash[1..])
+    } else {
+        format!("0{}", &trainer_hash[1..])
+    };
+    header["trainer_executable_sha256"] = Value::String(replacement_hash);
+    let changed_header = serde_json::to_vec(&header).unwrap();
+    assert_eq!(changed_header.len(), header_size);
+    mismatched_checkpoint[12..header_end].copy_from_slice(&changed_header);
+    fs::write(&resumed_checkpoint, mismatched_checkpoint).unwrap();
+    let rejected = Command::new(trainer).args(resume_args).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("identity does not match"));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -478,10 +608,17 @@ fn source_pretraining_stage_consumes_pinned_splits_and_resumes() {
     let first_report: Value =
         serde_json::from_slice(&fs::read(output.join("evaluation-report.json")).unwrap()).unwrap();
     assert_eq!(first_report["stage"], "source_pretrain");
+    assert_eq!(first_report["verified_agent_labels_present"], false);
+    assert_eq!(first_report["learned_competence_claimed"], false);
+    assert_eq!(first_report["dataset_identity"]["role"], "pretraining");
     assert_eq!(first_report["dataset_objective"], "source-continuation/v1");
     assert_eq!(first_report["train_source_examples"], 1);
     assert_eq!(first_report["train_episodes"], 0);
     assert_eq!(first_report["learned_competence_claimed"], false);
+    assert!(first_report["update_wall_millis"].as_u64().is_some());
+    assert!(first_report["updates_per_second"]
+        .as_f64()
+        .is_some_and(|rate| rate.is_finite() && rate >= 0.0));
 
     let mut resume_args = common.to_vec();
     let steps_index = resume_args.iter().position(|arg| *arg == "1").unwrap();

@@ -149,10 +149,12 @@ struct TaskBinding {
     license: String,
     source_sha256: String,
     context_source_ids: Vec<String>,
-    answer_labels: StepLabels,
-    verification_labels: StepLabels,
     #[serde(default)]
-    agent_trace_labels: Vec<StepLabels>,
+    answer_labels: Option<StepLabels>,
+    #[serde(default)]
+    verification_labels: Option<StepLabels>,
+    #[serde(default)]
+    agent_trace_labels: Vec<Option<StepLabels>>,
 }
 
 #[derive(Deserialize)]
@@ -211,10 +213,14 @@ struct AgentToolFunction {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StepLabels {
-    praxis_action: usize,
-    noesis_candidate_features: Vec<f32>,
-    noesis_candidate_label: usize,
-    noesis_control_label: usize,
+    #[serde(default)]
+    praxis_action: Option<usize>,
+    #[serde(default)]
+    noesis_candidate_features: Option<Vec<f32>>,
+    #[serde(default)]
+    noesis_candidate_label: Option<usize>,
+    #[serde(default)]
+    noesis_control_label: Option<usize>,
 }
 
 /// Verify reference-only source material and a Store-produced verified task
@@ -343,8 +349,11 @@ pub fn convert(
             Vec::new(),
             Some(experience.result.clone()),
             None,
-            &binding.answer_labels,
-            false,
+            binding.answer_labels.as_ref(),
+            // The answer is not verified until the following compiled
+            // verifier step runs. Do not teach the model a failure label for
+            // an answer whose result is simply pending verification.
+            None,
         );
         let verification_step = episode_step(
             format!("{}:verification", experience.task_id),
@@ -352,8 +361,8 @@ pub fn convert(
             vec![verifier_result],
             None,
             Some(checker_tool),
-            &binding.verification_labels,
-            true,
+            binding.verification_labels.as_ref(),
+            Some(true),
         );
         let criterion_name = experience
             .criterion
@@ -386,7 +395,7 @@ pub fn convert(
         });
     }
     let dataset = Dataset {
-        schema_version: 2,
+        schema_version: 3,
         episodes,
     };
     let encoded = serde_json::to_vec(&dataset)?;
@@ -415,8 +424,8 @@ fn episode_step(
     tool_results: Vec<ToolResult>,
     target_text: Option<String>,
     target_tool_call: Option<ToolCall>,
-    labels: &StepLabels,
-    verification_succeeded: bool,
+    labels: Option<&StepLabels>,
+    verification_succeeded: Option<bool>,
 ) -> EpisodeStep {
     EpisodeStep {
         step_id,
@@ -429,10 +438,11 @@ fn episode_step(
         target_patch: Option::<CodePatch>::None,
         target_tool_call,
         target_tool_calls: Vec::new(),
-        praxis_action: labels.praxis_action,
-        noesis_candidate_features: labels.noesis_candidate_features.clone(),
-        noesis_candidate_label: labels.noesis_candidate_label,
-        noesis_control_label: labels.noesis_control_label,
+        praxis_action: labels.and_then(|labels| labels.praxis_action),
+        noesis_candidate_features: labels
+            .and_then(|labels| labels.noesis_candidate_features.clone()),
+        noesis_candidate_label: labels.and_then(|labels| labels.noesis_candidate_label),
+        noesis_control_label: labels.and_then(|labels| labels.noesis_control_label),
         verification_succeeded,
     }
 }
@@ -445,20 +455,20 @@ fn convert_agent_trace_episode(
 ) -> Result<Episode> {
     ensure!(
         experience.agent_traces.len() <= 64
-            && binding.agent_trace_labels.len() == experience.agent_traces.len(),
-        "Every retained agent generation requires one explicit cognitive-label row"
+            && (binding.agent_trace_labels.is_empty()
+                || binding.agent_trace_labels.len() == experience.agent_traces.len()),
+        "Trace labels must be omitted or provide one optional row per generation"
     );
     let mut pending = BTreeSet::new();
     let mut seen_calls = BTreeSet::new();
     let mut steps = Vec::with_capacity(experience.agent_traces.len());
     let mut session_id: Option<String> = None;
     let mut total_trace_bytes = 0usize;
-    for (index, (trace, labels)) in experience
-        .agent_traces
-        .iter()
-        .zip(&binding.agent_trace_labels)
-        .enumerate()
-    {
+    for (index, trace) in experience.agent_traces.iter().enumerate() {
+        let labels = binding
+            .agent_trace_labels
+            .get(index)
+            .and_then(Option::as_ref);
         let envelope_bytes = serde_json::to_vec(&trace.envelope)?;
         total_trace_bytes = total_trace_bytes.saturating_add(envelope_bytes.len());
         ensure!(
@@ -611,24 +621,42 @@ fn convert_agent_trace_episode(
             target_patch: None,
             target_tool_call: None,
             target_tool_calls,
-            praxis_action: labels.praxis_action,
-            noesis_candidate_features: labels.noesis_candidate_features.clone(),
-            noesis_candidate_label: labels.noesis_candidate_label,
-            noesis_control_label: labels.noesis_control_label,
-            verification_succeeded: false,
+            praxis_action: labels.and_then(|labels| labels.praxis_action),
+            noesis_candidate_features: labels
+                .and_then(|labels| labels.noesis_candidate_features.clone()),
+            noesis_candidate_label: labels.and_then(|labels| labels.noesis_candidate_label),
+            noesis_control_label: labels.and_then(|labels| labels.noesis_control_label),
+            verification_succeeded: None,
         });
     }
     let final_step = steps
         .last_mut()
         .ok_or_else(|| anyhow::anyhow!("Retained agent trace is empty"))?;
-    ensure!(
-        final_step.target_text.as_deref() == Some(experience.result.as_str())
-            && final_step.target_tool_calls.is_empty()
-            && pending.is_empty(),
-        "Final compiled check is not bound to a complete final assistant response"
-    );
-    final_step.verification_succeeded = true;
-    let final_step_id = final_step.step_id.clone();
+    let trace_is_verified_target = final_step.target_text.as_deref()
+        == Some(experience.result.as_str())
+        && final_step.target_tool_calls.is_empty()
+        && pending.is_empty();
+    let final_step_id = if trace_is_verified_target {
+        final_step.verification_succeeded = Some(true);
+        final_step.step_id.clone()
+    } else {
+        // Keep the captured generation as an unverified trace target. Bind the
+        // compiled attestation to a separate answer step sourced from the
+        // Store's exact verified result, never to the mismatched trace bytes.
+        final_step.verification_succeeded = None;
+        let verified_step_id = format!("{}:compiled-final", experience.task_id);
+        let verified_step = episode_step(
+            verified_step_id.clone(),
+            "Use the exact completion retained by the compiled verifier".into(),
+            Vec::new(),
+            Some(experience.result.clone()),
+            None,
+            None,
+            Some(true),
+        );
+        steps.push(verified_step);
+        verified_step_id
+    };
     let criterion = experience.criterion.clone();
     let checker = experience.checker.clone();
     Ok(Episode {
@@ -868,42 +896,49 @@ fn validate_experience_export(export: &ExperienceExport) -> Result<()> {
             valid_https_url(&binding.repository_url),
             "Repository URL must use HTTPS"
         );
-        for labels in [&binding.answer_labels, &binding.verification_labels] {
-            ensure!(
-                labels.praxis_action <= 255
-                    && labels.noesis_candidate_features.len() <= 4096
-                    && labels
-                        .noesis_candidate_features
-                        .iter()
-                        .all(|feature| feature.is_finite())
-                    && labels.noesis_candidate_label <= 4095
-                    && labels.noesis_control_label < 5,
-                "Curated cognitive labels are invalid"
-            );
+        for labels in [
+            binding.answer_labels.as_ref(),
+            binding.verification_labels.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_cognitive_labels(labels)?;
         }
         ensure!(
             if experience.agent_traces.is_empty() {
                 binding.agent_trace_labels.is_empty()
             } else {
                 experience.agent_traces.len() <= 64
-                    && binding.agent_trace_labels.len() == experience.agent_traces.len()
+                    && (binding.agent_trace_labels.is_empty()
+                        || binding.agent_trace_labels.len() == experience.agent_traces.len())
             },
-            "Agent trace export requires exactly one curated cognitive label row per generation"
+            "Agent trace labels must be omitted or provide one optional row per generation"
         );
-        for labels in &binding.agent_trace_labels {
-            ensure!(
-                labels.praxis_action <= 255
-                    && labels.noesis_candidate_features.len() <= 4096
-                    && labels
-                        .noesis_candidate_features
-                        .iter()
-                        .all(|feature| feature.is_finite())
-                    && labels.noesis_candidate_label <= 4095
-                    && labels.noesis_control_label < 5,
-                "Curated per-generation cognitive labels are invalid"
-            );
+        for labels in binding.agent_trace_labels.iter().flatten() {
+            validate_cognitive_labels(labels)?;
         }
     }
+    Ok(())
+}
+
+fn validate_cognitive_labels(labels: &StepLabels) -> Result<()> {
+    ensure!(
+        labels.praxis_action.is_none_or(|action| action <= 255)
+            && labels
+                .noesis_candidate_features
+                .as_ref()
+                .is_none_or(|features| {
+                    features.len() <= 4096 && features.iter().all(|feature| feature.is_finite())
+                })
+            && labels
+                .noesis_candidate_label
+                .is_none_or(|label| label <= 4095)
+            && labels.noesis_control_label.is_none_or(|label| label < 5)
+            && (labels.noesis_candidate_features.is_some()
+                == labels.noesis_candidate_label.is_some()),
+        "Curated cognitive labels are invalid"
+    );
     Ok(())
 }
 
@@ -1081,11 +1116,12 @@ mod tests {
                 "CC0"
             );
             assert_eq!(episode.steps.len(), 2);
+            assert_eq!(episode.steps[0].verification_succeeded, None);
             assert_eq!(
                 episode.steps[1].target_tool_call.as_ref().unwrap().name,
                 "compiled_verifier"
             );
-            assert!(episode.steps[1].verification_succeeded);
+            assert_eq!(episode.steps[1].verification_succeeded, Some(true));
             assert!(!serde_json::to_string(episode)
                 .unwrap()
                 .contains("validation"));
@@ -1150,7 +1186,18 @@ mod tests {
             };
             row["experience"]["agent_traces"] =
                 serde_json::json!([trace(1, first), trace(2, second)]);
-            row["binding"]["agent_trace_labels"] = serde_json::json!([labels(), labels()]);
+            row["binding"]
+                .as_object_mut()
+                .unwrap()
+                .remove("agent_trace_labels");
+            row["binding"]
+                .as_object_mut()
+                .unwrap()
+                .remove("answer_labels");
+            row["binding"]
+                .as_object_mut()
+                .unwrap()
+                .remove("verification_labels");
         }
         let trace_export_bytes = serde_json::to_vec(&trace_export).unwrap();
         let traced = convert(
@@ -1162,7 +1209,7 @@ mod tests {
             &hash(&String::from_utf8_lossy(&trace_export_bytes)),
         )
         .unwrap();
-        assert_eq!(traced.dataset.schema_version, 2);
+        assert_eq!(traced.dataset.schema_version, 3);
         let traced_episode = &traced.dataset.episodes[0];
         assert_eq!(traced_episode.steps.len(), 2);
         assert_eq!(traced_episode.steps[0].target_tool_calls.len(), 2);
@@ -1177,7 +1224,14 @@ mod tests {
             .all(|result| result.is_error.is_none()
                 && result.provenance.as_deref() == Some("client_reported_tool_result")));
         assert!(traced_episode.verification_outcomes.is_empty());
+        assert_eq!(traced_episode.steps[0].praxis_action, None);
+        assert_eq!(traced_episode.steps[0].noesis_candidate_label, None);
+        assert_eq!(traced_episode.steps[0].noesis_control_label, None);
+        assert_eq!(traced_episode.steps[0].verification_succeeded, None);
+        assert_eq!(traced_episode.steps[1].verification_succeeded, Some(true));
         let attestation = traced_episode.compiled_verification.as_ref().unwrap();
+        assert_eq!(attestation.final_step_id, traced_episode.steps[1].step_id);
+        assert_eq!(attestation.final_target_kind, "text");
         assert_eq!(
             traced_episode.steps.last().unwrap().target_text.as_deref(),
             Some(
@@ -1218,7 +1272,7 @@ mod tests {
             .final_target_kind = "code".into();
         assert!(crate::developer_episode::prepare(
             &serde_json::to_vec(&Dataset {
-                schema_version: 2,
+                schema_version: 3,
                 episodes: vec![
                     code_episode.clone(),
                     traced.dataset.episodes[1].clone(),
@@ -1245,7 +1299,7 @@ mod tests {
             .final_target_kind = "patch".into();
         assert!(crate::developer_episode::prepare(
             &serde_json::to_vec(&Dataset {
-                schema_version: 2,
+                schema_version: 3,
                 episodes: vec![
                     patch_episode,
                     traced.dataset.episodes[1].clone(),
@@ -1271,15 +1325,21 @@ mod tests {
         std::fs::remove_file(training_path).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].turns.len(), 2);
+        assert_eq!(loaded[0].turns[0].praxis_action, None);
+        assert_eq!(loaded[0].turns[0].noesis_candidate_label, None);
+        assert_eq!(loaded[0].turns[0].noesis_control_label, None);
+        assert_eq!(loaded[0].turns[0].verification_succeeded, None);
+        assert_eq!(loaded[0].turns[1].verification_succeeded, Some(true));
         assert!(String::from_utf8(loaded[0].turns[0].output_target.clone())
             .unwrap()
             .contains("tool_calls"));
+        assert!(
+            String::from_utf8(loaded[0].turns[1].tool_result_context.clone())
+                .unwrap()
+                .contains("client_reported_tool_result")
+        );
 
-        let mut missing_labels = trace_export.clone();
-        missing_labels["experiences"][0]["binding"]
-            .as_object_mut()
-            .unwrap()
-            .remove("agent_trace_labels");
+        let missing_labels = trace_export.clone();
         let missing_labels_bytes = serde_json::to_vec(&missing_labels).unwrap();
         assert!(convert(
             &report_bytes,
@@ -1288,6 +1348,20 @@ mod tests {
             &missing_labels_bytes,
             &hash(&String::from_utf8_lossy(&report_bytes)),
             &hash(&String::from_utf8_lossy(&missing_labels_bytes)),
+        )
+        .is_ok());
+
+        let mut misaligned_labels = trace_export.clone();
+        misaligned_labels["experiences"][0]["binding"]["agent_trace_labels"] =
+            serde_json::json!([labels()]);
+        let misaligned_bytes = serde_json::to_vec(&misaligned_labels).unwrap();
+        assert!(convert(
+            &report_bytes,
+            &context_bytes,
+            artifact.as_bytes(),
+            &misaligned_bytes,
+            &hash(&String::from_utf8_lossy(&report_bytes)),
+            &hash(&String::from_utf8_lossy(&misaligned_bytes)),
         )
         .is_err());
 
@@ -1299,13 +1373,50 @@ mod tests {
         mismatched_completion["experiences"][0]["experience"]["agent_traces"][1]
             ["envelope_sha256"] = sha256(&exact_envelope).into();
         let mismatch_bytes = serde_json::to_vec(&mismatched_completion).unwrap();
-        assert!(convert(
+        let preserved = convert(
             &report_bytes,
             &context_bytes,
             artifact.as_bytes(),
             &mismatch_bytes,
             &hash(&String::from_utf8_lossy(&report_bytes)),
             &hash(&String::from_utf8_lossy(&mismatch_bytes)),
+        )
+        .unwrap();
+        let preserved_episode = &preserved.dataset.episodes[0];
+        assert_eq!(preserved_episode.steps.len(), 3);
+        assert_eq!(
+            preserved_episode.steps[1].target_text.as_deref(),
+            Some("different final answer")
+        );
+        assert_eq!(preserved_episode.steps[1].verification_succeeded, None);
+        assert_eq!(
+            preserved_episode.steps[2].target_text.as_deref(),
+            Some(
+                mismatched_completion["experiences"][0]["experience"]["result"]
+                    .as_str()
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            preserved_episode.steps[2].verification_succeeded,
+            Some(true)
+        );
+        assert_eq!(
+            preserved_episode
+                .compiled_verification
+                .as_ref()
+                .unwrap()
+                .final_step_id,
+            preserved_episode.steps[2].step_id
+        );
+
+        let mut tampered_final = preserved.dataset.clone();
+        tampered_final.episodes[0].steps[2].target_text = Some("forged answer".into());
+        assert!(crate::developer_episode::prepare(
+            &serde_json::to_vec(&tampered_final).unwrap(),
+            19,
+            0.8,
+            0.1
         )
         .is_err());
     }

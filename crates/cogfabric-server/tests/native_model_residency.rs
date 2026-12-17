@@ -57,6 +57,20 @@ async fn native_residency_endpoint_is_authenticated_and_distinguishes_population
     assert_eq!(snapshot["registered_noesis_pairs"], 0);
     assert_eq!(snapshot["resident_roles"], serde_json::json!([]));
     assert_eq!(snapshot["physical_residency_measured"], false);
+    assert_eq!(
+        snapshot["host_process_memory_scope"],
+        "whole_process_not_model_attributed"
+    );
+    let process_memory = &snapshot["host_process_memory"];
+    for metric in ["rss_bytes", "lifetime_peak_rss_bytes"] {
+        assert!(
+            process_memory[metric].is_null()
+                || process_memory[metric]
+                    .as_u64()
+                    .is_some_and(|value| value > 0),
+            "{metric} must preserve unavailable samples or a positive byte count"
+        );
+    }
     assert!(snapshot["weight_size_estimator"].as_str().is_some());
 
     let _ = stop.send(());

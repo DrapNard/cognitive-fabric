@@ -1,7 +1,9 @@
 //! Immutable native-expert requirements bound to exact capability-gap evidence.
 use super::{sha256, Store};
 use crate::store::training_jobs::{
-    TrainingJobConfig, TrainingJobSpec, MAX_CUDA_VRAM_BYTES, NOESIS_GRAPH_CRITIC_PARAMETER_COUNT,
+    TrainingJobConfig, TrainingJobSpec, JOINT_DEVELOPER_ARCHITECTURE_ID,
+    JOINT_DEVELOPER_ARCHITECTURE_REVISION, JOINT_DEVELOPER_TRAINER_ID,
+    JOINT_DEVELOPER_TRAINER_REVISION, MAX_CUDA_VRAM_BYTES, NOESIS_GRAPH_CRITIC_PARAMETER_COUNT,
     NOESIS_GRAPH_CRITIC_SCHEMA_ID, NOESIS_GRAPH_CRITIC_TRAINER_ID,
     NOESIS_GRAPH_CRITIC_TRAINER_REVISION, NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT,
     NOESIS_GRAPH_EXPLORER_SCHEMA_ID, NOESIS_GRAPH_EXPLORER_TRAINER_ID,
@@ -386,6 +388,24 @@ pub(super) fn validate_spec(spec: &TrainingJobSpec) -> Result<()> {
                 "Praxis graph-dispatch requirement does not match its reviewed trainer and resource profile"
             );
         }
+        (
+            "developer.agent",
+            "expert",
+            Some(TrainingJobConfig::JointDeveloperEpisodes { dimensions, .. }),
+        ) => {
+            let expected_parameters =
+                crate::store::training_jobs::joint_developer_parameter_count(dimensions)?;
+            ensure!(
+                spec.trainer_id == JOINT_DEVELOPER_TRAINER_ID
+                    && spec.trainer_revision == JOINT_DEVELOPER_TRAINER_REVISION
+                    && spec.architecture_id == JOINT_DEVELOPER_ARCHITECTURE_ID
+                    && spec.architecture_revision == JOINT_DEVELOPER_ARCHITECTURE_REVISION
+                    && spec.max_epochs == 1
+                    && (1..=20_000).contains(&spec.max_updates)
+                    && u64::from(spec.max_trainable_parameters) == expected_parameters,
+                "Joint developer requirement does not match its reviewed trainer profile"
+            );
+        }
         _ => bail!("No reviewed expert-requirement profile matches this gap"),
     }
     Ok(())
@@ -590,6 +610,9 @@ impl Store {
                 }
                 TrainingJobConfig::PraxisGraphDispatch { .. } => {
                     Some(cogfabric_jev_model::praxis_graph_dispatch_schema::OBSERVATION_SCHEMA_ID)
+                }
+                TrainingJobConfig::JointDeveloperEpisodes { .. } => {
+                    Some(cogfabric_jev_model::joint_developer::INPUT_SCHEMA_ID)
                 }
                 _ => None,
             });

@@ -3,9 +3,9 @@
 use crate::{security, store::Store};
 use anyhow::{ensure, Result};
 use rusqlite::OptionalExtension;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerifiedTrainingExperience {
     pub format_version: u32,

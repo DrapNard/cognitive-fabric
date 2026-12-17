@@ -9,6 +9,7 @@ use std::{
 };
 
 const MAX_BINDINGS_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REVIEWED_EPISODE_BINDING_BYTES: usize = 16 * 1024;
 const MAX_EXPERIENCES: usize = 10_000;
 const MAX_EXPORT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -36,6 +37,30 @@ enum Command {
     CaptureTrainingTrace { task_id: String },
     /// Revoke trace retention and erase the retained task payloads.
     RevokeTrainingTrace { task_id: String },
+    /// Persist one exact, operator-reviewed acquired-source binding for a verified task.
+    BindReviewed {
+        /// JSON `CuratedDeveloperEpisodeBinding` file.
+        #[arg(long)]
+        binding: PathBuf,
+        /// SHA-256 of the exact binding file bytes.
+        #[arg(long)]
+        binding_sha256: String,
+        /// Explicitly approve this immutable binding for episode assembly.
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Export every current operator-bound experience and its exact acquired source bundle.
+    ExportCurated {
+        /// Output path; an existing file is refused.
+        #[arg(long)]
+        output: PathBuf,
+        /// Maximum binding rows scanned per page (1..=1024).
+        #[arg(long, default_value_t = 128)]
+        page_size: usize,
+        /// Upper bound on eligible experiences in this export.
+        #[arg(long, default_value_t = 4096)]
+        max_experiences: usize,
+    },
 }
 
 #[derive(Deserialize)]
@@ -57,20 +82,26 @@ struct TaskBinding {
     license: String,
     source_sha256: String,
     context_source_ids: Vec<String>,
-    answer_labels: StepLabels,
-    verification_labels: StepLabels,
-    /// Operator-authored labels for each retained trace generation in order.
     #[serde(default)]
-    agent_trace_labels: Vec<StepLabels>,
+    answer_labels: Option<StepLabels>,
+    #[serde(default)]
+    verification_labels: Option<StepLabels>,
+    /// Optional operator-authored labels for retained trace generations.
+    #[serde(default)]
+    agent_trace_labels: Vec<Option<StepLabels>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct StepLabels {
-    praxis_action: usize,
-    noesis_candidate_features: Vec<f32>,
-    noesis_candidate_label: usize,
-    noesis_control_label: usize,
+    #[serde(default)]
+    praxis_action: Option<usize>,
+    #[serde(default)]
+    noesis_candidate_features: Option<Vec<f32>>,
+    #[serde(default)]
+    noesis_candidate_label: Option<usize>,
+    #[serde(default)]
+    noesis_control_label: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -86,6 +117,23 @@ struct Export {
 struct ExportedExperience {
     experience: cogfabric::store::developer_experiences::VerifiedTrainingExperience,
     binding: TaskBinding,
+}
+
+#[derive(Serialize)]
+struct CuratedExport {
+    format_version: u32,
+    experiences: Vec<CuratedExportedExperience>,
+}
+
+#[derive(Serialize)]
+struct CuratedExportedExperience {
+    binding_id: String,
+    binding_sha256: String,
+    binding: cogfabric::store::developer_episode_bindings::CuratedDeveloperEpisodeBinding,
+    experience: cogfabric::store::developer_experiences::VerifiedTrainingExperience,
+    prepared_report_bytes: Vec<u8>,
+    prepared_artifact_bytes: Vec<u8>,
+    reference_context_bytes: Vec<u8>,
 }
 
 fn main() -> Result<()> {
@@ -106,6 +154,95 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 serde_json::json!({"task_id":task_id,"capture":"revoked","raw_trace_payloads_erased":true,"permissions_granted":false})
+            );
+            return Ok(());
+        }
+        Some(Command::BindReviewed {
+            binding,
+            binding_sha256,
+            approve,
+        }) => {
+            println!(
+                "{}",
+                bind_reviewed(&store, &binding, &binding_sha256, approve)?
+            );
+            return Ok(());
+        }
+        Some(Command::ExportCurated {
+            output,
+            page_size,
+            max_experiences,
+        }) => {
+            ensure!(
+                (1..=1024).contains(&page_size),
+                "page-size must be 1..=1024"
+            );
+            ensure!(
+                (1..=MAX_EXPERIENCES).contains(&max_experiences),
+                "max-experiences must be 1..=10000"
+            );
+            let mut rows = Vec::new();
+            let mut cursor: Option<
+                cogfabric::store::developer_episode_bindings::EligibleVerifiedDeveloperExperienceCursor,
+            > = None;
+            loop {
+                let page = store.list_eligible_verified_developer_experiences(
+                    cursor.as_ref().map(|value| value.created),
+                    cursor.as_ref().map(|value| value.binding_id.as_str()),
+                    page_size,
+                )?;
+                ensure!(
+                    rows.len().saturating_add(page.items.len()) <= max_experiences,
+                    "Eligible curated experience count exceeds configured limit"
+                );
+                rows.extend(
+                    page.items
+                        .into_iter()
+                        .map(|item| CuratedExportedExperience {
+                            binding_id: item.binding_id,
+                            binding_sha256: item.binding_sha256,
+                            binding: item.binding,
+                            experience: item.experience,
+                            prepared_report_bytes: item.prepared_report_bytes,
+                            prepared_artifact_bytes: item.prepared_artifact_bytes,
+                            reference_context_bytes: item.reference_context_bytes,
+                        }),
+                );
+                let Some(next) = page.next else { break };
+                cursor = Some(next);
+            }
+            rows.sort_by(|left, right| {
+                left.binding
+                    .task_id
+                    .cmp(&right.binding.task_id)
+                    .then_with(|| {
+                        left.binding
+                            .acquisition_job_id
+                            .cmp(&right.binding.acquisition_job_id)
+                    })
+            });
+            let eligible_count = rows.len();
+            let bytes = serde_json::to_vec_pretty(&CuratedExport {
+                format_version: 1,
+                experiences: rows,
+            })?;
+            ensure!(
+                bytes.len() <= MAX_EXPORT_BYTES,
+                "Experience export exceeds 64 MiB"
+            );
+            write_new(&output, &bytes).context("Write curated developer episode export")?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "format_version":1,
+                    "output":output,
+                    "export_sha256":cogfabric::store::sha256(&bytes),
+                    "eligible_curated_bindings":eligible_count,
+                    "current_compiled_verification_rechecked":true,
+                    "source_report_context_artifact_bytes_pinned":true,
+                    "permissions_granted":false,
+                    "external_llm_calls":0
+                })
             );
             return Ok(());
         }
@@ -194,6 +331,36 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn bind_reviewed(
+    store: &Store,
+    binding_path: &std::path::Path,
+    binding_sha256: &str,
+    approve: bool,
+) -> Result<serde_json::Value> {
+    ensure!(
+        approve,
+        "Reviewed developer episode binding requires --approve"
+    );
+    let bytes = security::read_regular_bytes(binding_path, MAX_REVIEWED_EPISODE_BINDING_BYTES)?;
+    let stored =
+        store.store_reviewed_developer_episode_binding_bytes(&bytes, binding_sha256, approve)?;
+    Ok(serde_json::json!({
+        "format_version":1,
+        "status":"reviewed_binding_stored",
+        "binding_id":stored.id,
+        "binding_sha256":stored.binding_sha256,
+        "task_id":stored.binding.task_id,
+        "acquisition_job_id":stored.binding.acquisition_job_id,
+        "reviewer":stored.binding.reviewer,
+        "episode_assembly_eligible":true,
+        "training_job_created":false,
+        "training_approval_granted":false,
+        "candidate_created":false,
+        "model_promoted":false,
+        "permissions_granted":false
+    }))
+}
+
 fn validate_binding(binding: &TaskBinding) -> Result<()> {
     ensure!(
         uuid::Uuid::parse_str(&binding.task_id).is_ok()
@@ -203,8 +370,11 @@ fn validate_binding(binding: &TaskBinding) -> Result<()> {
             && valid_token(&binding.context_source_ids.join("."), 1024)
             && !binding.context_source_ids.is_empty()
             && binding.context_source_ids.len() <= 32
-            && valid_labels(&binding.answer_labels)
-            && valid_labels(&binding.verification_labels),
+            && binding.answer_labels.as_ref().is_none_or(valid_labels)
+            && binding
+                .verification_labels
+                .as_ref()
+                .is_none_or(valid_labels),
         "Task binding contains an invalid task, repository, label or source selection"
     );
     let url = url::Url::parse(&binding.repository_url)?;
@@ -222,27 +392,37 @@ fn validate_binding(binding: &TaskBinding) -> Result<()> {
     }
     ensure!(
         binding.agent_trace_labels.len() <= 64
-            && binding.agent_trace_labels.iter().all(valid_labels),
+            && binding
+                .agent_trace_labels
+                .iter()
+                .flatten()
+                .all(valid_labels),
         "invalid per-generation agent trace labels"
     );
     Ok(())
 }
 
 fn valid_labels(labels: &StepLabels) -> bool {
-    labels.praxis_action <= 255
-        && labels.noesis_candidate_features.len() <= 4096
+    labels.praxis_action.is_none_or(|action| action <= 255)
         && labels
             .noesis_candidate_features
-            .iter()
-            .all(|feature| feature.is_finite())
-        && labels.noesis_candidate_label <= 4095
-        && labels.noesis_control_label < 5
+            .as_ref()
+            .is_none_or(|features| {
+                features.len() <= 4096 && features.iter().all(|feature| feature.is_finite())
+            })
+        && labels
+            .noesis_candidate_label
+            .is_none_or(|label| label <= 4095)
+        && labels.noesis_control_label.is_none_or(|label| label < 5)
+        && (labels.noesis_candidate_features.is_some() == labels.noesis_candidate_label.is_some())
 }
 
 fn validate_trace_label_count(binding: &TaskBinding, trace_generations: usize) -> Result<()> {
     ensure!(
-        binding.agent_trace_labels.len() == trace_generations,
-        "Task {} requires exactly one operator-supplied label row per retained agent generation",
+        trace_generations <= 64
+            && (binding.agent_trace_labels.is_empty()
+                || binding.agent_trace_labels.len() == trace_generations),
+        "Task {} trace labels must be omitted or provide one optional row per generation",
         binding.task_id
     );
     Ok(())
@@ -322,7 +502,56 @@ mod tests {
     }
 
     #[test]
-    fn operator_binding_accepts_only_explicit_per_generation_labels() {
+    fn reviewed_binding_command_exposes_exact_hash_and_approval_state() {
+        let binding = Args::try_parse_from([
+            "cogfabric-episode-export",
+            "bind-reviewed",
+            "--binding",
+            "binding.json",
+            "--binding-sha256",
+            &"a".repeat(64),
+            "--approve",
+        ])
+        .unwrap();
+        assert!(matches!(
+            binding.command,
+            Some(Command::BindReviewed { approve: true, .. })
+        ));
+        let unapproved = Args::try_parse_from([
+            "cogfabric-episode-export",
+            "bind-reviewed",
+            "--binding",
+            "binding.json",
+            "--binding-sha256",
+            &"a".repeat(64),
+        ])
+        .unwrap();
+        assert!(matches!(
+            unapproved.command,
+            Some(Command::BindReviewed { approve: false, .. })
+        ));
+        let store = Store::in_memory().unwrap();
+        let missing_path = std::path::Path::new("missing-reviewed-binding.json");
+        assert!(bind_reviewed(&store, missing_path, &"a".repeat(64), false)
+            .unwrap_err()
+            .to_string()
+            .contains("requires --approve"));
+        let directory = std::env::temp_dir().join(format!(
+            "cogfabric-reviewed-binding-cli-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("binding.json");
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(bind_reviewed(&store, &path, &"0".repeat(64), true)
+            .unwrap_err()
+            .to_string()
+            .contains("checksum mismatch"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn operator_binding_accepts_optional_per_generation_labels() {
         let label = serde_json::json!({
             "praxis_action":1,
             "noesis_candidate_features":[0.0,0.5],
@@ -349,7 +578,34 @@ mod tests {
         assert!(validate_trace_label_count(&binding, 0).is_err());
 
         let mut malformed = binding;
-        malformed.agent_trace_labels[1].praxis_action = usize::MAX;
+        malformed.agent_trace_labels[1]
+            .as_mut()
+            .unwrap()
+            .praxis_action = Some(usize::MAX);
         assert!(validate_binding(&malformed).is_err());
+    }
+
+    #[test]
+    fn opted_in_trace_binding_can_omit_cognitive_labels_without_weakening_provenance() {
+        let raw = serde_json::json!({
+            "task_id":"00000000-0000-4000-8000-000000000001",
+            "repository_id":"repo-family-1",
+            "repository_url":"https://example.test/repo",
+            "commit":"deadbeef",
+            "license":"MIT",
+            "source_sha256":"a".repeat(64),
+            "context_source_ids":["docs"]
+        });
+        let binding: TaskBinding = serde_json::from_value(raw).unwrap();
+        validate_binding(&binding).unwrap();
+        assert!(binding.answer_labels.is_none());
+        assert!(binding.verification_labels.is_none());
+        assert!(binding.agent_trace_labels.is_empty());
+        assert!(validate_trace_label_count(&binding, 3).is_ok());
+        assert!(validate_trace_label_count(&binding, 65).is_err());
+
+        let mut missing_context = binding;
+        missing_context.context_source_ids.clear();
+        assert!(validate_binding(&missing_context).is_err());
     }
 }

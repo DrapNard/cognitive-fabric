@@ -137,6 +137,7 @@ fn acquisition_bundle_preserves_pins_and_requires_review_before_preparation() {
         manifest_bytes: manifest_bytes.clone(),
         total_bytes: texts.iter().map(|text| text.len()).sum(),
         reviewer: "fixture operator".into(),
+        catalog_binding: None,
     };
     let bundle = root.join("downloaded");
     let report = acquired.write(&bundle).unwrap();
@@ -305,6 +306,93 @@ fn acquisition_bundle_preserves_pins_and_requires_review_before_preparation() {
     let artifact = std::fs::read_to_string(&candidate.artifact).unwrap();
     assert!(artifact.contains("Reference documentation"));
     assert!(!artifact.contains("Validation document") && !artifact.contains("Held-out test"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn preapproved_catalog_bundle_preserves_gap_lineage_and_declared_splits() {
+    let root = std::env::temp_dir().join(format!(
+        "fabric-catalog-v2-pipeline-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let texts = [
+        "Reference material about typed Rust APIs and ownership boundaries.\n",
+        "Validation material about independent SQLite transaction properties.\n",
+        "Test material about asynchronous cancellation and task lifecycle.\n",
+    ];
+    let labels = [
+        SourceSplit::Reference,
+        SourceSplit::Validation,
+        SourceSplit::Test,
+    ];
+    let mut sources = Vec::new();
+    let mut plan_sources = Vec::new();
+    let mut splits = std::collections::BTreeMap::new();
+    for (index, (text, split)) in texts.iter().zip(labels).enumerate() {
+        let id = format!("fixture.source{index}");
+        let url = format!("https://docs.network-source.org/{index}.txt");
+        let digest = sha256(text.as_bytes());
+        plan_sources.push(json!({
+            "id": id,
+            "url": url,
+            "sha256": digest,
+            "source": "reviewed fixture",
+            "license": "CC0-1.0"
+        }));
+        splits.insert(id.clone(), split);
+        sources.push(AcquiredSource {
+            id,
+            bytes: text.as_bytes().to_vec(),
+            sha256: digest,
+            source: "reviewed fixture".into(),
+            license: "CC0-1.0".into(),
+            url_sha256: sha256(url.as_bytes()),
+        });
+    }
+    let plan = serde_json::to_vec_pretty(&json!({
+        "format_version": 1,
+        "reviewer": "catalog reviewer",
+        "acquisition_approved": true,
+        "sources": plan_sources
+    }))
+    .unwrap();
+    let acquired = Acquired {
+        sources,
+        manifest_sha256: sha256(&plan),
+        manifest_bytes: plan,
+        total_bytes: texts.iter().map(|text| text.len()).sum(),
+        reviewer: "catalog reviewer".into(),
+        catalog_binding: None,
+    };
+    let binding = lineage::CatalogBinding {
+        format_version: 1,
+        catalog_sha256: "a".repeat(64),
+        reviewer: "catalog reviewer".into(),
+        automatic_acquisition_approved: true,
+        automatic_training_approved: false,
+        task_id: uuid::Uuid::new_v4().to_string(),
+        gap_event_id: 7,
+        gap_checksum: "b".repeat(64),
+        capability: "rust.fixture".into(),
+    };
+    let bundle = root.join("acquired");
+    acquired
+        .write_reviewed_splits(&bundle, "catalog reviewer", &splits, binding)
+        .unwrap();
+    let manifest = bundle.join("sources.json");
+    let manifest_bytes = std::fs::read(&manifest).unwrap();
+    let prepared =
+        preparation::prepare_for_evolution(&bundle, &manifest, &sha256(&manifest_bytes)).unwrap();
+    assert_eq!(prepared.reference_documents.len(), 1);
+    let report = prepared.write(&root.join("prepared")).unwrap();
+    assert_eq!(report["held_out_documents"], 2);
+    assert!(report["acquisition"]["report_json"]
+        .as_str()
+        .unwrap()
+        .contains("catalog_binding"));
+    assert!(root.join("prepared/reference-context.json").is_file());
+    assert!(root.join("prepared/held-out.json").is_file());
     std::fs::remove_dir_all(root).unwrap();
 }
 

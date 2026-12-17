@@ -8,7 +8,7 @@ use super::{
     training_jobs::{TrainingJobState, TrainingResult},
     Store,
 };
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,6 +30,351 @@ fn valid_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn joint_developer_candidate_pin(
+    db: &rusqlite::Connection,
+    candidate_id: &str,
+) -> Result<(u32, String)> {
+    let pin = db
+        .query_row(
+            "SELECT version,artifact_sha256 FROM native_model_candidates WHERE id=?1 AND capability='developer.agent' AND role='expert'",
+            [candidate_id],
+            |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow!("Unknown joint developer candidate"))?;
+    ensure!(
+        valid_sha256(&pin.1),
+        "Registered artifact digest is malformed"
+    );
+    Ok(pin)
+}
+
+fn validate_joint_developer_comparison_report(
+    report: &serde_json::Value,
+) -> Result<(String, String, String, String, String, String, bool)> {
+    let get_str = |value: &serde_json::Value, key: &str| -> Result<String> {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("Comparison report is missing string field {key}"))
+    };
+    let candidate = report
+        .get("candidate")
+        .context("Comparison report has no candidate metrics")?;
+    let baseline = report
+        .get("baseline")
+        .context("Comparison report has no baseline metrics")?;
+    ensure!(
+        report
+            .get("format_version")
+            .and_then(serde_json::Value::as_u64)
+            == Some(1)
+            && report
+                .get("evaluation_kind")
+                .and_then(serde_json::Value::as_str)
+                == Some("joint_developer_candidate_vs_exact_baseline")
+            && report
+                .get("independent_evaluation")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            && report.get("device").and_then(serde_json::Value::as_str) == Some("cpu"),
+        "Comparison report metadata is unsupported"
+    );
+    let candidate_artifact = get_str(candidate, "artifact_sha256")?;
+    let baseline_artifact = get_str(baseline, "artifact_sha256")?;
+    let dataset_sha = get_str(candidate, "dataset_sha256")?;
+    let split_sha = get_str(candidate, "split_manifest_sha256")?;
+    let evaluator_sha = get_str(candidate, "evaluator_sha256")?;
+    for digest in [
+        &candidate_artifact,
+        &baseline_artifact,
+        &dataset_sha,
+        &split_sha,
+        &evaluator_sha,
+    ] {
+        ensure!(
+            valid_sha256(digest),
+            "Comparison report contains an invalid digest"
+        );
+    }
+    ensure!(
+        candidate_artifact != baseline_artifact,
+        "Candidate and baseline artifacts must differ"
+    );
+    ensure!(
+        get_str(candidate, "evaluator_id")? == "joint_developer.runtime_generation.v1"
+            && get_str(baseline, "evaluator_id")? == "joint_developer.runtime_generation.v1"
+            && get_str(candidate, "evaluator_revision")? == "1"
+            && get_str(baseline, "evaluator_revision")? == "1"
+            && get_str(candidate, "evaluator_sha256")? == get_str(baseline, "evaluator_sha256")?
+            && get_str(candidate, "dataset_sha256")? == get_str(baseline, "dataset_sha256")?
+            && get_str(candidate, "split_manifest_sha256")?
+                == get_str(baseline, "split_manifest_sha256")?
+            && get_str(candidate, "split")? == "test"
+            && get_str(baseline, "split")? == "test"
+            && get_str(candidate, "artifact_test_dataset_sha256")? == dataset_sha
+            && get_str(baseline, "artifact_test_dataset_sha256")? == dataset_sha
+            && get_str(candidate, "device")? == "cpu"
+            && get_str(baseline, "device")? == "cpu",
+        "Candidate and baseline report pins differ or are unsupported"
+    );
+    for field in [
+        "turns",
+        "episodes",
+        "repository_groups",
+        "tool_call_targets",
+    ] {
+        ensure!(
+            candidate.get(field).and_then(serde_json::Value::as_u64)
+                == baseline.get(field).and_then(serde_json::Value::as_u64),
+            "Candidate and baseline case counts differ"
+        );
+    }
+    for metric_report in [candidate, baseline] {
+        let turns = metric_report["turns"].as_u64().unwrap_or(0);
+        let byte_count = metric_report["byte_token_count"].as_u64().unwrap_or(0);
+        let exact_matches = metric_report["generated_target_matches"]
+            .as_u64()
+            .unwrap_or(u64::MAX);
+        let byte_matches = metric_report["byte_token_matches"]
+            .as_u64()
+            .unwrap_or(u64::MAX);
+        let tool_targets = metric_report["tool_call_targets"].as_u64().unwrap_or(0);
+        let tool_matches = metric_report["tool_call_target_matches"]
+            .as_u64()
+            .unwrap_or(u64::MAX);
+        ensure!(
+            turns > 0
+                && exact_matches <= turns
+                && byte_count > 0
+                && byte_matches <= byte_count
+                && tool_matches <= tool_targets
+                && metric_report["evaluation_wall_time_ms"].as_u64().is_some(),
+            "Comparison report contains invalid metric counts"
+        );
+        ensure!(
+            (metric_report["exact_target_accuracy"]
+                .as_f64()
+                .unwrap_or(-1.0)
+                - exact_matches as f64 / turns as f64)
+                .abs()
+                < 1e-12
+                && (metric_report["byte_token_accuracy"]
+                    .as_f64()
+                    .unwrap_or(-1.0)
+                    - byte_matches as f64 / byte_count as f64)
+                    .abs()
+                    < 1e-12,
+            "Comparison report aggregate metrics do not match their counts"
+        );
+        ensure!(
+            metric_report["tool_call_target_accuracy"].is_null() == (tool_targets == 0)
+                && (tool_targets == 0
+                    || (metric_report["tool_call_target_accuracy"]
+                        .as_f64()
+                        .unwrap_or(-1.0)
+                        - tool_matches as f64 / tool_targets as f64)
+                        .abs()
+                        < 1e-12),
+            "Comparison report tool-call metric does not match its counts"
+        );
+        for label in ["praxis_action", "noesis_candidate", "noesis_control"] {
+            let total = metric_report[label]["total"].as_u64().unwrap_or(0);
+            let correct = metric_report[label]["correct"].as_u64().unwrap_or(u64::MAX);
+            ensure!(
+                correct <= total
+                    && (if total == 0 {
+                        metric_report[label]["accuracy"].is_null()
+                    } else {
+                        (metric_report[label]["accuracy"].as_f64().unwrap_or(-1.0)
+                            - correct as f64 / total as f64)
+                            .abs()
+                            < 1e-12
+                    }),
+                "Comparison report {label} metric does not match its counts"
+            );
+        }
+    }
+    let candidate_pin = candidate_artifact;
+    let baseline_pin = baseline_artifact;
+    let candidate_accuracy = metric(candidate, "exact_target_accuracy")?
+        .context("Candidate exact-target accuracy is missing")?;
+    let baseline_accuracy = metric(baseline, "exact_target_accuracy")?
+        .context("Baseline exact-target accuracy is missing")?;
+    let candidate_bytes = metric(candidate, "byte_token_accuracy")?
+        .context("Candidate byte-token accuracy is missing")?;
+    let baseline_bytes = metric(baseline, "byte_token_accuracy")?
+        .context("Baseline byte-token accuracy is missing")?;
+    let compare = |left: Option<f64>, right: Option<f64>| match (left, right) {
+        (Some(left), Some(right)) => left >= right,
+        (None, None) => true,
+        _ => false,
+    };
+    let rules = report
+        .get("no_regression")
+        .context("Comparison report has no no-regression rules")?;
+    let checks = [
+        compare(Some(candidate_accuracy), Some(baseline_accuracy)),
+        compare(Some(candidate_bytes), Some(baseline_bytes)),
+        compare(
+            metric(candidate, "tool_call_target_accuracy")?,
+            metric(baseline, "tool_call_target_accuracy")?,
+        ),
+        compare(
+            accuracy(candidate, "praxis_action")?,
+            accuracy(baseline, "praxis_action")?,
+        ),
+        compare(
+            accuracy(candidate, "noesis_candidate")?,
+            accuracy(baseline, "noesis_candidate")?,
+        ),
+        compare(
+            accuracy(candidate, "noesis_control")?,
+            accuracy(baseline, "noesis_control")?,
+        ),
+    ];
+    let expected_pass = checks.into_iter().all(|result| result);
+    ensure!(
+        rules.get("passed").and_then(serde_json::Value::as_bool) == Some(expected_pass),
+        "Comparison report no-regression result does not match recomputed metrics"
+    );
+    for (name, expected) in [
+        ("exact_target_accuracy_not_decreased", checks[0]),
+        ("byte_token_accuracy_not_decreased", checks[1]),
+        ("tool_call_accuracy_not_decreased_when_scored", checks[2]),
+        (
+            "praxis_action_accuracy_not_decreased_when_scored",
+            checks[3],
+        ),
+        (
+            "noesis_candidate_accuracy_not_decreased_when_scored",
+            checks[4],
+        ),
+        (
+            "noesis_control_accuracy_not_decreased_when_scored",
+            checks[5],
+        ),
+    ] {
+        ensure!(
+            rules.get(name).and_then(serde_json::Value::as_bool) == Some(expected),
+            "Comparison report rule {name} is inconsistent"
+        );
+    }
+    let deltas = report
+        .get("deltas")
+        .context("Comparison report has no deltas")?;
+    for (name, left, right) in [
+        (
+            "exact_target_accuracy",
+            Some(candidate_accuracy),
+            Some(baseline_accuracy),
+        ),
+        (
+            "byte_token_accuracy",
+            Some(candidate_bytes),
+            Some(baseline_bytes),
+        ),
+        (
+            "tool_call_target_accuracy",
+            metric(candidate, "tool_call_target_accuracy")?,
+            metric(baseline, "tool_call_target_accuracy")?,
+        ),
+        (
+            "praxis_action_accuracy",
+            accuracy(candidate, "praxis_action")?,
+            accuracy(baseline, "praxis_action")?,
+        ),
+        (
+            "noesis_candidate_accuracy",
+            accuracy(candidate, "noesis_candidate")?,
+            accuracy(baseline, "noesis_candidate")?,
+        ),
+        (
+            "noesis_control_accuracy",
+            accuracy(candidate, "noesis_control")?,
+            accuracy(baseline, "noesis_control")?,
+        ),
+    ] {
+        let reported_value = deltas
+            .get(name)
+            .ok_or_else(|| anyhow!("Comparison report is missing metric delta {name}"))?;
+        let reported = if reported_value.is_null() {
+            None
+        } else {
+            let value = reported_value
+                .as_f64()
+                .ok_or_else(|| anyhow!("Comparison report metric delta {name} is not numeric"))?;
+            ensure!(
+                value.is_finite() && (-1.0..=1.0).contains(&value),
+                "Comparison report metric delta {name} is outside [-1,1]"
+            );
+            Some(value)
+        };
+        let expected = match (left, right) {
+            (Some(left), Some(right)) => Some(left - right),
+            _ => None,
+        };
+        ensure!(
+            match (reported, expected) {
+                (Some(reported), Some(expected)) => (reported - expected).abs() < 1e-12,
+                (None, None) => true,
+                _ => false,
+            },
+            "Comparison report metric delta {name} is inconsistent"
+        );
+    }
+    let primary_improved =
+        candidate_accuracy > baseline_accuracy || candidate_bytes > baseline_bytes;
+    let acceptance = report
+        .get("acceptance")
+        .context("Comparison report has no candidate improvement outcome")?;
+    ensure!(
+        acceptance
+            .get("primary_metric_improved")
+            .and_then(serde_json::Value::as_bool)
+            == Some(primary_improved)
+            && acceptance
+                .get("passed")
+                .and_then(serde_json::Value::as_bool)
+                == Some(expected_pass && primary_improved),
+        "Comparison report improvement outcome does not match recomputed metrics"
+    );
+    Ok((
+        candidate_pin,
+        baseline_pin,
+        dataset_sha,
+        split_sha,
+        evaluator_sha,
+        "cpu".into(),
+        expected_pass && primary_improved,
+    ))
+}
+
+fn metric(value: &serde_json::Value, name: &str) -> Result<Option<f64>> {
+    let field = value
+        .get(name)
+        .ok_or_else(|| anyhow!("Report is missing metric {name}"))?;
+    if field.is_null() {
+        return Ok(None);
+    }
+    let metric = field
+        .as_f64()
+        .ok_or_else(|| anyhow!("Report metric {name} is not numeric"))?;
+    ensure!(
+        metric.is_finite() && (0.0..=1.0).contains(&metric),
+        "Report metric {name} is outside [0,1]"
+    );
+    Ok(Some(metric))
+}
+
+fn accuracy(value: &serde_json::Value, name: &str) -> Result<Option<f64>> {
+    let metrics = value
+        .get(name)
+        .ok_or_else(|| anyhow!("Report is missing label metrics {name}"))?;
+    metric(metrics, "accuracy")
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeModelCandidate {
@@ -47,6 +392,58 @@ pub struct NativeModelCandidate {
     pub evaluation_sha256: String,
     pub state: String,
     pub created: f64,
+}
+
+/// Immutable operator disposition for a candidate that must no longer load.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeModelCandidateDisposition {
+    pub candidate_id: String,
+    pub disposition: String,
+    pub reason: String,
+    pub authorized_by: String,
+    pub created: f64,
+}
+
+/// Exact identity of a retained native candidate used to derive a child.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeModelParentPin {
+    pub id: String,
+    pub version: u32,
+    pub artifact_sha256: String,
+}
+
+/// Immutable edge from a child candidate to one of its exact parent artifacts.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeModelCandidateLineage {
+    pub child_id: String,
+    pub parent: NativeModelParentPin,
+    pub derivation_kind: String,
+    pub created: f64,
+}
+
+fn native_candidate_lineage_for_child(
+    db: &rusqlite::Connection,
+    child_id: &str,
+) -> Result<Vec<NativeModelCandidateLineage>> {
+    let mut statement = db.prepare(
+        "SELECT child_id,parent_id,parent_version,parent_artifact_sha256,derivation_kind,created FROM native_model_candidate_lineage WHERE child_id=?1 ORDER BY parent_id,parent_version,parent_artifact_sha256",
+    )?;
+    let rows = statement.query_map([child_id], |row| {
+        Ok(NativeModelCandidateLineage {
+            child_id: row.get(0)?,
+            parent: NativeModelParentPin {
+                id: row.get(1)?,
+                version: row.get(2)?,
+                artifact_sha256: row.get(3)?,
+            },
+            derivation_kind: row.get(4)?,
+            created: row.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -74,6 +471,32 @@ pub struct NativeCandidateEvaluation {
     pub execution_receipt: Option<NativeEvaluationExecutionReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_receipt_sha256: Option<String>,
+    pub created: f64,
+}
+
+/// Durable exact candidate-vs-baseline receipt for the joint developer runtime.
+/// `passed` is a no-regression screen only and grants no model authority.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointDeveloperEvaluationReceipt {
+    pub id: String,
+    pub candidate_id: String,
+    pub candidate_version: u32,
+    pub candidate_artifact_sha256: String,
+    pub baseline_candidate_id: String,
+    pub baseline_candidate_version: u32,
+    pub baseline_artifact_sha256: String,
+    pub evaluator_sha256: String,
+    pub dataset_sha256: String,
+    pub split_manifest_sha256: String,
+    pub report_sha256: String,
+    pub report_bytes: u64,
+    pub device: String,
+    /// `bootstrap` compares to a registered seed before an incumbent exists;
+    /// `incumbent` compares to the exact currently selected candidate.
+    pub comparison_mode: String,
+    pub passed: bool,
+    pub independent_evaluation: bool,
     pub created: f64,
 }
 
@@ -260,6 +683,9 @@ struct WaypointPlannerCaseScore {
 }
 
 pub const MAX_NATIVE_EVALUATION_REPORT_BYTES: usize = 2_000_000;
+/// Bound the separately supervised evaluator executable while allowing the
+/// debug-built graph Verifier evaluator used by reproducible lifecycle tests.
+pub const MAX_NATIVE_EVALUATOR_BINARY_BYTES: usize = 384 * 1024 * 1024;
 
 fn validate_solver_evaluation_report(report: &SolverEvaluationReport) -> Result<()> {
     let sha256 = |value: &str| {
@@ -623,7 +1049,323 @@ fn insert_native_model_selection(
     Ok(())
 }
 
+fn native_candidate_disposed(db: &rusqlite::Connection, candidate_id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_model_candidate_dispositions WHERE candidate_id=?1)",
+        [candidate_id],
+        |row| row.get(0),
+    )?)
+}
+
 impl Store {
+    /// Runtime-only read used to keep already-loaded candidate bytes from
+    /// entering newly started tasks after an immutable reject/retire action.
+    /// This grants no load or inference authority.
+    pub(crate) fn native_candidate_disposed_for_runtime(&self, candidate_id: &str) -> Result<bool> {
+        Uuid::parse_str(candidate_id)?;
+        let db = self.lock()?;
+        native_candidate_disposed(&db, candidate_id)
+    }
+}
+
+impl Store {
+    /// Record one explicit, irreversible disposition for a retained candidate.
+    /// Rejected candidates must never have been selected; retirement is allowed
+    /// only after the current selection has moved to another candidate.
+    pub fn dispose_native_candidate(
+        &self,
+        candidate_id: &str,
+        disposition: &str,
+        reason: &str,
+        human_approve: bool,
+    ) -> Result<NativeModelCandidateDisposition> {
+        crate::security::authorize("human-cli", "model.select")?;
+        ensure!(
+            human_approve,
+            "Native candidate disposition requires --approve"
+        );
+        Uuid::parse_str(candidate_id)?;
+        ensure!(
+            matches!(disposition, "rejected" | "retired"),
+            "Native candidate disposition must be rejected or retired"
+        );
+        let reason = reason.trim();
+        ensure!(
+            !reason.is_empty() && reason.len() <= 512,
+            "Native candidate disposition reason must be 1..512 UTF-8 bytes"
+        );
+
+        let created = now();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_model_candidates WHERE id=?1)",
+            [candidate_id],
+            |row| row.get(0),
+        )?;
+        ensure!(exists, "Unknown native model candidate");
+        let already_disposed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_model_candidate_dispositions WHERE candidate_id=?1)",
+            [candidate_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !already_disposed,
+            "Native candidate already has a disposition"
+        );
+        let was_ever_selected: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_model_selections WHERE candidate_id=?1)",
+            [candidate_id],
+            |row| row.get(0),
+        )?;
+        if disposition == "rejected" {
+            ensure!(
+                !was_ever_selected,
+                "A selected candidate cannot be rejected; retire it after moving the current selection"
+            );
+        } else {
+            let current: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_model_selections s WHERE s.candidate_id=?1 AND s.id=(SELECT id FROM native_model_selections WHERE capability=s.capability AND role=s.role ORDER BY revision DESC LIMIT 1))",
+                [candidate_id],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                !current,
+                "A currently selected candidate cannot be retired; select a replacement first"
+            );
+        }
+        tx.execute(
+            "INSERT INTO native_model_candidate_dispositions(candidate_id,disposition,reason,authorized_by,created) VALUES(?1,?2,?3,'human-cli',?4)",
+            params![candidate_id, disposition, reason, created],
+        )?;
+        tx.commit()?;
+        Ok(NativeModelCandidateDisposition {
+            candidate_id: candidate_id.to_owned(),
+            disposition: disposition.to_owned(),
+            reason: reason.to_owned(),
+            authorized_by: "human-cli".into(),
+            created,
+        })
+    }
+
+    /// Return the immutable disposition for a candidate, when present.
+    pub fn native_candidate_disposition(
+        &self,
+        candidate_id: &str,
+    ) -> Result<Option<NativeModelCandidateDisposition>> {
+        crate::security::authorize("human-cli", "model.select")?;
+        Uuid::parse_str(candidate_id)?;
+        let db = self.lock()?;
+        let row = db
+            .query_row(
+                "SELECT candidate_id,disposition,reason,authorized_by,created FROM native_model_candidate_dispositions WHERE candidate_id=?1",
+                [candidate_id],
+                |row| Ok(NativeModelCandidateDisposition {
+                    candidate_id: row.get(0)?,
+                    disposition: row.get(1)?,
+                    reason: row.get(2)?,
+                    authorized_by: row.get(3)?,
+                    created: row.get(4)?,
+                }),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Record a same-runtime joint developer no-regression comparison against
+    /// an exact registered baseline. This receipt never approves promotion.
+    pub fn record_joint_developer_evaluation(
+        &self,
+        candidate_id: &str,
+        baseline_candidate_id: &str,
+        report_bytes: &[u8],
+    ) -> Result<JointDeveloperEvaluationReceipt> {
+        crate::security::authorize("human-cli", "model.register")?;
+        ensure!(
+            !report_bytes.is_empty() && report_bytes.len() <= MAX_NATIVE_EVALUATION_REPORT_BYTES,
+            "Joint developer comparison report exceeds its byte limit"
+        );
+        let report = crate::strict_json::value(report_bytes, MAX_NATIVE_EVALUATION_REPORT_BYTES)?;
+        let (
+            candidate_pin,
+            baseline_pin,
+            dataset_sha,
+            split_sha,
+            evaluator_sha,
+            device,
+            reported_pass,
+        ) = validate_joint_developer_comparison_report(&report)?;
+        ensure!(
+            candidate_id != baseline_candidate_id,
+            "Candidate cannot be its own baseline"
+        );
+        let report_sha256 = super::sha256(report_bytes);
+        let created = now();
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let candidate = joint_developer_candidate_pin(&tx, candidate_id)?;
+        let baseline = joint_developer_candidate_pin(&tx, baseline_candidate_id)?;
+        ensure!(
+            candidate.1 == candidate_pin,
+            "Comparison report candidate pin does not match the registered candidate"
+        );
+        ensure!(
+            baseline.1 == baseline_pin,
+            "Comparison report baseline pin does not match the registered baseline"
+        );
+        let existing: Option<(String, Vec<u8>)> = tx.query_row(
+            "SELECT id,report_bytes FROM joint_developer_candidate_evaluation_receipts WHERE candidate_id=?1 AND baseline_candidate_id=?2 AND report_sha256=?3",
+            params![candidate_id, baseline_candidate_id, report_sha256],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        if let Some((id, existing_bytes)) = existing {
+            ensure!(
+                existing_bytes == report_bytes,
+                "Stored evaluation receipt does not match retry bytes"
+            );
+            tx.commit()?;
+            drop(connection);
+            return self.joint_developer_evaluation_receipt(&id);
+        }
+        let incumbent: Option<(String, u32, String)> = tx
+            .query_row(
+                "SELECT candidate_id,candidate_version,artifact_sha256 FROM native_model_selections WHERE capability='developer.agent' AND role='expert' ORDER BY revision DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let comparison_mode = match incumbent {
+            Some((incumbent_id, incumbent_version, incumbent_sha)) => {
+                ensure!(
+                    baseline_candidate_id == incumbent_id
+                        && baseline.0 == incumbent_version
+                        && baseline.1 == incumbent_sha,
+                    "With an incumbent selected, comparison baseline must be that exact selected artifact"
+                );
+                "incumbent"
+            }
+            None => "bootstrap",
+        };
+        let id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO joint_developer_candidate_evaluation_receipts(id,candidate_id,candidate_version,candidate_artifact_sha256,baseline_candidate_id,baseline_candidate_version,baseline_artifact_sha256,evaluator_sha256,dataset_sha256,split_manifest_sha256,report_sha256,report_bytes,device,comparison_mode,passed,independent_evaluation,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,0,?16)",
+            params![id,candidate_id,candidate.0,candidate.1,baseline_candidate_id,baseline.0,baseline.1,evaluator_sha,dataset_sha,split_sha,report_sha256,report_bytes,device,comparison_mode,reported_pass,created],
+        )?;
+        tx.execute(
+            "INSERT INTO joint_developer_candidate_evaluation_events(evaluation_id,kind,payload_json,created) VALUES(?1,'evaluation_recorded',?2,?3)",
+            params![id,serde_json::to_string(&json!({"candidate_id":candidate_id,"candidate_version":candidate.0,"candidate_artifact_sha256":candidate.1,"baseline_candidate_id":baseline_candidate_id,"baseline_candidate_version":baseline.0,"baseline_artifact_sha256":baseline.1,"comparison_mode":comparison_mode,"report_sha256":report_sha256,"passed":reported_pass,"independent_evaluation":false}))?,created],
+        )?;
+        tx.commit()?;
+        drop(connection);
+        self.joint_developer_evaluation_receipt(&id)
+    }
+
+    pub fn joint_developer_evaluation_receipt(
+        &self,
+        evaluation_id: &str,
+    ) -> Result<JointDeveloperEvaluationReceipt> {
+        crate::security::authorize("human-cli", "model.select")?;
+        Uuid::parse_str(evaluation_id)?;
+        let db = self.lock()?;
+        let receipt = db.query_row(
+            "SELECT id,candidate_id,candidate_version,candidate_artifact_sha256,baseline_candidate_id,baseline_candidate_version,baseline_artifact_sha256,evaluator_sha256,dataset_sha256,split_manifest_sha256,report_sha256,length(report_bytes),device,comparison_mode,passed,independent_evaluation,created FROM joint_developer_candidate_evaluation_receipts WHERE id=?1",
+            [evaluation_id],
+            |row| Ok(JointDeveloperEvaluationReceipt {
+                id: row.get(0)?, candidate_id: row.get(1)?, candidate_version: row.get(2)?,
+                candidate_artifact_sha256: row.get(3)?, baseline_candidate_id: row.get(4)?, baseline_candidate_version: row.get(5)?,
+                baseline_artifact_sha256: row.get(6)?, evaluator_sha256: row.get(7)?, dataset_sha256: row.get(8)?,
+                split_manifest_sha256: row.get(9)?, report_sha256: row.get(10)?, report_bytes: row.get::<_, i64>(11)? as u64,
+                device: row.get(12)?, comparison_mode: row.get(13)?, passed: row.get(14)?, independent_evaluation: row.get(15)?, created: row.get(16)?,
+            }),
+        ).optional()?.ok_or_else(|| anyhow!("Unknown joint developer evaluation receipt"))?;
+        let bytes: Vec<u8> = db.query_row(
+            "SELECT report_bytes FROM joint_developer_candidate_evaluation_receipts WHERE id=?1",
+            [evaluation_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            bytes.len() as u64 == receipt.report_bytes
+                && super::sha256(&bytes) == receipt.report_sha256,
+            "Stored joint developer evaluation report integrity check failed"
+        );
+        Ok(receipt)
+    }
+
+    pub fn joint_developer_evaluation_report(&self, evaluation_id: &str) -> Result<Vec<u8>> {
+        let receipt = self.joint_developer_evaluation_receipt(evaluation_id)?;
+        let db = self.lock()?;
+        let bytes: Vec<u8> = db.query_row(
+            "SELECT report_bytes FROM joint_developer_candidate_evaluation_receipts WHERE id=?1",
+            [evaluation_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            super::sha256(&bytes) == receipt.report_sha256,
+            "Joint developer report hash mismatch"
+        );
+        Ok(bytes)
+    }
+
+    fn validate_joint_developer_evaluation_pin(
+        &self,
+        evaluation_id: &str,
+        candidate_id: &str,
+        candidate_version: u32,
+        artifact_sha256: &str,
+    ) -> Result<JointDeveloperEvaluationReceipt> {
+        let receipt = self.joint_developer_evaluation_receipt(evaluation_id)?;
+        ensure!(
+            receipt.id == evaluation_id
+                && receipt.candidate_id == candidate_id
+                && receipt.candidate_version == candidate_version
+                && receipt.candidate_artifact_sha256 == artifact_sha256
+                && receipt.passed
+                && !receipt.independent_evaluation,
+            "Joint developer selection requires a matching passing no-regression receipt"
+        );
+        Ok(receipt)
+    }
+
+    fn validate_joint_developer_selection_receipt(
+        &self,
+        selection: &NativeModelSelection,
+    ) -> Result<()> {
+        if selection.capability != "developer.agent" || selection.role != "expert" {
+            return Ok(());
+        }
+        let (evaluation_id, legacy) = {
+            let db = self.lock()?;
+            let evaluation_id: Option<String> = db
+                .query_row(
+                "SELECT evaluation_id FROM joint_developer_candidate_selection_evaluations WHERE selection_id=?1",
+                [&selection.id],
+                |row| row.get::<_, String>(0),
+            )
+                .optional()?;
+            let legacy = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM joint_developer_candidate_selection_legacy WHERE selection_id=?1)",
+                [&selection.id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            (evaluation_id, legacy)
+        };
+        match evaluation_id {
+            Some(evaluation_id) => {
+                self.validate_joint_developer_evaluation_pin(
+                    &evaluation_id,
+                    &selection.candidate_id,
+                    selection.candidate_version,
+                    &selection.artifact_sha256,
+                )?;
+                Ok(())
+            }
+            None if legacy => Ok(()),
+            None => Err(anyhow!(
+                "Joint developer selection has no matching evaluation receipt; pre-v48 selections are grandfathered only for pinned reload compatibility"
+            )),
+        }
+    }
+
     /// Record a separate evaluator report as immutable operator-reviewed
     /// provenance. An exact report retry returns its original record after an
     /// unknown commit result. This does not attest evaluator identity or
@@ -1095,6 +1837,32 @@ impl Store {
             human_approve,
             artifact_root,
             None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_joint_developer_candidate(
+        &self,
+        candidate_id: &str,
+        candidate_version: u32,
+        artifact_sha256: &str,
+        evaluation_id: &str,
+        expected_revision: u32,
+        human_approve: bool,
+        artifact_root: &Path,
+    ) -> Result<NativeModelSelection> {
+        self.select_native_candidate_with_gap(
+            candidate_id,
+            "developer.agent",
+            "expert",
+            candidate_version,
+            artifact_sha256,
+            expected_revision,
+            human_approve,
+            artifact_root,
+            None,
+            Some(evaluation_id),
         )
     }
 
@@ -1129,6 +1897,7 @@ impl Store {
             human_approve,
             artifact_root,
             Some((task_id, gap_event_id, gap_checksum)),
+            None,
         )
     }
 
@@ -1144,6 +1913,7 @@ impl Store {
         human_approve: bool,
         artifact_root: &Path,
         gap_reference: Option<(&str, i64, &str)>,
+        joint_evaluation_id: Option<&str>,
     ) -> Result<NativeModelSelection> {
         crate::security::authorize("human-cli", "model.select")?;
         ensure!(human_approve, "Native model selection requires --approve");
@@ -1159,6 +1929,22 @@ impl Store {
                 && candidate.artifact_sha256 == artifact_sha256,
             "Native candidate does not match the requested capability, role, version and artifact"
         );
+        if capability == "developer.agent" && role == "expert" {
+            let evaluation_id = joint_evaluation_id.context(
+                "Selecting a joint developer candidate requires an exact evaluation receipt",
+            )?;
+            self.validate_joint_developer_evaluation_pin(
+                evaluation_id,
+                candidate_id,
+                candidate_version,
+                artifact_sha256,
+            )?;
+        } else {
+            ensure!(
+                joint_evaluation_id.is_none(),
+                "Evaluation receipt is only valid for a joint developer candidate"
+            );
+        }
         let created = now();
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1207,6 +1993,10 @@ impl Store {
             candidate_matches,
             "Native candidate changed before selection"
         );
+        ensure!(
+            !native_candidate_disposed(&tx, candidate_id)?,
+            "Disposed native candidates cannot be selected"
+        );
         let revision = current_revision
             .checked_add(1)
             .filter(|revision| *revision <= 1_000_000)
@@ -1225,6 +2015,12 @@ impl Store {
             created,
         };
         insert_native_model_selection(&tx, &selection)?;
+        if let Some(evaluation_id) = joint_evaluation_id {
+            tx.execute(
+                "INSERT INTO joint_developer_candidate_selection_evaluations(selection_id,evaluation_id,created) VALUES(?1,?2,?3)",
+                params![selection.id, evaluation_id, created],
+            )?;
+        }
         if let Some((task_id, gap_event_id, gap_checksum)) = gap_reference {
             let payload = json!({
                 "format_version":1,
@@ -1316,6 +2112,10 @@ impl Store {
             target_revision.is_some_and(|revision| revision < current_revision),
             "Rollback target must be an earlier selection for the same capability and role"
         );
+        ensure!(
+            !native_candidate_disposed(&tx, &target.candidate_id)?,
+            "Disposed native candidates cannot be restored by rollback"
+        );
         let revision = current_revision
             .checked_add(1)
             .filter(|revision| *revision <= 1_000_000)
@@ -1330,10 +2130,24 @@ impl Store {
             candidate_version: target.candidate_version,
             artifact_sha256: target.artifact_sha256,
             previous_selection_id,
-            rollback_target_selection_id: Some(target.id),
+            rollback_target_selection_id: Some(target.id.clone()),
             created,
         };
         insert_native_model_selection(&tx, &selection)?;
+        if capability == "developer.agent" && role == "expert" {
+            let evaluation_id: Option<String> = tx.query_row(
+                "SELECT evaluation_id FROM joint_developer_candidate_selection_evaluations WHERE selection_id=?1",
+                [&target.id],
+                |row| row.get(0),
+            ).optional()?;
+            let evaluation_id = evaluation_id.context(
+                "A pre-v48 joint developer selection can continue loading its exact pin but cannot be rolled back to without a new passing evaluation receipt",
+            )?;
+            tx.execute(
+                "INSERT INTO joint_developer_candidate_selection_evaluations(selection_id,evaluation_id,created) VALUES(?1,?2,?3)",
+                params![selection.id, evaluation_id, created],
+            )?;
+        }
         tx.commit()?;
         #[cfg(test)]
         drop(connection);
@@ -1350,6 +2164,18 @@ impl Store {
         role: &str,
     ) -> Result<Option<NativeModelSelection>> {
         crate::security::authorize("human-cli", "model.select")?;
+        self.native_candidate_selection_current_for_runtime(capability, role)
+    }
+
+    /// Read the exact current selection for runtime identity checks. This
+    /// exposes metadata only; it neither loads nor authorizes candidate use.
+    /// The caller must still enforce task capability, artifact and policy
+    /// checks before inference.
+    pub(crate) fn native_candidate_selection_current_for_runtime(
+        &self,
+        capability: &str,
+        role: &str,
+    ) -> Result<Option<NativeModelSelection>> {
         validate_selection_key(capability, role)?;
         let db = self.lock()?;
         let selection = db
@@ -1359,6 +2185,10 @@ impl Store {
                 selection_from_row,
             )
             .optional()?;
+        drop(db);
+        if let Some(selection) = &selection {
+            self.validate_joint_developer_selection_receipt(selection)?;
+        }
         Ok(selection)
     }
 
@@ -1374,20 +2204,29 @@ impl Store {
             "SELECT id,capability,role,revision,action,candidate_id,candidate_version,artifact_sha256,previous_selection_id,rollback_target_selection_id,created FROM native_model_selections WHERE capability=?1 AND role=?2 ORDER BY revision LIMIT 1024",
         )?;
         let rows = statement.query_map(params![capability, role], selection_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let selections = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        drop(db);
+        for selection in &selections {
+            self.validate_joint_developer_selection_receipt(selection)?;
+        }
+        Ok(selections)
     }
 
     pub fn native_candidate_selection(&self, selection_id: &str) -> Result<NativeModelSelection> {
         crate::security::authorize("human-cli", "model.select")?;
         Uuid::parse_str(selection_id)?;
         let db = self.lock()?;
-        db.query_row(
+        let selection = db.query_row(
             "SELECT id,capability,role,revision,action,candidate_id,candidate_version,artifact_sha256,previous_selection_id,rollback_target_selection_id,created FROM native_model_selections WHERE id=?1",
             [selection_id],
             selection_from_row,
         )
         .optional()?
-        .ok_or_else(|| anyhow!("Unknown native model selection"))
+        .ok_or_else(|| anyhow!("Unknown native model selection"))?;
+        drop(db);
+        self.validate_joint_developer_selection_receipt(&selection)?;
+        Ok(selection)
     }
 
     /// Validate a completed job artifact and record it as an inactive native
@@ -1397,7 +2236,99 @@ impl Store {
         job_id: &str,
         artifact_root: &Path,
     ) -> Result<NativeModelCandidate> {
+        let job = self.training_job(job_id)?;
+        let parents = match job.spec.trainer_config.as_ref() {
+            Some(training_jobs::TrainingJobConfig::JointDeveloperEpisodes {
+                parent_candidates,
+                ..
+            }) => parent_candidates.as_slice(),
+            _ => &[],
+        };
+        self.register_native_candidate_with_lineage(
+            job_id,
+            artifact_root,
+            parents,
+            if parents.is_empty() {
+                "independent"
+            } else {
+                "fine_tuning"
+            },
+        )
+    }
+
+    /// Register a completed artifact as an inactive descendant of retained,
+    /// exact parent candidates. Parent pins and the child candidate are stored
+    /// in one transaction; this records derivation provenance only and does not
+    /// select or activate either model.
+    pub fn register_native_candidate_from_parents(
+        &self,
+        job_id: &str,
+        artifact_root: &Path,
+        parents: &[NativeModelParentPin],
+        derivation_kind: &str,
+    ) -> Result<NativeModelCandidate> {
+        ensure!(
+            !parents.is_empty(),
+            "Derived candidate registration requires at least one parent pin"
+        );
+        let job = self.training_job(job_id)?;
+        let spec_parents = match job.spec.trainer_config.as_ref() {
+            Some(training_jobs::TrainingJobConfig::JointDeveloperEpisodes {
+                parent_candidates,
+                ..
+            }) => parent_candidates.as_slice(),
+            _ => &[],
+        };
+        let is_joint_developer_job =
+            job.spec.trainer_id == training_jobs::JOINT_DEVELOPER_TRAINER_ID;
+        ensure!(
+            if is_joint_developer_job {
+                spec_parents == parents
+            } else {
+                spec_parents.is_empty() || spec_parents == parents
+            },
+            "Registration parent pins differ from the immutable training job"
+        );
+        self.register_native_candidate_with_lineage(job_id, artifact_root, parents, derivation_kind)
+    }
+
+    fn register_native_candidate_with_lineage(
+        &self,
+        job_id: &str,
+        artifact_root: &Path,
+        parents: &[NativeModelParentPin],
+        derivation_kind: &str,
+    ) -> Result<NativeModelCandidate> {
         crate::security::authorize("human-cli", "model.register")?;
+        ensure!(
+            parents.len() <= 4,
+            "A native candidate may pin at most four parent artifacts"
+        );
+        ensure!(
+            if parents.is_empty() {
+                derivation_kind == "independent"
+            } else {
+                matches!(
+                    derivation_kind,
+                    "specialization" | "fine_tuning" | "distillation" | "merge"
+                )
+            },
+            "Native candidate derivation kind is invalid"
+        );
+        let mut parent_pins = parents.to_vec();
+        parent_pins.sort();
+        ensure!(
+            parent_pins.windows(2).all(|pair| pair[0].id != pair[1].id),
+            "Native candidate parent pins must be unique"
+        );
+        for parent in &parent_pins {
+            ensure!(
+                Uuid::parse_str(&parent.id).is_ok_and(|parsed| parsed.to_string() == parent.id)
+                    && (1..=1_000_000).contains(&parent.version)
+                    && valid_sha256(&parent.artifact_sha256),
+                "Native candidate parent identity is malformed"
+            );
+        }
         let job = self.training_job(job_id)?;
         ensure!(
             job.state == TrainingJobState::Completed,
@@ -1419,13 +2350,27 @@ impl Store {
             job.spec.trainer_id == training_jobs::NOESIS_WAYPOINT_PLANNER_TRAINER_ID;
         let noesis_waypoint_reflector_candidate =
             job.spec.trainer_id == training_jobs::NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID;
+        let joint_developer_candidate =
+            job.spec.trainer_id == training_jobs::JOINT_DEVELOPER_TRAINER_ID;
         let praxis_candidate = job.spec.trainer_id
             == training_jobs::PRAXIS_ORCHESTRATION_TRAINER_ID
             || praxis_maze_dispatch_candidate
             || praxis_graph_dispatch_candidate;
         ensure!(
             job.spec.format_version == 2
-                && if praxis_candidate {
+                && if joint_developer_candidate {
+                    job.spec.trainer_revision == training_jobs::JOINT_DEVELOPER_TRAINER_REVISION
+                        && job.spec.role == "expert"
+                        && job.spec.capability == "developer.agent"
+                        && job.spec.architecture_id
+                            == training_jobs::JOINT_DEVELOPER_ARCHITECTURE_ID
+                        && job.spec.architecture_revision
+                            == training_jobs::JOINT_DEVELOPER_ARCHITECTURE_REVISION
+                        && matches!(
+                            job.spec.trainer_config.as_ref(),
+                            Some(training_jobs::TrainingJobConfig::JointDeveloperEpisodes { .. })
+                        )
+                } else if praxis_candidate {
                     if praxis_graph_dispatch_candidate {
                         training_jobs::supports_praxis_graph_dispatch_revision(
                             &job.spec.trainer_revision,
@@ -1645,13 +2590,19 @@ impl Store {
                 test_mazes,
                 ..
             }) if noesis_waypoint_reflector_candidate => (*train_mazes * 4, *test_mazes * 4),
+            Some(training_jobs::TrainingJobConfig::JointDeveloperEpisodes {
+                train_episodes,
+                test_episodes,
+                ..
+            }) if joint_developer_candidate => (*train_episodes, *test_episodes),
             _ => {
                 return Err(anyhow!(
                     "Native candidate has no supported pinned training configuration"
                 ))
             }
         };
-        let update_multiplier = if praxis_candidate
+        let update_multiplier = if joint_developer_candidate
+            || praxis_candidate
             || noesis_graph_critic_candidate
             || noesis_graph_path_candidate
             || noesis_graph_explorer_candidate
@@ -1664,12 +2615,18 @@ impl Store {
         } else {
             2
         };
-        let expected_updates = u64::from(job.spec.max_epochs)
-            .checked_mul(u64::from(train_instances))
-            .and_then(|updates| updates.checked_mul(update_multiplier))
-            .ok_or_else(|| anyhow!("Training optimizer update total overflow"))?;
+        let expected_updates = if joint_developer_candidate {
+            u64::from(job.spec.max_updates)
+        } else {
+            u64::from(job.spec.max_epochs)
+                .checked_mul(u64::from(train_instances))
+                .and_then(|updates| updates.checked_mul(update_multiplier))
+                .ok_or_else(|| anyhow!("Training optimizer update total overflow"))?
+        };
         let identity = evaluation.get("dataset_identity");
-        let (expected_metric, expected_evaluator) = if noesis_graph_critic_candidate {
+        let (expected_metric, expected_evaluator) = if joint_developer_candidate {
+            ("test_loss", "joint_developer.same_runner_held_out.v1")
+        } else if noesis_graph_critic_candidate {
             (
                 "same_runner_accuracy",
                 "noesis_graph_critic.same_runner_critic.v1",
@@ -1784,7 +2741,44 @@ impl Store {
                     == Some(job.spec.test_split_sha256.as_str()),
             "Native candidate provenance requires a same-runner evaluation report for its exact role"
         );
-        if praxis_candidate {
+        if joint_developer_candidate {
+            let loaded = cogfabric_jev_model::joint_developer::load_artifact(
+                &artifact,
+                &cogfabric_jev_model::cpu_device(),
+            )?;
+            loaded.validate_executable_candidate()?;
+            let Some(training_jobs::TrainingJobConfig::JointDeveloperEpisodes {
+                dimensions, ..
+            }) = job.spec.trainer_config.as_ref()
+            else {
+                return Err(anyhow!(
+                    "Joint developer candidate has no pinned episode configuration"
+                ));
+            };
+            ensure!(
+                loaded.manifest.architecture_id == job.spec.architecture_id
+                    && loaded.manifest.architecture_revision == job.spec.architecture_revision
+                    && loaded.manifest.training_stage == "joint"
+                    && loaded.manifest.training_objective
+                        == cogfabric_jev_model::joint_developer::JOINT_TRAINING_OBJECTIVE
+                    && loaded.manifest.trainer_id == job.spec.trainer_id
+                    && loaded.manifest.trainer_revision == job.spec.trainer_revision
+                    && loaded.manifest.training_seed == job.spec.seed
+                    && loaded.manifest.train_dataset_sha256 == job.spec.train_split_sha256
+                    && loaded.manifest.validation_dataset_sha256
+                        == job.spec.validation_split_sha256
+                    && loaded.manifest.test_dataset_sha256 == job.spec.test_split_sha256
+                    && loaded.manifest.input_schema_id
+                        == cogfabric_jev_model::joint_developer::INPUT_SCHEMA_ID
+                    && loaded.manifest.output_schema_id
+                        == cogfabric_jev_model::joint_developer::OUTPUT_SCHEMA_ID
+                    && loaded.manifest.dimensions == *dimensions
+                    && loaded.manifest.training_steps == expected_updates
+                    && loaded.manifest.parameter_count
+                        == job.spec.max_trainable_parameters as usize,
+                "Joint developer artifact does not match the completed job contract"
+            );
+        } else if praxis_candidate {
             if praxis_graph_dispatch_candidate
                 && job.spec.trainer_revision
                     == training_jobs::PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION
@@ -2102,9 +3096,44 @@ impl Store {
                     && existing.state == "inactive",
                 "Existing native candidate does not match the completed job pins"
             );
+            ensure!(
+                !parent_pins.iter().any(|pin| pin.id == existing.id),
+                "A native candidate cannot be its own parent"
+            );
+            let existing_lineage = native_candidate_lineage_for_child(&tx, &existing.id)?;
+            ensure!(
+                existing_lineage.len() == parent_pins.len()
+                    && existing_lineage
+                        .iter()
+                        .zip(&parent_pins)
+                        .all(|(lineage, parent)| {
+                            lineage.parent == *parent && lineage.derivation_kind == derivation_kind
+                        }),
+                "Existing native candidate derivation does not match the requested parent pins"
+            );
             tx.commit()?;
             return Ok(existing);
         }
+        for parent in &parent_pins {
+            let found: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_model_candidates WHERE id=?1 AND version=?2 AND artifact_sha256=?3 AND state='inactive')",
+                params![parent.id, parent.version, parent.artifact_sha256],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                found,
+                "Native candidate parent is absent or its exact artifact pin is stale"
+            );
+        }
+        let duplicate_derivation: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_model_candidates WHERE capability=?1 AND role=?2 AND (artifact_sha256=?3 OR spec_sha256=?4))",
+            params![job.spec.capability, job.spec.role, result.artifact_sha256, job.spec_sha256],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !duplicate_derivation,
+            "An identical artifact or training specification is already registered for this capability and role"
+        );
         let previous: Option<u32> = tx.query_row(
             "SELECT max(version) FROM native_model_candidates WHERE capability=?1 AND role=?2",
             params![job.spec.capability, job.spec.role],
@@ -2138,12 +3167,34 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO native_model_candidate_events(candidate_id,kind,payload_json,created) VALUES(?1,'registered_inactive',?2,?3)",
-            params![candidate.id, serde_json::to_string(&json!({"job_id":candidate.job_id,"state":"inactive","evaluation_independent":false}))?, candidate.created],
+            params![candidate.id, serde_json::to_string(&json!({"job_id":candidate.job_id,"state":"inactive","evaluation_independent":false,"derivation_kind":derivation_kind,"parent_pins":parent_pins}))?, candidate.created],
         )?;
+        for parent in &parent_pins {
+            tx.execute(
+                "INSERT INTO native_model_candidate_lineage(child_id,parent_id,parent_version,parent_artifact_sha256,derivation_kind,created) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![candidate.id, parent.id, parent.version, parent.artifact_sha256, derivation_kind, candidate.created],
+            )?;
+        }
         tx.commit()?;
         #[cfg(test)]
         native_candidate_registration_commit_test_barrier()?;
         Ok(candidate)
+    }
+
+    /// Return immutable exact parent pins for a candidate. An empty list means
+    /// that registration recorded no parent derivation relationship.
+    pub fn native_model_candidate_lineage(
+        &self,
+        candidate_id: &str,
+    ) -> Result<Vec<NativeModelCandidateLineage>> {
+        let db = self.lock()?;
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_model_candidates WHERE id=?1)",
+            [candidate_id],
+            |row| row.get(0),
+        )?;
+        ensure!(exists, "Unknown native model candidate");
+        native_candidate_lineage_for_child(&db, candidate_id)
     }
 
     pub fn native_model_candidates(&self) -> Result<Vec<NativeModelCandidate>> {
@@ -2185,6 +3236,10 @@ impl Store {
             .find(|candidate| candidate.id == candidate_id)
             .ok_or_else(|| anyhow!("Unknown native model candidate"))?;
         ensure!(
+            self.native_candidate_disposition(candidate_id)?.is_none(),
+            "Disposed native candidates cannot be loaded"
+        );
+        ensure!(
             candidate.state == "inactive",
             "Native candidate is not inactive"
         );
@@ -2204,7 +3259,24 @@ impl Store {
                 && super::sha256(&bundle) == candidate.artifact_sha256,
             "Native candidate artifact integrity check failed"
         );
-        if candidate.role == "praxis" {
+        if candidate.capability == "developer.agent" && candidate.role == "expert" {
+            let loaded = cogfabric_jev_model::joint_developer::load_artifact(
+                &bundle,
+                &cogfabric_jev_model::cpu_device(),
+            )?;
+            loaded.validate_executable_candidate()?;
+            ensure!(
+                loaded.manifest.architecture_id == candidate.architecture_id
+                    && loaded.manifest.architecture_revision == candidate.architecture_revision
+                    && loaded.manifest.training_stage == "joint"
+                    && loaded.manifest.training_objective
+                        == cogfabric_jev_model::joint_developer::JOINT_TRAINING_OBJECTIVE
+                    && loaded.manifest.trainer_id == training_jobs::JOINT_DEVELOPER_TRAINER_ID
+                    && loaded.manifest.trainer_revision
+                        == training_jobs::JOINT_DEVELOPER_TRAINER_REVISION,
+                "Joint developer candidate manifest identity changed"
+            );
+        } else if candidate.role == "praxis" {
             let (manifest_bytes, checkpoint_bytes) =
                 cogfabric_jev_model::decode_jev_artifact_bundle(&bundle)?;
             let loaded = cogfabric_jev_model::LoadedJevArtifact::load_bytes(
@@ -2352,7 +3424,9 @@ fn native_candidate_evaluation_commit_test_barrier() -> Result<()> {
 mod tests {
     use super::*;
     use crate::store::training_jobs::{
-        TrainingJobConfig, TrainingJobSpec, TrainingResult, NOESIS_GRAPH_CRITIC_PARAMETER_COUNT,
+        TrainingJobConfig, TrainingJobSpec, TrainingResult, JOINT_DEVELOPER_ARCHITECTURE_ID,
+        JOINT_DEVELOPER_ARCHITECTURE_REVISION, JOINT_DEVELOPER_TRAINER_ID,
+        JOINT_DEVELOPER_TRAINER_REVISION, NOESIS_GRAPH_CRITIC_PARAMETER_COUNT,
         NOESIS_GRAPH_CRITIC_SCHEMA_ID, NOESIS_GRAPH_CRITIC_TRAINER_ID,
         NOESIS_GRAPH_CRITIC_TRAINER_REVISION, NOESIS_GRAPH_EXPLORER_PARAMETER_COUNT,
         NOESIS_GRAPH_EXPLORER_SCHEMA_ID, NOESIS_GRAPH_EXPLORER_TRAINER_ID,
@@ -2369,6 +3443,11 @@ mod tests {
         PRAXIS_ORCHESTRATION_ARCHITECTURE_ID, PRAXIS_ORCHESTRATION_PARAMETER_COUNT,
         PRAXIS_ORCHESTRATION_TRAINER_ID, PRAXIS_ORCHESTRATION_TRAINER_REVISION,
     };
+    use cogfabric_jev_model::joint_developer::{
+        JointDeveloperArtifactManifest, JointDeveloperConfig, JointDeveloperDimensions,
+        JointDeveloperModel, INPUT_SCHEMA_ID as JOINT_INPUT_SCHEMA_ID, JOINT_TRAINING_OBJECTIVE,
+        OUTPUT_SCHEMA_ID as JOINT_OUTPUT_SCHEMA_ID,
+    };
     use cogfabric_jev_model::modular_noesis::{
         encode_artifact_bundle, ModularNoesisManifest, ModularNoesisModel, NoesisMechanism,
     };
@@ -2379,6 +3458,849 @@ mod tests {
 
     fn hash(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn joint_dimensions() -> JointDeveloperDimensions {
+        JointDeveloperDimensions {
+            encoder_width: 8,
+            encoder_embedding_width: 2,
+            encoder_hidden_width: 4,
+            encoder_window: 16,
+            praxis_hidden_width: 4,
+            praxis_message_width: 1,
+            praxis_actions: 2,
+            noesis_candidate_width: 1,
+            noesis_hidden_width: 4,
+            noesis_message_width: 1,
+            noesis_candidates: 2,
+            decoder_conditioning_width: 4,
+            decoder_hidden_width: 4,
+            decoder_embedding_width: 2,
+        }
+    }
+
+    fn joint_bundle(
+        spec: &TrainingJobSpec,
+        stage: &str,
+        schema: &str,
+        corrupt_checkpoint_digest: bool,
+    ) -> Vec<u8> {
+        let dimensions = match spec.trainer_config.as_ref().unwrap() {
+            TrainingJobConfig::JointDeveloperEpisodes { dimensions, .. } => dimensions.clone(),
+            _ => panic!("expected joint developer configuration"),
+        };
+        let model = JointDeveloperModel::new(
+            JointDeveloperConfig::from(dimensions.clone()),
+            &cogfabric_jev_model::cpu_device(),
+        )
+        .unwrap();
+        let checkpoint = model.checkpoint_bytes().unwrap();
+        let checkpoint_sha256 = if corrupt_checkpoint_digest {
+            hash(b"not the checkpoint")
+        } else {
+            hash(&checkpoint)
+        };
+        let manifest = JointDeveloperArtifactManifest {
+            format_version: 1,
+            architecture_id: JOINT_DEVELOPER_ARCHITECTURE_ID.into(),
+            architecture_revision: JOINT_DEVELOPER_ARCHITECTURE_REVISION.into(),
+            model_id: "joint-developer-fixture".into(),
+            training_stage: stage.into(),
+            training_objective: JOINT_TRAINING_OBJECTIVE.into(),
+            training_steps: u64::from(spec.max_updates),
+            trainer_id: JOINT_DEVELOPER_TRAINER_ID.into(),
+            trainer_revision: JOINT_DEVELOPER_TRAINER_REVISION.into(),
+            training_seed: spec.seed,
+            train_dataset_sha256: spec.train_split_sha256.clone(),
+            validation_dataset_sha256: spec.validation_split_sha256.clone(),
+            test_dataset_sha256: spec.test_split_sha256.clone(),
+            input_schema_id: schema.into(),
+            output_schema_id: JOINT_OUTPUT_SCHEMA_ID.into(),
+            dimensions,
+            parameter_count: model.parameter_count(),
+            checkpoint_sha256,
+        };
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut bundle = b"CGFJDM01".to_vec();
+        bundle.extend_from_slice(&(manifest.len() as u32).to_be_bytes());
+        bundle.extend_from_slice(&manifest);
+        bundle.extend_from_slice(&(checkpoint.len() as u64).to_be_bytes());
+        bundle.extend_from_slice(&checkpoint);
+        bundle
+    }
+
+    fn completed_joint_developer_job(
+        store: &Store,
+        artifact_root: &std::path::Path,
+        runner_sha256: &str,
+        stage: &str,
+        schema: &str,
+        corrupt_checkpoint_digest: bool,
+    ) -> String {
+        completed_joint_developer_job_with_seed(
+            store,
+            artifact_root,
+            runner_sha256,
+            stage,
+            schema,
+            corrupt_checkpoint_digest,
+            29,
+            Vec::new(),
+        )
+    }
+
+    fn completed_joint_developer_job_with_seed(
+        store: &Store,
+        artifact_root: &std::path::Path,
+        runner_sha256: &str,
+        stage: &str,
+        schema: &str,
+        corrupt_checkpoint_digest: bool,
+        seed: u64,
+        parent_candidates: Vec<NativeModelParentPin>,
+    ) -> String {
+        let dimensions = joint_dimensions();
+        let model = JointDeveloperModel::new(
+            JointDeveloperConfig::from(dimensions.clone()),
+            &cogfabric_jev_model::cpu_device(),
+        )
+        .unwrap();
+        let parameters = model.parameter_count() as u32;
+        let spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "developer.agent".into(),
+            role: "expert".into(),
+            architecture_id: JOINT_DEVELOPER_ARCHITECTURE_ID.into(),
+            architecture_revision: JOINT_DEVELOPER_ARCHITECTURE_REVISION.into(),
+            trainer_id: JOINT_DEVELOPER_TRAINER_ID.into(),
+            trainer_revision: JOINT_DEVELOPER_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::JointDeveloperEpisodes {
+                train_episodes: 2,
+                validation_episodes: 1,
+                test_episodes: 1,
+                learning_rate_micros: 1_000,
+                max_episode_context_bytes: 4096,
+                max_episode_target_bytes: 1024,
+                gradient_accumulation: 1,
+                micro_batch_size: 1,
+                dimensions,
+                execution: Default::default(),
+                parent_candidates,
+            }),
+            dataset_sha256: hash(b"joint dataset"),
+            train_split_sha256: hash(b"joint train"),
+            validation_split_sha256: hash(b"joint validation"),
+            test_split_sha256: hash(b"joint test"),
+            source: "authored-fixture".into(),
+            license: "CC0".into(),
+            seed,
+            max_epochs: 1,
+            max_updates: 1,
+            max_trainable_parameters: parameters,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let job = store.create_training_job(spec).unwrap();
+        let running = store
+            .start_training_job_with_runner(&job.id, job.revision, runner_sha256)
+            .unwrap();
+        let bundle = joint_bundle(&job.spec, stage, schema, corrupt_checkpoint_digest);
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id":"joint_developer.same_runner_held_out.v1",
+            "evaluator_independent":false,
+            "held_out_examples":1,
+            "metric_name":"test_loss",
+            "metric_value":0.5,
+            "trainer_sha256":runner_sha256,
+            "optimizer_updates":job.spec.max_updates,
+            "dataset_identity":{
+                "role":"expert","seed":job.spec.seed,"dataset_sha256":job.spec.dataset_sha256,
+                "train_split_sha256":job.spec.train_split_sha256,
+                "validation_split_sha256":job.spec.validation_split_sha256,
+                "test_split_sha256":job.spec.test_split_sha256
+            }
+        }))
+        .unwrap();
+        store
+            .finish_executed_training_job(
+                &job.id,
+                running.revision,
+                TrainingResult {
+                    artifact_sha256: hash(&bundle),
+                    artifact_bytes: bundle.len() as u64,
+                    evaluation_sha256: hash(&evaluation),
+                    evaluation_bytes: evaluation.len() as u64,
+                    evaluator_id: "joint_developer.same_runner_held_out.v1".into(),
+                    held_out_examples: 1,
+                    metric_name: "test_loss".into(),
+                    metric_value: 0.5,
+                },
+                &bundle,
+                &evaluation,
+                artifact_root,
+            )
+            .unwrap();
+        job.id
+    }
+
+    fn joint_candidate_fixture_roots() -> (std::path::PathBuf, std::path::PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("joint-developer-candidate-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let artifact_root = root.join("artifacts");
+        let runner_root = root.join("runners");
+        for path in [&artifact_root, &runner_root] {
+            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        (artifact_root, runner_root)
+    }
+
+    fn joint_candidate_store(runner_root: &std::path::Path) -> (Store, String) {
+        let store = Store::in_memory().unwrap();
+        let runner = store
+            .register_training_runner(
+                JOINT_DEVELOPER_TRAINER_ID,
+                JOINT_DEVELOPER_TRAINER_REVISION,
+                b"\x7fELF-joint-developer-fixture-runner-v1",
+                runner_root,
+            )
+            .unwrap();
+        (store, runner.sha256)
+    }
+
+    #[test]
+    fn operator_disposition_is_durable_and_blocks_candidate_load_and_selection() {
+        let (artifact_root, runner_root) = joint_candidate_fixture_roots();
+        let (store, runner_sha256) = joint_candidate_store(&runner_root);
+        let job_id = completed_joint_developer_job(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+        );
+        let candidate = store
+            .register_native_candidate(&job_id, &artifact_root)
+            .unwrap();
+        assert!(store
+            .dispose_native_candidate(&candidate.id, "rejected", "failed held-out check", false)
+            .is_err());
+
+        let disposition = store
+            .dispose_native_candidate(&candidate.id, "rejected", "failed held-out check", true)
+            .unwrap();
+        assert_eq!(disposition.disposition, "rejected");
+        assert_eq!(disposition.authorized_by, "human-cli");
+        assert_eq!(
+            store.native_candidate_disposition(&candidate.id).unwrap(),
+            Some(disposition)
+        );
+        assert!(store
+            .native_candidate_bundle(&candidate.id, &artifact_root)
+            .is_err());
+        assert!(store
+            .select_native_candidate(
+                &candidate.id,
+                &candidate.capability,
+                &candidate.role,
+                candidate.version,
+                &candidate.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        assert!(store
+            .dispose_native_candidate(&candidate.id, "retired", "duplicate", true)
+            .is_err());
+        assert_eq!(store.native_model_candidates().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(artifact_root.parent().unwrap());
+    }
+
+    #[test]
+    fn active_native_candidate_cannot_be_retired() {
+        let (artifact_root, runner_root) = joint_candidate_fixture_roots();
+        let (store, runner_sha256) = joint_candidate_store(&runner_root);
+        let job_id = completed_joint_developer_job(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+        );
+        let candidate = store
+            .register_native_candidate(&job_id, &artifact_root)
+            .unwrap();
+        {
+            let db = store.lock().unwrap();
+            db.execute(
+                "INSERT INTO native_model_selections(id,capability,role,revision,action,candidate_id,candidate_version,artifact_sha256,created) VALUES(?1,?2,?3,1,'select',?4,?5,?6,?7)",
+                params![Uuid::new_v4().to_string(), candidate.capability, candidate.role, candidate.id, candidate.version, candidate.artifact_sha256, now()],
+            )
+            .unwrap();
+        }
+        assert!(store
+            .dispose_native_candidate(&candidate.id, "retired", "active", true)
+            .is_err());
+        assert!(store
+            .native_candidate_disposition(&candidate.id)
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(artifact_root.parent().unwrap());
+    }
+
+    #[test]
+    fn native_candidate_disposition_migration_from_v51_is_idempotent() {
+        let root =
+            std::env::temp_dir().join(format!("native-disposition-migration-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let database = root.join("fabric.sqlite3");
+        let store = Store::open(&database).unwrap();
+        {
+            let db = store.lock().unwrap();
+            db.execute_batch(
+                "DROP TRIGGER native_model_candidate_dispositions_no_delete;
+                 DROP TRIGGER native_model_candidate_dispositions_no_update;
+                 DROP TRIGGER native_model_candidate_dispositions_quota;
+                 DROP INDEX native_model_candidate_dispositions_kind;
+                 DROP TABLE native_model_candidate_dispositions;
+                 PRAGMA user_version=51;",
+            )
+            .unwrap();
+        }
+        drop(store);
+        let migrated = Store::open(&database).unwrap();
+        let version: i64 = migrated
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 52);
+        drop(migrated);
+        let reopened = Store::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .lock()
+                .unwrap()
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            52
+        );
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn joint_comparison_report(candidate_sha: &str, baseline_sha: &str) -> Vec<u8> {
+        let metrics = |artifact_sha: &str, exact: u64, bytes: u64| {
+            json!({
+                "evaluator_id":"joint_developer.runtime_generation.v1",
+                "evaluator_revision":"1",
+                "evaluator_sha256":"a".repeat(64),
+                "execution":"store_fixture",
+                "device":"cpu",
+                "evaluation_wall_time_ms":1,
+                "artifact_sha256":artifact_sha,
+                "dataset_sha256":"b".repeat(64),
+                "split_manifest_sha256":"c".repeat(64),
+                "split":"test",
+                "artifact_test_dataset_sha256":"b".repeat(64),
+                "episodes":1,
+                "repository_groups":1,
+                "turns":2,
+                "generated_target_matches":exact,
+                "exact_target_accuracy":exact as f64 / 2.0,
+                "byte_token_matches":bytes,
+                "byte_token_count":2,
+                "byte_token_accuracy":bytes as f64 / 2.0,
+                "tool_call_target_matches":0,
+                "tool_call_targets":0,
+                "tool_call_target_accuracy":null,
+                "praxis_action":{"correct":1,"total":1,"accuracy":1.0},
+                "noesis_candidate":{"correct":1,"total":1,"accuracy":1.0},
+                "noesis_control":{"correct":1,"total":1,"accuracy":1.0}
+            })
+        };
+        serde_json::to_vec(&json!({
+            "format_version":1,
+            "evaluation_kind":"joint_developer_candidate_vs_exact_baseline",
+            "independent_evaluation":false,
+            "device":"cpu",
+            "candidate":metrics(candidate_sha, 2, 2),
+            "baseline":metrics(baseline_sha, 1, 1),
+            "deltas":{
+                "exact_target_accuracy":0.5,
+                "byte_token_accuracy":0.5,
+                "tool_call_target_accuracy":null,
+                "praxis_action_accuracy":0.0,
+                "noesis_candidate_accuracy":0.0,
+                "noesis_control_accuracy":0.0
+            },
+            "no_regression":{
+                "passed":true,
+                "exact_target_accuracy_not_decreased":true,
+                "byte_token_accuracy_not_decreased":true,
+                "tool_call_accuracy_not_decreased_when_scored":true,
+                "praxis_action_accuracy_not_decreased_when_scored":true,
+                "noesis_candidate_accuracy_not_decreased_when_scored":true,
+                "noesis_control_accuracy_not_decreased_when_scored":true,
+                "rule":"fixture"
+            },
+            "acceptance":{
+                "primary_metric_improved":true,
+                "passed":true,
+                "primary_rule":"fixture"
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn joint_developer_job_registers_inactive_candidate_and_returns_exact_validated_bundle() {
+        let (artifact_root, runner_root) = joint_candidate_fixture_roots();
+        let (store, runner_sha256) = joint_candidate_store(&runner_root);
+        let job_id = completed_joint_developer_job(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+        );
+        let job = store.training_job(&job_id).unwrap();
+        let original = store
+            .read_training_job_blob(&job, "artifact", &artifact_root)
+            .unwrap();
+        let candidate = store
+            .register_native_candidate(&job_id, &artifact_root)
+            .unwrap();
+        assert_eq!(candidate.capability, "developer.agent");
+        assert_eq!(candidate.role, "expert");
+        assert_eq!(candidate.state, "inactive");
+        let (retrieved, bundle) = store
+            .native_candidate_bundle(&candidate.id, &artifact_root)
+            .unwrap();
+        assert_eq!(retrieved, candidate);
+        assert_eq!(bundle, original);
+        let loaded = cogfabric_jev_model::joint_developer::load_artifact(
+            &bundle,
+            &cogfabric_jev_model::cpu_device(),
+        )
+        .unwrap();
+        loaded.validate_executable_candidate().unwrap();
+
+        // Simulate the immutable compatibility record emitted by the v48
+        // migration for an exact selection that existed before receipts.
+        let legacy_selection_id = Uuid::new_v4().to_string();
+        {
+            let db = store.lock().unwrap();
+            db.execute(
+                "INSERT INTO native_model_selections(id,capability,role,revision,action,candidate_id,candidate_version,artifact_sha256,previous_selection_id,rollback_target_selection_id,created) VALUES(?1,'developer.agent','expert',1,'select',?2,?3,?4,NULL,NULL,?5)",
+                params![legacy_selection_id,candidate.id,candidate.version,candidate.artifact_sha256,now()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO joint_developer_candidate_selection_legacy(selection_id,compatibility_reason,recorded) VALUES(?1,'pre_v48_exact_selection_preserved',?2)",
+                params![legacy_selection_id,now()],
+            )
+            .unwrap();
+        }
+        let legacy = store
+            .native_candidate_selection_current("developer.agent", "expert")
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.id, legacy_selection_id);
+        assert_eq!(legacy.artifact_sha256, candidate.artifact_sha256);
+    }
+
+    #[test]
+    fn joint_developer_selection_hot_swaps_after_sessions_drain_and_can_unload_reload() {
+        use crate::{config::Config, engine::Engine};
+        use std::sync::Arc;
+
+        let root =
+            std::env::temp_dir().join(format!("joint-developer-hot-swap-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let artifact_root = root.join("training-artifacts");
+        let runner_root = root.join("training-runners");
+        for path in [&artifact_root, &runner_root] {
+            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let (store, runner_sha256) = joint_candidate_store(&runner_root);
+        let store = Arc::new(store);
+        let first_job = completed_joint_developer_job(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+        );
+        let first = store
+            .register_native_candidate(&first_job, &artifact_root)
+            .unwrap();
+        let baseline_job = completed_joint_developer_job_with_seed(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+            30,
+            Vec::new(),
+        );
+        let baseline = store
+            .register_native_candidate(&baseline_job, &artifact_root)
+            .unwrap();
+        assert!(store
+            .select_native_candidate(
+                &first.id,
+                "developer.agent",
+                "expert",
+                first.version,
+                &first.artifact_sha256,
+                0,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        let first_report =
+            joint_comparison_report(&first.artifact_sha256, &baseline.artifact_sha256);
+        let first_receipt = store
+            .record_joint_developer_evaluation(&first.id, &baseline.id, &first_report)
+            .unwrap();
+        assert!(first_receipt.passed);
+        assert_eq!(first_receipt.comparison_mode, "bootstrap");
+        let first_selection = store
+            .select_joint_developer_candidate(
+                &first.id,
+                first.version,
+                &first.artifact_sha256,
+                &first_receipt.id,
+                0,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        let (_, first_bundle) = store
+            .native_candidate_bundle(&first.id, &artifact_root)
+            .unwrap();
+        let engine = Engine::new(
+            crate::config::Config {
+                home: root.clone(),
+                ..Config::default()
+            },
+            store.clone(),
+        )
+        .with_registered_joint_developer_candidate_selection(
+            first.clone(),
+            first_bundle,
+            Some(first_selection.clone()),
+            true,
+        )
+        .unwrap();
+        let session = engine
+            .create_joint_developer_session("developer.agent")
+            .unwrap();
+
+        let second_job = completed_joint_developer_job_with_seed(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+            31,
+            Vec::new(),
+        );
+        let second = store
+            .register_native_candidate(&second_job, &artifact_root)
+            .unwrap();
+        let second_report =
+            joint_comparison_report(&second.artifact_sha256, &first.artifact_sha256);
+        let second_receipt = store
+            .record_joint_developer_evaluation(&second.id, &first.id, &second_report)
+            .unwrap();
+        assert_eq!(second_receipt.comparison_mode, "incumbent");
+        let second_selection = store
+            .select_joint_developer_candidate(
+                &second.id,
+                second.version,
+                &second.artifact_sha256,
+                &second_receipt.id,
+                1,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        let mut stale_baseline_report: serde_json::Value =
+            serde_json::from_slice(&second_report).unwrap();
+        stale_baseline_report["candidate"]["evaluation_wall_time_ms"] = json!(2);
+        let stale_baseline_report = serde_json::to_vec(&stale_baseline_report).unwrap();
+        assert!(store
+            .record_joint_developer_evaluation(&second.id, &baseline.id, &stale_baseline_report,)
+            .is_err());
+
+        assert!(engine
+            .reload_current_joint_developer_candidate(
+                "developer.agent",
+                second_selection.revision,
+                &artifact_root,
+                true,
+            )
+            .is_err());
+        engine.close_joint_developer_session(&session.id).unwrap();
+        let reloaded = engine
+            .reload_current_joint_developer_candidate(
+                "developer.agent",
+                second_selection.revision,
+                &artifact_root,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            reloaded.native_candidate,
+            Some((second.id.clone(), second.version))
+        );
+        assert_eq!(
+            reloaded
+                .native_selection
+                .as_ref()
+                .map(|selection| selection.revision),
+            Some(second_selection.revision)
+        );
+
+        engine
+            .unload_current_joint_developer_candidate(
+                "developer.agent",
+                second_selection.revision,
+                true,
+            )
+            .unwrap();
+        assert!(engine
+            .joint_developer_runtime_identity("developer.agent")
+            .is_err());
+        let reloaded_again = engine
+            .reload_current_joint_developer_candidate(
+                "developer.agent",
+                second_selection.revision,
+                &artifact_root,
+                true,
+            )
+            .unwrap();
+        assert_eq!(reloaded_again.artifact_sha256, second.artifact_sha256);
+
+        let rollback = store
+            .rollback_native_candidate_selection(
+                "developer.agent",
+                "expert",
+                &first_selection.id,
+                second_selection.revision,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(rollback.action, "rollback");
+        assert_eq!(rollback.revision, second_selection.revision + 1);
+        assert_eq!(
+            rollback.rollback_target_selection_id.as_deref(),
+            Some(first_selection.id.as_str())
+        );
+        let rolled_back = engine
+            .reload_current_joint_developer_candidate(
+                "developer.agent",
+                rollback.revision,
+                &artifact_root,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            rolled_back.native_candidate,
+            Some((first.id.clone(), first.version))
+        );
+        assert_eq!(rolled_back.artifact_sha256, first.artifact_sha256);
+        assert_eq!(
+            rolled_back
+                .native_selection
+                .as_ref()
+                .map(|selection| selection.revision),
+            Some(rollback.revision)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn joint_developer_registration_rejects_wrong_stage_schema_and_checkpoint_hash() {
+        let (artifact_root, runner_root) = joint_candidate_fixture_roots();
+        let (store, runner_sha256) = joint_candidate_store(&runner_root);
+        for (stage, schema, corrupt_digest) in [
+            ("encoder_decoder", JOINT_INPUT_SCHEMA_ID, false),
+            ("joint", "cgf.developer_episode.wrong.v1", false),
+            ("joint", JOINT_INPUT_SCHEMA_ID, true),
+        ] {
+            let job_id = completed_joint_developer_job(
+                &store,
+                &artifact_root,
+                &runner_sha256,
+                stage,
+                schema,
+                corrupt_digest,
+            );
+            assert!(store
+                .register_native_candidate(&job_id, &artifact_root)
+                .is_err());
+            assert!(store.native_model_candidates().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn derived_native_candidate_pins_retained_parent_and_rejects_redundant_artifact() {
+        let (artifact_root, runner_root) = joint_candidate_fixture_roots();
+        let (store, runner_sha256) = joint_candidate_store(&runner_root);
+        let parent_job = completed_joint_developer_job_with_seed(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+            29,
+            Vec::new(),
+        );
+        let parent = store
+            .register_native_candidate(&parent_job, &artifact_root)
+            .unwrap();
+        assert!(store
+            .native_model_candidate_lineage(&parent.id)
+            .unwrap()
+            .is_empty());
+
+        let parent_pin = NativeModelParentPin {
+            id: parent.id.clone(),
+            version: parent.version,
+            artifact_sha256: parent.artifact_sha256.clone(),
+        };
+        let child_job = completed_joint_developer_job_with_seed(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+            30,
+            vec![parent_pin.clone()],
+        );
+        let child = store
+            .register_native_candidate(&child_job, &artifact_root)
+            .unwrap();
+        assert_eq!(child.state, "inactive");
+        assert_ne!(child.artifact_sha256, parent.artifact_sha256);
+        let lineage = store.native_model_candidate_lineage(&child.id).unwrap();
+        assert_eq!(lineage.len(), 1);
+        assert_eq!(lineage[0].child_id, child.id);
+        assert_eq!(lineage[0].parent, parent_pin);
+        assert_eq!(lineage[0].derivation_kind, "fine_tuning");
+
+        let stale_job = completed_joint_developer_job_with_seed(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+            31,
+            Vec::new(),
+        );
+        let before_stale = store.native_model_candidates().unwrap().len();
+        let mut stale_pin = NativeModelParentPin {
+            id: parent.id.clone(),
+            version: parent.version,
+            artifact_sha256: parent.artifact_sha256.clone(),
+        };
+        stale_pin.artifact_sha256 = if parent.artifact_sha256 == "0".repeat(64) {
+            "1".repeat(64)
+        } else {
+            "0".repeat(64)
+        };
+        assert!(store
+            .register_native_candidate_from_parents(
+                &stale_job,
+                &artifact_root,
+                &[stale_pin],
+                "fine_tuning",
+            )
+            .is_err());
+        assert_eq!(store.native_model_candidates().unwrap().len(), before_stale);
+
+        let duplicate_artifact_job = completed_joint_developer_job_with_seed(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+            30,
+            vec![parent_pin],
+        );
+        assert_ne!(duplicate_artifact_job, child_job);
+        assert!(store
+            .register_native_candidate(&duplicate_artifact_job, &artifact_root)
+            .is_err());
+        assert_eq!(store.native_model_candidates().unwrap().len(), before_stale);
+
+        let db = store.lock().unwrap();
+        assert!(db
+            .execute(
+                "UPDATE native_model_candidate_lineage SET derivation_kind='merge' WHERE child_id=?1",
+                [&child.id],
+            )
+            .is_err());
+        assert!(db
+            .execute(
+                "DELETE FROM native_model_candidate_lineage WHERE child_id=?1",
+                [&child.id],
+            )
+            .is_err());
+        drop(db);
+        let _ = std::fs::remove_dir_all(artifact_root.parent().unwrap());
+    }
+
+    #[test]
+    fn joint_developer_candidate_bundle_revalidates_store_blob_integrity() {
+        let (artifact_root, runner_root) = joint_candidate_fixture_roots();
+        let (store, runner_sha256) = joint_candidate_store(&runner_root);
+        let job_id = completed_joint_developer_job(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+        );
+        let candidate = store
+            .register_native_candidate(&job_id, &artifact_root)
+            .unwrap();
+        let artifact_path = artifact_root
+            .join(&candidate.job_id)
+            .join(format!("{}.artifact", candidate.artifact_sha256));
+        std::fs::set_permissions(&artifact_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut tampered = std::fs::read(&artifact_path).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        std::fs::write(&artifact_path, tampered).unwrap();
+        assert!(store
+            .native_candidate_bundle(&candidate.id, &artifact_root)
+            .is_err());
     }
 
     fn completed_graph_path_candidate(
@@ -3861,6 +5783,18 @@ mod tests {
             )
             .unwrap()
             .with_graph_inference_test_gate(gate.clone());
+        let initial_residency = engine.native_model_residency_snapshot().unwrap();
+        assert_eq!(initial_residency.registered_role_candidates, 2);
+        assert_eq!(initial_residency.registered_noesis_pairs, 0);
+        assert_eq!(initial_residency.registered_graph_pair_bindings, 0);
+        assert_eq!(initial_residency.resident_roles.len(), 1);
+        assert_eq!(
+            initial_residency.resident_roles[0].native_candidate,
+            Some((candidate.id.clone(), 1))
+        );
+        assert!(initial_residency.estimated_host_weight_bytes > 0);
+        assert_eq!(initial_residency.estimated_device_weight_bytes, 0);
+        assert!(!initial_residency.physical_residency_measured);
         let running_engine = engine.clone();
         let running = tokio::spawn(async move {
             running_engine
@@ -3899,6 +5833,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             replacement_identity.native_candidate,
+            Some((replacement.id.clone(), 2))
+        );
+        let replacement_residency = engine.native_model_residency_snapshot().unwrap();
+        assert_eq!(replacement_residency.registered_role_candidates, 2);
+        assert_eq!(replacement_residency.resident_roles.len(), 1);
+        assert_eq!(
+            replacement_residency.resident_roles[0].native_candidate,
             Some((replacement.id.clone(), 2))
         );
         release_tx.send(()).unwrap();
@@ -3967,6 +5908,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             rollback_identity.native_candidate,
+            Some((candidate.id.clone(), 1))
+        );
+        let rollback_residency = engine.native_model_residency_snapshot().unwrap();
+        assert_eq!(rollback_residency.registered_role_candidates, 2);
+        assert_eq!(rollback_residency.resident_roles.len(), 1);
+        assert_eq!(
+            rollback_residency.resident_roles[0].native_candidate,
             Some((candidate.id.clone(), 1))
         );
         let rollback_outcome = engine
@@ -4742,12 +6690,42 @@ mod tests {
             rollback.id
         );
         let store = std::sync::Arc::new(store);
+        let device = cogfabric_jev_model::cpu_device();
+        let noesis = cogfabric_jev_model::NoesisModel::new(33, 64, 12, &device).unwrap();
+        let noesis_checkpoint = cogfabric_jev_model::checkpoint_bytes(&noesis).unwrap();
+        let noesis_manifest = cogfabric_jev_model::ArtifactManifest::for_noesis(
+            "praxis-session-pin-noesis",
+            &noesis,
+            1,
+            &noesis_checkpoint,
+        );
+        let noesis_manifest_path = artifact_root.join("praxis-session-pin-noesis.json");
+        std::fs::write(
+            &noesis_manifest_path,
+            noesis_manifest.to_json_bytes().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            noesis_manifest_path.with_extension("bpk"),
+            noesis_checkpoint,
+        )
+        .unwrap();
         let engine = crate::engine::Engine::new(crate::config::Config::default(), store.clone())
+            .with_experimental_jev_artifacts(
+                [(crate::jev::Role::Noesis, noesis_manifest_path)].into(),
+                true,
+            )
+            .unwrap()
             .with_registered_praxis_candidate(candidate.clone(), registered_bundle, true)
             .unwrap();
         let identity = engine
             .experimental_jev_identity(crate::jev::Role::Praxis)
             .unwrap();
+        let registered_candidate_count = engine
+            .native_model_residency_snapshot()
+            .unwrap()
+            .registered_role_candidates;
+        assert!(registered_candidate_count > 0);
         let session = store
             .create_praxis_session(
                 &identity.model_id,
@@ -4780,6 +6758,63 @@ mod tests {
             "active durable Praxis sessions must block role replacement"
         );
         store.close_praxis_session(&session.id).unwrap();
+        let pair_session = engine
+            .create_experimental_jev_pair_session(vec!["source".into(), "goal".into()])
+            .unwrap();
+        assert!(
+            engine
+                .reload_current_native_praxis_candidate(
+                    &candidate.capability,
+                    replacement_selection.revision,
+                    &artifact_root,
+                    true,
+                )
+                .is_err(),
+            "an active paired session must retain its pinned Praxis artifact"
+        );
+        assert!(
+            engine
+                .unload_current_native_praxis_candidate(
+                    &candidate.capability,
+                    replacement_selection.revision,
+                    true,
+                )
+                .is_err(),
+            "an active paired session must block Praxis unload"
+        );
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE jev_pair_sessions SET status='interrupted' WHERE id=?1",
+                [&pair_session.id],
+            )
+            .unwrap();
+        assert!(
+            engine
+                .reload_current_native_praxis_candidate(
+                    &candidate.capability,
+                    replacement_selection.revision,
+                    &artifact_root,
+                    true,
+                )
+                .is_err(),
+            "an interrupted paired session must retain its pinned Praxis artifact"
+        );
+        assert!(
+            engine
+                .unload_current_native_praxis_candidate(
+                    &candidate.capability,
+                    replacement_selection.revision,
+                    true,
+                )
+                .is_err(),
+            "an interrupted paired session must block Praxis unload"
+        );
+        store
+            .recover_jev_pair_session(&pair_session.id, pair_session.revision, true)
+            .unwrap();
+        store.close_jev_pair_session(&pair_session.id).unwrap();
         let replacement_identity = engine
             .reload_current_native_praxis_candidate(
                 &candidate.capability,
@@ -4866,6 +6901,16 @@ mod tests {
             unloaded.native_candidate,
             Some((candidate.id.clone(), candidate.version))
         );
+        let unloaded_residency = engine.native_model_residency_snapshot().unwrap();
+        assert_eq!(
+            unloaded_residency.registered_role_candidates,
+            registered_candidate_count
+        );
+        assert_eq!(unloaded_residency.resident_roles.len(), 1);
+        assert!(unloaded_residency
+            .resident_roles
+            .iter()
+            .all(|role| role.role != "praxis"));
         assert!(
             engine
                 .unload_current_native_praxis_candidate(
@@ -4882,6 +6927,33 @@ mod tests {
                 .await
                 .is_err(),
             "inference must fail while the native role is unloaded"
+        );
+        let reloaded = engine
+            .reload_current_native_praxis_candidate(
+                &candidate.capability,
+                replacement_selection.revision,
+                &artifact_root,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            reloaded.native_candidate,
+            Some((candidate.id.clone(), candidate.version))
+        );
+        let reloaded_residency = engine.native_model_residency_snapshot().unwrap();
+        assert_eq!(
+            reloaded_residency.registered_role_candidates,
+            registered_candidate_count
+        );
+        assert_eq!(reloaded_residency.resident_roles.len(), 2);
+        let resident_praxis = reloaded_residency
+            .resident_roles
+            .iter()
+            .find(|role| role.role == "praxis")
+            .unwrap();
+        assert_eq!(
+            resident_praxis.native_candidate,
+            Some((candidate.id.clone(), candidate.version))
         );
         std::fs::remove_dir_all(root).unwrap();
     }

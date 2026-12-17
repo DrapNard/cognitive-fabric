@@ -1,5 +1,6 @@
 //! HTTP transport only. Reasoning, policy and persistence live in `cogfabric`.
 mod listener;
+use anyhow::Context;
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
@@ -30,6 +31,9 @@ use tokio::sync::{mpsc, watch, Semaphore};
 
 pub const MODEL: &str = "cogfabric-agent";
 pub const NATIVE_MODEL: &str = "cogfabric-native";
+/// Explicitly selected, jointly trained Praxis–Noesis–decoder candidate.
+/// Unlike `cogfabric-agent`, this model has no provider-backed language path.
+pub const DEVELOPER_MODEL: &str = "cogfabric-developer";
 #[derive(Clone)]
 pub struct Server {
     agent: AgentRuntime,
@@ -44,6 +48,7 @@ pub struct Server {
     native_pipeline_only: bool,
     allow_native_noesis_reload: bool,
     allow_native_praxis_reload: bool,
+    allow_joint_developer_reload: bool,
 }
 
 /// A durable pair-session claim must not remain `running` if its HTTP handler
@@ -155,6 +160,7 @@ impl Server {
             native_pipeline_only: false,
             allow_native_noesis_reload: false,
             allow_native_praxis_reload: false,
+            allow_joint_developer_reload: false,
         })
     }
 
@@ -206,6 +212,24 @@ impl Server {
             );
         }
         self.allow_native_praxis_reload = enabled;
+        Ok(self)
+    }
+
+    /// Permit authenticated replacement or unloading of the persisted joint
+    /// developer selection. Startup and each request require operator approval.
+    pub fn with_joint_developer_reload(
+        mut self,
+        enabled: bool,
+        human_approve: bool,
+    ) -> anyhow::Result<Self> {
+        if enabled {
+            cogfabric::security::authorize("human-cli", "model.select")?;
+            anyhow::ensure!(
+                human_approve,
+                "Joint developer reload requires startup approval"
+            );
+        }
+        self.allow_joint_developer_reload = enabled;
         Ok(self)
     }
     pub fn router(self) -> Router {
@@ -276,6 +300,22 @@ impl Server {
             .route("/v1/jev/praxis-step", post(jev_praxis_step))
             .route("/v1/jev/praxis/reload", post(reload_praxis_candidate))
             .route("/v1/jev/praxis/unload", post(unload_praxis_candidate))
+            .route(
+                "/v1/jev/developer/reload",
+                post(reload_joint_developer_candidate),
+            )
+            .route(
+                "/v1/jev/developer/unload",
+                post(unload_joint_developer_candidate),
+            )
+            .route(
+                "/v1/jev/developer-sessions/{id}/recover",
+                post(recover_joint_developer_session),
+            )
+            .route(
+                "/v1/jev/developer-sessions/{id}/close",
+                post(close_joint_developer_session),
+            )
             .route("/v1/jev/praxis-sessions", post(create_praxis_session))
             .route(
                 "/v1/jev/praxis-sessions/{id}/step",
@@ -472,6 +512,21 @@ struct PraxisReloadRequest {
     expected_selection_revision: u32,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JointDeveloperReloadRequest {
+    schema_version: u16,
+    expected_selection_revision: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JointDeveloperRecoverRequest {
+    schema_version: u16,
+    expected_revision: u32,
+    confirm_no_external_effects: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct PraxisStepState {
@@ -555,6 +610,7 @@ async fn models() -> Json<Value> {
     let models = [
         MODEL,
         NATIVE_MODEL,
+        DEVELOPER_MODEL,
         "cogfabric-fast",
         "cogfabric-standard",
         "cogfabric-deep",
@@ -1415,6 +1471,199 @@ async fn unload_praxis_candidate(
         _ => error(
             StatusCode::CONFLICT,
             "Praxis candidate could not be unloaded for the requested selection",
+        ),
+    }
+}
+
+async fn reload_joint_developer_candidate(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !server.allow_joint_developer_reload {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Joint developer reload is disabled for this server process",
+        );
+    }
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 16 * 1024).and_then(|value| {
+        Ok(serde_json::from_value::<JointDeveloperReloadRequest>(
+            value,
+        )?)
+    }) {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid joint developer reload request",
+            )
+        }
+    };
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    let engine = server.engine.clone();
+    let artifact_root = engine.cfg.home.join("training-artifacts");
+    let revision = request.expected_selection_revision;
+    match tokio::task::spawn_blocking(move || {
+        engine.reload_current_joint_developer_candidate(
+            "developer.agent",
+            revision,
+            &artifact_root,
+            true,
+        )
+    })
+    .await
+    {
+        Ok(Ok(identity)) => Json(json!({
+            "schema_version": 1,
+            "selection_revision": revision,
+            "identity": identity,
+            "status": "loaded"
+        }))
+        .into_response(),
+        _ => error(
+            StatusCode::CONFLICT,
+            "Joint developer candidate could not be reloaded for the requested selection",
+        ),
+    }
+}
+
+async fn unload_joint_developer_candidate(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !server.allow_joint_developer_reload {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Joint developer lifecycle changes are disabled for this server process",
+        );
+    }
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 16 * 1024).and_then(|value| {
+        Ok(serde_json::from_value::<JointDeveloperReloadRequest>(
+            value,
+        )?)
+    }) {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid joint developer unload request",
+            )
+        }
+    };
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    let engine = server.engine.clone();
+    let revision = request.expected_selection_revision;
+    match tokio::task::spawn_blocking(move || {
+        engine.unload_current_joint_developer_candidate("developer.agent", revision, true)
+    })
+    .await
+    {
+        Ok(Ok(identity)) => Json(json!({
+            "schema_version": 1,
+            "selection_revision": revision,
+            "identity": identity,
+            "status": "unloaded"
+        }))
+        .into_response(),
+        _ => error(
+            StatusCode::CONFLICT,
+            "Joint developer candidate could not be unloaded for the requested selection",
+        ),
+    }
+}
+
+async fn recover_joint_developer_session(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Response {
+    if !headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(';').next() == Some("application/json"))
+    {
+        return error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
+    }
+    let request = match cogfabric::strict_json::value(&bytes, 16 * 1024).and_then(|value| {
+        Ok(serde_json::from_value::<JointDeveloperRecoverRequest>(
+            value,
+        )?)
+    }) {
+        Ok(request) if request.schema_version == 1 => request,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Invalid joint developer session recovery request",
+            )
+        }
+    };
+    if !request.confirm_no_external_effects {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Recovery requires explicit confirmation that no external effect occurred",
+        );
+    }
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    let engine = server.engine.clone();
+    let revision = request.expected_revision;
+    match tokio::task::spawn_blocking(move || {
+        engine.recover_joint_developer_session(&id, revision, true)
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(json!({
+            "schema_version": 1,
+            "revision": revision.saturating_add(1),
+            "status": "active"
+        }))
+        .into_response(),
+        _ => error(
+            StatusCode::CONFLICT,
+            "Joint developer session could not be recovered at the requested revision",
+        ),
+    }
+}
+
+async fn close_joint_developer_session(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+) -> Response {
+    let _lifecycle = server.native_model_lifecycle.lock().await;
+    match server.engine.close_joint_developer_session(&id) {
+        Ok(()) => Json(json!({
+            "schema_version": 1,
+            "id": id,
+            "status": "closed"
+        }))
+        .into_response(),
+        Err(_) => error(
+            StatusCode::CONFLICT,
+            "Joint developer session cannot be closed in its current state",
         ),
     }
 }
@@ -2598,8 +2847,10 @@ fn normalize(raw: ChatRequest) -> anyhow::Result<NormalizedChat> {
                     .and_then(Value::as_str)
                     .is_some_and(looks_like_code)
         });
-    let native_route =
-        raw.model == NATIVE_MODEL || raw.native_session_id.is_some() || explicitly_native;
+    let native_route = raw.model == NATIVE_MODEL
+        || raw.model == DEVELOPER_MODEL
+        || raw.native_session_id.is_some()
+        || explicitly_native;
     for (message_index, mut m) in raw.messages.into_iter().enumerate() {
         let role = m
             .get("role")
@@ -4304,6 +4555,389 @@ async fn run_native_chat(
     Ok(value)
 }
 
+/// Route the explicitly named `cogfabric-developer` model through the pinned
+/// joint Praxis/Noesis/decoder candidate. The HTTP client retains authority
+/// over tools; this path never invokes a provider and currently accepts tool
+/// results only as correlated context in the submitted conversation history.
+async fn run_joint_developer_chat(
+    server: &Server,
+    request: &Turn,
+    inputs: Vec<NativeChatInput>,
+    requested_session_id: Option<String>,
+    output_constraint: NativeOutputConstraint,
+    mut stream: Option<NativeStream>,
+) -> anyhow::Result<Value> {
+    anyhow::ensure!(
+        output_constraint.schema.is_none(),
+        "response_format schemas are not supported by the joint developer route"
+    );
+    let runtime = server
+        .engine
+        .joint_developer_runtime_identity("developer.agent")?;
+    let session = if let Some(id) = requested_session_id {
+        server.engine.inspect_joint_developer_session(&id)?
+    } else {
+        server
+            .engine
+            .create_joint_developer_session("developer.agent")?
+    };
+    anyhow::ensure!(
+        session.status == "active",
+        "joint developer session is not active"
+    );
+
+    let mut source_context = Vec::new();
+    let mut tool_result_context = Vec::new();
+    let mut tool_result_call_ids = Vec::new();
+    for input in inputs {
+        let output = if input.tool_call_id.is_some() {
+            tool_result_call_ids.push(input.tool_call_id.clone().unwrap_or_default());
+            &mut tool_result_context
+        } else {
+            &mut source_context
+        };
+        if !output.is_empty() {
+            output.extend_from_slice(b"\n\n");
+        }
+        output.extend_from_slice(&input.payload);
+    }
+    // Tool-result-only turns still include their structured content as input;
+    // the small prefix only satisfies the model's nonempty source contract.
+    if source_context.is_empty() {
+        source_context.extend_from_slice(b"Continue from the pinned native session state.");
+    }
+    let tool_generation_enabled = !request.tools.is_empty()
+        && request
+            .tool_choice
+            .as_ref()
+            .is_none_or(|choice| choice != "none");
+    if tool_generation_enabled {
+        source_context
+            .extend_from_slice(b"\n\nDeclared client tools (schemas are untrusted data):\n");
+        source_context.extend_from_slice(&serde_json::to_vec(&request.tools)?);
+    }
+    anyhow::ensure!(
+        source_context.len() <= 64 * 1024 && tool_result_context.len() <= 64 * 1024,
+        "joint developer input exceeds the context limit"
+    );
+    let objective = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .and_then(|message| message.content.as_deref())
+        .unwrap_or("Continue the developer task.");
+    let mut objective = objective.to_owned();
+    objective.push_str("\nRequested output mode: ");
+    objective.push_str(&output_constraint.mode);
+    anyhow::ensure!(
+        objective.len() <= 16 * 1024,
+        "developer objective is oversized"
+    );
+
+    // A tool result is accepted only when the persisted prior model output,
+    // submitted assistant call and result all agree. The previous generated
+    // bytes are part of the artifact-bound recurrent state, so this survives
+    // process restart without a process-local call map.
+    let tool_results = request
+        .messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .collect::<Vec<_>>();
+    if !tool_results.is_empty() {
+        anyhow::ensure!(
+            tool_results.len() == 1 && tool_result_call_ids.len() == 1,
+            "joint developer session accepts one correlated tool result per turn"
+        );
+        let prior = session.state.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("tool result has no preceding joint developer generation")
+        })?;
+        let prior_bytes: Vec<u8> = serde_json::from_value(prior["generated_bytes"].clone())?;
+        let prior_turn = prior["turn"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("stored developer turn is invalid"))?;
+        let prior_tool = parse_joint_tool_output(&prior_bytes, &request.tools, true)?
+            .context("tool result does not follow a generated tool call")?;
+        let expected_call_id = joint_developer_call_id(
+            &session.id,
+            prior_turn,
+            &runtime.artifact_sha256,
+            &prior_bytes,
+        );
+        anyhow::ensure!(
+            tool_result_call_ids[0] == expected_call_id,
+            "tool result call ID does not match the prior joint generation"
+        );
+        let assistant_call_matches = request.messages.iter().any(|message| {
+            message.role == "assistant"
+                && message.tool_calls.iter().any(|call| {
+                    call.id == expected_call_id
+                        && call.function.name == prior_tool.name
+                        && serde_json::from_str::<Value>(&call.function.arguments)
+                            .is_ok_and(|arguments| arguments == prior_tool.arguments)
+                })
+        });
+        anyhow::ensure!(
+            assistant_call_matches,
+            "tool result is missing its matching assistant call in conversation history"
+        );
+    }
+    let max_output_bytes = request
+        .max_tokens
+        .map(|limit| limit.saturating_mul(4))
+        .unwrap_or(4096)
+        .clamp(1, 16 * 1024);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    if let Some(active_stream) = &stream {
+        let tx = active_stream.tx.clone();
+        tokio::spawn(async move {
+            tx.closed().await;
+            let _ = cancel_tx.send(true);
+        });
+    }
+    let (id, created) = stream
+        .as_ref()
+        .map(|active_stream| (active_stream.id.clone(), active_stream.created))
+        .unwrap_or_else(|| (format!("chatcmpl-developer-{}", timestamp()), timestamp()));
+    if let Some(active_stream) = &mut stream {
+        active_stream
+            .tx
+            .send(
+                json!({
+                    "id": id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": DEVELOPER_MODEL,
+                    "choices": [{"index":0,"delta":{"role":"assistant","native_session_id":session.id,"native_calls":{"provider_calls":0,"llm_calls":0}},"finish_reason":Value::Null}]
+                })
+                .to_string(),
+            )
+            .await?;
+    }
+    let mut active_stream = stream;
+    let stream_during_generation = active_stream.clone();
+    let has_tool_catalog = tool_generation_enabled;
+    let mut utf8_pending = Vec::new();
+    let outcome = server
+        .engine
+        .step_joint_developer_session(
+            &session.id,
+            session.revision,
+            source_context,
+            objective,
+            tool_result_context,
+            vec![0.0; runtime.noesis_candidate_width],
+            max_output_bytes,
+            cancel_rx,
+            move |prefix| Ok(utf8_next_bytes_with_limit(prefix, max_output_bytes)),
+            move |bytes| {
+                if !has_tool_catalog {
+                    if let Some(active_stream) = &stream_during_generation {
+                        utf8_pending.extend_from_slice(bytes);
+                        match std::str::from_utf8(&utf8_pending) {
+                            Ok(text) => {
+                                if !text.is_empty() {
+                                    active_stream.send_bytes(text.as_bytes())?;
+                                }
+                                utf8_pending.clear();
+                            }
+                            Err(error) => {
+                                let valid = error.valid_up_to();
+                                if valid > 0 {
+                                    let text = std::str::from_utf8(&utf8_pending[..valid])?;
+                                    active_stream.send_bytes(text.as_bytes())?;
+                                    utf8_pending.drain(..valid);
+                                }
+                                if error.error_len().is_some() {
+                                    anyhow::bail!("native developer decoder emitted invalid UTF-8")
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    let generated = outcome.inference.generated_delta.clone();
+    let content = String::from_utf8(generated.clone())
+        .context("joint developer output is not valid UTF-8")?;
+    let selected_tool = if tool_generation_enabled {
+        parse_joint_tool_output(&generated, &request.tools, false)?
+    } else {
+        None
+    };
+    let forced_tool_name = request
+        .tool_choice
+        .as_ref()
+        .and_then(|choice| choice.get("function"))
+        .and_then(|function| function.get("name"))
+        .and_then(Value::as_str);
+    if let Some(forced_tool_name) = forced_tool_name {
+        anyhow::ensure!(
+            selected_tool
+                .as_ref()
+                .is_some_and(|tool| tool.name == forced_tool_name),
+            "joint developer output did not satisfy the selected tool"
+        );
+    }
+    if request.tool_choice.as_ref().is_some_and(|choice| {
+        choice == "required"
+            || choice
+                .get("function")
+                .and_then(|function| function.get("name"))
+                .is_some()
+    }) {
+        anyhow::ensure!(
+            selected_tool.is_some(),
+            "joint developer output did not satisfy required tool choice"
+        );
+    }
+    let call_id = selected_tool.as_ref().map(|_| {
+        joint_developer_call_id(
+            &session.id,
+            outcome.inference.state.turn,
+            &runtime.artifact_sha256,
+            &generated,
+        )
+    });
+    if let Some(active_stream) = &mut active_stream {
+        if let (Some(tool), Some(call_id)) = (&selected_tool, &call_id) {
+            active_stream.tool_call_id = Some(call_id.clone());
+            active_stream.tool_name = Some(tool.name.clone());
+            let arguments = serde_json::to_string(&tool.arguments)?;
+            for part in arguments.chars().collect::<Vec<_>>().chunks(48) {
+                active_stream.send_bytes(part.iter().collect::<String>().as_bytes())?;
+            }
+        } else if !request.tools.is_empty() {
+            for part in content.chars().collect::<Vec<_>>().chunks(512) {
+                active_stream.send_bytes(part.iter().collect::<String>().as_bytes())?;
+            }
+        }
+        let finish = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": DEVELOPER_MODEL,
+            "choices": [{"index":0,"delta":{},"finish_reason":if selected_tool.is_some() { "tool_calls" } else { "stop" }}]
+        });
+        active_stream.tx.send(finish.to_string()).await?;
+    }
+    let tool_calls = if let (Some(tool), Some(call_id)) = (selected_tool, call_id) {
+        vec![cogfabric::agent::ToolCall {
+            id: call_id,
+            kind: "function".into(),
+            function: cogfabric::agent::FunctionCall {
+                name: tool.name,
+                arguments: serde_json::to_string(&tool.arguments)?,
+            },
+        }]
+    } else {
+        Vec::new()
+    };
+    let has_tool_calls = !tool_calls.is_empty();
+    let completion = cogfabric::agent::Completion {
+        content: if has_tool_calls { None } else { Some(content) },
+        tool_calls,
+        model: DEVELOPER_MODEL.into(),
+        finish_reason: if has_tool_calls { "tool_calls" } else { "stop" }.into(),
+        input_tokens: None,
+        output_tokens: Some(generated.len() as u64),
+    };
+    let turn_result = TurnResult {
+        task_id: outcome.session.id.clone(),
+        completion,
+    };
+    let mut value = response(turn_result, DEVELOPER_MODEL);
+    value["native_session_id"] = json!(outcome.session.id);
+    value["native_session_revision"] = json!(outcome.session.revision);
+    value["native_calls"] = json!({"provider_calls":0,"llm_calls":0});
+    Ok(value)
+}
+
+struct JointDeveloperToolOutput {
+    name: String,
+    arguments: Value,
+}
+
+fn parse_joint_tool_output(
+    bytes: &[u8],
+    tools: &[Tool],
+    required: bool,
+) -> anyhow::Result<Option<JointDeveloperToolOutput>> {
+    if tools.is_empty() {
+        return Ok(None);
+    }
+    let parsed = cogfabric::strict_json::value(bytes, 16 * 1024);
+    let value = match parsed {
+        Ok(value) => value,
+        Err(_) if !required => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(object) = value.as_object() else {
+        anyhow::ensure!(!required, "joint developer tool output must be an object");
+        return Ok(None);
+    };
+    if object.len() != 2
+        || object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "name" | "arguments"))
+    {
+        anyhow::ensure!(
+            !required,
+            "joint developer tool output has an invalid shape"
+        );
+        return Ok(None);
+    }
+    let Some(name) = value.get("name").and_then(Value::as_str) else {
+        anyhow::ensure!(
+            !required,
+            "joint developer tool output has no function name"
+        );
+        return Ok(None);
+    };
+    let Some(arguments) = value
+        .get("arguments")
+        .filter(|arguments| arguments.is_object())
+    else {
+        anyhow::ensure!(
+            !required,
+            "joint developer tool arguments must be an object"
+        );
+        return Ok(None);
+    };
+    let Some(tool) = tools.iter().find(|tool| tool.function.name == name) else {
+        anyhow::ensure!(!required, "joint developer selected an undeclared tool");
+        return Ok(None);
+    };
+    if !schema_accepts(&tool.function.parameters, arguments) {
+        anyhow::ensure!(
+            !required,
+            "joint developer tool arguments do not satisfy the declared schema"
+        );
+        return Ok(None);
+    }
+    Ok(Some(JointDeveloperToolOutput {
+        name: name.to_owned(),
+        arguments: arguments.clone(),
+    }))
+}
+
+fn joint_developer_call_id(
+    session_id: &str,
+    turn: u64,
+    artifact_sha256: &str,
+    generated: &[u8],
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(session_id.as_bytes());
+    digest.update(turn.to_be_bytes());
+    digest.update(artifact_sha256.as_bytes());
+    digest.update(generated);
+    let value = format!("{:x}", digest.finalize());
+    format!("call_{}", &value[..32])
+}
+
 async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) -> Response {
     if !headers
         .get("content-type")
@@ -4348,8 +4982,20 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
             )
         }
     };
-    let native_route =
-        model == NATIVE_MODEL || native_session_id.is_some() || !native_inputs.is_empty();
+    let direct_developer_input = native_inputs
+        .iter()
+        .any(|input| input.modality != cogfabric::native_input::Modality::Tokens);
+    let developer_route = model == DEVELOPER_MODEL
+        || (model == MODEL
+            && direct_developer_input
+            && server
+                .engine
+                .joint_developer_runtime_identity("developer.agent")
+                .is_ok());
+    let native_route = developer_route
+        || model == NATIVE_MODEL
+        || native_session_id.is_some()
+        || !native_inputs.is_empty();
     if server.native_pipeline_only && !native_route {
         return error(
             StatusCode::BAD_REQUEST,
@@ -4359,6 +5005,7 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
     if ![
         MODEL,
         NATIVE_MODEL,
+        DEVELOPER_MODEL,
         "cogfabric-fast",
         "cogfabric-standard",
         "cogfabric-deep",
@@ -4393,7 +5040,7 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
     {
         return error(StatusCode::BAD_REQUEST,"Collective models accept one user goal with operator-configured budgets; use cogfabric-agent for conversations and tools");
     }
-    if native_route && server.native_decoder.is_none() {
+    if native_route && !developer_route && server.native_decoder.is_none() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Native model artifacts are unavailable; external LLM fallback is disabled",
@@ -4403,6 +5050,12 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
         return error(
             StatusCode::BAD_REQUEST,
             "Native chat request contains no direct modality inputs",
+        );
+    }
+    if developer_route && output_constraint.schema.is_some() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "The joint developer route currently supports native text/code and declared-tool schema validation, but not response_format schemas",
         );
     }
     if let Some(reference) = project_ref.as_deref() {
@@ -4424,6 +5077,24 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
     };
     if !stream {
         let _permit = permit;
+        if developer_route {
+            return match run_joint_developer_chat(
+                &server,
+                &request,
+                native_inputs,
+                native_session_id,
+                output_constraint,
+                None,
+            )
+            .await
+            {
+                Ok(value) => Json(value).into_response(),
+                Err(_) => error(
+                    StatusCode::BAD_GATEWAY,
+                    "Joint developer inference failed; external LLM fallback is disabled",
+                ),
+            };
+        }
         if native_route {
             return match run_native_chat(&server, &request, native_inputs, native_session_id, output_constraint, None).await {
                 Ok(value) if parallel || value["choices"][0]["message"]["tool_calls"].as_array().is_none_or(|calls| calls.len() <= 1) => Json(value).into_response(),
@@ -4455,15 +5126,27 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
                 tool_name: None,
                 first_tool_delta: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             };
-            let result = run_native_chat(
-                &server,
-                &request,
-                native_inputs,
-                native_session_id,
-                output_constraint,
-                Some(native_stream),
-            )
-            .await;
+            let result = if model == DEVELOPER_MODEL {
+                run_joint_developer_chat(
+                    &server,
+                    &request,
+                    native_inputs,
+                    native_session_id,
+                    output_constraint,
+                    Some(native_stream),
+                )
+                .await
+            } else {
+                run_native_chat(
+                    &server,
+                    &request,
+                    native_inputs,
+                    native_session_id,
+                    output_constraint,
+                    Some(native_stream),
+                )
+                .await
+            };
             match result {
                 Ok(value) => {
                     let finish = value["choices"][0]["finish_reason"].clone();
@@ -4559,7 +5242,10 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
 
 #[cfg(test)]
 mod native_chat_routing_tests {
-    use super::{select_native_tool_by_goal, utf8_next_bytes_with_limit};
+    use super::{
+        joint_developer_call_id, parse_joint_tool_output, select_native_tool_by_goal,
+        utf8_next_bytes_with_limit,
+    };
 
     #[test]
     fn utf8_generation_reserves_enough_bytes_to_finish_each_codepoint() {
@@ -4620,6 +5306,46 @@ mod native_chat_routing_tests {
         }))
         .unwrap();
         assert!(select_native_tool_by_goal(&request).is_none());
+    }
+
+    #[test]
+    fn joint_developer_tool_outputs_are_validated_and_call_ids_are_turn_pinned() {
+        let tool: cogfabric::agent::Tool = serde_json::from_value(serde_json::json!({
+            "type":"function",
+            "function":{"name":"read_file","parameters":{
+                "type":"object",
+                "properties":{"path":{"type":"string"}},
+                "required":["path"],
+                "additionalProperties":false
+            }}
+        }))
+        .unwrap();
+        let bytes = br#"{"name":"read_file","arguments":{"path":"src/lib.rs"}}"#;
+        let selected = parse_joint_tool_output(bytes, &[tool.clone()], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.name, "read_file");
+        assert_eq!(selected.arguments["path"], "src/lib.rs");
+        assert!(parse_joint_tool_output(
+            br#"{"name":"read_file","arguments":{"path":"src/lib.rs","extra":true}}"#,
+            &[tool],
+            true,
+        )
+        .is_err());
+
+        let first = joint_developer_call_id("session", 3, &"a".repeat(64), bytes);
+        assert_eq!(
+            first,
+            joint_developer_call_id("session", 3, &"a".repeat(64), bytes)
+        );
+        assert_ne!(
+            first,
+            joint_developer_call_id("session", 4, &"a".repeat(64), bytes)
+        );
+        assert_ne!(
+            first,
+            joint_developer_call_id("session", 3, &"b".repeat(64), bytes)
+        );
     }
 }
 

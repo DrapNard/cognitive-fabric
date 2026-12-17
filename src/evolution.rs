@@ -6,6 +6,7 @@ pub mod knowledge;
 pub mod preparation;
 pub mod prepared;
 pub mod source_pretraining;
+pub mod web_discovery;
 use crate::{
     config::Config,
     security,

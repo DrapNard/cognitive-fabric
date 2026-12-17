@@ -3,13 +3,13 @@
 
 use anyhow::{bail, ensure, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const MAX_TRACE_BYTES: usize = 262_144;
 const MAX_TRACE_TOTAL_BYTES: i64 = 1_048_576;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTrainingTrace {
     pub generation: u32,

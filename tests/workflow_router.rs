@@ -5,7 +5,8 @@ use cogfabric::{
     engine::{Engine, ExecutionProfile},
     routing::{
         empirical::{Evidence, EvidenceRouter, Measurement, Pair, Study, Thresholds},
-        Descriptor, ExpertRouter, Request, TagRouter, WorkflowCandidate, WorkflowRequest,
+        Descriptor, ExpertRouter, Request, TagRouter, WorkflowCandidate, WorkflowDiscoveryRequest,
+        WorkflowRequest,
     },
     store::Store,
 };
@@ -14,7 +15,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -168,6 +169,92 @@ impl ExpertRouter for CountingRouter {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(vec!["sort.advice".into()])
     }
+}
+
+struct DiscoveryRouter {
+    candidates_seen: Arc<Mutex<Vec<String>>>,
+}
+impl ExpertRouter for DiscoveryRouter {
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            id: "fixture.discovery-router".into(),
+            version: "1.0.0".into(),
+        }
+    }
+    fn select(&self, request: Request<'_>) -> Result<Vec<String>> {
+        TagRouter.select(request)
+    }
+    fn discover_workflows(&self, request: WorkflowDiscoveryRequest<'_>) -> Result<Vec<String>> {
+        assert!(request.max_candidates > 0);
+        assert!(!request.selected.contains(&"sort.zzz".to_owned()));
+        Ok(vec!["sort.zzz".into()])
+    }
+    fn rank_workflows(&self, request: &WorkflowRequest) -> Result<Vec<String>> {
+        *self.candidates_seen.lock().unwrap() = request
+            .candidates
+            .iter()
+            .map(|candidate| candidate.id.clone())
+            .collect();
+        Ok(vec!["sort.zzz".into()])
+    }
+}
+
+#[tokio::test]
+async fn engine_adds_discovered_workflow_from_pinned_registry_before_evidence_ranking() {
+    let store = Arc::new(Store::in_memory().unwrap());
+    cogfabric::store::bootstrap(&store).unwrap();
+    for id in ["sort.aaa", "sort.bbb", "sort.zzz"] {
+        let manifest = cogfabric::registry::Manifest {
+            id: id.into(),
+            version: "1.0.0".into(),
+            kind: "workflow".into(),
+            checker: None,
+            description: format!("Sorting workflow {id}"),
+            tags: vec!["sort".into()],
+            capabilities: Vec::new(),
+            dependencies: Vec::new(),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            workflow: Some("Return a candidate ordering for independent verification.".into()),
+            workflow_steps: None,
+            model: None,
+            provider: None,
+        };
+        cogfabric::registry::register(&store, &manifest).unwrap();
+        cogfabric::registry::activate(&store, &manifest.id, &manifest.version).unwrap();
+    }
+    let candidates_seen = Arc::new(Mutex::new(Vec::new()));
+    let router = Arc::new(DiscoveryRouter {
+        candidates_seen: candidates_seen.clone(),
+    });
+    let engine = Engine::with_backend(
+        Config {
+            backend: "openai-local".into(),
+            interpret_goals: false,
+            max_calls: 6,
+            ..Config::default()
+        },
+        store.clone(),
+        Arc::new(CountCalls(AtomicUsize::new(0))),
+    )
+    .with_expert_router(router)
+    .unwrap();
+
+    let outcome = engine
+        .run_profile(QUERY, "deep", ExecutionProfile::Experts)
+        .await
+        .unwrap();
+    let trace = store.task(&outcome.task_id).unwrap();
+    let events = trace["events"].as_array().unwrap();
+    let discovery = events
+        .iter()
+        .find(|event| event["kind"] == "workflow_discovery")
+        .expect("Engine should audit the additional workflow discovery");
+    assert_eq!(discovery["payload"]["discovered_workflows"][0], "sort.zzz");
+    assert!(candidates_seen.lock().unwrap().contains(&"sort.zzz".into()));
+    assert!(events.iter().any(|event| {
+        event["kind"] == "workflow_routing" && event["payload"]["order"][0] == "sort.zzz"
+    }));
 }
 
 #[tokio::test]

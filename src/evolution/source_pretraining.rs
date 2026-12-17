@@ -46,6 +46,7 @@ struct Manifest {
     capability: String,
     gap_event_id: i64,
     gap_checksum: String,
+    automatic_training_approved: bool,
     catalog_sha256: String,
     prepared_report_sha256: String,
     reference_context_sha256: String,
@@ -61,6 +62,9 @@ struct Manifest {
 /// Validation/test sources stay held out, and a repository family cannot cross
 /// partitions. This is self-supervised source pretraining only: it carries no
 /// tool, verifier, Praxis, or Noesis labels.
+// The parameters are separate provenance/approval pins; keep them visible at
+// this preparation boundary instead of hiding them in a caller-defined blob.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare(
     prepared_dir: &Path,
     output_dir: &Path,
@@ -69,6 +73,7 @@ pub fn prepare(
     capability: &str,
     gap_event_id: i64,
     gap_checksum: &str,
+    automatic_training_approved: bool,
     catalog_sha256: &str,
 ) -> Result<Value> {
     let report_bytes = read_bundle_file(prepared_dir, "report.json", MAX_SOURCE_REPORT_BYTES)?;
@@ -98,6 +103,7 @@ pub fn prepare(
             && binding["capability"] == capability
             && binding["gap_event_id"] == gap_event_id
             && binding["gap_checksum"] == gap_checksum
+            && binding["automatic_training_approved"] == automatic_training_approved
             && binding["catalog_sha256"] == catalog_sha256
             && acquisition_report["untrusted_data"] == true,
         "Prepared source bundle does not match the pinned acquisition job"
@@ -213,6 +219,7 @@ pub fn prepare(
             capability: capability.to_owned(),
             gap_event_id,
             gap_checksum: gap_checksum.to_owned(),
+            automatic_training_approved,
             catalog_sha256: catalog_sha256.to_owned(),
             prepared_report_sha256: sha256(&report_bytes),
             reference_context_sha256: reference_sha256,
@@ -376,7 +383,7 @@ mod tests {
             assert!(example.prefix_utf8.len() <= MAX_PREFIX_BYTES);
             assert!(example.target_utf8.len() <= MAX_TARGET_BYTES);
             assert!(text.contains(&example.target_utf8));
-            assert!(example.prefix_utf8.len() > 0);
+            assert!(!example.prefix_utf8.is_empty());
         }
     }
 
@@ -401,6 +408,7 @@ mod tests {
             "path.assess",
             1,
             &"a".repeat(64),
+            false,
             &"b".repeat(64),
         )
         .is_err());
@@ -429,6 +437,7 @@ mod tests {
             "path.assess",
             1,
             &"a".repeat(64),
+            false,
             &"b".repeat(64),
         )
         .unwrap();
@@ -490,6 +499,7 @@ mod tests {
             "capability":"path.assess",
             "gap_event_id":1,
             "gap_checksum":"a".repeat(64),
+            "automatic_training_approved":false,
             "catalog_sha256":"b".repeat(64)
         });
         let acquisition_report = json!({"catalog_binding":binding,"untrusted_data":true});

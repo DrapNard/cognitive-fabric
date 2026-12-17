@@ -213,6 +213,15 @@ fn profile_for_capability(capability: &str) -> Option<ProfileContract> {
             architecture: praxis,
             architecture_revision: "2",
         },
+        "developer.agent" => ProfileContract {
+            id: "developer.joint_episode_agent.v1",
+            capability: "developer.agent",
+            role: "expert",
+            schema: cogfabric_jev_model::joint_developer::INPUT_SCHEMA_ID,
+            action_schema: Some(cogfabric_jev_model::joint_developer::OUTPUT_SCHEMA_ID),
+            architecture: cogfabric_jev_model::joint_developer::ARCHITECTURE_ID,
+            architecture_revision: cogfabric_jev_model::joint_developer::ARCHITECTURE_REVISION,
+        },
         _ => return None,
     };
     Some(profile)
@@ -252,6 +261,12 @@ fn validate_profile_spec(spec: &TrainingJobSpec) -> Result<ProfileContract> {
         }
         Some(TrainingJobConfig::PraxisOrchestration { .. }) => {
             Some(cogfabric_jev_model::praxis_schema::OBSERVATION_SCHEMA_ID)
+        }
+        Some(TrainingJobConfig::JointDeveloperEpisodes { .. }) => {
+            Some(cogfabric_jev_model::joint_developer::INPUT_SCHEMA_ID)
+        }
+        Some(TrainingJobConfig::SourceContinuation { .. }) => {
+            anyhow::bail!("Source continuation is pretraining, not an Expert Factory profile")
         }
         None => None,
     };
@@ -430,6 +445,20 @@ fn profile_sample_counts(spec: &TrainingJobSpec) -> Result<(u32, u32, u32, &'sta
             *test_examples,
             "examples",
         )),
+        TrainingJobConfig::JointDeveloperEpisodes {
+            train_episodes,
+            validation_episodes,
+            test_episodes,
+            ..
+        } => Ok((
+            *train_episodes,
+            *validation_episodes,
+            *test_episodes,
+            "episodes",
+        )),
+        TrainingJobConfig::SourceContinuation { .. } => {
+            anyhow::bail!("Source continuation cannot produce an executable expert")
+        }
     }
 }
 

@@ -1,5 +1,17 @@
 use super::*;
 use crate::routing::WorkflowCandidate;
+use std::sync::Arc;
+
+fn skill(id: &str, version: Option<&str>, tags: &[&str], enabled: bool) -> crate::store::Skill {
+    crate::store::Skill {
+        id: id.into(),
+        description: format!("Registered {id} expert"),
+        tags: tags.iter().map(|tag| (*tag).into()).collect(),
+        active_version: 1,
+        enabled,
+        manifest_version: version.map(str::to_owned),
+    }
+}
 fn measurement(verified: bool, extra: u32) -> Measurement {
     Measurement {
         task_id: uuid::Uuid::new_v4().to_string(),
@@ -234,6 +246,62 @@ fn equal_evidence_cost_uses_lower_observed_latency_as_tie_breaker() {
         vec!["sort.two", "sort.one"]
     );
 }
+
+#[test]
+fn evidence_routing_reserves_measured_incremental_tool_calls() {
+    let mut data = evidence();
+    for pair in &mut data.studies[0].pairs {
+        pair.expert.tool_calls = pair.baseline.tool_calls + 2;
+    }
+    let router = policy(&data, thresholds());
+    assert_eq!(router.summaries[0].max_extra_tool_calls, 2);
+
+    let mut r = request();
+    // The default fixture has one remaining tool call, so the evidence-backed
+    // route must decline before the Engine considers any workflow invocation.
+    assert!(router.rank_workflows(&r).unwrap().is_empty());
+
+    r.remaining_tool_calls = 2;
+    assert_eq!(router.rank_workflows(&r).unwrap(), vec!["sort.one"]);
+}
+
+#[test]
+fn evidence_router_discovers_additional_exact_version_registered_workflows() {
+    let router = crate::routing::Handle::new(Arc::new(policy(&evidence(), thresholds()))).unwrap();
+    let skills = vec![
+        skill("sort.initial", Some("1.0.0"), &["sort"], true),
+        skill("sort.one", Some("1.0.0"), &["sort"], true),
+        skill("sort.old", Some("0.9.0"), &["sort"], true),
+        skill("sort.disabled", Some("1.0.0"), &["sort"], false),
+        skill("rust.s1", Some("1.0.0"), &["rust"], true),
+    ];
+    let selected = vec!["sort.initial".to_owned()];
+    let discovered = router
+        .discover_workflows(r#"sort:{"values":[3,1,2]}"#, "deep", &skills, &selected)
+        .unwrap();
+    assert_eq!(discovered, vec!["sort.one"]);
+
+    assert!(router
+        .discover_workflows(r#"sort:{"values":[3,1,2]}"#, "standard", &skills, &selected,)
+        .unwrap()
+        .is_empty());
+    assert!(router
+        .discover_workflows("Explain Rust async", "deep", &skills, &selected)
+        .unwrap()
+        .is_empty());
+
+    let mut invalid_selected = selected.clone();
+    invalid_selected.extend((0..crate::routing::MAX_WORKFLOW_CANDIDATES).map(|i| format!("x{i}")));
+    assert!(router
+        .discover_workflows(
+            r#"sort:{"values":[3,1,2]}"#,
+            "deep",
+            &skills,
+            &invalid_selected,
+        )
+        .is_err());
+}
+
 #[test]
 fn rejects_unreviewed_ambiguous_duplicate_or_impossible_measurements() {
     for variant in 0..9 {

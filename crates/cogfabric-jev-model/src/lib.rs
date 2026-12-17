@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod graph_path_schema;
+pub mod joint_developer;
 pub mod modality_encoder;
 pub mod modular_noesis;
 pub mod native_decoder;

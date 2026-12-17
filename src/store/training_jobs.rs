@@ -65,6 +65,17 @@ pub const PRAXIS_GRAPH_DISPATCH_TRAINER_ID: &str = "jev_lab.praxis_graph_path_di
 pub const PRAXIS_GRAPH_DISPATCH_PREVIOUS_TRAINER_REVISION: &str = "0.1.0";
 pub const PRAXIS_GRAPH_DISPATCH_TRAINER_REVISION: &str = "0.1.1";
 pub const PRAXIS_GRAPH_DISPATCH_PARAMETER_COUNT: u32 = 5_516;
+pub const JOINT_DEVELOPER_TRAINER_ID: &str = "jev_lab.developer_agent_train";
+pub const JOINT_DEVELOPER_TRAINER_REVISION: &str = "0.4.0";
+pub const JOINT_DEVELOPER_ARCHITECTURE_ID: &str =
+    cogfabric_jev_model::joint_developer::ARCHITECTURE_ID;
+pub const JOINT_DEVELOPER_ARCHITECTURE_REVISION: &str =
+    cogfabric_jev_model::joint_developer::ARCHITECTURE_REVISION;
+pub const JOINT_DEVELOPER_MAX_PARAMETERS: usize =
+    cogfabric_jev_model::joint_developer::MAX_DURABLE_TRAINING_PARAMETERS;
+pub const SOURCE_CONTINUATION_OBJECTIVE: &str = "source-continuation/v1";
+pub const SOURCE_CONTINUATION_CAPABILITY: &str = "developer.agent.pretraining";
+const MIB: u64 = 1024 * 1024;
 
 pub fn supports_praxis_graph_dispatch_revision(revision: &str) -> bool {
     matches!(
@@ -178,6 +189,151 @@ pub enum TrainingJobConfig {
         test_examples: u32,
         learning_rate_micros: u32,
     },
+    JointDeveloperEpisodes {
+        train_episodes: u32,
+        validation_episodes: u32,
+        test_episodes: u32,
+        learning_rate_micros: u32,
+        max_episode_context_bytes: u32,
+        max_episode_target_bytes: u32,
+        gradient_accumulation: u8,
+        micro_batch_size: u8,
+        dimensions: cogfabric_jev_model::joint_developer::JointDeveloperDimensions,
+        /// Execution details are immutable and included in checkpoint identity.
+        /// Missing legacy values deserialize to the original CPU/F32 profile.
+        #[serde(default, skip_serializing_if = "is_legacy_cpu_f32_execution")]
+        execution: JointDeveloperExecutionSettings,
+        /// Exact retained candidates whose model weights initialize this run.
+        /// Empty preserves the existing from-scratch training behavior.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        parent_candidates: Vec<super::native_candidates::NativeModelParentPin>,
+    },
+    SourceContinuation {
+        train_examples: u32,
+        validation_examples: u32,
+        test_examples: u32,
+        learning_rate_micros: u32,
+        dimensions: cogfabric_jev_model::joint_developer::JointDeveloperDimensions,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JointDeveloperDevice {
+    #[default]
+    Cpu,
+    Cuda,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JointDeveloperPrecision {
+    #[default]
+    F32,
+    F16Mixed,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointDeveloperExecutionSettings {
+    #[serde(default)]
+    pub device: JointDeveloperDevice,
+    #[serde(default)]
+    pub precision: JointDeveloperPrecision,
+    #[serde(default)]
+    pub activation_checkpointing: bool,
+    #[serde(default)]
+    pub gpu_index: u32,
+    #[serde(default = "default_max_vram_mib")]
+    pub max_vram_mib: u64,
+    #[serde(default = "default_startup_reserve_mib")]
+    pub startup_reserve_mib: u64,
+    #[serde(default = "default_monitor_interval_seconds")]
+    pub monitor_interval_seconds: u32,
+    /// Fixed loss scale represented in thousandths to keep job specs Eq and exact.
+    #[serde(default = "default_loss_scale_millis")]
+    pub loss_scale_millis: u32,
+}
+
+fn default_startup_reserve_mib() -> u64 {
+    2048
+}
+
+fn default_max_vram_mib() -> u64 {
+    8192
+}
+
+fn default_monitor_interval_seconds() -> u32 {
+    1
+}
+
+fn default_loss_scale_millis() -> u32 {
+    // Matches the prior trainer CLI default so old job checkpoints recover exactly.
+    128_000
+}
+
+impl Default for JointDeveloperExecutionSettings {
+    fn default() -> Self {
+        Self {
+            device: JointDeveloperDevice::Cpu,
+            precision: JointDeveloperPrecision::F32,
+            activation_checkpointing: false,
+            gpu_index: 0,
+            max_vram_mib: default_max_vram_mib(),
+            startup_reserve_mib: default_startup_reserve_mib(),
+            monitor_interval_seconds: default_monitor_interval_seconds(),
+            loss_scale_millis: default_loss_scale_millis(),
+        }
+    }
+}
+
+fn is_legacy_cpu_f32_execution(settings: &JointDeveloperExecutionSettings) -> bool {
+    settings == &JointDeveloperExecutionSettings::default()
+}
+
+impl JointDeveloperExecutionSettings {
+    pub fn validate(&self, max_cuda_vram_bytes: u64) -> Result<()> {
+        ensure!(
+            self.gpu_index <= 15
+                && (1..=8192).contains(&self.max_vram_mib)
+                && (1..=60).contains(&self.monitor_interval_seconds)
+                && (1_000..=65_536_000).contains(&self.loss_scale_millis),
+            "Joint developer execution settings exceed supported bounds"
+        );
+        match self.device {
+            JointDeveloperDevice::Cpu => ensure!(
+                max_cuda_vram_bytes == 0
+                    && self.precision == JointDeveloperPrecision::F32
+                    && self.gpu_index == 0,
+                "CPU joint developer jobs require zero CUDA memory, F32 precision, and GPU index zero"
+            ),
+            JointDeveloperDevice::Cuda => {
+                ensure!(
+                    max_cuda_vram_bytes > 0
+                        && max_cuda_vram_bytes <= MAX_CUDA_VRAM_BYTES
+                        && max_cuda_vram_bytes % MIB == 0,
+                    "CUDA joint developer jobs require an exact MiB ceiling within the durable worker limit"
+                );
+                let ceiling_mib = max_cuda_vram_bytes / MIB;
+                ensure!(
+                    ceiling_mib == self.max_vram_mib
+                        && self.max_vram_mib <= MAX_CUDA_VRAM_BYTES / MIB
+                        &&
+                    self.startup_reserve_mib > 0 && self.startup_reserve_mib < ceiling_mib,
+                    "CUDA startup reserve must be positive and below the VRAM ceiling"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn max_vram_mib(max_cuda_vram_bytes: u64) -> u64 {
+        max_cuda_vram_bytes / MIB
+    }
+
+    pub fn loss_scale(&self) -> f32 {
+        self.loss_scale_millis as f32 / 1000.0
+    }
 }
 
 impl TrainingJobSpec {
@@ -239,6 +395,7 @@ impl TrainingJobSpec {
                     | "reflector"
                     | "solver_critic_pair"
                     | "expert"
+                    | "pretraining"
             ),
             "Unsupported native training role"
         );
@@ -640,6 +797,116 @@ impl TrainingJobSpec {
                     "Praxis graph-dispatch trainer requires its exact CPU model profile"
                 );
             }
+            (
+                2,
+                Some(TrainingJobConfig::JointDeveloperEpisodes {
+                    train_episodes,
+                    validation_episodes,
+                    test_episodes,
+                    learning_rate_micros,
+                    max_episode_context_bytes,
+                    max_episode_target_bytes,
+                    gradient_accumulation,
+                    micro_batch_size,
+                    dimensions,
+                    execution,
+                    parent_candidates,
+                }),
+            ) => {
+                ensure!(
+                    self.trainer_id == JOINT_DEVELOPER_TRAINER_ID
+                        && self.trainer_revision == JOINT_DEVELOPER_TRAINER_REVISION
+                        && self.architecture_id == JOINT_DEVELOPER_ARCHITECTURE_ID
+                        && self.architecture_revision == JOINT_DEVELOPER_ARCHITECTURE_REVISION
+                        && self.capability == "developer.agent"
+                        && self.role == "expert",
+                    "Durable developer-agent jobs require the reviewed joint episode trainer contract"
+                );
+                ensure!(
+                    (1..=10_000).contains(train_episodes)
+                        && (1..=10_000).contains(validation_episodes)
+                        && (1..=10_000).contains(test_episodes)
+                        && (1..=50_000).contains(learning_rate_micros)
+                        && (1..=16 * 1024 * 1024).contains(max_episode_context_bytes)
+                        && (1..=4 * 1024 * 1024).contains(max_episode_target_bytes)
+                        && (1..=64).contains(gradient_accumulation)
+                        && (1..=16).contains(micro_batch_size)
+                        && (1..=20_000).contains(&self.max_updates)
+                        && self.max_epochs == 1,
+                    "Joint developer episode counts or training limits exceed supported bounds"
+                );
+                execution.validate(self.max_cuda_vram_bytes)?;
+                cogfabric_jev_model::joint_developer::JointDeveloperConfig::from(
+                    dimensions.clone(),
+                )
+                .validate()?;
+                let expected_parameters = joint_developer_parameter_count(dimensions)?;
+                ensure!(
+                    expected_parameters <= JOINT_DEVELOPER_MAX_PARAMETERS as u64
+                        && expected_parameters <= u64::from(u32::MAX)
+                        && self.max_trainable_parameters == expected_parameters as u32,
+                    "Joint developer parameter capacity must equal the pinned dimensions and remain within the durable checkpoint limit"
+                );
+                ensure!(
+                    parent_candidates.len() <= 1,
+                    "Joint developer training currently supports one exact parent candidate"
+                );
+                let mut parent_ids = std::collections::BTreeSet::new();
+                for parent in parent_candidates {
+                    ensure!(
+                        uuid::Uuid::parse_str(&parent.id)
+                            .is_ok_and(|parsed| parsed.to_string() == parent.id)
+                            && (1..=1_000_000).contains(&parent.version)
+                            && is_sha256(&parent.artifact_sha256)
+                            && parent_ids.insert(parent.id.as_str()),
+                        "Invalid or duplicate joint developer parent candidate pin"
+                    );
+                }
+            }
+            (
+                2,
+                Some(TrainingJobConfig::SourceContinuation {
+                    train_examples,
+                    validation_examples,
+                    test_examples,
+                    learning_rate_micros,
+                    dimensions,
+                }),
+            ) => {
+                ensure!(
+                    self.trainer_id == JOINT_DEVELOPER_TRAINER_ID
+                        && self.trainer_revision == JOINT_DEVELOPER_TRAINER_REVISION
+                        && self.architecture_id == JOINT_DEVELOPER_ARCHITECTURE_ID
+                        && self.architecture_revision == JOINT_DEVELOPER_ARCHITECTURE_REVISION
+                        && self.capability == SOURCE_CONTINUATION_CAPABILITY
+                        && self.role == "pretraining",
+                    "Source continuation requires the reviewed non-executable pretraining profile"
+                );
+                ensure!(
+                    (1..=100_000).contains(train_examples)
+                        && (1..=100_000).contains(validation_examples)
+                        && (1..=100_000).contains(test_examples)
+                        && (1..=50_000).contains(learning_rate_micros)
+                        && (1..=20_000).contains(&self.max_updates)
+                        && self.max_epochs == 1,
+                    "Source continuation example counts or training limits exceed supported bounds"
+                );
+                ensure!(
+                    self.max_cuda_vram_bytes == 0,
+                    "Durable source continuation currently requires CPU execution"
+                );
+                cogfabric_jev_model::joint_developer::JointDeveloperConfig::from(
+                    dimensions.clone(),
+                )
+                .validate()?;
+                let expected_parameters = joint_developer_parameter_count(dimensions)?;
+                ensure!(
+                    expected_parameters <= JOINT_DEVELOPER_MAX_PARAMETERS as u64
+                        && expected_parameters <= u64::from(u32::MAX)
+                        && self.max_trainable_parameters == expected_parameters as u32,
+                    "Source continuation parameter capacity must match the pinned model dimensions"
+                );
+            }
             _ => bail!("Training job format and trainer configuration do not match"),
         }
         let encoded = serde_json::to_vec(self)?;
@@ -649,6 +916,138 @@ impl TrainingJobSpec {
         );
         Ok(())
     }
+}
+
+pub fn joint_developer_parameter_count(
+    dimensions: &cogfabric_jev_model::joint_developer::JointDeveloperDimensions,
+) -> Result<u64> {
+    use cogfabric_jev_model::joint_developer::JointDeveloperDimensions as D;
+
+    fn linear(input: usize, output: usize) -> Result<u64> {
+        u64::try_from(input)?
+            .checked_mul(u64::try_from(output)?)
+            .and_then(|weights| weights.checked_add(output as u64))
+            .ok_or_else(|| anyhow::anyhow!("Joint developer parameter count overflow"))
+    }
+
+    fn sum(values: impl IntoIterator<Item = Result<u64>>) -> Result<u64> {
+        values.into_iter().try_fold(0_u64, |total, value| {
+            total
+                .checked_add(value?)
+                .ok_or_else(|| anyhow::anyhow!("Joint developer parameter count overflow"))
+        })
+    }
+
+    fn arche(observation: usize, hidden: usize, message: usize) -> Result<u64> {
+        let transition_input = hidden
+            .checked_mul(2)
+            .and_then(|value| value.checked_add(message))
+            .ok_or_else(|| anyhow::anyhow!("Joint developer parameter count overflow"))?;
+        sum([
+            linear(observation, hidden),
+            linear(
+                transition_input,
+                hidden
+                    .checked_mul(2)
+                    .ok_or_else(|| anyhow::anyhow!("Joint developer parameter count overflow"))?,
+            ),
+            linear(hidden, message),
+        ])
+    }
+
+    fn times(value: usize, factor: usize) -> Result<usize> {
+        value
+            .checked_mul(factor)
+            .ok_or_else(|| anyhow::anyhow!("Joint developer parameter count overflow"))
+    }
+
+    let D {
+        encoder_width,
+        encoder_embedding_width,
+        encoder_hidden_width,
+        encoder_window: _,
+        praxis_hidden_width,
+        praxis_message_width,
+        praxis_actions,
+        noesis_candidate_width,
+        noesis_hidden_width,
+        noesis_message_width,
+        noesis_candidates,
+        decoder_conditioning_width,
+        decoder_hidden_width,
+        decoder_embedding_width,
+    } = dimensions;
+
+    // Ordered byte embedding + bidirectional-free LSTM + projection.
+    let encoder = sum([
+        Ok(u64::try_from(times(258, *encoder_embedding_width)?)?),
+        Ok(u64::try_from(times(
+            times(
+                encoder_embedding_width
+                    .checked_add(*encoder_hidden_width)
+                    .and_then(|value| value.checked_add(2))
+                    .ok_or_else(|| anyhow::anyhow!("Joint developer parameter count overflow"))?,
+                *encoder_hidden_width,
+            )?,
+            4,
+        )?)?),
+        linear(*encoder_hidden_width, *encoder_width),
+    ])?;
+
+    let praxis = sum([
+        arche(*encoder_width, *praxis_hidden_width, *praxis_message_width),
+        linear(*praxis_hidden_width, *praxis_actions),
+        linear(*praxis_hidden_width, 1),
+    ])?;
+
+    let noesis_hidden = *noesis_hidden_width;
+    let noesis = sum([
+        arche(*encoder_width, noesis_hidden, *noesis_message_width),
+        linear(noesis_hidden, noesis_hidden),
+        linear(noesis_hidden, noesis_hidden),
+        linear(times(noesis_hidden, 2)?, noesis_hidden),
+        linear(noesis_hidden, *noesis_candidates),
+        linear(*noesis_candidates, noesis_hidden),
+        linear(*noesis_candidate_width, noesis_hidden),
+        linear(times(noesis_hidden, 4)?, noesis_hidden),
+        linear(noesis_hidden, 1),
+        linear(times(noesis_hidden, 2)?, 5),
+        linear(times(noesis_hidden, 2)?, noesis_hidden),
+        linear(noesis_hidden, 1),
+    ])?;
+
+    let decoder_vocabulary = 258usize;
+    let decoder = sum([
+        linear(decoder_vocabulary, *decoder_embedding_width),
+        linear(
+            decoder_embedding_width
+                .checked_add(*decoder_hidden_width)
+                .and_then(|value| value.checked_add(*decoder_conditioning_width))
+                .ok_or_else(|| anyhow::anyhow!("Joint developer parameter count overflow"))?,
+            *decoder_hidden_width,
+        ),
+        linear(*decoder_hidden_width, decoder_vocabulary - 1),
+    ])?;
+
+    let joint_width = encoder_width
+        .checked_add(*praxis_hidden_width)
+        .and_then(|value| value.checked_add(*noesis_hidden_width))
+        .ok_or_else(|| anyhow::anyhow!("Joint developer parameter count overflow"))?;
+    let adapters = sum([
+        linear(*encoder_width, *praxis_message_width),
+        linear(*noesis_message_width, *praxis_message_width),
+        linear(*praxis_hidden_width, *noesis_message_width),
+        linear(joint_width, *decoder_conditioning_width),
+        linear(joint_width, 1),
+        linear(joint_width, 3),
+    ])?;
+
+    encoder
+        .checked_add(praxis)
+        .and_then(|value| value.checked_add(noesis))
+        .and_then(|value| value.checked_add(decoder))
+        .and_then(|value| value.checked_add(adapters))
+        .ok_or_else(|| anyhow::anyhow!("Joint developer parameter count overflow"))
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -825,6 +1224,70 @@ impl Store {
             tx.query_row("SELECT count(*) FROM training_jobs", [], |row| row.get(0))?;
         ensure!(count < MAX_TRAINING_JOBS, "Training job capacity exhausted");
         let timestamp = now();
+        if let Some(TrainingJobConfig::JointDeveloperEpisodes {
+            parent_candidates,
+            dimensions,
+            ..
+        }) = spec.trainer_config.as_ref()
+        {
+            // This trainer can initialize from one exact parent artifact. A
+            // multi-parent merge requires an explicit model merge policy.
+            ensure!(
+                parent_candidates.len() <= 1,
+                "Joint developer training currently supports one exact parent candidate"
+            );
+            for parent in parent_candidates {
+                let record: Option<(String, String, u32, String, String, String, String)> = tx
+                    .query_row(
+                        "SELECT capability,role,version,artifact_sha256,architecture_id,architecture_revision,state FROM native_model_candidates WHERE id=?1",
+                        [&parent.id],
+                        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
+                    )
+                    .optional()?;
+                let (
+                    capability,
+                    role,
+                    version,
+                    artifact_sha256,
+                    architecture_id,
+                    architecture_revision,
+                    state,
+                ) = record
+                    .ok_or_else(|| anyhow::anyhow!("Unknown joint developer parent candidate"))?;
+                ensure!(
+                    capability == spec.capability
+                        && role == spec.role
+                        && version == parent.version
+                        && artifact_sha256 == parent.artifact_sha256
+                        && architecture_id == spec.architecture_id
+                        && architecture_revision == spec.architecture_revision
+                        && state == "inactive",
+                    "Joint developer parent candidate does not match the exact retained model contract"
+                );
+                let parent_job: Option<String> = tx
+                    .query_row(
+                        "SELECT spec_json FROM training_jobs WHERE id=(SELECT job_id FROM native_model_candidates WHERE id=?1)",
+                        [&parent.id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let parent_spec: TrainingJobSpec = serde_json::from_str(
+                    &parent_job
+                        .ok_or_else(|| anyhow::anyhow!("Parent training job disappeared"))?,
+                )?;
+                let Some(TrainingJobConfig::JointDeveloperEpisodes {
+                    dimensions: parent_dimensions,
+                    ..
+                }) = parent_spec.trainer_config
+                else {
+                    bail!("Joint developer parent has no joint episode training configuration")
+                };
+                ensure!(
+                    &parent_dimensions == dimensions,
+                    "Joint developer parent dimensions are incompatible with the child job"
+                );
+            }
+        }
         tx.execute(
             "INSERT INTO training_jobs(id,format_version,spec_json,spec_sha256,state,revision,created,updated) VALUES(?1,1,?2,?3,'queued',0,?4,?4)",
             params![id, raw, checksum, timestamp],
@@ -1061,6 +1524,30 @@ impl Store {
             .collect()
     }
 
+    /// Return the bounded persistent queue in creation order for background
+    /// workers. The registry caps the total at `MAX_TRAINING_JOBS`, so this
+    /// scan sees old queued work even when recent updates move other jobs to
+    /// the front of the operator-facing `training_jobs` listing.
+    pub fn training_jobs_for_worker(&self) -> Result<Vec<TrainingJob>> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        let db = self.lock()?;
+        let mut statement =
+            db.prepare("SELECT id FROM training_jobs ORDER BY created ASC,id ASC LIMIT ?1")?;
+        let ids = statement
+            .query_map([MAX_TRAINING_JOBS], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ensure!(
+            ids.len() <= MAX_TRAINING_JOBS as usize,
+            "Training worker queue exceeds its registry bound"
+        );
+        ids.iter()
+            .map(|id| {
+                read_job(&db, id)?
+                    .ok_or_else(|| anyhow::anyhow!("Training job disappeared during worker scan"))
+            })
+            .collect()
+    }
+
     pub fn training_job_events(&self, id: &str) -> Result<Vec<TrainingJobEvent>> {
         crate::security::authorize("human-cli", "training.job.manage")?;
         uuid::Uuid::parse_str(id)?;
@@ -1256,6 +1743,49 @@ impl Store {
         #[cfg(test)]
         training_publication_test_barrier()?;
         self.transition_with_checkpoint(id, expected_revision, &digest, bytes.len() as u64, step)
+    }
+
+    /// Persist an optimizer-boundary checkpoint without pausing a supervised
+    /// runner. The immutable job revision still advances, allowing the
+    /// supervisor to fence external state changes while the child continues.
+    /// If the process exits, orphan recovery adopts this exact snapshot before
+    /// a subsequent runner resumes it.
+    pub fn checkpoint_running_training_job(
+        &self,
+        id: &str,
+        expected_revision: u32,
+        step: u32,
+        bytes: &[u8],
+        checkpoint_root: &Path,
+    ) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        uuid::Uuid::parse_str(id)?;
+        let current = self.training_job(id)?;
+        ensure!(
+            current.revision == expected_revision && current.state == TrainingJobState::Running,
+            "Training job is not running at the expected revision"
+        );
+        ensure!(
+            step > current.checkpoint_step.unwrap_or(0) && step <= current.spec.max_updates,
+            "Checkpoint step exceeds the pinned job budget"
+        );
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= MAX_CHECKPOINT_BYTES,
+            "Checkpoint exceeds its byte bound"
+        );
+        let digest = sha256(bytes);
+        publish_checkpoint(checkpoint_root, id, &digest, bytes)?;
+        self.transition_record(JobTransition {
+            id,
+            expected_revision,
+            next: TrainingJobState::Running,
+            event: "checkpointed",
+            payload: serde_json::json!({"checkpoint_sha256":digest,"bytes":bytes.len(),"step":step,"runner_continues":true}),
+            checkpoint: Some((&digest, bytes.len() as u64, step)),
+            result: None,
+            runner_sha256: None,
+            blobs: vec![("checkpoint", &digest, bytes.len() as u64)],
+        })
     }
 
     pub fn read_training_checkpoint(
@@ -1517,6 +2047,16 @@ impl Store {
                 test_examples,
                 ..
             }) => (*train_examples, *test_examples),
+            Some(TrainingJobConfig::JointDeveloperEpisodes {
+                train_episodes,
+                test_episodes,
+                ..
+            }) => (*train_episodes, *test_episodes),
+            Some(TrainingJobConfig::SourceContinuation {
+                train_examples,
+                test_examples,
+                ..
+            }) => (*train_examples, *test_examples),
             None => bail!("Executed job has no supported trainer configuration"),
         };
         let update_multiplier = if current.spec.trainer_id == NOESIS_GRAPH_CRITIC_TRAINER_ID
@@ -1524,6 +2064,7 @@ impl Store {
             || current.spec.trainer_id == NOESIS_GRAPH_VERIFIER_TRAINER_ID
             || current.spec.trainer_id == NOESIS_WAYPOINT_PLANNER_TRAINER_ID
             || current.spec.trainer_id == NOESIS_WAYPOINT_REFLECTOR_TRAINER_ID
+            || current.spec.trainer_id == JOINT_DEVELOPER_TRAINER_ID
             || current.spec.role == "solver"
         {
             1
@@ -1541,6 +2082,17 @@ impl Store {
             .checked_mul(u64::from(train_instances))
             .and_then(|updates| updates.checked_mul(update_multiplier))
             .ok_or_else(|| anyhow::anyhow!("Executed update count overflow"))?;
+        let expected_updates = if matches!(
+            current.spec.trainer_config.as_ref(),
+            Some(
+                TrainingJobConfig::JointDeveloperEpisodes { .. }
+                    | TrainingJobConfig::SourceContinuation { .. }
+            )
+        ) {
+            u64::from(current.spec.max_updates)
+        } else {
+            expected_updates
+        };
         let identity = evaluation.get("dataset_identity");
         ensure!(
             evaluation
@@ -1884,7 +2436,8 @@ fn allowed_transition(from: &TrainingJobState, to: &TrainingJobState) -> bool {
             TrainingJobState::Running | TrainingJobState::Cancelled
         ) | (
             TrainingJobState::Running,
-            TrainingJobState::Checkpointed
+            TrainingJobState::Running
+                | TrainingJobState::Checkpointed
                 | TrainingJobState::Interrupted
                 | TrainingJobState::Completed
                 | TrainingJobState::Failed
@@ -1909,7 +2462,7 @@ fn is_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn read_job(db: &rusqlite::Connection, id: &str) -> Result<Option<TrainingJob>> {
+pub(super) fn read_job(db: &rusqlite::Connection, id: &str) -> Result<Option<TrainingJob>> {
     let raw: Option<TrainingJobRecord> = db.query_row(
         "SELECT spec_json,spec_sha256,state,revision,checkpoint_sha256,checkpoint_bytes,checkpoint_step,result_json,trainer_sha256,created,updated FROM training_jobs WHERE id=?1",[id],
         |row| Ok(TrainingJobRecord {
@@ -1980,7 +2533,7 @@ fn read_job(db: &rusqlite::Connection, id: &str) -> Result<Option<TrainingJob>> 
     .transpose()
 }
 
-fn insert_event(
+pub(super) fn insert_event(
     db: &rusqlite::Connection,
     id: &str,
     revision: u32,
@@ -2097,7 +2650,9 @@ fn validate_runner_identity(trainer_id: &str, trainer_revision: &str) -> Result<
             || (trainer_id == PRAXIS_MAZE_DISPATCH_TRAINER_ID
                 && trainer_revision == PRAXIS_MAZE_DISPATCH_TRAINER_REVISION)
             || (trainer_id == PRAXIS_GRAPH_DISPATCH_TRAINER_ID
-                && supports_praxis_graph_dispatch_revision(trainer_revision)),
+                && supports_praxis_graph_dispatch_revision(trainer_revision))
+            || (trainer_id == JOINT_DEVELOPER_TRAINER_ID
+                && trainer_revision == JOINT_DEVELOPER_TRAINER_REVISION),
         "Training runner identity is not in the reviewed native trainer set"
     );
     for (name, value, maximum) in [
@@ -2295,6 +2850,102 @@ mod tests {
             max_wall_seconds: 3600,
             max_cuda_vram_bytes: MAX_CUDA_VRAM_BYTES,
         }
+    }
+
+    #[test]
+    fn legacy_joint_job_without_execution_field_keeps_its_immutable_digest() {
+        use cogfabric_jev_model::joint_developer::JointDeveloperDimensions;
+
+        let dimensions = JointDeveloperDimensions {
+            encoder_width: 4,
+            encoder_embedding_width: 2,
+            encoder_hidden_width: 4,
+            encoder_window: 16,
+            praxis_hidden_width: 4,
+            praxis_message_width: 1,
+            praxis_actions: 2,
+            noesis_candidate_width: 1,
+            noesis_hidden_width: 4,
+            noesis_message_width: 1,
+            noesis_candidates: 2,
+            decoder_conditioning_width: 4,
+            decoder_hidden_width: 4,
+            decoder_embedding_width: 2,
+        };
+        let mut legacy_spec = spec();
+        legacy_spec.format_version = 2;
+        legacy_spec.capability = "developer.agent".into();
+        legacy_spec.role = "expert".into();
+        legacy_spec.architecture_id = JOINT_DEVELOPER_ARCHITECTURE_ID.into();
+        legacy_spec.architecture_revision = JOINT_DEVELOPER_ARCHITECTURE_REVISION.into();
+        legacy_spec.trainer_id = JOINT_DEVELOPER_TRAINER_ID.into();
+        legacy_spec.trainer_revision = JOINT_DEVELOPER_TRAINER_REVISION.into();
+        legacy_spec.max_epochs = 1;
+        legacy_spec.max_updates = 1;
+        legacy_spec.max_cuda_vram_bytes = 0;
+        legacy_spec.max_trainable_parameters =
+            joint_developer_parameter_count(&dimensions).unwrap() as u32;
+        legacy_spec.trainer_config = Some(TrainingJobConfig::JointDeveloperEpisodes {
+            train_episodes: 1,
+            validation_episodes: 1,
+            test_episodes: 1,
+            learning_rate_micros: 10_000,
+            max_episode_context_bytes: 4096,
+            max_episode_target_bytes: 1024,
+            gradient_accumulation: 1,
+            micro_batch_size: 1,
+            dimensions,
+            execution: JointDeveloperExecutionSettings::default(),
+            parent_candidates: Vec::new(),
+        });
+        let store = Store::in_memory().unwrap();
+        let created = store.create_training_job(legacy_spec).unwrap();
+
+        // This is the exact struct-order JSON produced before the execution
+        // field existed; default execution settings remain omitted.
+        let old_json = serde_json::to_string(&created.spec).unwrap();
+        assert!(!old_json.contains("\"execution\""));
+        let old_digest = sha256(old_json.as_bytes());
+        {
+            let connection = store.lock().unwrap();
+            connection
+                .execute_batch(
+                    "DROP TRIGGER training_jobs_identity_immutable; DROP TRIGGER training_jobs_revision_guard;",
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE training_jobs SET spec_json=?1,spec_sha256=?2 WHERE id=?3",
+                    rusqlite::params![old_json, old_digest, created.id],
+                )
+                .unwrap();
+        }
+
+        let recovered = store.training_job(&created.id).unwrap();
+        assert_eq!(recovered.spec_sha256, old_digest);
+        assert_eq!(
+            serde_json::to_string(&recovered.spec).unwrap(),
+            old_json,
+            "legacy default execution must remain omitted when canonicalized"
+        );
+    }
+
+    #[test]
+    fn background_worker_scan_includes_old_jobs_after_more_than_operator_page_size() {
+        let store = Store::in_memory().unwrap();
+        let oldest = store.create_training_job(spec()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        for _ in 0..256 {
+            store.create_training_job(spec()).unwrap();
+        }
+
+        let queued = store.training_jobs_for_worker().unwrap();
+        assert_eq!(queued.len(), 257);
+        assert_eq!(
+            queued.first().map(|job| job.id.as_str()),
+            Some(oldest.id.as_str())
+        );
+        assert!(queued.last().unwrap().created >= queued[0].created);
     }
 
     fn result_fixture() -> (TrainingResult, Vec<u8>, Vec<u8>) {

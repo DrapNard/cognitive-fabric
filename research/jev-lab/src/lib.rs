@@ -29,6 +29,7 @@ pub mod developer_episode;
 pub mod developer_episode_conversion;
 pub mod experiment;
 pub mod joint_developer_artifact;
+pub mod joint_developer_evaluation;
 pub mod joint_developer_training;
 pub mod noesis_graph_explorer_snapshot;
 pub mod noesis_graph_outcome_evaluation;
@@ -924,40 +925,97 @@ fn peak_rss_kib() -> Option<u64> {
     None
 }
 
-/// Sample resident process memory during one stage. Values are absolute RSS,
-/// including the process's already-resident baseline. The 2 ms sampling
-/// interval can miss brief peaks, and the sampler does not observe accelerator
-/// allocations owned outside this process.
-fn measure_peak_rss<T>(operation: impl FnOnce() -> Result<T>) -> Result<(T, Option<u64>)> {
+/// Sample peak process RSS for a bounded synchronous operation on Linux.
+///
+/// The returned absolute KiB value includes the caller's resident baseline and
+/// may miss peaks shorter than the 2 ms sampling interval. Other platforms
+/// return `None`; unavailable telemetry never fabricates a value or blocks the
+/// operation.
+pub fn measure_peak_rss<T>(operation: impl FnOnce() -> Result<T>) -> Result<(T, Option<u64>)> {
+    let sampler = ProcessRssSampler::start();
+    let result = operation();
+    let sampled_peak = sampler.finish();
+    result.map(|value| (value, sampled_peak))
+}
+
+/// Best-effort absolute RSS sampler for one process phase. `finish` returns
+/// `None` when `/proc` is unavailable or the monitor thread could not start.
+/// Samples can miss sub-2-ms peaks and exclude accelerator allocations outside
+/// process RAM.
+pub struct ProcessRssSampler {
     #[cfg(target_os = "linux")]
-    {
-        let running = Arc::new(AtomicBool::new(true));
-        let peak = Arc::new(AtomicU64::new(current_rss_kib().unwrap_or(0)));
-        let worker_running = Arc::clone(&running);
-        let worker_peak = Arc::clone(&peak);
-        let sampler = thread::spawn(move || {
-            while worker_running.load(Ordering::Relaxed) {
-                if let Some(rss) = current_rss_kib() {
-                    worker_peak.fetch_max(rss, Ordering::Relaxed);
-                }
-                thread::sleep(Duration::from_millis(2));
+    running: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    peak: Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl ProcessRssSampler {
+    pub fn start() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let running = Arc::new(AtomicBool::new(true));
+            let peak = Arc::new(AtomicU64::new(current_rss_kib().unwrap_or(0)));
+            let worker_running = Arc::clone(&running);
+            let worker_peak = Arc::clone(&peak);
+            let worker = thread::Builder::new()
+                .name("cgf-process-rss-sampler".into())
+                .spawn(move || {
+                    while worker_running.load(Ordering::Relaxed) {
+                        if let Some(rss) = current_rss_kib() {
+                            worker_peak.fetch_max(rss, Ordering::Relaxed);
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    if let Some(rss) = current_rss_kib() {
+                        worker_peak.fetch_max(rss, Ordering::Relaxed);
+                    }
+                })
+                .ok();
+            Self {
+                running,
+                peak,
+                worker,
             }
-            if let Some(rss) = current_rss_kib() {
-                worker_peak.fetch_max(rss, Ordering::Relaxed);
-            }
-        });
-        let result = operation();
-        running.store(false, Ordering::Relaxed);
-        let _ = sampler.join();
-        let sampled_peak = match peak.load(Ordering::Relaxed) {
-            0 => None,
-            value => Some(value),
-        };
-        result.map(|value| (value, sampled_peak))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {}
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        operation().map(|value| (value, None))
+
+    pub fn finish(mut self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            self.running.store(false, Ordering::Relaxed);
+            let worker_started = if let Some(worker) = self.worker.take() {
+                worker.join().is_ok()
+            } else {
+                false
+            };
+            if !worker_started {
+                return None;
+            }
+            match self.peak.load(Ordering::Relaxed) {
+                0 => None,
+                value => Some(value),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ProcessRssSampler {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -970,6 +1028,30 @@ fn current_rss_kib() -> Option<u64> {
         return None;
     }
     Some(resident_pages.saturating_mul(page_size as u64) / 1024)
+}
+
+#[cfg(test)]
+mod process_rss_tests {
+    use super::{measure_peak_rss, ProcessRssSampler};
+
+    #[test]
+    fn rss_measurement_preserves_results_and_returns_only_available_telemetry() {
+        let (value, peak) = measure_peak_rss(|| Ok::<_, anyhow::Error>(17)).unwrap();
+        assert_eq!(value, 17);
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new("/proc/self/statm").exists() {
+            assert!(peak.is_some());
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(peak.is_none());
+
+        assert!(measure_peak_rss::<()>(|| Err(anyhow::anyhow!("fixture failure"))).is_err());
+    }
+
+    #[test]
+    fn sampler_can_be_started_and_finished_without_affecting_the_caller() {
+        let _sample = ProcessRssSampler::start().finish();
+    }
 }
 
 /// Reject model artifacts that are not regular files or exceed the bounded checkpoint size.

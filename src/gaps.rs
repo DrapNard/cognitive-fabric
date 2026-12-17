@@ -3,7 +3,7 @@ use crate::{
     security,
     store::{sha256, Store},
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -139,6 +139,77 @@ pub struct Preparation {
     pub permissions_granted: bool,
 }
 
+/// A recent, exact capability-gap event suitable for a configured Evolution
+/// acquisition catalog. These records are observations only; callers still
+/// revalidate the pin with [`prepare_for_evolution`] before queueing work.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapabilityGapPin {
+    pub task_id: String,
+    pub capability: String,
+    pub gap_event_id: i64,
+    pub gap_checksum: String,
+}
+
+/// Enumerate a bounded newest-first set of distinct task/capability gaps for a
+/// background worker. This deliberately does not infer a source, grant a
+/// capability, or enqueue an acquisition by itself.
+pub fn recent_capability_gap_pins(store: &Store, limit: usize) -> Result<Vec<CapabilityGapPin>> {
+    ensure!((1..=256).contains(&limit), "Gap scan limit must be 1..=256");
+    let rows = {
+        let db = store.lock()?;
+        let mut statement = db.prepare(
+            "SELECT e.id,e.task_id,CASE WHEN length(CAST(e.payload AS BLOB))<=16000 THEN e.payload END FROM events e JOIN tasks t ON t.id=e.task_id WHERE e.kind='capability_gap' AND e.source='praxis' ORDER BY e.id DESC LIMIT ?1",
+        )?;
+        let rows = statement
+            .query_map([limit as i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let mut seen = BTreeSet::new();
+    let mut pins = Vec::new();
+    for (event_id, task_id, raw) in rows {
+        let Some(raw) = raw else {
+            continue;
+        };
+        let payload = crate::strict_json::value(raw.as_bytes(), 16_000)?;
+        let missing = payload
+            .get("missing")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("Invalid capability gap event"))?;
+        ensure!(
+            (1..=16).contains(&missing.len()),
+            "Invalid capability gap count"
+        );
+        let mut unique = BTreeSet::new();
+        for value in missing {
+            let capability = value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Invalid capability gap identity"))?;
+            ensure!(
+                crate::registry::identifier(capability) && unique.insert(capability),
+                "Invalid or duplicate capability gap identity"
+            );
+        }
+        for capability in unique {
+            if seen.insert((task_id.clone(), capability.to_owned())) {
+                pins.push(CapabilityGapPin {
+                    task_id: task_id.clone(),
+                    capability: capability.to_owned(),
+                    gap_event_id: event_id,
+                    gap_checksum: sha256(raw.as_bytes()),
+                });
+            }
+        }
+    }
+    Ok(pins)
+}
+
 #[derive(Serialize)]
 pub struct NativeCandidateGapSelection {
     pub task_id: String,
@@ -185,6 +256,28 @@ pub(crate) fn prepare_before(
     deadline: std::time::Instant,
 ) -> Result<Preparation> {
     security::authorize("human-cli", "candidate.prepare")?;
+    prepare_before_validated(store, task, capability, deadline)
+}
+
+/// Internal Evolution Engine inspection for a source acquisition request that
+/// is already bound to an operator-reviewed, hash-pinned catalog. This grants
+/// no general candidate preparation authority and returns the same exact gap
+/// snapshot as the human inspection path.
+pub fn prepare_for_evolution(store: &Store, task: &str, capability: &str) -> Result<Preparation> {
+    prepare_before_validated(
+        store,
+        task,
+        capability,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+}
+
+fn prepare_before_validated(
+    store: &Store,
+    task: &str,
+    capability: &str,
+    deadline: std::time::Instant,
+) -> Result<Preparation> {
     uuid::Uuid::parse_str(task)?;
     if !crate::registry::identifier(capability) {
         bail!("Invalid capability identity")
@@ -468,6 +561,43 @@ pub fn recorded(store: &Store, task: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_gap_scan_returns_latest_exact_task_capability_pins() {
+        let store = Store::in_memory().unwrap();
+        let task = store
+            .create_task("Find a missing compiler skill", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                json!({"missing":["developer.agent","rust.compiler"]}),
+            )
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                json!({"missing":["developer.agent"]}),
+            )
+            .unwrap();
+
+        let pins = recent_capability_gap_pins(&store, 16).unwrap();
+        let developer = pins
+            .iter()
+            .find(|pin| pin.task_id == task && pin.capability == "developer.agent")
+            .unwrap();
+        assert_eq!(pins.len(), 2);
+        assert_eq!(
+            developer.gap_event_id,
+            pins.iter().map(|pin| pin.gap_event_id).max().unwrap()
+        );
+        assert!(pins.iter().all(|pin| pin.gap_checksum.len() == 64));
+        assert!(recent_capability_gap_pins(&store, 0).is_err());
+    }
 
     fn native_candidate(
         id: &str,

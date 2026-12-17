@@ -163,6 +163,68 @@ pub async fn supervise_training_runner(
     }
 }
 
+/// Supervise a trainer while durably publishing complete checkpoints as its
+/// atomically-written checkpoint file advances. The callback returns the new
+/// Running job revision after each persisted checkpoint; it must only report a
+/// checkpoint after Store has accepted the exact bytes.
+pub async fn supervise_training_runner_with_checkpoints<F>(
+    store: &Store,
+    job_id: &str,
+    running_revision: u32,
+    wall_budget: Duration,
+    checkpoint_interval: Duration,
+    mut child: Child,
+    mut checkpoint: F,
+) -> Result<SupervisedRunnerOutcome>
+where
+    F: FnMut(&Store, u32) -> Result<Option<u32>>,
+{
+    ensure!(
+        checkpoint_interval >= Duration::from_millis(100)
+            && checkpoint_interval <= Duration::from_secs(30),
+        "Training checkpoint polling interval is outside the safe range"
+    );
+    let process_group = match owned_process_group(&child) {
+        Ok(process_group) => process_group,
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(error);
+        }
+    };
+    let mut revision = running_revision;
+    let mut interval = tokio::time::interval(checkpoint_interval);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+    let deadline = tokio::time::sleep(wall_budget);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            status = child.wait() => return Ok(SupervisedRunnerOutcome::Completed(status?)),
+            state = wait_for_job_state_change(store, job_id, revision) => {
+                let runner_status = kill_and_reap(&mut child, process_group).await?;
+                return Ok(SupervisedRunnerOutcome::JobStateChanged { state: state?, runner_status });
+            }
+            _ = interval.tick() => {
+                match checkpoint(store, revision) {
+                    Ok(Some(next_revision)) => revision = next_revision,
+                    Ok(None) => {},
+                    Err(error) => {
+                        let _ = kill_and_reap(&mut child, process_group).await?;
+                        return Err(error.context("Persist trainer update-boundary checkpoint"));
+                    }
+                }
+            }
+            _ = &mut deadline => return Ok(SupervisedRunnerOutcome::TimedOut(kill_and_reap(&mut child, process_group).await?)),
+            signal = tokio::signal::ctrl_c() => {
+                let runner_status = kill_and_reap(&mut child, process_group).await?;
+                signal?;
+                return Ok(SupervisedRunnerOutcome::Interrupted(runner_status));
+            }
+        }
+    }
+}
+
 /// Produce a stable error for a child termination that cannot be mistaken for
 /// successful training completion.
 pub fn state_change_error(state: &TrainingJobState) -> anyhow::Error {

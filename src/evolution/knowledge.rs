@@ -23,11 +23,53 @@ pub fn ingest_reviewed_references(
     expected_manifest_sha256: &str,
 ) -> Result<Value> {
     security::authorize("human-cli", "knowledge.ingest")?;
+    ingest_reviewed_references_validated(
+        store,
+        skill,
+        source_root,
+        manifest,
+        expected_manifest_sha256,
+        false,
+    )
+}
+
+/// Internal indexing for the Evolution Engine's catalog-authorized acquisition
+/// pipeline. The call still runs the complete reviewed-manifest validator and
+/// atomically indexes reference rows only; held-out rows remain out of memory.
+pub(crate) fn ingest_reviewed_references_for_evolution(
+    store: &Store,
+    skill: &str,
+    source_root: &Path,
+    manifest: &Path,
+    expected_manifest_sha256: &str,
+) -> Result<Value> {
+    ingest_reviewed_references_validated(
+        store,
+        skill,
+        source_root,
+        manifest,
+        expected_manifest_sha256,
+        true,
+    )
+}
+
+fn ingest_reviewed_references_validated(
+    store: &Store,
+    skill: &str,
+    source_root: &Path,
+    manifest: &Path,
+    expected_manifest_sha256: &str,
+    preapproved_catalog: bool,
+) -> Result<Value> {
     if !store.skills()?.iter().any(|entry| entry.id == skill) {
         bail!("Unknown skill")
     }
 
-    let prepared = preparation::prepare(source_root, manifest, expected_manifest_sha256)?;
+    let prepared = if preapproved_catalog {
+        preparation::prepare_for_evolution(source_root, manifest, expected_manifest_sha256)?
+    } else {
+        preparation::prepare(source_root, manifest, expected_manifest_sha256)?
+    };
     if prepared.reference_documents.is_empty() {
         bail!("Reviewed source manifest contains no unique reference documents")
     }
@@ -61,20 +103,9 @@ pub fn ingest_reviewed_references(
             source: provenance,
             license: source.license.clone(),
         };
-        let inserted = transaction.execute(
-            "INSERT OR IGNORE INTO documents VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            rusqlite::params![
-                document.id,
-                document.skill_id,
-                document.title,
-                document.body,
-                document.source,
-                document.license,
-                body_hash
-            ],
-        )?;
-        added += usize::from(inserted != 0);
-        duplicates += usize::from(inserted == 0);
+        let (inserted, _) = Store::add_document_tx(&transaction, &document)?;
+        added += usize::from(inserted);
+        duplicates += usize::from(!inserted);
         sources.push(json!({
             "id": source.id,
             "original_sha256": source.original_sha256,
@@ -110,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_reference_becomes_searchable_and_held_out_sources_stay_private() {
+    fn reviewed_and_preapproved_references_are_searchable_with_provenance() {
         let root = temp();
         fs::create_dir_all(&root).unwrap();
         let data = root.join("sources");
@@ -162,7 +193,10 @@ mod tests {
             )
             .unwrap();
 
-        let report = ingest_reviewed_references(
+        // Exercise the non-CLI Evolution Engine handoff as well as the public
+        // operator path below. Both paths must share the same strict manifest
+        // validation, deduplication and held-out exclusion behavior.
+        let report = ingest_reviewed_references_for_evolution(
             &store,
             "rust.runtime",
             &data,
@@ -172,6 +206,17 @@ mod tests {
         .unwrap();
         assert_eq!(report["added"], 1);
         assert_eq!(report["held_out_indexed"], false);
+        assert_eq!(report["immediately_searchable"], true);
+        assert_eq!(report["external_llm_calls"], 0);
+        assert_eq!(report["reference_sources"][0]["id"], "ref");
+        assert_eq!(
+            report["reference_sources"][0]["original_sha256"],
+            sha256(reference.as_bytes())
+        );
+        assert_eq!(
+            report["reference_sources"][0]["indexed_sha256"],
+            sha256(reference.as_bytes())
+        );
         assert_eq!(
             store
                 .search("frozen lifecycle", Some("rust.runtime"), 10)
@@ -203,6 +248,45 @@ mod tests {
             .unwrap();
         assert!(indexed[0].source.contains(&sha256(reference.as_bytes())));
         assert_eq!(indexed[0].license, "CC0");
+
+        store
+            .ensure_skill("rust.docs", "Rust documentation", &["rust".into()])
+            .unwrap();
+        let reused = ingest_reviewed_references_for_evolution(
+            &store,
+            "rust.docs",
+            &data,
+            &manifest,
+            &sha256(&manifest_bytes),
+        )
+        .unwrap();
+        assert_eq!(reused["added"], 1);
+        let rust_docs = store
+            .search("frozen lifecycle", Some("rust.docs"), 10)
+            .unwrap();
+        assert_eq!(rust_docs.len(), 1);
+        assert_eq!(rust_docs[0].id, indexed[0].id);
+        assert_eq!(rust_docs[0].skill_id, "rust.docs");
+        let database = store.lock().unwrap();
+        assert_eq!(
+            database
+                .query_row("SELECT count(*) FROM documents", [], |row| row
+                    .get::<_, u64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            database
+                .query_row(
+                    "SELECT count(*) FROM document_skill_references",
+                    [],
+                    |row| row.get::<_, u64>(0)
+                )
+                .unwrap(),
+            2
+        );
+        drop(database);
+        assert_eq!(store.search("frozen lifecycle", None, 10).unwrap().len(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 }

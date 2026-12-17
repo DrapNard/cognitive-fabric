@@ -40,6 +40,23 @@ fn native_candidate_startup_requires_pinned_selection_and_explicit_approval() {
     assert!(String::from_utf8_lossy(&missing_selection.stderr)
         .contains("Native Noesis loading requires"));
 
+    let developer_reload_without_selection = run(&["--allow-native-joint-developer-reload"]);
+    assert!(!developer_reload_without_selection.status.success());
+    assert!(
+        String::from_utf8_lossy(&developer_reload_without_selection.stderr)
+            .contains("native-joint-developer-current-selection")
+    );
+
+    let developer_reload_without_approval = run(&[
+        "--native-joint-developer-current-selection",
+        "--allow-native-joint-developer-reload",
+    ]);
+    assert!(!developer_reload_without_approval.status.success());
+    assert!(
+        String::from_utf8_lossy(&developer_reload_without_approval.stderr)
+            .contains("approve-native-joint-developer-candidate")
+    );
+
     let pair_home = std::env::temp_dir().join(format!(
         "cgf-pair-selection-startup-{}",
         std::time::SystemTime::now()

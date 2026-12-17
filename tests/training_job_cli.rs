@@ -822,6 +822,47 @@ fn native_candidate_cli_lists_registry_and_refuses_unknown_jobs() {
 }
 
 #[test]
+fn native_candidate_disposition_cli_requires_approval_and_a_valid_action() {
+    let home = std::env::temp_dir().join(format!("cgf-native-disposition-cli-{}", Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+    let candidate_id = Uuid::new_v4().to_string();
+    let unapproved = run(
+        &home,
+        &[
+            "native-candidate",
+            "dispose",
+            &candidate_id,
+            "rejected",
+            "--reason",
+            "failed held-out evaluation",
+        ],
+    );
+    assert!(!unapproved.status.success());
+    assert!(String::from_utf8_lossy(&unapproved.stderr).contains("--approve"));
+
+    let invalid_action = run(
+        &home,
+        &[
+            "native-candidate",
+            "dispose",
+            &candidate_id,
+            "unknown",
+            "--reason",
+            "operator review",
+            "--approve",
+        ],
+    );
+    assert!(!invalid_action.status.success());
+    assert!(String::from_utf8_lossy(&invalid_action.stderr).contains("must be rejected or retired"));
+    assert!(require_success(run(
+        &home,
+        &["native-candidate", "disposition", &candidate_id],
+    ))
+    .is_null());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn native_candidate_evaluation_cli_requires_the_evaluator_binary() {
     let home = std::env::temp_dir().join(format!("cgf-evaluation-binary-cli-{}", Uuid::new_v4()));
     fs::create_dir(&home).unwrap();

@@ -22,6 +22,10 @@ use std::{
 };
 
 const MAX_GPU_INDEX: u32 = 31;
+/// An 8 GiB observed-use ceiling leaves headroom on the project's 12 GiB
+/// target card. Callers must still compare the configured value with actual
+/// physical memory; this is not a per-process allocator cap.
+const MAX_TRAINING_GPU_MEMORY_MIB: u64 = 8192;
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_COMMAND_OUTPUT_BYTES: usize = 4096;
@@ -50,15 +54,24 @@ impl CudaAdmission {
             "CUDA GPU index is out of range"
         );
         ensure!(
-            self.max_used_mib > 0 && self.startup_reserve_mib > 0,
-            "CUDA memory limit and startup reserve must be positive"
+            self.max_used_mib > 0
+                && self.max_used_mib <= MAX_TRAINING_GPU_MEMORY_MIB
+                && self.startup_reserve_mib > 0,
+            "CUDA memory ceiling must be 1..=8192 MiB and startup reserve must be positive"
         );
         Ok(())
     }
 
     pub fn admit(&self) -> Result<CudaMemorySnapshot> {
+        self.admit_with(query_cuda_memory)
+    }
+
+    fn admit_with(
+        &self,
+        query: impl FnOnce(u32) -> Result<CudaMemorySnapshot>,
+    ) -> Result<CudaMemorySnapshot> {
         self.validate()?;
-        let snapshot = query_cuda_memory(self.gpu_index)?;
+        let snapshot = query(self.gpu_index)?;
         ensure!(
             self.max_used_mib <= snapshot.total_mib,
             "configured CUDA memory ceiling {} MiB exceeds GPU {} total memory {} MiB",
@@ -72,6 +85,17 @@ impl CudaAdmission {
             self.gpu_index,
             snapshot.used_mib,
             self.max_used_mib
+        );
+        let usage_with_startup_reserve = snapshot
+            .used_mib
+            .checked_add(self.startup_reserve_mib)
+            .context("CUDA startup reserve usage overflowed")?;
+        ensure!(
+            usage_with_startup_reserve <= self.max_used_mib,
+            "GPU {} has only {} MiB of training-ceiling headroom, below required startup reserve {} MiB",
+            self.gpu_index,
+            self.max_used_mib.saturating_sub(snapshot.used_mib),
+            self.startup_reserve_mib
         );
         ensure!(
             snapshot.free_mib >= self.startup_reserve_mib,
@@ -98,30 +122,46 @@ pub struct CudaVramMonitor {
     last_snapshot: Arc<Mutex<Option<CudaMemorySnapshot>>>,
     peak_snapshot: Arc<Mutex<CudaMemorySnapshot>>,
     failure: Arc<Mutex<Option<String>>>,
+    /// Also records sampler failures when the diagnostic mutex itself is
+    /// poisoned, so a failed observation can never be mistaken for success.
+    failed: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl CudaVramMonitor {
     pub fn start(admission: CudaAdmission, interval: Duration) -> Result<Self> {
-        let initial_snapshot = admission.admit()?;
+        Self::start_with_sampler(admission, interval, query_cuda_memory)
+    }
+
+    fn start_with_sampler<F>(
+        admission: CudaAdmission,
+        interval: Duration,
+        mut query: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(u32) -> Result<CudaMemorySnapshot> + Send + 'static,
+    {
+        let initial_snapshot = admission.admit_with(|index| query(index))?;
         let interval = interval.max(MIN_POLL_INTERVAL);
         let stop = Arc::new(AtomicBool::new(false));
         let exceeded = Arc::new(AtomicBool::new(false));
         let last_snapshot = Arc::new(Mutex::new(Some(initial_snapshot)));
         let peak_snapshot = Arc::new(Mutex::new(initial_snapshot));
         let failure = Arc::new(Mutex::new(None));
+        let failed = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread_exceeded = Arc::clone(&exceeded);
         let thread_snapshot = Arc::clone(&last_snapshot);
         let thread_peak = Arc::clone(&peak_snapshot);
         let thread_failure = Arc::clone(&failure);
+        let thread_failed = Arc::clone(&failed);
         let gpu_index = admission.gpu_index;
         let max_used_mib = admission.max_used_mib;
         let worker = thread::Builder::new()
             .name("cgf-cuda-vram-monitor".into())
             .spawn(move || {
                 while !thread_stop.load(Ordering::Acquire) {
-                    match query_cuda_memory(gpu_index) {
+                    match query(gpu_index) {
                         Ok(snapshot) => {
                             if let Ok(mut last) = thread_snapshot.lock() {
                                 *last = Some(snapshot);
@@ -134,6 +174,7 @@ impl CudaVramMonitor {
                             }
                         }
                         Err(error) => {
+                            thread_failed.store(true, Ordering::Release);
                             if let Ok(mut failure) = thread_failure.lock() {
                                 *failure = Some(format!("CUDA memory monitor failed: {error:#}"));
                             }
@@ -154,6 +195,7 @@ impl CudaVramMonitor {
             last_snapshot,
             peak_snapshot,
             failure,
+            failed,
             worker: Some(worker),
         })
     }
@@ -161,7 +203,17 @@ impl CudaVramMonitor {
     /// Stop the stage with an error once usage crossed the configured ceiling
     /// or physical monitoring became unavailable.
     pub fn check(&self) -> Result<Option<CudaMemorySnapshot>> {
-        if let Some(failure) = self.failure.lock().ok().and_then(|value| value.clone()) {
+        ensure!(
+            !self.worker.as_ref().is_some_and(JoinHandle::is_finished),
+            "CUDA memory monitor worker exited unexpectedly"
+        );
+        if self.failed.load(Ordering::Acquire) {
+            let failure = self
+                .failure
+                .lock()
+                .map_err(|_| anyhow::anyhow!("CUDA memory monitor failure state was poisoned"))?
+                .clone()
+                .unwrap_or_else(|| "CUDA memory monitor failed without a diagnostic".into());
             bail!("{failure}");
         }
         if self.exceeded.load(Ordering::Acquire) {
@@ -173,7 +225,15 @@ impl CudaVramMonitor {
                 snapshot
             );
         }
-        Ok(self.last_snapshot.lock().ok().and_then(|value| *value))
+        let snapshot = self
+            .last_snapshot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CUDA memory monitor snapshot state was poisoned"))?;
+        let _peak_snapshot = self
+            .peak_snapshot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("CUDA memory monitor peak state was poisoned"))?;
+        Ok(*snapshot)
     }
 
     pub fn initial_snapshot(&self) -> CudaMemorySnapshot {
@@ -408,6 +468,31 @@ fn max_memory_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn snapshot(used_mib: u64) -> CudaMemorySnapshot {
+        CudaMemorySnapshot {
+            total_mib: 12_288,
+            used_mib,
+            free_mib: 12_288 - used_mib,
+        }
+    }
+
+    fn admission(max_used_mib: u64) -> CudaAdmission {
+        CudaAdmission {
+            gpu_index: 0,
+            max_used_mib,
+            startup_reserve_mib: 512,
+        }
+    }
+
+    fn monitor_admission() -> CudaAdmission {
+        CudaAdmission {
+            gpu_index: 0,
+            max_used_mib: 1024,
+            startup_reserve_mib: 64,
+        }
+    }
 
     #[test]
     fn parses_physical_device_memory_row() {
@@ -444,6 +529,180 @@ mod tests {
         }
         .validate()
         .is_err());
+        assert!(CudaAdmission {
+            gpu_index: 0,
+            max_used_mib: MAX_TRAINING_GPU_MEMORY_MIB + 1,
+            startup_reserve_mib: 1,
+        }
+        .validate()
+        .is_err());
+        assert!(admission(MAX_TRAINING_GPU_MEMORY_MIB).validate().is_ok());
+        assert!(admission(8192).admit_with(|_| Ok(snapshot(1024))).is_ok());
+        assert!(admission(8192)
+            .admit_with(|_| {
+                Ok(CudaMemorySnapshot {
+                    total_mib: 8_000,
+                    used_mib: 1_024,
+                    free_mib: 6_976,
+                })
+            })
+            .is_err());
+        assert!(admission(MAX_TRAINING_GPU_MEMORY_MIB)
+            .admit_with(|_| {
+                Ok(CudaMemorySnapshot {
+                    total_mib: 2_048,
+                    used_mib: 1_024,
+                    free_mib: 1_024,
+                })
+            })
+            .is_err());
+        assert!(admission(4096)
+            .admit_with(|_| {
+                Ok(CudaMemorySnapshot {
+                    total_mib: 2_048,
+                    used_mib: 1_024,
+                    free_mib: 1_024,
+                })
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn admission_refuses_startup_usage_at_ceiling_or_below_reserve() {
+        assert!(admission(1024).admit_with(|_| Ok(snapshot(1024))).is_err());
+        assert!(admission(1024)
+            .admit_with(|_| {
+                Ok(CudaMemorySnapshot {
+                    total_mib: 12_288,
+                    used_mib: 700,
+                    free_mib: 388,
+                })
+            })
+            .is_err());
+        // Physical device free memory can be ample while the configured
+        // training ceiling leaves too little room for model initialization.
+        assert!(CudaAdmission {
+            gpu_index: 0,
+            max_used_mib: 1024,
+            startup_reserve_mib: 512,
+        }
+        .admit_with(|_| Ok(snapshot(700)))
+        .unwrap_err()
+        .to_string()
+        .contains("training-ceiling headroom"));
+        assert!(CudaAdmission {
+            gpu_index: 0,
+            max_used_mib: 1024,
+            startup_reserve_mib: 512,
+        }
+        .admit_with(|_| Ok(snapshot(512)))
+        .is_ok());
+    }
+
+    #[test]
+    fn monitor_captures_peak_and_reports_physical_overage_at_safe_point() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sampler_calls = Arc::clone(&calls);
+        let monitor = CudaVramMonitor::start_with_sampler(
+            monitor_admission(),
+            Duration::from_millis(100),
+            move |_| {
+                let call = sampler_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(snapshot(if call == 0 { 900 } else { 1200 }))
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        assert!(monitor
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("exceeded"));
+        assert_eq!(monitor.peak_snapshot().used_mib, 1200);
+    }
+
+    #[test]
+    fn monitor_reports_sampler_failure_at_safe_point() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sampler_calls = Arc::clone(&calls);
+        let monitor = CudaVramMonitor::start_with_sampler(
+            monitor_admission(),
+            Duration::from_millis(100),
+            move |_| {
+                if sampler_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(snapshot(900))
+                } else {
+                    anyhow::bail!("fixture sampler failure")
+                }
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut failure = None;
+        while Instant::now() < deadline {
+            if let Err(error) = monitor.check() {
+                failure = Some(error.to_string());
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(failure.is_some_and(|error| error.contains("fixture sampler failure")));
+    }
+
+    #[test]
+    fn monitor_fails_closed_when_failure_diagnostic_is_poisoned() {
+        let monitor = CudaVramMonitor::start_with_sampler(
+            monitor_admission(),
+            Duration::from_secs(60),
+            |_| Ok(snapshot(900)),
+        )
+        .unwrap();
+        let failure = Arc::clone(&monitor.failure);
+        let _ = thread::spawn(move || {
+            let _guard = failure.lock().unwrap();
+            panic!("poison the monitor diagnostic lock");
+        })
+        .join();
+
+        monitor.failed.store(true, Ordering::Release);
+        assert!(monitor
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("failure state was poisoned"));
+    }
+
+    #[test]
+    fn monitor_fails_closed_if_sampler_worker_panics() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sampler_calls = Arc::clone(&calls);
+        let monitor = CudaVramMonitor::start_with_sampler(
+            monitor_admission(),
+            Duration::from_millis(100),
+            move |_| {
+                if sampler_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(snapshot(900))
+                } else {
+                    panic!("fixture sampler panic");
+                }
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !monitor.worker.as_ref().is_some_and(JoinHandle::is_finished)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(monitor
+            .check()
+            .unwrap_err()
+            .to_string()
+            .contains("worker exited unexpectedly"));
     }
 
     #[test]

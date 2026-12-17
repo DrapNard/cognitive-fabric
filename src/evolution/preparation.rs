@@ -175,6 +175,21 @@ pub(super) fn normalize(bytes: &[u8]) -> Result<String> {
 /// licensing, relevance, semantic independence, poisoning resistance or safety.
 pub fn prepare(root: &Path, manifest: &Path, expected_sha256: &str) -> Result<Prepared> {
     security::authorize("human-cli", "candidate.prepare")?;
+    prepare_validated(root, manifest, expected_sha256)
+}
+
+/// Internal preparation for data already authorized by an exact reviewed
+/// source catalog. The same source/hash/split/overlap checks are applied; this
+/// only avoids asking the background Evolution Engine to impersonate a CLI.
+pub(crate) fn prepare_for_evolution(
+    root: &Path,
+    manifest: &Path,
+    expected_sha256: &str,
+) -> Result<Prepared> {
+    prepare_validated(root, manifest, expected_sha256)
+}
+
+fn prepare_validated(root: &Path, manifest: &Path, expected_sha256: &str) -> Result<Prepared> {
     let started = Instant::now();
     let raw = security::read_regular_bytes(manifest, 32_000)?;
     if expected_sha256.len() != 64 || sha256(&raw) != expected_sha256 {

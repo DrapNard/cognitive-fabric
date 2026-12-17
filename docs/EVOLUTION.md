@@ -29,6 +29,101 @@ Offline LoRA training remains a separate optional Python experiment; neural
 promotion is disabled. Level D architecture reconstruction remains future
 research.
 
+## Public discovery catalog review bridge
+
+`evolution discover-public` returns untrusted GitHub repository metadata and
+prints the exact SHA-256 of the private draft file. To create a curator worksheet,
+pin those exact bytes:
+
+For a current recorded capability gap, `evolution discover-gap TASK_ID
+CAPABILITY --license MIT --output gap-discovery.json` also fetches bounded README
+and license previews from GitHub at each repository's immutable commit. It writes
+their content and exact hashes into the private draft, and rechecks that the same
+gap remains current after the fetch. The previews are untrusted evidence: they do
+not index memory, approve a license, create an acquisition catalog, or enqueue
+training. The curator still validates provenance, license coverage, source
+selection and repository-family splits.
+
+```bash
+cogfabric evolution propose-public-catalog \
+  --draft discovery.json \
+  --draft-sha256 <DISCOVERY_DRAFT_SHA256> \
+  --output catalog-proposal.json
+```
+
+The proposal is a distinct schema and cannot be consumed as a catalog. Select
+repositories, then supply a fetchable content URL, exact content SHA-256,
+source/license provenance, repository-family identity, priority and one of the
+`reference`, `validation` or `test` splits for each selected source. The SPDX
+label returned by GitHub is informational; it does not attest the content's
+license.
+
+Finalize only after reviewing the completed proposal. The command rechecks both
+the original discovery draft and edited proposal hashes and their metadata
+binding. Acquisition requires `--approve-acquisition`; source training remains
+off unless the distinct `--approve-training` option is passed:
+
+```bash
+cogfabric evolution finalize-public-catalog \
+  --draft discovery.json \
+  --draft-sha256 <DISCOVERY_DRAFT_SHA256> \
+  --proposal catalog-proposal.json \
+  --proposal-sha256 <EDITED_PROPOSAL_SHA256> \
+  --reviewer "reviewer identity" \
+  --approve-acquisition \
+  --output reviewed-catalog.json
+```
+
+The output uses the existing version-2 catalog schema. For a discovery-bound
+catalog, `queue-gap-v2` requires the exact original draft and another explicit
+acquisition approval before it creates the durable job:
+
+```bash
+cogfabric evolution queue-gap-v2 TASK_ID \
+  --capability CAPABILITY \
+  --catalog reviewed-catalog.json \
+  --catalog-sha256 <CATALOG_SHA256> \
+  --draft discovery.json \
+  --draft-sha256 <DISCOVERY_DRAFT_SHA256> \
+  --approve-acquisition \
+  --output-name <BUNDLE_NAME> \
+  --skill <SKILL_ID>
+```
+
+This is a review bridge, not an autonomous license verifier or automatic
+approval path.
+
+## Serve with continuous Evolution workers
+
+The local Unix service can run the existing bounded acquisition and training
+worker ticks in the same Tokio process. This mode is opt-in and requires
+separate approvals; candidate activation remains a separate operator action:
+
+```bash
+cogfabric serve \
+  --continuous-evolution \
+  --evolution-approve-acquisition \
+  --evolution-approve-training
+```
+
+To assemble curated episodes too, add the operator-pinned assembler executable,
+its SHA-256, the reviewed training-template path and SHA-256, plus
+`--evolution-approve-episode-assembly`. The service cancels the worker when it
+shuts down; the existing supervised child runner and durable job recovery remain
+responsible for interrupted work. This is a host-configured worker lifecycle,
+not an autonomous Arche scheduling policy or a learned competence claim.
+
+## Bind a verified experience to reviewed source context
+
+`cogfabric-episode-export bind-reviewed --binding binding.json
+--binding-sha256 SHA256 --approve` stores one immutable
+`CuratedDeveloperEpisodeBinding`. Store rechecks the verified task, trace
+consent, successful acquisition lineage, prepared report/context hashes,
+selected source IDs, and license before making it eligible for
+`developer_episode_assemble --store-backed --watch`. This approval creates
+neither a training job nor training approval; the watch profile and
+`training-job work --approve-training` remain separately pinned and authorized.
+
 ## Episode-backed project lessons
 
 Episodes contain only hashes and tags. To make one useful to later tasks,
@@ -356,17 +451,30 @@ inactive native candidate registry. These are separately labeled with role,
 version, job, artifact hash, `verified=false` and `requires_operator_load=true`.
 They never make `available_now` true, become providers, change registry/task
 state, grant permissions or participate in routing. Loading remains an explicit
-operator action through the existing guarded Solver startup path; general
-native-expert routing is not implemented.
+operator action for this registry result through the existing guarded Solver
+startup path. Runtime routing supports bounded native graph Solver→Explorer and
+waypoint Planner→Reflector mid-task feedback over exact task-pinned candidates,
+with candidate/schema validation and reserved follow-up budgets. Separately, a
+reviewed empirical workflow router can discover up to four exact active-version,
+tag-relevant workflow candidates from the pinned registry snapshot when the task
+mode and structured verification criterion match its paired outcome study. Final
+ranking rechecks candidate identity and call, token, prompt, tool and latency
+budgets; actual attempts remain capped at two and grant no permissions. This does
+not provide general native candidate discovery/routing, calibrated uncertainty,
+dynamic residency, or open-ended multi-expert collaboration.
 
 Schema 17 adds persistent operator selection history. `native-candidate select`
 and `rollback` append exact candidate ID/version/artifact pins using a
 compare-and-swap revision; a rollback points to an earlier immutable selection.
 The server can load the current `CAPABILITY@ROLE` pin only with its explicit
 candidate-loading approval and revalidates the candidate bundle at startup.
-Candidates remain registry-inactive, and the selection ledger is not a
-promotion, safety or competence decision. Dynamic load/unload, task migration,
-and durable training for Praxis or general experts remain unimplemented.
+Selected joint developer experts also support guarded reload/unload after active
+inference drains and durable sessions close; rollback appends a new selection
+revision to an earlier receipt-bound artifact. Candidates remain registry-
+inactive, and the selection ledger is not a promotion, safety or competence
+decision. General population prefetch/eviction, competence-ranked routing,
+task-state migration, and durable training for Praxis or general experts remain
+unimplemented.
 
 ## Rust ownership reference draft
 

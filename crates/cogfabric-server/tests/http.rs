@@ -129,6 +129,45 @@ async fn setup(
     (base, store, fixture, tx, handle)
 }
 
+#[tokio::test]
+async fn joint_developer_live_lifecycle_routes_require_authentication_and_startup_opt_in() {
+    let (base, _store, _fixture, stop, handle) = setup(false).await;
+    let client = reqwest::Client::new();
+    let request = json!({
+        "schema_version": 1,
+        "expected_selection_revision": 1
+    });
+
+    let unauthorized = client
+        .post(format!("{base}/v1/jev/developer/reload"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let disabled = client
+        .post(format!("{base}/v1/jev/developer/reload"))
+        .bearer_auth(KEY)
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let disabled_unload = client
+        .post(format!("{base}/v1/jev/developer/unload"))
+        .bearer_auth(KEY)
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_unload.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let _ = stop.send(());
+    handle.await.unwrap().unwrap();
+}
+
 async fn setup_jev() -> (
     String,
     Value,

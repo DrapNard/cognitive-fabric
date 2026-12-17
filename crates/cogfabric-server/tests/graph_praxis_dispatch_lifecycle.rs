@@ -386,7 +386,7 @@ async fn selected_praxis_candidate_reloads_through_authenticated_http_route() {
         .with_registered_praxis_candidate_selection(
             first.clone(),
             first_bundle,
-            Some(first_selection),
+            Some(first_selection.clone()),
             true,
         )
         .unwrap();
@@ -402,6 +402,17 @@ async fn selected_praxis_candidate_reloads_through_authenticated_http_route() {
         let _ = shutdown.await;
     }));
 
+    let client = reqwest::Client::new();
+    let session = client
+        .post(format!("{base}/v1/jev/praxis-sessions"))
+        .bearer_auth("praxis-reload-http-fixture-key-123456")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(session.status(), reqwest::StatusCode::CREATED);
+    let session: Value = session.json().await.unwrap();
+    let session_id = session["session"]["id"].as_str().unwrap();
+
     let (replacement, _) = fixture_dispatch_candidate(&store, &home, 73);
     let selection = store
         .select_native_candidate(
@@ -415,7 +426,56 @@ async fn selected_praxis_candidate_reloads_through_authenticated_http_route() {
             &home.join("training-artifacts"),
         )
         .unwrap();
-    let client = reqwest::Client::new();
+
+    let unauthorized = client
+        .post(format!("{base}/v1/jev/praxis/reload"))
+        .json(&json!({
+            "schema_version":1,
+            "capability":CAPABILITY,
+            "expected_selection_revision":selection.revision
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let active_session_denial = client
+        .post(format!("{base}/v1/jev/praxis/reload"))
+        .bearer_auth("praxis-reload-http-fixture-key-123456")
+        .json(&json!({
+            "schema_version":1,
+            "capability":CAPABILITY,
+            "expected_selection_revision":selection.revision
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        active_session_denial.status(),
+        reqwest::StatusCode::CONFLICT
+    );
+
+    let closed = client
+        .post(format!("{base}/v1/jev/praxis-sessions/{session_id}/close"))
+        .bearer_auth("praxis-reload-http-fixture-key-123456")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), reqwest::StatusCode::OK);
+
+    let stale = client
+        .post(format!("{base}/v1/jev/praxis/reload"))
+        .bearer_auth("praxis-reload-http-fixture-key-123456")
+        .json(&json!({
+            "schema_version":1,
+            "capability":CAPABILITY,
+            "expected_selection_revision":1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
+
     let reload = client
         .post(format!("{base}/v1/jev/praxis/reload"))
         .bearer_auth("praxis-reload-http-fixture-key-123456")
@@ -450,6 +510,56 @@ async fn selected_praxis_candidate_reloads_through_authenticated_http_route() {
     assert_eq!(inference.status(), reqwest::StatusCode::OK);
     let inference: Value = inference.json().await.unwrap();
     assert_eq!(inference["result"]["native_candidate"][0], replacement.id);
+
+    let rollback = store
+        .rollback_native_candidate_selection(
+            CAPABILITY,
+            "praxis",
+            &first_selection.id,
+            selection.revision,
+            true,
+            &home.join("training-artifacts"),
+        )
+        .unwrap();
+    assert_eq!(rollback.revision, selection.revision + 1);
+    assert_eq!(rollback.action, "rollback");
+    let rollback_reload = client
+        .post(format!("{base}/v1/jev/praxis/reload"))
+        .bearer_auth("praxis-reload-http-fixture-key-123456")
+        .json(&json!({
+            "schema_version":1,
+            "capability":CAPABILITY,
+            "expected_selection_revision":rollback.revision
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = rollback_reload.status();
+    let body: Value = rollback_reload.json().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "loaded");
+    assert_eq!(body["identity"]["native_candidate"][0], first.id);
+    assert_eq!(
+        body["identity"]["native_selection"]["revision"],
+        rollback.revision
+    );
+
+    let restored_inference = client
+        .post(format!("{base}/v1/jev/praxis-step"))
+        .bearer_auth("praxis-reload-http-fixture-key-123456")
+        .json(&json!({
+            "schema_version":1,
+            "features":vec![0.1; GRAPH_DISPATCH_OBSERVATION_WIDTH]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restored_inference.status(), reqwest::StatusCode::OK);
+    let restored_inference: Value = restored_inference.json().await.unwrap();
+    assert_eq!(
+        restored_inference["result"]["native_candidate"][0],
+        first.id
+    );
 
     let _ = stop.send(());
     handle.await.unwrap().unwrap();

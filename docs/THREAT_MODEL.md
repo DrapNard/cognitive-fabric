@@ -216,12 +216,13 @@ overwriting a later recovery.
 
 The HTTP routes use the server's shared bearer key and strict bounded JSON.
 That key is a local operator credential, not tenant or per-session actor
-identity. Recovery requires the caller to confirm that the previous step had
-no external effects and the server serializes it against its own active step
-requests. This mutex does not establish process ownership across two server
-processes sharing one database, and a hard process crash can leave a session in
-`running`; cross-process liveness and automatic crash recovery remain open.
-Native proposals remain unverified and carry no authority to perform actions.
+identity. Persistent Store operations hold a shared OS execution lease across
+processes; recovery requires the exclusive lease, caller confirmation that the
+previous step had no external effects, and revision-fenced state transition. A
+hard process crash releases its OS lease but can leave the SQLite session marked
+`running`, so recovery remains an explicit operator action rather than an
+automatic liveness inference. Native proposals remain unverified and carry no
+authority to perform actions.
 
 ## Modality-aware native input route
 
@@ -233,10 +234,10 @@ caller, not signatures or permission grants. The server decodes a bounded
 base64 JSON body and the Engine caps individual payloads, batch count and total
 bytes before encoder dispatch. Encoders return bounded finite vectors and cannot
 change the task policy. No generic LLM, tool executor, file reader or provider
-is called on this route. Raw payloads are kept in request memory only and are
-not copied into ordinary events; durable raw-source retention needs an explicit
-quota and privacy design. The shipped structural encoder is CPU-only and
-untrained. Registered custom encoders are trusted in-process host code, not
+is called on this route. Raw payloads and encoded representations are retained in a bounded append-only
+session-data table, not copied into ordinary task events. Session quotas and
+immutable storage triggers apply; authorized local operators can still read the
+source data. The shipped structural encoder is CPU-only and untrained. Registered custom encoders are trusted in-process host code, not
 sandboxed model weights; selecting an encoder does not verify its training,
 meaning or GPU resource claims.
 

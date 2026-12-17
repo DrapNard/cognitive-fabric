@@ -5,7 +5,7 @@
 
 use crate::{evolution::preparation, security, store::sha256};
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
@@ -61,6 +61,15 @@ pub struct Acquired {
     manifest_sha256: String,
     reviewer: String,
     total_bytes: usize,
+    catalog_binding: Option<lineage::CatalogBinding>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SourceSplit {
+    Reference,
+    Validation,
+    Test,
 }
 
 /// Fetch an explicitly approved, hash-pinned manifest of public HTTPS documents.
@@ -72,6 +81,20 @@ pub struct Acquired {
 /// is bounded and no provider request starts after the acquisition deadline.
 pub async fn acquire(manifest: &Path, expected_sha256: &str) -> Result<Acquired> {
     security::authorize("human-cli", "candidate.acquire")?;
+    acquire_pinned_manifest(manifest, expected_sha256).await
+}
+
+/// Acquire a manifest already produced from an exact, pre-reviewed catalog.
+/// This crate-internal entry point is available only to trusted Evolution Engine
+/// code; model actors cannot call it or supply the catalog/configuration path.
+pub(crate) async fn acquire_preapproved_catalog_plan(
+    manifest: &Path,
+    expected_sha256: &str,
+) -> Result<Acquired> {
+    acquire_pinned_manifest(manifest, expected_sha256).await
+}
+
+async fn acquire_pinned_manifest(manifest: &Path, expected_sha256: &str) -> Result<Acquired> {
     if !valid_sha256(expected_sha256) {
         bail!("Manifest hash must be lowercase SHA-256")
     }
@@ -144,6 +167,7 @@ pub async fn acquire(manifest: &Path, expected_sha256: &str) -> Result<Acquired>
         manifest_sha256: expected_sha256.to_owned(),
         reviewer: parsed.reviewer,
         total_bytes,
+        catalog_binding: None,
     })
 }
 
@@ -154,6 +178,74 @@ impl Acquired {
     /// every source to the reference split. Operators must review and edit a copy
     /// before using the normal preparation command.
     pub fn write(&self, output: &Path) -> Result<Value> {
+        self.write_bundle(output, "", false, None)
+    }
+
+    /// Write a private bundle using the split labels from the exact
+    /// pre-reviewed catalog. Every source must have one explicit label and the
+    /// three disjoint partitions must be represented before preparation.
+    pub(crate) fn write_reviewed_splits(
+        &self,
+        output: &Path,
+        reviewer: &str,
+        splits: &std::collections::BTreeMap<String, SourceSplit>,
+        catalog_binding: lineage::CatalogBinding,
+    ) -> Result<Value> {
+        if reviewer.trim().is_empty()
+            || reviewer.len() > 100
+            || !catalog_binding.automatic_acquisition_approved
+        {
+            bail!("Reviewed acquisition split policy lacks bounded approval")
+        }
+        if self
+            .sources
+            .iter()
+            .any(|source| !splits.contains_key(&source.id))
+            || splits.len() != self.sources.len()
+        {
+            bail!("Reviewed split policy does not exactly cover acquired sources")
+        }
+        let unique_splits = splits.values().copied().collect::<BTreeSet<_>>();
+        if unique_splits.len() != 3 {
+            bail!("Reviewed split policy must declare reference, validation and test")
+        }
+        let mut acquired = Acquired {
+            catalog_binding: Some(catalog_binding),
+            ..self.clone_for_output()
+        };
+        acquired.reviewer = reviewer.to_owned();
+        acquired.write_bundle(output, reviewer, true, Some(splits))
+    }
+
+    fn clone_for_output(&self) -> Self {
+        Self {
+            sources: self
+                .sources
+                .iter()
+                .map(|source| AcquiredSource {
+                    id: source.id.clone(),
+                    bytes: source.bytes.clone(),
+                    sha256: source.sha256.clone(),
+                    source: source.source.clone(),
+                    license: source.license.clone(),
+                    url_sha256: source.url_sha256.clone(),
+                })
+                .collect(),
+            manifest_bytes: self.manifest_bytes.clone(),
+            manifest_sha256: self.manifest_sha256.clone(),
+            reviewer: self.reviewer.clone(),
+            total_bytes: self.total_bytes,
+            catalog_binding: self.catalog_binding.clone(),
+        }
+    }
+
+    fn write_bundle(
+        &self,
+        output: &Path,
+        reviewer: &str,
+        sources_reviewed: bool,
+        split_policy: Option<&std::collections::BTreeMap<String, SourceSplit>>,
+    ) -> Result<Value> {
         let mut filenames = Vec::with_capacity(self.sources.len());
         let mut documents = Vec::with_capacity(self.sources.len());
         let mut draft_sources = Vec::with_capacity(self.sources.len());
@@ -168,7 +260,10 @@ impl Acquired {
                 "sha256": source.sha256,
                 "source": source.source,
                 "license": source.license,
-                "split": "reference"
+                "split": split_policy
+                    .and_then(|splits| splits.get(&source.id))
+                    .copied()
+                    .unwrap_or(SourceSplit::Reference)
             }));
             provenance.push(json!({
                 "id": source.id,
@@ -190,6 +285,7 @@ impl Acquired {
             "untrusted_data": true,
             "candidate_created": false,
             "model_promoted": false,
+            "catalog_binding": self.catalog_binding,
             "sources": provenance
         });
         let plan_sha256 = sha256(&self.manifest_bytes);
@@ -200,8 +296,8 @@ impl Acquired {
         };
         let draft = json!({
             "format_version": 1,
-            "reviewer": "",
-            "sources_reviewed": false,
+            "reviewer": reviewer,
+            "sources_reviewed": sources_reviewed,
             "acquisition": binding,
             "sources": draft_sources
         });
@@ -291,7 +387,7 @@ pub(super) fn parse_source_url(raw: &str) -> Result<Url> {
     Ok(url)
 }
 
-async fn resolve_public_addresses(
+pub(crate) async fn resolve_public_addresses(
     host: &str,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<SocketAddr>> {

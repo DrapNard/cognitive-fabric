@@ -4,6 +4,7 @@
 //! versioned format. Splitting by repository prevents episodes from the same
 //! repository identity appearing in more than one evaluation partition.
 
+use crate::joint_developer_training::{compose_native_turn_context, MAX_TURN_CONTEXT_BYTES};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -71,11 +72,21 @@ pub struct EpisodeStep {
     /// text-and-call completions. `target_tool_call` remains for schema v1.
     #[serde(default)]
     pub target_tool_calls: Vec<ToolCall>,
-    pub praxis_action: usize,
-    pub noesis_candidate_features: Vec<f32>,
-    pub noesis_candidate_label: usize,
-    pub noesis_control_label: usize,
-    pub verification_succeeded: bool,
+    /// Optional curated Praxis target. Missing labels are masked during the
+    /// shared objective; they are never filled with guessed actions.
+    #[serde(default)]
+    pub praxis_action: Option<usize>,
+    /// Optional candidate features and target. Features may be omitted when a
+    /// captured trace has no Noesis annotation.
+    #[serde(default)]
+    pub noesis_candidate_features: Option<Vec<f32>>,
+    #[serde(default)]
+    pub noesis_candidate_label: Option<usize>,
+    #[serde(default)]
+    pub noesis_control_label: Option<usize>,
+    /// Missing means no verifier signal exists for this step.
+    #[serde(default)]
+    pub verification_succeeded: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -219,7 +230,7 @@ pub fn prepare(
     validate_fractions(train_fraction, validation_fraction)?;
     let dataset: Dataset = serde_json::from_slice(source).context("Parse episode dataset")?;
     ensure!(
-        matches!(dataset.schema_version, 1 | 2),
+        matches!(dataset.schema_version, 1 | 2 | 3),
         "unsupported episode schema version"
     );
     ensure!(
@@ -231,7 +242,7 @@ pub fn prepare(
     let mut canonical_rows = BTreeSet::new();
     let mut repo_rows: BTreeMap<String, Vec<Episode>> = BTreeMap::new();
     for episode in dataset.episodes {
-        validate_episode(&episode)?;
+        validate_episode(&episode, dataset.schema_version)?;
         ensure!(
             ids.insert(episode.episode_id.clone()),
             "duplicate episode_id"
@@ -315,7 +326,10 @@ pub fn prepare(
             schema_version: dataset.schema_version,
             episodes,
         };
-        let bytes = serde_json::to_vec(&output)?;
+        // The preparation CLIs persist pretty-printed split files. Hash those
+        // exact bytes so the manifest pins the artifacts consumers receive,
+        // rather than an equivalent but byte-distinct compact encoding.
+        let bytes = serde_json::to_vec_pretty(&output)?;
         counts.insert(name.clone(), output.episodes.len());
         hashes.insert(name.clone(), sha256(&bytes));
         splits.insert(name, output);
@@ -348,7 +362,7 @@ pub fn load_training_episodes_bytes(
     let dataset: Dataset =
         serde_json::from_slice(bytes).context("Parse developer episode split")?;
     ensure!(
-        matches!(dataset.schema_version, 1 | 2),
+        matches!(dataset.schema_version, 1 | 2 | 3),
         "unsupported episode schema version"
     );
     ensure!(
@@ -358,7 +372,7 @@ pub fn load_training_episodes_bytes(
     let mut ids = BTreeSet::new();
     let mut converted = Vec::with_capacity(dataset.episodes.len());
     for episode in &dataset.episodes {
-        validate_episode(episode)?;
+        validate_episode(episode, dataset.schema_version)?;
         ensure!(
             ids.insert(episode.episode_id.as_str()),
             "duplicate episode_id in split"
@@ -377,6 +391,16 @@ pub fn load_training_episodes_bytes(
                     serde_json::to_vec(&serde_json::json!({
                         "content": step.target_text,
                         "tool_calls": step.target_tool_calls,
+                    }))?
+                } else if let (Some(text), Some(call)) = (&step.target_text, &step.target_tool_call)
+                {
+                    serde_json::to_vec(&serde_json::json!({
+                        "content": text,
+                        "tool_calls": [{
+                            "call_id": call.call_id,
+                            "name": call.name,
+                            "arguments": call.arguments,
+                        }],
                     }))?
                 } else if let Some(text) = &step.target_text {
                     text.as_bytes().to_vec()
@@ -432,7 +456,7 @@ pub fn load_dataset(path: &Path) -> Result<Vec<crate::joint_developer_training::
     load_training_episodes(path)
 }
 
-fn validate_episode(episode: &Episode) -> Result<()> {
+fn validate_episode(episode: &Episode, schema_version: u16) -> Result<()> {
     ensure!(valid_token(&episode.episode_id, 128), "invalid episode_id");
     let repository = &episode.repository;
     ensure!(
@@ -491,8 +515,9 @@ fn validate_episode(episode: &Episode) -> Result<()> {
             "duplicate source context path"
         );
     }
+    let serialized_source_context = serde_json::to_vec(&episode.source_context)?;
     ensure!(
-        serde_json::to_vec(&episode.source_context)?.len() <= 64 * 1024,
+        serialized_source_context.len() <= MAX_TURN_CONTEXT_BYTES,
         "serialized source context exceeds joint trainer's 64 KiB turn limit"
     );
     let mut call_ids = BTreeSet::new();
@@ -518,16 +543,31 @@ fn validate_episode(episode: &Episode) -> Result<()> {
             "each step must have one output target, except assistant text may accompany calls"
         );
         ensure!(
-            step.praxis_action <= 255
-                && step.noesis_candidate_features.len() <= 4096
+            step.praxis_action.is_none_or(|action| action <= 255)
                 && step
                     .noesis_candidate_features
-                    .iter()
-                    .all(|feature| feature.is_finite())
-                && step.noesis_candidate_label <= 4095
-                && step.noesis_control_label < 5,
+                    .as_ref()
+                    .is_none_or(|features| {
+                        features.len() <= 4096 && features.iter().all(|feature| feature.is_finite())
+                    })
+                && step
+                    .noesis_candidate_label
+                    .is_none_or(|label| label <= 4095)
+                && step.noesis_control_label.is_none_or(|label| label < 5)
+                && (step.noesis_candidate_features.is_some()
+                    == step.noesis_candidate_label.is_some()),
             "invalid cognitive training labels"
         );
+        if schema_version < 3 {
+            ensure!(
+                step.praxis_action.is_some()
+                    && step.noesis_candidate_features.is_some()
+                    && step.noesis_candidate_label.is_some()
+                    && step.noesis_control_label.is_some()
+                    && step.verification_succeeded.is_some(),
+                "episode schema versions 1 and 2 require complete cognitive labels"
+            );
+        }
         if let Some(text) = &step.target_text {
             ensure!(
                 (!text.is_empty() || !step.target_tool_calls.is_empty()) && text.len() <= 16 * 1024,
@@ -616,15 +656,24 @@ fn validate_episode(episode: &Episode) -> Result<()> {
                 "unsupported tool-result provenance"
             );
         }
+        let serialized_tool_feedback = serde_json::to_vec(&serde_json::json!({
+            "input_text": step.input_text,
+            "tool_results": step.tool_results,
+            "agent_request_messages": step.agent_request_messages,
+        }))?;
         ensure!(
-            serde_json::to_vec(&serde_json::json!({
-                "input_text": step.input_text,
-                "tool_results": step.tool_results,
-                "agent_request_messages": step.agent_request_messages,
-            }))?
-            .len()
-                <= 64 * 1024,
+            serialized_tool_feedback.len() <= MAX_TURN_CONTEXT_BYTES,
             "tool feedback exceeds joint trainer's 64 KiB limit"
+        );
+        ensure!(
+            compose_native_turn_context(
+                &serialized_source_context,
+                &episode.objective,
+                &serialized_tool_feedback,
+            )
+            .len()
+                <= MAX_TURN_CONTEXT_BYTES,
+            "composed source/objective/tool context exceeds native inference limit"
         );
     }
     let mut verified_call_ids = BTreeSet::new();
@@ -660,10 +709,18 @@ fn validate_episode(episode: &Episode) -> Result<()> {
                     && compiled_target_bytes(step, &compiled.final_target_kind)
                         .is_some_and(|bytes| sha256(bytes) == compiled.result_sha256)
             });
-        ensure!(
-            step.verification_succeeded == (expected || compiled_verified),
-            "verification label must match correlated verification tool result"
-        );
+        let known_verification = expected || compiled_verified;
+        if let Some(label) = step.verification_succeeded {
+            ensure!(
+                label == known_verification,
+                "verification label must match correlated verification evidence"
+            );
+        } else {
+            ensure!(
+                !known_verification,
+                "known compiled or tool verification must not be dropped"
+            );
+        }
     }
     if let Some(compiled) = &episode.compiled_verification {
         ensure!(
@@ -823,11 +880,11 @@ mod tests {
                     }),
                     target_tool_call: None,
                     target_tool_calls: vec![],
-                    praxis_action: 0,
-                    noesis_candidate_features: vec![0.0, 1.0],
-                    noesis_candidate_label: 0,
-                    noesis_control_label: 0,
-                    verification_succeeded: false,
+                    praxis_action: Some(0),
+                    noesis_candidate_features: Some(vec![0.0, 1.0]),
+                    noesis_candidate_label: Some(0),
+                    noesis_control_label: Some(0),
+                    verification_succeeded: Some(false),
                 },
                 EpisodeStep {
                     step_id: "step-2".into(),
@@ -844,11 +901,11 @@ mod tests {
                         arguments: serde_json::json!({"package":"demo"}),
                     }),
                     target_tool_calls: vec![],
-                    praxis_action: 1,
-                    noesis_candidate_features: vec![0.5, 0.2],
-                    noesis_candidate_label: 1,
-                    noesis_control_label: 0,
-                    verification_succeeded: false,
+                    praxis_action: Some(1),
+                    noesis_candidate_features: Some(vec![0.5, 0.2]),
+                    noesis_candidate_label: Some(1),
+                    noesis_control_label: Some(0),
+                    verification_succeeded: Some(false),
                 },
                 EpisodeStep {
                     step_id: "step-3".into(),
@@ -866,11 +923,11 @@ mod tests {
                     target_patch: None,
                     target_tool_call: None,
                     target_tool_calls: vec![],
-                    praxis_action: 2,
-                    noesis_candidate_features: vec![0.5, 0.2],
-                    noesis_candidate_label: 1,
-                    noesis_control_label: 4,
-                    verification_succeeded: true,
+                    praxis_action: Some(2),
+                    noesis_candidate_features: Some(vec![0.5, 0.2]),
+                    noesis_candidate_label: Some(1),
+                    noesis_control_label: Some(4),
+                    verification_succeeded: Some(true),
                 },
             ],
             verification_outcomes: vec![VerificationOutcome {
@@ -914,6 +971,12 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(&first.datasets[key]).unwrap(),
                 serde_json::to_value(&second.datasets[key]).unwrap()
+            );
+            let persisted_bytes = serde_json::to_vec_pretty(&first.datasets[key]).unwrap();
+            assert_eq!(
+                first.hashes[key],
+                sha256(&persisted_bytes),
+                "manifest hash must match the pretty-printed split bytes persisted by the CLIs"
             );
         }
         let repo_splits = first
@@ -972,11 +1035,90 @@ mod tests {
     }
 
     #[test]
+    fn loader_preserves_text_and_legacy_single_tool_call_targets() {
+        let mut source = episode("mixed-output", "repo-mixed");
+        let step = &mut source.steps[1];
+        step.target_text = Some("I will run the tests now.".into());
+
+        let bytes = serde_json::to_vec(&Dataset {
+            schema_version: 1,
+            episodes: vec![source],
+        })
+        .unwrap();
+        let loaded = load_training_episodes_bytes(&bytes).unwrap();
+        let output: serde_json::Value =
+            serde_json::from_slice(&loaded[0].turns[1].output_target).unwrap();
+
+        assert_eq!(output["content"], "I will run the tests now.");
+        assert_eq!(output["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(output["tool_calls"][0]["call_id"], "call-1");
+        assert_eq!(output["tool_calls"][0]["name"], "cargo_test");
+        assert_eq!(
+            output["tool_calls"][0]["arguments"],
+            serde_json::json!({
+                "package": "demo"
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_composed_turn_context_above_native_inference_limit() {
+        let mut row = episode("oversized-composed-context", "repo-context-limit");
+        let source = "s".repeat(40 * 1024);
+        row.source_context[0].content = source.clone();
+        row.source_context[0].sha256 = sha256(source.as_bytes());
+        row.steps[2].tool_results[0].content = serde_json::json!({
+            "output": "t".repeat(30 * 1024)
+        });
+        let bytes = serde_json::to_vec(&Dataset {
+            schema_version: 1,
+            episodes: vec![row],
+        })
+        .unwrap();
+
+        let error = load_training_episodes_bytes(&bytes).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("composed source/objective/tool context"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
     fn rejects_tool_feedback_without_correlated_call() {
         let mut data: Dataset = serde_json::from_slice(&dataset()).unwrap();
         data.episodes[0].steps[2].tool_results[0].call_id = "unknown-call".into();
         let bytes = serde_json::to_vec(&data).unwrap();
         assert!(prepare(&bytes, 42, 0.6, 0.2).is_err());
+    }
+
+    #[test]
+    fn rejects_source_and_patch_paths_that_escape_the_repository() {
+        let mut source_escape = episode("source-escape", "repo-safe");
+        source_escape.source_context[0].path = "../Cargo.toml".into();
+        assert!(validate_episode(&source_escape, 1).is_err());
+
+        let mut patch_escape = episode("patch-escape", "repo-safe");
+        patch_escape.steps[0].target_patch.as_mut().unwrap().path = "src/../../outside.rs".into();
+        assert!(validate_episode(&patch_escape, 1).is_err());
+
+        let mut absolute_patch = episode("absolute-patch", "repo-safe");
+        absolute_patch.steps[0].target_patch.as_mut().unwrap().path = "/tmp/outside.rs".into();
+        assert!(validate_episode(&absolute_patch, 1).is_err());
+    }
+
+    #[test]
+    fn rejects_verification_labels_that_conflict_with_correlated_checker_results() {
+        let mut failed_outcome_label = episode("verification-label", "repo-label");
+        failed_outcome_label.steps[2].verification_succeeded = Some(false);
+        let error = validate_episode(&failed_outcome_label, 1).unwrap_err();
+        assert!(error.to_string().contains("verification label must match"));
+
+        let mut contradictory_checker = episode("checker-label", "repo-checker");
+        contradictory_checker.verification_outcomes[0].passed = false;
+        let error = validate_episode(&contradictory_checker, 1).unwrap_err();
+        assert!(error.to_string().contains("verification label must match"));
     }
 
     #[test]
@@ -1007,7 +1149,7 @@ mod tests {
         assert_eq!(repo_a.turns.len(), 3);
         assert!(!repo_a.turns[1].output_target.is_empty());
         assert!(!repo_a.turns[2].tool_result_context.is_empty());
-        assert!(repo_a.turns[2].verification_succeeded);
+        assert_eq!(repo_a.turns[2].verification_succeeded, Some(true));
         assert_eq!(repo_a.outcome_label, 0);
     }
 
@@ -1044,7 +1186,7 @@ mod tests {
     fn rejects_source_hash_mismatch_and_unknown_fields() {
         let mut data: Dataset = serde_json::from_slice(&dataset()).unwrap();
         data.episodes[0].source_context[0].sha256 = "b".repeat(64);
-        assert!(validate_episode(&data.episodes[0]).is_err());
+        assert!(validate_episode(&data.episodes[0], data.schema_version).is_err());
         let unknown = br#"{"schema_version":1,"episodes":[],"training_label":"trusted"}"#;
         assert!(serde_json::from_slice::<Dataset>(unknown).is_err());
 

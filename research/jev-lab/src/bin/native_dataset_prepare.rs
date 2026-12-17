@@ -123,16 +123,34 @@ fn main() -> Result<()> {
 }
 
 fn split_encoder(source: &[u8], seed: u64, fraction: f64) -> Result<SplitData> {
-    ensure!(source.len() <= MAX_ENCODER_BYTES, "encoder dataset exceeds 2 MiB");
-    let mut dataset: EncoderDataset = serde_json::from_slice(source).context("Parse encoder dataset")?;
-    ensure!(dataset.schema_version == 1 && (2..=64).contains(&dataset.examples.len()), "encoder preparation requires 2..=64 rows with schema_version 1");
-    ensure!(dataset.examples.iter().all(|row| !row.payload.is_empty() && !row.target.is_empty() && row.target.iter().all(|v| v.is_finite())), "encoder rows must have non-empty payloads and finite targets");
+    ensure!(
+        source.len() <= MAX_ENCODER_BYTES,
+        "encoder dataset exceeds 2 MiB"
+    );
+    let mut dataset: EncoderDataset =
+        serde_json::from_slice(source).context("Parse encoder dataset")?;
+    ensure!(
+        dataset.schema_version == 1 && (2..=64).contains(&dataset.examples.len()),
+        "encoder preparation requires 2..=64 rows with schema_version 1"
+    );
+    ensure!(
+        dataset.examples.iter().all(|row| !row.payload.is_empty()
+            && !row.target.is_empty()
+            && row.target.iter().all(|v| v.is_finite())),
+        "encoder rows must have non-empty payloads and finite targets"
+    );
     let examples = std::mem::take(&mut dataset.examples);
     let (train, eval) = partition(examples, seed, fraction)?;
     let train_rows = train.len();
     let eval_rows = eval.len();
-    let train_bytes = serde_json::to_vec(&EncoderDataset { schema_version: 1, examples: train })?;
-    let eval_bytes = serde_json::to_vec(&EncoderDataset { schema_version: 1, examples: eval })?;
+    let train_bytes = serde_json::to_vec(&EncoderDataset {
+        schema_version: 1,
+        examples: train,
+    })?;
+    let eval_bytes = serde_json::to_vec(&EncoderDataset {
+        schema_version: 1,
+        examples: eval,
+    })?;
     Ok(SplitData {
         train_bytes,
         eval_bytes,
@@ -144,22 +162,41 @@ fn split_encoder(source: &[u8], seed: u64, fraction: f64) -> Result<SplitData> {
 }
 
 fn split_decoder(source: &[u8], seed: u64, fraction: f64) -> Result<SplitData> {
-    ensure!(source.len() <= MAX_DECODER_BYTES, "decoder JSONL exceeds 64 MiB");
+    ensure!(
+        source.len() <= MAX_DECODER_BYTES,
+        "decoder JSONL exceeds 64 MiB"
+    );
     let text = std::str::from_utf8(source).context("decoder JSONL is not UTF-8")?;
     let mut rows = Vec::new();
     for (index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() { continue; }
-        ensure!(line.len() <= 1024 * 1024, "decoder row {} exceeds 1 MiB", index + 1);
+        if line.trim().is_empty() {
+            continue;
+        }
+        ensure!(
+            line.len() <= 1024 * 1024,
+            "decoder row {} exceeds 1 MiB",
+            index + 1
+        );
         let value: Value = serde_json::from_str(line)
             .with_context(|| format!("Parse decoder row {}", index + 1))?;
         ensure!(
-            value.as_object().is_some_and(|object| object.keys().all(|key| {
-                matches!(key.as_str(), "conditioning" | "target_utf8" | "target_bytes_hex")
-            })),
+            value
+                .as_object()
+                .is_some_and(|object| object.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "conditioning" | "target_utf8" | "target_bytes_hex"
+                    )
+                })),
             "decoder row {} has unknown fields",
             index + 1
         );
-        ensure!(value.get("conditioning").is_some() && (value.get("target_utf8").is_some() ^ value.get("target_bytes_hex").is_some()), "decoder row {} must contain conditioning and exactly one target field", index + 1);
+        ensure!(
+            value.get("conditioning").is_some()
+                && (value.get("target_utf8").is_some() ^ value.get("target_bytes_hex").is_some()),
+            "decoder row {} must contain conditioning and exactly one target field",
+            index + 1
+        );
         ensure!(
             value["conditioning"].as_array().is_some_and(|values| {
                 !values.is_empty()
@@ -171,10 +208,7 @@ fn split_decoder(source: &[u8], seed: u64, fraction: f64) -> Result<SplitData> {
             index + 1
         );
         ensure!(
-            value
-                .get("target_utf8")
-                .and_then(Value::as_str)
-                .is_some()
+            value.get("target_utf8").and_then(Value::as_str).is_some()
                 || value
                     .get("target_bytes_hex")
                     .and_then(Value::as_str)
@@ -185,7 +219,10 @@ fn split_decoder(source: &[u8], seed: u64, fraction: f64) -> Result<SplitData> {
         rows.push(value);
         ensure!(rows.len() <= 10_000, "decoder dataset exceeds 10,000 rows");
     }
-    ensure!((2..=10_000).contains(&rows.len()), "decoder preparation requires 2..=10,000 rows");
+    ensure!(
+        (2..=10_000).contains(&rows.len()),
+        "decoder preparation requires 2..=10,000 rows"
+    );
     let (train, eval) = partition(rows, seed, fraction)?;
     let train_rows = train.len();
     let eval_rows = eval.len();
@@ -216,7 +253,10 @@ where
     let mut keyed = Vec::with_capacity(rows.len());
     for row in rows {
         let canonical = serde_json::to_vec(&row)?;
-        ensure!(seen.insert(canonical.clone()), "duplicate dataset row is not permitted");
+        ensure!(
+            seen.insert(canonical.clone()),
+            "duplicate dataset row is not permitted"
+        );
         let mut hasher = Sha256::new();
         hasher.update(seed.to_be_bytes());
         hasher.update(&canonical);
@@ -227,28 +267,40 @@ where
     let mut train = Vec::with_capacity(keyed.len() - eval_count);
     let mut eval = Vec::with_capacity(eval_count);
     for (index, (_, _, row)) in keyed.into_iter().enumerate() {
-        if index < eval_count { eval.push(row); } else { train.push(row); }
+        if index < eval_count {
+            eval.push(row);
+        } else {
+            train.push(row);
+        }
     }
     Ok((train, eval))
 }
 
 fn write_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
         .with_context(|| format!("Create immutable split file {}", path.display()))?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
 }
 
-fn sha256(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     let file = fs::File::open(path)?;
     let mut bytes = Vec::new();
-    file
-        .take(u64::try_from(max_bytes)?.saturating_add(1))
+    file.take(u64::try_from(max_bytes)?.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= max_bytes, "{} exceeds byte limit", path.display());
+    ensure!(
+        bytes.len() <= max_bytes,
+        "{} exceeds byte limit",
+        path.display()
+    );
     Ok(bytes)
 }
 
@@ -261,8 +313,14 @@ mod tests {
         let rows = vec!["a", "b", "c", "d", "e"];
         let first = partition(rows.clone(), 42, 0.2).unwrap();
         let second = partition(rows.clone(), 42, 0.2).unwrap();
-        assert_eq!(serde_json::to_vec(&first.0).unwrap(), serde_json::to_vec(&second.0).unwrap());
-        assert_eq!(serde_json::to_vec(&first.1).unwrap(), serde_json::to_vec(&second.1).unwrap());
+        assert_eq!(
+            serde_json::to_vec(&first.0).unwrap(),
+            serde_json::to_vec(&second.0).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_vec(&first.1).unwrap(),
+            serde_json::to_vec(&second.1).unwrap()
+        );
         assert_eq!(first.0.len() + first.1.len(), rows.len());
         assert_eq!(first.1.len(), 1);
     }
