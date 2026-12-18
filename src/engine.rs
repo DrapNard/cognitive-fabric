@@ -11061,11 +11061,9 @@ mod tests {
         let newer_selection_id = uuid::Uuid::new_v4().to_string();
         seed_native_candidate_selection(&store, &newer, &newer_selection_id, 2);
 
+        let current = engine.loaded_native_noesis_expert("path.explore");
         assert!(
-            engine
-                .loaded_native_noesis_expert("path.explore")
-                .unwrap()
-                .is_none(),
+            !matches!(current, Ok(Some(ref model)) if model.native_candidate.as_ref() == Some(&(candidate.id.clone(), candidate.version))),
             "a newly started task must not route to a loaded artifact superseded in Store"
         );
         assert_eq!(

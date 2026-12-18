@@ -8,7 +8,7 @@ compatibility role map only when capability, candidate ID/version and artifact
 digest all match. Unrelated role models remain loaded, while in-flight tasks
 retain their own `Arc` snapshot. `engine::tests::native_noesis_residency_cache_is_bounded_lru`
 proves that the evicted expert is absent from both registries; the
-same-role/multi-capability routing regression also passes.
+same-role/multi-capability routing and stale-selection regressions also pass.
 
 The entry limit is still 32 rather than byte- or VRAM-based. In-flight
 snapshots can outlive eviction, graph-pair retention is separate, and physical
