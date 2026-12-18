@@ -105,6 +105,7 @@ cogfabric evolution continuous-worker --once \
   --auto-discover-public-gaps \
   --discovery-spdx-id MIT \
   --discovery-max-results 5 \
+  --index-public-discovery-skill rust.docs \
   --scan-limit 64
 ```
 
@@ -114,11 +115,15 @@ binds each draft to the task, exact gap event/checksum and discovery policy, so
 retries reuse the file and move on to another gap. The worker limits each tick
 to one bounded discovery call and uses a nonblocking cross-process directory
 lock. Retention stops at 128 drafts or 64 MiB. The SPDX filter only restricts GitHub search
-metadata; repository content and README/license previews remain untrusted. This
-option does not create a reviewed catalog, acquire training data, index
-knowledge, enqueue a training job, register a candidate, or grant permissions.
-Curator review and the existing explicit catalog/acquisition gates remain
-required.
+metadata; repository content and README/license previews remain untrusted. The
+optional `--index-public-discovery-skill` requires the existing
+`--approve-acquisition` gate. It indexes only bounded, hash-checked README
+snapshots under the selected enabled skill after rechecking the exact gap and
+license allowlist. It does not verify GitHub's license claim, create a reviewed
+catalog, enqueue a training job, register a candidate, or grant permissions.
+The worker retries retained drafts after a crash, and the content-addressed
+indexing operation is idempotent. Curator review and the existing explicit
+catalog/acquisition gates remain required for training.
 
 ## Serve with continuous Evolution workers
 

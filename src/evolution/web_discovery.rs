@@ -717,19 +717,7 @@ fn next_unretained_gap_draft(
             skipped += 1;
             continue;
         }
-        let identity = serde_json::to_vec(&json!({
-            "task_id":pin.task_id,
-            "capability":pin.capability,
-            "gap_event_id":pin.gap_event_id,
-            "gap_checksum":pin.gap_checksum,
-            "allowed_spdx_ids":policy.allowed_spdx_ids,
-            "max_results":policy.max_results,
-        }))?;
-        let name = format!(
-            "gap-{}.json",
-            &format!("{:x}", Sha256::digest(identity))[..32]
-        );
-        let output = output_root.join(name);
+        let output = public_discovery_draft_path(output_root, pin, policy)?;
         match fs::symlink_metadata(&output) {
             Ok(metadata) => {
                 ensure!(
@@ -757,6 +745,126 @@ fn next_unretained_gap_draft(
         }
     }
     Ok((None, already_retained, skipped))
+}
+
+fn public_discovery_draft_path(
+    output_root: &Path,
+    pin: &crate::gaps::CapabilityGapPin,
+    policy: &DiscoveryPolicy,
+) -> Result<std::path::PathBuf> {
+    let identity = serde_json::to_vec(&json!({
+        "task_id":pin.task_id,
+        "capability":pin.capability,
+        "gap_event_id":pin.gap_event_id,
+        "gap_checksum":pin.gap_checksum,
+        "allowed_spdx_ids":policy.allowed_spdx_ids,
+        "max_results":policy.max_results,
+    }))?;
+    let name = format!(
+        "gap-{}.json",
+        &format!("{:x}", Sha256::digest(identity))[..32]
+    );
+    Ok(output_root.join(name))
+}
+
+/// Index the next retained, exact-gap README draft that is not already
+/// retrievable under the requested skill. The private directory lock makes
+/// this an idempotent crash-recovery step for the continuous worker.
+pub fn index_pending_public_gap_draft_once(
+    store: &crate::store::Store,
+    output_root: &Path,
+    skill: &str,
+    policy: &DiscoveryPolicy,
+    scan_limit: usize,
+    acquisition_approved: bool,
+) -> Result<Value> {
+    if !acquisition_approved {
+        anyhow::bail!("Public discovery indexing requires explicit acquisition approval")
+    }
+    policy.validate()?;
+    let pins = crate::gaps::recent_capability_gap_pins(store, scan_limit)?;
+    prepare_public_discovery_root(output_root)?;
+    let Some(_directory_lock) = PublicDiscoveryDirectoryLock::try_acquire(output_root)? else {
+        return Ok(json!({
+            "indexed":false,
+            "busy":true,
+            "network_used":false,
+            "training_job_created":false,
+            "permissions_granted":false,
+        }));
+    };
+    let mut skipped = 0usize;
+    for pin in &pins {
+        let current = crate::gaps::prepare_for_evolution(store, &pin.task_id, &pin.capability)?;
+        if current.available_now
+            || current.gap_event_id != pin.gap_event_id
+            || current.gap_checksum != pin.gap_checksum
+        {
+            skipped += 1;
+            continue;
+        }
+        let path = public_discovery_draft_path(output_root, pin, policy)?;
+        let bytes = match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                ensure!(
+                    metadata.is_file() && !metadata.file_type().is_symlink(),
+                    "Retained public discovery draft must be a regular file"
+                );
+                crate::security::read_regular_bytes(&path, MAX_DRAFT_BYTES)?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                skipped += 1;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let draft_sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let draft = verify_draft_bytes(&bytes)
+            .context("Retained public discovery draft failed integrity validation")?;
+        ensure!(
+            draft.task_id.as_deref() == Some(pin.task_id.as_str())
+                && draft.capability == pin.capability
+                && draft.gap_event_id == Some(pin.gap_event_id)
+                && draft.gap_checksum.as_deref() == Some(pin.gap_checksum.as_str())
+                && draft.allowed_spdx_ids == policy.allowed_spdx_ids,
+            "Retained public discovery draft does not match the current gap and policy"
+        );
+        let report = ingest_discovery_readmes_for_retrieval(
+            store,
+            skill,
+            &path,
+            &draft_sha256,
+            &policy.allowed_spdx_ids,
+            acquisition_approved,
+        )?;
+        if report["already_ingested"] == true {
+            skipped += 1;
+            continue;
+        }
+        return Ok(json!({
+            "indexed":true,
+            "skipped":skipped,
+            "task_id":pin.task_id,
+            "capability":pin.capability,
+            "gap_event_id":pin.gap_event_id,
+            "gap_checksum":pin.gap_checksum,
+            "draft_sha256":draft_sha256,
+            "retrieval":report,
+            "network_used":false,
+            "training_job_created":false,
+            "candidate_created":false,
+            "permissions_granted":false,
+        }));
+    }
+    Ok(json!({
+        "indexed":false,
+        "skipped":skipped,
+        "idle":true,
+        "network_used":false,
+        "training_job_created":false,
+        "candidate_created":false,
+        "permissions_granted":false,
+    }))
 }
 
 fn ensure_public_discovery_quota(root: &Path) -> Result<()> {
@@ -802,6 +910,297 @@ pub fn verify_draft_bytes(bytes: &[u8]) -> Result<PublicSourceDiscoveryDraft> {
         "Public discovery draft bytes are not canonical"
     );
     Ok(draft)
+}
+
+/// Index the README snapshots from one exact public-gap discovery draft for
+/// immediate retrieval. GitHub's SPDX field remains an unverified claim;
+/// README text is always stored and retrieved as untrusted evidence. This
+/// operation never creates an acquisition job, training episode, candidate,
+/// or permission.
+pub fn ingest_discovery_readmes_for_retrieval(
+    store: &crate::store::Store,
+    skill: &str,
+    draft_path: &Path,
+    expected_draft_sha256: &str,
+    expected_allowed_spdx_ids: &[String],
+    acquisition_approved: bool,
+) -> Result<Value> {
+    let bytes = crate::security::read_regular_bytes(draft_path, MAX_DRAFT_BYTES)?;
+    ingest_discovery_readmes_bytes_for_retrieval(
+        store,
+        skill,
+        &bytes,
+        expected_draft_sha256,
+        expected_allowed_spdx_ids,
+        acquisition_approved,
+    )
+}
+
+fn ingest_discovery_readmes_bytes_for_retrieval(
+    store: &crate::store::Store,
+    skill: &str,
+    bytes: &[u8],
+    expected_draft_sha256: &str,
+    expected_allowed_spdx_ids: &[String],
+    acquisition_approved: bool,
+) -> Result<Value> {
+    crate::security::authorize("human-cli", "knowledge.ingest")?;
+    ensure!(
+        acquisition_approved,
+        "Public discovery retrieval ingestion requires explicit acquisition approval"
+    );
+    ensure!(
+        acquisition::valid_sha256(expected_draft_sha256),
+        "Public discovery draft SHA-256 pin is invalid"
+    );
+    ensure!(
+        crate::registry::identifier(skill),
+        "Public discovery retrieval skill identifier is invalid"
+    );
+    let actual_sha256 = sha256_bytes(&bytes);
+    ensure!(
+        actual_sha256 == expected_draft_sha256,
+        "Public discovery draft exact-byte hash mismatch"
+    );
+    let draft = verify_draft_bytes(&bytes)?;
+    ensure!(
+        draft.allowed_spdx_ids == expected_allowed_spdx_ids,
+        "Public discovery draft does not match the current SPDX allowlist"
+    );
+    ensure!(
+        draft.format_version == 2 && !draft.content_snapshots.is_empty(),
+        "Public discovery retrieval ingestion requires immutable README snapshots"
+    );
+    let task_id = draft
+        .task_id
+        .as_deref()
+        .context("Public discovery draft is not bound to a current task gap")?;
+    let gap_event_id = draft
+        .gap_event_id
+        .context("Public discovery draft is missing its exact gap event pin")?;
+    let gap_checksum = draft
+        .gap_checksum
+        .as_deref()
+        .context("Public discovery draft is missing its exact gap checksum pin")?;
+    let policy = DiscoveryPolicy {
+        allowed_spdx_ids: draft.allowed_spdx_ids.clone(),
+        max_results: MAX_RESULTS,
+    };
+    let allowed_licenses = policy.validate()?;
+    ensure!(
+        draft
+            .content_snapshots
+            .iter()
+            .all(|snapshot| { allowed_licenses.contains(&snapshot.license_spdx_id.as_str()) }),
+        "Public discovery README license claim is outside the pinned SPDX allowlist"
+    );
+
+    let mut connection = store.lock()?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    validate_current_gap_in_transaction(
+        &transaction,
+        task_id,
+        &draft.capability,
+        gap_event_id,
+        gap_checksum,
+    )?;
+    let skills = crate::store::Store::skills_from(&transaction)?;
+    ensure!(
+        skills
+            .iter()
+            .any(|entry| entry.id == skill && entry.enabled),
+        "Public discovery retrieval requires an existing enabled skill"
+    );
+    let available = crate::registry::provider(
+        &skills,
+        &crate::registry::snapshot_from(&transaction)?,
+        &draft.capability,
+    )
+    .is_some();
+    ensure!(
+        !available,
+        "Public discovery gap is already available; do not ingest for a stale gap"
+    );
+
+    let sources = draft
+        .content_snapshots
+        .iter()
+        .map(|snapshot| {
+            let suggestion = draft
+                .suggestions
+                .iter()
+                .find(|suggestion| suggestion.repository == snapshot.repository)
+                .context("README snapshot has no matching public repository suggestion")?;
+            validate_snapshot(snapshot, suggestion)?;
+            let readme_sha256 = sha256_bytes(snapshot.readme_content.as_bytes());
+            let license = format!(
+                "{} (unverified GitHub SPDX claim)",
+                snapshot.license_spdx_id
+            );
+            let source = format!(
+                "GitHub public discovery; repository={}; commit_sha={}; file=README; readme_endpoint={}; readme_sha256={}; draft_sha256={}; capability={}; github_spdx_claim={}; license_claim_verified=false; content_untrusted=true",
+                snapshot.repository,
+                snapshot.commit_sha,
+                snapshot.readme_endpoint,
+                readme_sha256,
+                expected_draft_sha256,
+                draft.capability,
+                snapshot.license_spdx_id,
+            );
+            crate::security::validate_provenance(&source, &license)?;
+            ensure!(
+                snapshot.readme_content.len() <= MAX_README_BYTES
+                    && source.len() <= 1000
+                    && license.len() <= 128,
+                "Public discovery README metadata exceeds knowledge-index bounds"
+            );
+            Ok((snapshot, readme_sha256, source, license))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let source_records = sources
+        .iter()
+        .map(|(snapshot, readme_sha256, _, _)| {
+            json!({
+                "repository": snapshot.repository,
+                "commit_sha": snapshot.commit_sha,
+                "readme_sha256": readme_sha256,
+                "github_spdx_claim": snapshot.license_spdx_id,
+                "license_claim_verified": false,
+                "content_untrusted": true
+            })
+        })
+        .collect::<Vec<_>>();
+    let audit_payload = json!({
+        "format_version":1,
+        "draft_sha256":expected_draft_sha256,
+        "task_id":task_id,
+        "capability":draft.capability,
+        "gap_event_id":gap_event_id,
+        "gap_checksum":gap_checksum,
+        "skill_id":skill,
+        "readme_sources":source_records,
+        "acquisition_approved":true,
+        "license_claims_verified":false,
+        "content_untrusted":true,
+        "training_job_created":false,
+        "episode_created":false,
+        "candidate_created":false,
+        "permissions_granted":false
+    });
+    let audit_json = serde_json::to_string(&audit_payload)?;
+    let already_ingested: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND kind='public_discovery_references_ingested' AND source='evolution' AND payload=?2)",
+        rusqlite::params![task_id, audit_json],
+        |row| row.get(0),
+    )?;
+    let mut added = 0usize;
+    let mut duplicates = 0usize;
+    if already_ingested {
+        duplicates = sources.len();
+    } else {
+        for (snapshot, _, source, license) in &sources {
+            let document = crate::store::Document {
+                id: uuid::Uuid::new_v4().to_string(),
+                skill_id: skill.to_owned(),
+                title: format!("{} README", snapshot.repository),
+                body: snapshot.readme_content.clone(),
+                source: source.clone(),
+                license: license.clone(),
+            };
+            let (associated, _) = crate::store::Store::add_document_tx(&transaction, &document)?;
+            added += usize::from(associated);
+            duplicates += usize::from(!associated);
+        }
+        transaction.execute(
+            "INSERT INTO events(task_id,kind,source,payload,created) VALUES(?1,'public_discovery_references_ingested','evolution',?2,unixepoch())",
+            rusqlite::params![task_id, audit_json],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(json!({
+        "format_version":1,
+        "task_id":task_id,
+        "capability":draft.capability,
+        "gap_event_id":gap_event_id,
+        "gap_checksum":gap_checksum,
+        "skill":skill,
+        "draft_sha256":expected_draft_sha256,
+        "readme_snapshots":sources.len(),
+        "added":added,
+        "duplicates":duplicates,
+        "already_ingested":already_ingested,
+        "immediately_searchable":true,
+        "license_claims_verified":false,
+        "content_untrusted":true,
+        "acquisition_approved":true,
+        "training_job_created":false,
+        "episode_created":false,
+        "candidate_created":false,
+        "permissions_granted":false
+    }))
+}
+
+fn validate_current_gap_in_transaction(
+    transaction: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    capability: &str,
+    expected_event_id: i64,
+    expected_checksum: &str,
+) -> Result<()> {
+    uuid::Uuid::parse_str(task_id)?;
+    ensure!(
+        crate::registry::identifier(capability)
+            && expected_event_id > 0
+            && acquisition::valid_sha256(expected_checksum),
+        "Public discovery exact gap pin is invalid"
+    );
+    let mut statement = transaction.prepare(
+        "SELECT id,substr(payload,1,16001) FROM events WHERE task_id=?1 AND EXISTS(SELECT 1 FROM tasks WHERE id=?1) AND kind='capability_gap' AND source='praxis' ORDER BY id DESC LIMIT 65",
+    )?;
+    let rows = statement
+        .query_map([task_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    ensure!(
+        rows.len() <= 64,
+        "Capability gap history exceeds inspection limit"
+    );
+    let mut current = None;
+    for (event_id, raw) in rows {
+        ensure!(
+            raw.len() <= 16_000,
+            "Capability gap event exceeds inspection limit"
+        );
+        let payload = crate::strict_json::value(raw.as_bytes(), 16_000)?;
+        let missing = payload["missing"]
+            .as_array()
+            .context("Invalid capability gap event")?;
+        ensure!(
+            (1..=16).contains(&missing.len()),
+            "Invalid capability gap capability count"
+        );
+        let mut unique = BTreeSet::new();
+        for entry in missing {
+            let missing_capability = entry.as_str().context("Invalid capability gap identity")?;
+            ensure!(
+                crate::registry::identifier(missing_capability)
+                    && unique.insert(missing_capability),
+                "Invalid or duplicate capability gap identity"
+            );
+        }
+        if current.is_none() && unique.contains(capability) {
+            current = Some((event_id, sha256_bytes(raw.as_bytes())));
+        }
+    }
+    let (event_id, checksum) = current.context("No recorded gap for this task and capability")?;
+    ensure!(
+        event_id == expected_event_id && checksum == expected_checksum,
+        "Public discovery draft no longer matches the exact current capability gap"
+    );
+    Ok(())
 }
 
 /// Deterministic gap-bound discovery seam for fixtures and higher-level
@@ -2186,6 +2585,37 @@ mod tests {
             fs::metadata(output).unwrap().permissions().mode() & 0o777,
             0o600
         );
+
+        store
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO skills(id,description,tags_json,active_version) VALUES('rust.docs','Rust documentation','[]',0)",
+                [],
+            )
+            .unwrap();
+        assert!(
+            index_pending_public_gap_draft_once(&store, &root, "rust.docs", &policy, 8, false)
+                .is_err()
+        );
+        let indexing =
+            index_pending_public_gap_draft_once(&store, &root, "rust.docs", &policy, 8, true)
+                .unwrap();
+        assert_eq!(indexing["indexed"], true);
+        assert_eq!(indexing["retrieval"]["immediately_searchable"], true);
+        assert_eq!(indexing["retrieval"]["license_claims_verified"], false);
+        assert_eq!(indexing["retrieval"]["training_job_created"], false);
+        assert_eq!(indexing["permissions_granted"], false);
+        let retrieved = store.search("parser README", Some("rust.docs"), 3).unwrap();
+        assert_eq!(retrieved.len(), 1);
+        assert!(retrieved[0].body.contains("# parser"));
+        assert!(retrieved[0].source.contains("content_untrusted=true"));
+
+        let recovered =
+            index_pending_public_gap_draft_once(&store, &root, "rust.docs", &policy, 8, true)
+                .unwrap();
+        assert_eq!(recovered["indexed"], false);
+        assert_eq!(recovered["idle"], true);
 
         let second = discover_recent_gap_sources_once_with_transport(
             &store,

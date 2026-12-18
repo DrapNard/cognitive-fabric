@@ -2281,6 +2281,13 @@ enum Command {
             requires = "evolution_auto_discover_public_gaps"
         )]
         evolution_discovery_max_results: usize,
+        /// Make retained README previews immediately retrievable under this existing skill.
+        #[arg(
+            long,
+            requires = "evolution_auto_discover_public_gaps",
+            requires = "evolution_approve_acquisition"
+        )]
+        evolution_index_public_discovery_skill: Option<String>,
         #[arg(
             long,
             requires = "continuous_evolution",
@@ -2801,6 +2808,13 @@ enum EvolutionAction {
         discovery_spdx_id: Vec<String>,
         #[arg(long, default_value_t = 5, requires = "auto_discover_public_gaps")]
         discovery_max_results: usize,
+        /// Make retained README previews immediately retrievable under this existing skill.
+        #[arg(
+            long,
+            requires = "auto_discover_public_gaps",
+            requires = "approve_acquisition"
+        )]
+        index_public_discovery_skill: Option<String>,
         /// Automatically provision exact-gap jobs from this operator-pinned native training profile.
         #[arg(long, requires = "auto_training_profile_sha256")]
         auto_training_profile: Option<PathBuf>,
@@ -11119,6 +11133,8 @@ async fn run_continuous_evolution_worker(
     once: bool,
     auto_catalog: Option<(&Path, &str, &str, usize)>,
     auto_public_discovery: Option<(&cogfabric::evolution::web_discovery::DiscoveryPolicy, usize)>,
+    public_discovery_index_skill: Option<&str>,
+    acquisition_approved: bool,
     auto_training_profile: Option<(
         &cogfabric::store::training_jobs::TrainingJobSpec,
         &str,
@@ -11166,17 +11182,60 @@ async fn run_continuous_evolution_worker(
     let mut episode_assembly_reports = Vec::new();
     let mut joint_developer_evaluation_reports = Vec::new();
     loop {
-        let public_discovery = if let Some((policy, scan_limit)) = auto_public_discovery {
+        let public_discovery_root = cfg.home.join("evolution-public-discovery");
+        let pending_retrieval = if let (Some((policy, scan_limit)), Some(skill)) =
+            (auto_public_discovery, public_discovery_index_skill)
+        {
+            anyhow::ensure!(
+                acquisition_approved,
+                "Immediate retrieval indexing requires --approve-acquisition"
+            );
             Some(
+                cogfabric::evolution::web_discovery::index_pending_public_gap_draft_once(
+                    store,
+                    &public_discovery_root,
+                    skill,
+                    policy,
+                    scan_limit,
+                    acquisition_approved,
+                )?,
+            )
+        } else {
+            None
+        };
+        let public_discovery = if let Some((policy, scan_limit)) = auto_public_discovery {
+            let mut discovery =
                 cogfabric::evolution::web_discovery::discover_recent_public_gap_sources_once(
                     store,
-                    &cfg.home.join("evolution-public-discovery"),
+                    &public_discovery_root,
                     policy,
                     scan_limit,
                 )
-                .await?,
-            )
+                .await?;
+            if let Some(skill) = public_discovery_index_skill {
+                let indexing =
+                    cogfabric::evolution::web_discovery::index_pending_public_gap_draft_once(
+                        store,
+                        &public_discovery_root,
+                        skill,
+                        policy,
+                        scan_limit,
+                        acquisition_approved,
+                    )?;
+                let indexing = match pending_retrieval.as_ref() {
+                    Some(pending) if indexing["indexed"] != true && pending["indexed"] == true => {
+                        pending.clone()
+                    }
+                    _ => indexing,
+                };
+                discovery["retrieval_indexing"] = indexing;
+            }
+            Some(discovery)
         } else {
+            anyhow::ensure!(
+                public_discovery_index_skill.is_none(),
+                "Immediate public discovery indexing requires public gap discovery"
+            );
             None
         };
         let episode_assembly = if let Some((
@@ -11741,6 +11800,7 @@ async fn run_cli() -> Result<()> {
                 auto_discover_public_gaps,
                 discovery_spdx_id,
                 discovery_max_results,
+                index_public_discovery_skill,
                 auto_training_profile,
                 auto_training_profile_sha256,
                 joint_developer_evaluator,
@@ -11793,6 +11853,10 @@ async fn run_cli() -> Result<()> {
             discovery_spdx_id,
             *discovery_max_results,
         )?;
+        anyhow::ensure!(
+            index_public_discovery_skill.is_none() || *approve_acquisition,
+            "Immediate public discovery indexing requires --approve-acquisition"
+        );
         let auto_training = match (auto_training_profile, auto_training_profile_sha256) {
             (Some(path), Some(hash)) => Some(load_pinned_auto_gap_training_profile(path, hash)?),
             (None, None) => None,
@@ -11866,6 +11930,8 @@ async fn run_cli() -> Result<()> {
                 public_discovery
                     .as_ref()
                     .map(|policy| (policy, *scan_limit)),
+                index_public_discovery_skill.as_deref(),
+                *approve_acquisition,
                 auto_training
                     .as_ref()
                     .map(|(profile, hash)| (profile, hash.as_str(), *scan_limit)),
@@ -14619,6 +14685,7 @@ async fn run_cli() -> Result<()> {
             evolution_auto_discover_public_gaps,
             evolution_discovery_spdx_id,
             evolution_discovery_max_results,
+            evolution_index_public_discovery_skill,
             evolution_auto_training_profile,
             evolution_auto_training_profile_sha256,
             evolution_episode_assembler,
@@ -14684,6 +14751,11 @@ async fn run_cli() -> Result<()> {
                     &evolution_discovery_spdx_id,
                     evolution_discovery_max_results,
                 )?;
+                anyhow::ensure!(
+                    evolution_index_public_discovery_skill.is_none()
+                        || evolution_approve_acquisition,
+                    "Immediate public discovery indexing requires --evolution-approve-acquisition"
+                );
                 let auto_training = match (
                     evolution_auto_training_profile,
                     evolution_auto_training_profile_sha256,
@@ -14762,6 +14834,9 @@ async fn run_cli() -> Result<()> {
                     let public_discovery = public_discovery_policy
                         .as_ref()
                         .map(|policy| (policy, evolution_scan_limit));
+                    let public_discovery_index_skill =
+                        evolution_index_public_discovery_skill.as_deref();
+                    let public_discovery_acquisition_approved = evolution_approve_acquisition;
                     let assembler = assembler.as_ref().map(
                         |(binary, binary_sha, template, template_sha, seed, train, validation)| {
                             (
@@ -14806,6 +14881,8 @@ async fn run_cli() -> Result<()> {
                         false,
                         auto,
                         public_discovery,
+                        public_discovery_index_skill,
+                        public_discovery_acquisition_approved,
                         auto_training,
                         assembler,
                         candidate_evaluator,
@@ -16970,9 +17047,21 @@ mod continuous_evolution_serve_tests {
                     "--continuous-evolution",
                     "--evolution-approve-acquisition",
                     "--evolution-approve-training",
+                    "--evolution-index-public-discovery-skill",
+                    "rust.docs",
+                ])
+                .is_err());
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "serve",
+                    "--continuous-evolution",
+                    "--evolution-approve-acquisition",
+                    "--evolution-approve-training",
                     "--evolution-auto-discover-public-gaps",
                     "--evolution-discovery-spdx-id",
                     "MIT",
+                    "--evolution-index-public-discovery-skill",
+                    "rust.docs",
                 ])
                 .is_ok());
 
@@ -17011,10 +17100,27 @@ mod continuous_evolution_serve_tests {
                     "evolution",
                     "continuous-worker",
                     "--once",
+                    "--approve-training",
+                    "--discovery-spdx-id",
+                    "MIT",
+                    "--auto-discover-public-gaps",
+                    "--index-public-discovery-skill",
+                    "rust.docs",
+                ])
+                .is_err());
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "--home",
+                    "/tmp/cgf-auto-gap-test",
+                    "evolution",
+                    "continuous-worker",
+                    "--once",
                     "--approve-acquisition",
                     "--approve-training",
                     "--discovery-spdx-id",
                     "MIT",
+                    "--index-public-discovery-skill",
+                    "rust.docs",
                 ])
                 .is_err());
                 assert!(Cli::try_parse_from([
@@ -17029,6 +17135,8 @@ mod continuous_evolution_serve_tests {
                     "--auto-discover-public-gaps",
                     "--discovery-spdx-id",
                     "MIT",
+                    "--index-public-discovery-skill",
+                    "rust.docs",
                 ])
                 .is_ok());
             })
@@ -17070,6 +17178,8 @@ mod continuous_evolution_serve_tests {
                 true,
                 None,
                 None,
+                None,
+                false,
                 None,
                 None,
                 None,
