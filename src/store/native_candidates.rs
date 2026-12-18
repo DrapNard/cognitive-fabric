@@ -4340,7 +4340,20 @@ mod tests {
     #[test]
     fn external_joint_evaluation_receipt_is_persisted_and_can_gate_explicit_selection() {
         let (artifact_root, runner_root) = joint_candidate_fixture_roots();
-        let (store, runner_sha256) = joint_candidate_store(&runner_root);
+        let database_path = artifact_root
+            .parent()
+            .expect("candidate fixture has a root")
+            .join("state.sqlite3");
+        let store = Store::open(&database_path).unwrap();
+        let runner_sha256 = store
+            .register_training_runner(
+                JOINT_DEVELOPER_TRAINER_ID,
+                JOINT_DEVELOPER_TRAINER_REVISION,
+                b"\x7fELF-joint-developer-fixture-runner-v1",
+                &runner_root,
+            )
+            .unwrap()
+            .sha256;
         let baseline_job = completed_joint_developer_job(
             &store,
             &artifact_root,
@@ -4430,6 +4443,15 @@ mod tests {
                 manifest_bytes,
             )
             .unwrap();
+        assert_eq!(
+            store
+                .joint_developer_external_evaluation_inputs(&receipt.id)
+                .unwrap()
+                .unwrap(),
+            (dataset_bytes.to_vec(), manifest_bytes.to_vec())
+        );
+        drop(store);
+        let store = Store::open(&database_path).unwrap();
         assert_eq!(
             store
                 .joint_developer_external_evaluation_inputs(&receipt.id)
