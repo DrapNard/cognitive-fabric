@@ -873,6 +873,34 @@ mod tests {
         assert_eq!(loaded.manifest.training_stage, "joint");
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_joint_developer_inference_executes_all_native_roles_and_decoder() {
+        let device = Device::cuda(0);
+        device.seed(41);
+        let config = test_config();
+        let model = JointDeveloperModel::new(config, &device).unwrap();
+        let artifact_sha256 = "d".repeat(64);
+        let result = model
+            .infer_turn(
+                &device,
+                &artifact_sha256,
+                None,
+                b"fn main() {}",
+                "Review this source",
+                b"",
+                &vec![0.0; config.noesis_candidate_width],
+                1,
+                |_| Ok(vec![NATIVE_DECODER_EOS]),
+                |_| Ok(()),
+            )
+            .expect("RTX CUDA inference should run without provider or training calls");
+
+        assert_eq!(result.state.turn, 1);
+        assert!(result.state.decoder_finished);
+        assert!(result.generated_delta.is_empty());
+    }
+
     #[test]
     fn rejects_stage_mismatch_tampering_and_trailing_data() {
         let staged = load_artifact(&fixture_artifact("encoder_decoder"), &Device::flex()).unwrap();
