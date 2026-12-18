@@ -84,6 +84,8 @@ pub struct CuratedReferenceSource {
     pub original_sha256: String,
     pub normalized_sha256: String,
     pub acquisition_url_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_family_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -881,6 +883,16 @@ fn validate_current_acquisition(
             .get("normalized_sha256")
             .and_then(Value::as_str)
             .context("Reference context source has no normalized digest")?;
+        let repository_family_id = source
+            .get("repository_family_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(family) = &repository_family_id {
+            ensure!(
+                valid_token(family, 128),
+                "Reference source repository-family identity is invalid"
+            );
+        }
         ensure!(
             valid_token(id, 64)
                 && seen.insert(id.to_owned())
@@ -891,6 +903,8 @@ fn validate_current_acquisition(
                 && row.get("license").and_then(Value::as_str) == Some(license)
                 && row.get("original_sha256").and_then(Value::as_str) == Some(original_sha256)
                 && row.get("normalized_sha256").and_then(Value::as_str) == Some(normalized_sha256)
+                && row.get("repository_family_id").and_then(Value::as_str)
+                    == repository_family_id.as_deref()
                 && row.get("normalized_bytes").and_then(Value::as_u64) == Some(body.len() as u64),
             "Reference source bytes or provenance do not match the reviewed report"
         );
@@ -914,6 +928,7 @@ fn validate_current_acquisition(
             original_sha256: original_sha256.to_owned(),
             normalized_sha256: normalized_sha256.to_owned(),
             acquisition_url_sha256,
+            repository_family_id,
         });
     }
     Ok((
@@ -1055,7 +1070,8 @@ mod tests {
             "license":"MIT",
             "original_sha256":source_hash,
             "normalized_sha256":source_hash,
-            "acquisition_url_sha256":null
+            "acquisition_url_sha256":null,
+            "repository_family_id":"repo-family.abc"
         });
         let context_bytes =
             serde_json::to_vec(&json!({"format_version":1,"sources":[source]})).unwrap();
@@ -1097,7 +1113,8 @@ mod tests {
             "sources":[{
                 "id":"repo-docs","path":"docs/guide.txt","source":"https://example.com/repo",
                 "license":"MIT","split":"reference","original_sha256":source_hash,
-                "normalized_sha256":source_hash,"normalized_bytes":body.len(),"duplicate_of":null
+                "normalized_sha256":source_hash,"normalized_bytes":body.len(),"duplicate_of":null,
+                "repository_family_id":"repo-family.abc"
             }]
         }))
         .unwrap();
@@ -1181,6 +1198,12 @@ mod tests {
             .unwrap();
         assert_eq!(eligible.experience.agent_traces.len(), 1);
         assert_eq!(eligible.reference_sources.len(), 1);
+        assert_eq!(
+            eligible.reference_sources[0]
+                .repository_family_id
+                .as_deref(),
+            Some("repo-family.abc")
+        );
         assert!(!eligible.prepared_report_bytes.is_empty());
         assert_eq!(
             sha256(&eligible.prepared_artifact_bytes),

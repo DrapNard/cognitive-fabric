@@ -43,6 +43,8 @@ struct Source {
     sha256: String,
     source: String,
     license: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository_family_id: Option<String>,
 }
 
 struct AcquiredSource {
@@ -52,6 +54,7 @@ struct AcquiredSource {
     source: String,
     license: String,
     url_sha256: String,
+    repository_family_id: Option<String>,
 }
 
 /// A hash-pinned set of text sources that has not been reviewed or promoted.
@@ -156,6 +159,7 @@ async fn acquire_pinned_manifest(manifest: &Path, expected_sha256: &str) -> Resu
             source: source.source,
             license: source.license,
             url_sha256: sha256(url.as_str().as_bytes()),
+            repository_family_id: source.repository_family_id,
         });
     }
     if started.elapsed() >= ACQUISITION_DEADLINE {
@@ -229,6 +233,7 @@ impl Acquired {
                     source: source.source.clone(),
                     license: source.license.clone(),
                     url_sha256: source.url_sha256.clone(),
+                    repository_family_id: source.repository_family_id.clone(),
                 })
                 .collect(),
             manifest_bytes: self.manifest_bytes.clone(),
@@ -260,6 +265,7 @@ impl Acquired {
                 "sha256": source.sha256,
                 "source": source.source,
                 "license": source.license,
+                "repository_family_id": source.repository_family_id,
                 "split": split_policy
                     .and_then(|splits| splits.get(&source.id))
                     .copied()
@@ -271,6 +277,7 @@ impl Acquired {
                 "url_sha256": source.url_sha256,
                 "source": source.source,
                 "license": source.license,
+                "repository_family_id": source.repository_family_id,
                 "bytes": source.bytes.len()
             }));
         }
@@ -327,6 +334,13 @@ fn validate_source(source: &Source, ids: &mut BTreeSet<String>) -> Result<()> {
         || !ids.insert(source.id.clone())
     {
         bail!("Invalid or duplicate source identity")
+    }
+    if source
+        .repository_family_id
+        .as_deref()
+        .is_some_and(|family| family.len() > 128 || !crate::registry::identifier(family))
+    {
+        bail!("Invalid repository-family identity")
     }
     if !valid_sha256(&source.sha256) {
         bail!("Source hash must be lowercase SHA-256")
@@ -739,6 +753,15 @@ mod tests {
         assert_eq!(manifest.sources.len(), 1);
         assert!(validate_source(&manifest.sources[0], &mut BTreeSet::new()).is_ok());
 
+        let family = br#"{"format_version":1,"reviewer":"operator","acquisition_approved":true,"sources":[{"id":"rust.s1","url":"https://example.org/a.md","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source":"project docs","license":"CC-BY-4.0","repository_family_id":"repo-family.docs"}]}"#;
+        let parsed = crate::strict_json::value(family, MAX_MANIFEST_BYTES).unwrap();
+        let manifest: Manifest = serde_json::from_value(parsed).unwrap();
+        assert_eq!(
+            manifest.sources[0].repository_family_id.as_deref(),
+            Some("repo-family.docs")
+        );
+        assert!(validate_source(&manifest.sources[0], &mut BTreeSet::new()).is_ok());
+
         let duplicate = br#"{"format_version":1,"format_version":1,"reviewer":"operator","acquisition_approved":true,"sources":[]}"#;
         assert!(crate::strict_json::value(duplicate, MAX_MANIFEST_BYTES).is_err());
         let unknown = br#"{"format_version":1,"reviewer":"operator","acquisition_approved":true,"unexpected":0,"sources":[]}"#;
@@ -756,6 +779,7 @@ mod tests {
             sha256: sha256(bytes),
             source: "project docs".to_owned(),
             license: "CC-BY-4.0".to_owned(),
+            repository_family_id: None,
         };
         assert_eq!(validate_downloaded(&source, bytes).unwrap(), sha256(bytes));
         assert!(validate_downloaded(&source, b"other content").is_err());

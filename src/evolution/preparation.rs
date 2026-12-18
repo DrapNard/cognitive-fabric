@@ -35,6 +35,8 @@ struct Source {
     source: String,
     license: String,
     split: Split,
+    #[serde(default)]
+    repository_family_id: Option<String>,
 }
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +65,8 @@ pub(crate) struct ReferenceDocument {
     pub original_sha256: String,
     pub normalized_sha256: String,
     pub acquisition_url_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository_family_id: Option<String>,
 }
 
 fn read_beneath(root: &File, path: &str) -> Result<Vec<u8>> {
@@ -263,6 +267,7 @@ fn prepare_validated(root: &Path, manifest: &Path, expected_sha256: &str) -> Res
                 || source.sha256 != origin.original_sha256
                 || source.source != origin.source
                 || source.license != origin.license
+                || source.repository_family_id != origin.repository_family_id
                 || bytes.len() != origin.bytes
             {
                 bail!("Selected source does not match its acquired origin")
@@ -323,6 +328,7 @@ fn prepare_validated(root: &Path, manifest: &Path, expected_sha256: &str) -> Res
                         original_sha256: source.sha256.clone(),
                         normalized_sha256: hash.clone(),
                         acquisition_url_sha256,
+                        repository_family_id: source.repository_family_id.clone(),
                     });
                 }
                 _ => {
@@ -330,9 +336,13 @@ fn prepare_validated(root: &Path, manifest: &Path, expected_sha256: &str) -> Res
                 }
             }
         }
-        records.push(json!({"id":source.id,"path":source.path,"source":source.source,"license":source.license,
+        let mut record = json!({"id":source.id,"path":source.path,"source":source.source,"license":source.license,
             "split":source.split,"original_sha256":source.sha256,"normalized_sha256":hash,"normalized_bytes":cleaned.len(),
-            "duplicate_of":duplicate.map(|(id,_)|id)}));
+            "duplicate_of":duplicate.map(|(id,_)|id)});
+        if let Some(repository_family_id) = &source.repository_family_id {
+            record["repository_family_id"] = json!(repository_family_id);
+        }
+        records.push(record);
     }
     if seen_splits.len() != 3 || artifact.is_empty() {
         bail!("Reference, validation and test sources are all required")

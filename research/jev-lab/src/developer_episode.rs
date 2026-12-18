@@ -150,6 +150,8 @@ pub struct SourceFileProvenance {
     pub license: String,
     pub original_sha256: String,
     pub acquisition_url_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_family_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -506,7 +508,11 @@ fn validate_episode(episode: &Episode, schema_version: u16) -> Result<()> {
                     && provenance
                         .acquisition_url_sha256
                         .as_deref()
-                        .is_none_or(is_sha256),
+                        .is_none_or(is_sha256)
+                    && provenance
+                        .repository_family_id
+                        .as_deref()
+                        .is_none_or(|family| valid_token(family, 128)),
                 "invalid acquired source provenance"
             );
         }
@@ -1196,6 +1202,23 @@ mod tests {
             .unwrap()
             .remove("license");
         assert!(serde_json::from_value::<Dataset>(missing_provenance).is_err());
+    }
+
+    #[test]
+    fn acquired_source_family_is_preserved_separately_from_curated_repository_identity() {
+        let mut item = episode("family-check", "repo-a");
+        item.source_context[0].provenance = Some(SourceFileProvenance {
+            source: "public docs".into(),
+            license: "MIT".into(),
+            original_sha256: "b".repeat(64),
+            acquisition_url_sha256: None,
+            repository_family_id: Some("repo-family.b".into()),
+        });
+        let result = validate_episode(&item, 3);
+        assert!(
+            result.is_ok(),
+            "unexpected family validation error: {result:?}"
+        );
     }
 
     #[test]

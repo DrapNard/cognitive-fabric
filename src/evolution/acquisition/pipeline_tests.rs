@@ -114,13 +114,14 @@ fn acquisition_bundle_preserves_pins_and_requires_review_before_preparation() {
             sha256: sha256(text.as_bytes()),
             source: format!("fixture-{index}"),
             license: "GPL-3.0-only".into(),
+            repository_family_id: Some(format!("repo-family.fixture{index}")),
         };
         assert_eq!(
             validate_downloaded(&source, text.as_bytes()).unwrap(),
             source.sha256
         );
         assert!(validate_downloaded(&source, b"changed bytes").is_err());
-        plan_sources.push(json!({"id":source.id,"url":source.url,"sha256":source.sha256,"source":source.source,"license":source.license}));
+        plan_sources.push(json!({"id":source.id,"url":source.url,"sha256":source.sha256,"source":source.source,"license":source.license,"repository_family_id":source.repository_family_id}));
         sources.push(AcquiredSource {
             id: source.id,
             bytes: text.as_bytes().to_vec(),
@@ -128,6 +129,7 @@ fn acquisition_bundle_preserves_pins_and_requires_review_before_preparation() {
             source: source.source,
             license: source.license,
             url_sha256: sha256(source.url.as_bytes()),
+            repository_family_id: source.repository_family_id,
         });
     }
     let manifest_bytes = serde_json::to_vec(&json!({"format_version":1,"reviewer":"fixture operator","acquisition_approved":true,"sources":plan_sources})).unwrap();
@@ -207,6 +209,18 @@ fn acquisition_bundle_preserves_pins_and_requires_review_before_preparation() {
     let original_prepared = std::fs::read(&report_path).unwrap();
     let valid_report: Value = serde_json::from_slice(&original_prepared).unwrap();
     assert_eq!(valid_report["format_version"], 3);
+    assert_eq!(
+        valid_report["sources"][0]["repository_family_id"],
+        "repo-family.fixture0"
+    );
+    let prepared_context: Value = serde_json::from_slice(
+        &std::fs::read(root.join("prepared/reference-context.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        prepared_context["sources"][0]["repository_family_id"],
+        "repo-family.fixture0"
+    );
     assert_eq!(
         valid_report["acquisition"]["plan_json"],
         String::from_utf8(manifest_bytes.clone()).unwrap()
@@ -348,6 +362,7 @@ fn preapproved_catalog_bundle_preserves_gap_lineage_and_declared_splits() {
             source: "reviewed fixture".into(),
             license: "CC0-1.0".into(),
             url_sha256: sha256(url.as_bytes()),
+            repository_family_id: None,
         });
     }
     let plan = serde_json::to_vec_pretty(&json!({

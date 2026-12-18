@@ -575,7 +575,8 @@ async fn acquire_gap_v2_staged(
             "url": source.url,
             "sha256": source.sha256,
             "source": source.source,
-            "license": source.license
+            "license": source.license,
+            "repository_family_id": source.repository_family_id
         })).collect::<Vec<_>>()
     });
     let plan_bytes = serde_json::to_vec_pretty(&plan)?;
@@ -1208,7 +1209,8 @@ mod tests {
                 "split":split,
                 "license":"CC0-1.0",
                 "normalized_sha256":sha256(body.as_bytes()),
-                "duplicate_of":null
+                "duplicate_of":null,
+                "repository_family_id":format!("family.{split}")
             })).collect::<Vec<_>>(),
             "acquisition":{"report_json":acquisition_report.to_string()}
         });
@@ -1222,6 +1224,20 @@ mod tests {
             ("validation".to_owned(), "family.validation".to_owned()),
             ("test".to_owned(), "family.test".to_owned()),
         ]);
+        let mut mismatched_families = families.clone();
+        mismatched_families.insert("reference".into(), "family.other".into());
+        assert!(crate::evolution::source_pretraining::prepare(
+            &prepared,
+            &root.join("mismatched-source-pretraining"),
+            &mismatched_families,
+            &acquisition.task_id,
+            &acquisition.capability,
+            gap_event_id,
+            &gap_checksum,
+            true,
+            &catalog_sha256,
+        )
+        .is_err());
         let source_dir = root.join("source-pretraining");
         let preparation_report = crate::evolution::source_pretraining::prepare(
             &prepared,

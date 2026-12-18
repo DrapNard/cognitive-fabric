@@ -103,6 +103,8 @@ struct ReferenceDocument {
     original_sha256: String,
     normalized_sha256: String,
     acquisition_url_sha256: Option<String>,
+    #[serde(default)]
+    repository_family_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -339,6 +341,7 @@ pub fn convert(
                         license: source.license.clone(),
                         original_sha256: source.original_sha256.clone(),
                         acquisition_url_sha256: source.acquisition_url_sha256.clone(),
+                        repository_family_id: source.repository_family_id.clone(),
                     }),
                 })
             })

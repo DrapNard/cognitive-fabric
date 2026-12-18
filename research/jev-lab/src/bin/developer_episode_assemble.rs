@@ -1112,6 +1112,8 @@ mod tests {
                 gradient_accumulation: 1,
                 micro_batch_size: 1,
                 dimensions: dimensions.clone(),
+                execution:
+                    cogfabric::store::training_jobs::JointDeveloperExecutionSettings::default(),
                 parent_candidates: Vec::new(),
             }),
             dataset_sha256: "0".repeat(64),

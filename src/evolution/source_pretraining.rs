@@ -154,14 +154,30 @@ pub fn prepare(
         let split = row["split"]
             .as_str()
             .context("Prepared source split missing")?;
-        let family = source_families
-            .get(id)
-            .context("Source is missing its repository-family pin")?;
+        let family = match row.get("repository_family_id").and_then(Value::as_str) {
+            Some(prepared_family) => {
+                if let Some(expected_family) = source_families.get(id) {
+                    ensure!(
+                        expected_family == prepared_family,
+                        "Prepared repository-family identity differs from the catalog pin"
+                    );
+                }
+                prepared_family
+            }
+            None => source_families
+                .get(id)
+                .map(String::as_str)
+                .context("Source is missing its repository-family pin")?,
+        };
         ensure!(
-            !family.is_empty() && family.len() <= 128,
+            !family.is_empty()
+                && family.len() <= 128
+                && family.bytes().all(|byte| byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || b"_.-".contains(&byte)),
             "Invalid source repository-family identity"
         );
-        if let Some(previous) = family_assignments.insert(family.clone(), split.to_owned()) {
+        if let Some(previous) = family_assignments.insert(family.to_owned(), split.to_owned()) {
             ensure!(
                 previous == split,
                 "Repository family crosses acquisition train/validation/test splits"

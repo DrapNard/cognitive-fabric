@@ -61,6 +61,8 @@ pub(crate) struct Origin {
     pub license: String,
     pub bytes: usize,
     pub url_sha256: String,
+    #[serde(default)]
+    pub repository_family_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +82,8 @@ struct PlanSource {
     sha256: String,
     source: String,
     license: String,
+    #[serde(default)]
+    repository_family_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -109,6 +113,8 @@ struct ReportSource {
     source: String,
     license: String,
     bytes: usize,
+    #[serde(default)]
+    repository_family_id: Option<String>,
 }
 
 impl Evidence {
@@ -232,10 +238,18 @@ fn validate_payloads(plan_bytes: &[u8], report_bytes: &[u8]) -> Result<Vec<Origi
             || reported.url_sha256 != sha256(url.as_str().as_bytes())
             || reported.source != source.source
             || reported.license != source.license
+            || reported.repository_family_id != source.repository_family_id
             || reported.bytes == 0
             || reported.bytes > MAX_DOCUMENT_BYTES
         {
             bail!("Acquisition report source does not match its plan")
+        }
+        if source
+            .repository_family_id
+            .as_deref()
+            .is_some_and(|family| family.len() > 128 || !crate::registry::identifier(family))
+        {
+            bail!("Acquisition source repository-family identity is invalid")
         }
         total_bytes = total_bytes
             .checked_add(reported.bytes)
@@ -251,6 +265,7 @@ fn validate_payloads(plan_bytes: &[u8], report_bytes: &[u8]) -> Result<Vec<Origi
             license: source.license,
             bytes: reported.bytes,
             url_sha256: reported.url_sha256,
+            repository_family_id: source.repository_family_id,
         });
     }
     if report.total_bytes != total_bytes {
@@ -270,4 +285,62 @@ fn valid_catalog_binding(binding: &CatalogBinding) -> bool {
         && binding.gap_event_id > 0
         && valid_sha256(&binding.gap_checksum)
         && crate::registry::identifier(&binding.capability)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn acquisition_lineage_preserves_and_cross_checks_repository_family() {
+        let url = "https://docs.example.org/rust.md";
+        let plan = json!({
+            "format_version":1,
+            "reviewer":"operator",
+            "acquisition_approved":true,
+            "sources":[{
+                "id":"docs.s1",
+                "url":url,
+                "sha256":"a".repeat(64),
+                "source":"project documentation",
+                "license":"CC-BY-4.0",
+                "repository_family_id":"repo-family.docs"
+            }]
+        });
+        let plan_bytes = serde_json::to_vec(&plan).unwrap();
+        let plan_sha256 = sha256(&plan_bytes);
+        let report = json!({
+            "format_version":1,
+            "manifest_sha256":plan_sha256,
+            "plan_sha256":plan_sha256,
+            "reviewer":"operator",
+            "acquisition_approved":true,
+            "source_count":1,
+            "total_bytes":1,
+            "untrusted_data":true,
+            "candidate_created":false,
+            "model_promoted":false,
+            "sources":[{
+                "id":"docs.s1",
+                "sha256":"a".repeat(64),
+                "url_sha256":sha256(url.as_bytes()),
+                "source":"project documentation",
+                "license":"CC-BY-4.0",
+                "bytes":1,
+                "repository_family_id":"repo-family.docs"
+            }]
+        });
+        let report_bytes = serde_json::to_vec(&report).unwrap();
+        let origins = validate_payloads(&plan_bytes, &report_bytes).unwrap();
+        assert_eq!(
+            origins[0].repository_family_id.as_deref(),
+            Some("repo-family.docs")
+        );
+
+        let mut mismatched_report = report;
+        mismatched_report["sources"][0]["repository_family_id"] = json!("repo-family.other");
+        let mismatched_bytes = serde_json::to_vec(&mismatched_report).unwrap();
+        assert!(validate_payloads(&plan_bytes, &mismatched_bytes).is_err());
+    }
 }

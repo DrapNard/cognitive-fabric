@@ -40,6 +40,8 @@ struct Record {
     normalized_sha256: String,
     normalized_bytes: usize,
     duplicate_of: Option<String>,
+    #[serde(default)]
+    repository_family_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,6 +151,7 @@ fn report(raw: &[u8]) -> Result<Report> {
                 || source.original_sha256 != origin.original_sha256
                 || source.source != origin.source
                 || source.license != origin.license
+                || source.repository_family_id != origin.repository_family_id
             {
                 bail!("Prepared source acquisition lineage differs")
             }
@@ -234,6 +237,10 @@ pub fn create(
             )
             || !digest(&source.original_sha256)
             || !digest(&source.normalized_sha256)
+            || source
+                .repository_family_id
+                .as_deref()
+                .is_some_and(|family| family.len() > 128 || !crate::registry::identifier(family))
             || source.normalized_bytes == 0
             || source.normalized_bytes > 64_000
         {
