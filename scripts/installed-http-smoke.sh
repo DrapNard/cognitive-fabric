@@ -43,7 +43,7 @@ base="http://$address/v1"
 [[ $(curl --noproxy '*' --silent --show-error --max-time 5 -o "$evidence/unauthorized.json" -w '%{http_code}' "$base/models") == 401 ]]
 [[ $(curl --noproxy '*' --silent --show-error --max-time 5 -H "Authorization: Bearer $COGFABRIC_SERVER_API_KEY" -H 'Origin: https://example.invalid' -o "$evidence/origin.json" -w '%{http_code}' "$base/models") == 403 ]]
 curl --noproxy '*' --fail --silent --show-error --max-time 5 -H "Authorization: Bearer $COGFABRIC_SERVER_API_KEY" "$base/models" > "$evidence/models.json"
-jq -e '(.data|map(.id)|sort)==(["cogfabric-agent","cogfabric-fast","cogfabric-standard","cogfabric-deep","cogfabric-research"]|sort)' "$evidence/models.json" >/dev/null
+jq -e '(.data|map(.id)|sort)==(["cogfabric-agent","cogfabric-native","cogfabric-developer","cogfabric-fast","cogfabric-standard","cogfabric-deep","cogfabric-research"]|sort)' "$evidence/models.json" >/dev/null
 for kind in arithmetic sql; do
     if [[ "$kind" == arithmetic ]]; then
         goal='calc:6*7'
