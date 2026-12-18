@@ -749,6 +749,42 @@ mod tests {
     }
 
     #[test]
+    fn repository_claim_cannot_drift_between_retained_generations() {
+        let store = crate::store::Store::in_memory().unwrap();
+        let (task, session) = active_session(&store);
+        store.authorize_agent_training_trace_capture(&task).unwrap();
+        let mut first = trace(
+            &task,
+            &session,
+            1,
+            serde_json::json!([{"role":"user","content":"inspect source","tool_call_id":null,"provenance":"client_input"}]),
+            serde_json::json!([]),
+        );
+        first["repository_context"] = serde_json::json!({
+            "repository_id":"example/repo",
+            "repository_url":"https://example.com/repo",
+            "commit":"0123456789abcdef0123456789abcdef01234567",
+            "license":"MIT",
+            "source_sha256":"a".repeat(64)
+        });
+        assert!(append(&store, &task, &session, 1, &first).unwrap());
+        let mut second = trace(
+            &task,
+            &session,
+            2,
+            serde_json::json!([]),
+            serde_json::json!([]),
+        );
+        second["repository_context"] = first["repository_context"].clone();
+        second["repository_context"]["repository_id"] =
+            serde_json::Value::String("other/repo".into());
+        assert!(append(&store, &task, &session, 2, &second).unwrap());
+        let db = store.lock().unwrap();
+        let error = read_for_export(&db, &task).unwrap_err();
+        assert!(format!("{error:#}").contains("repository provenance changed during its session"));
+    }
+
+    #[test]
     fn capture_denies_late_opt_in_secrets_oversize_and_unverified_correlation_on_export() {
         let store = crate::store::Store::in_memory().unwrap();
         let (task, session) = active_session(&store);
