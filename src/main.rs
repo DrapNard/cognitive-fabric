@@ -2266,6 +2266,21 @@ enum Command {
         evolution_auto_skill: Option<String>,
         #[arg(long, default_value_t = 64, requires = "continuous_evolution")]
         evolution_scan_limit: usize,
+        /// Automatically create at most one private untrusted discovery draft for a current gap per worker tick.
+        #[arg(long, requires = "continuous_evolution")]
+        evolution_auto_discover_public_gaps: bool,
+        #[arg(
+            long,
+            action = clap::ArgAction::Append,
+            requires = "evolution_auto_discover_public_gaps"
+        )]
+        evolution_discovery_spdx_id: Vec<String>,
+        #[arg(
+            long,
+            default_value_t = 5,
+            requires = "evolution_auto_discover_public_gaps"
+        )]
+        evolution_discovery_max_results: usize,
         #[arg(
             long,
             requires = "continuous_evolution",
@@ -2775,6 +2790,17 @@ enum EvolutionAction {
         auto_skill: Option<String>,
         #[arg(long, default_value_t = 64)]
         scan_limit: usize,
+        /// Discover and retain one untrusted public-source draft for a current gap per tick.
+        #[arg(long)]
+        auto_discover_public_gaps: bool,
+        #[arg(
+            long,
+            action = clap::ArgAction::Append,
+            requires = "auto_discover_public_gaps"
+        )]
+        discovery_spdx_id: Vec<String>,
+        #[arg(long, default_value_t = 5, requires = "auto_discover_public_gaps")]
+        discovery_max_results: usize,
         /// Automatically provision exact-gap jobs from this operator-pinned native training profile.
         #[arg(long, requires = "auto_training_profile_sha256")]
         auto_training_profile: Option<PathBuf>,
@@ -11047,6 +11073,44 @@ fn load_pinned_auto_gap_training_profile(
     Ok((profile, actual_sha256))
 }
 
+fn auto_public_discovery_policy(
+    enabled: bool,
+    allowed_spdx_ids: &[String],
+    max_results: usize,
+) -> Result<Option<cogfabric::evolution::web_discovery::DiscoveryPolicy>> {
+    if !enabled {
+        anyhow::ensure!(
+            allowed_spdx_ids.is_empty(),
+            "Public discovery SPDX filters require --auto-discover-public-gaps"
+        );
+        return Ok(None);
+    }
+    let policy = cogfabric::evolution::web_discovery::DiscoveryPolicy {
+        allowed_spdx_ids: allowed_spdx_ids.to_vec(),
+        max_results,
+    };
+    policy.validate()?;
+    Ok(Some(policy))
+}
+
+#[cfg(test)]
+mod auto_public_discovery_policy_tests {
+    use super::auto_public_discovery_policy;
+
+    #[test]
+    fn public_gap_discovery_requires_a_bounded_explicit_spdx_allowlist() {
+        assert!(auto_public_discovery_policy(false, &["MIT".into()], 5).is_err());
+        assert!(auto_public_discovery_policy(true, &[], 5).is_err());
+        assert!(auto_public_discovery_policy(true, &["NOASSERTION".into()], 5).is_err());
+        assert!(auto_public_discovery_policy(true, &["MIT".into()], 21).is_err());
+        let policy = auto_public_discovery_policy(true, &["MIT".into()], 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(policy.allowed_spdx_ids, ["MIT"]);
+        assert_eq!(policy.max_results, 5);
+    }
+}
+
 async fn run_continuous_evolution_worker(
     store: &Store,
     cfg: &Config,
@@ -11054,6 +11118,7 @@ async fn run_continuous_evolution_worker(
     poll_interval_ms: u64,
     once: bool,
     auto_catalog: Option<(&Path, &str, &str, usize)>,
+    auto_public_discovery: Option<(&cogfabric::evolution::web_discovery::DiscoveryPolicy, usize)>,
     auto_training_profile: Option<(
         &cogfabric::store::training_jobs::TrainingJobSpec,
         &str,
@@ -11095,11 +11160,25 @@ async fn run_continuous_evolution_worker(
     let mut episode_assembly_attempted = 0u64;
     let mut episode_assembly_queued = 0u64;
     let mut acquisition_reports = Vec::new();
+    let mut public_discovery_reports = Vec::new();
     let mut training_reports = Vec::new();
     let mut auto_training_reports = Vec::new();
     let mut episode_assembly_reports = Vec::new();
     let mut joint_developer_evaluation_reports = Vec::new();
     loop {
+        let public_discovery = if let Some((policy, scan_limit)) = auto_public_discovery {
+            Some(
+                cogfabric::evolution::web_discovery::discover_recent_public_gap_sources_once(
+                    store,
+                    &cfg.home.join("evolution-public-discovery"),
+                    policy,
+                    scan_limit,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let episode_assembly = if let Some((
             binary,
             binary_sha256,
@@ -11235,6 +11314,11 @@ async fn run_continuous_evolution_worker(
                 episode_assembly_reports.push(assembly);
             }
         }
+        if let Some(report) = public_discovery {
+            if public_discovery_reports.len() < 256 {
+                public_discovery_reports.push(report);
+            }
+        }
         if let Some(report) = auto_training {
             if auto_training_reports.len() < 256 {
                 auto_training_reports.push(report);
@@ -11270,6 +11354,7 @@ async fn run_continuous_evolution_worker(
                 "training_reports": training_reports,
                 "auto_training_reports": auto_training_reports,
                 "episode_assembly_reports": episode_assembly_reports,
+                "public_discovery_reports": public_discovery_reports,
                 "joint_developer_evaluation_reports": joint_developer_evaluation_reports,
                 "inference_demand_directory": store.training_demand_directory(),
                 "candidate_activation_performed": false,
@@ -11294,6 +11379,7 @@ async fn run_continuous_evolution_worker(
                     "training_reports": training_reports,
                     "auto_training_reports": auto_training_reports,
                     "episode_assembly_reports": episode_assembly_reports,
+                    "public_discovery_reports": public_discovery_reports,
                     "joint_developer_evaluation_reports": joint_developer_evaluation_reports,
                     "inference_demand_directory": store.training_demand_directory(),
                     "candidate_activation_performed": false,
@@ -11652,6 +11738,9 @@ async fn run_cli() -> Result<()> {
                 auto_catalog_sha256,
                 auto_skill,
                 scan_limit,
+                auto_discover_public_gaps,
+                discovery_spdx_id,
+                discovery_max_results,
                 auto_training_profile,
                 auto_training_profile_sha256,
                 joint_developer_evaluator,
@@ -11699,6 +11788,11 @@ async fn run_cli() -> Result<()> {
             (None, None, None) => None,
             _ => anyhow::bail!("Automatic scan requires --auto-catalog, --auto-catalog-sha256, and --auto-skill together"),
         };
+        let public_discovery = auto_public_discovery_policy(
+            *auto_discover_public_gaps,
+            discovery_spdx_id,
+            *discovery_max_results,
+        )?;
         let auto_training = match (auto_training_profile, auto_training_profile_sha256) {
             (Some(path), Some(hash)) => Some(load_pinned_auto_gap_training_profile(path, hash)?),
             (None, None) => None,
@@ -11769,6 +11863,9 @@ async fn run_cli() -> Result<()> {
                 *poll_interval_ms,
                 *once,
                 auto,
+                public_discovery
+                    .as_ref()
+                    .map(|policy| (policy, *scan_limit)),
                 auto_training
                     .as_ref()
                     .map(|(profile, hash)| (profile, hash.as_str(), *scan_limit)),
@@ -14519,6 +14616,9 @@ async fn run_cli() -> Result<()> {
             evolution_auto_catalog_sha256,
             evolution_auto_skill,
             evolution_scan_limit,
+            evolution_auto_discover_public_gaps,
+            evolution_discovery_spdx_id,
+            evolution_discovery_max_results,
             evolution_auto_training_profile,
             evolution_auto_training_profile_sha256,
             evolution_episode_assembler,
@@ -14579,6 +14679,11 @@ async fn run_cli() -> Result<()> {
                         "Automatic Evolution scan requires catalog, SHA-256 pin, and skill together"
                     ),
                 };
+                let public_discovery_policy = auto_public_discovery_policy(
+                    evolution_auto_discover_public_gaps,
+                    &evolution_discovery_spdx_id,
+                    evolution_discovery_max_results,
+                )?;
                 let auto_training = match (
                     evolution_auto_training_profile,
                     evolution_auto_training_profile_sha256,
@@ -14654,6 +14759,9 @@ async fn run_cli() -> Result<()> {
                     let auto_training = auto_training
                         .as_ref()
                         .map(|(profile, hash)| (profile, hash.as_str(), evolution_scan_limit));
+                    let public_discovery = public_discovery_policy
+                        .as_ref()
+                        .map(|policy| (policy, evolution_scan_limit));
                     let assembler = assembler.as_ref().map(
                         |(binary, binary_sha, template, template_sha, seed, train, validation)| {
                             (
@@ -14697,6 +14805,7 @@ async fn run_cli() -> Result<()> {
                         poll_interval_ms,
                         false,
                         auto,
+                        public_discovery,
                         auto_training,
                         assembler,
                         candidate_evaluator,
@@ -16845,6 +16954,27 @@ mod continuous_evolution_serve_tests {
                         ..
                     }
                 ));
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "serve",
+                    "--continuous-evolution",
+                    "--evolution-approve-acquisition",
+                    "--evolution-approve-training",
+                    "--evolution-discovery-spdx-id",
+                    "MIT",
+                ])
+                .is_err());
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "serve",
+                    "--continuous-evolution",
+                    "--evolution-approve-acquisition",
+                    "--evolution-approve-training",
+                    "--evolution-auto-discover-public-gaps",
+                    "--evolution-discovery-spdx-id",
+                    "MIT",
+                ])
+                .is_ok());
 
                 assert!(Cli::try_parse_from([
                     "cogfabric",
@@ -16872,6 +17002,33 @@ mod continuous_evolution_serve_tests {
                     "profile.json",
                     "--auto-training-profile-sha256",
                     &"a".repeat(64),
+                ])
+                .is_ok());
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "--home",
+                    "/tmp/cgf-auto-gap-test",
+                    "evolution",
+                    "continuous-worker",
+                    "--once",
+                    "--approve-acquisition",
+                    "--approve-training",
+                    "--discovery-spdx-id",
+                    "MIT",
+                ])
+                .is_err());
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "--home",
+                    "/tmp/cgf-auto-gap-test",
+                    "evolution",
+                    "continuous-worker",
+                    "--once",
+                    "--approve-acquisition",
+                    "--approve-training",
+                    "--auto-discover-public-gaps",
+                    "--discovery-spdx-id",
+                    "MIT",
                 ])
                 .is_ok());
             })
@@ -16911,6 +17068,7 @@ mod continuous_evolution_serve_tests {
                 "evolution.serve.fixture",
                 250,
                 true,
+                None,
                 None,
                 None,
                 None,

@@ -93,6 +93,33 @@ cogfabric evolution queue-gap-v2 TASK_ID \
 This is a review bridge, not an autonomous license verifier or automatic
 approval path.
 
+## Automatically discover public sources for current gaps
+
+The continuous worker can draft one hash-pinned GitHub repository/source
+preview per tick for exact recent capability gaps. Opt in with an explicit
+SPDX metadata filter and a bounded result count:
+
+```bash
+cogfabric evolution continuous-worker --once \
+  --approve-acquisition --approve-training \
+  --auto-discover-public-gaps \
+  --discovery-spdx-id MIT \
+  --discovery-max-results 5 \
+  --scan-limit 64
+```
+
+The worker stores drafts in the private
+`<CGF_HOME>/evolution-public-discovery` directory. A deterministic filename
+binds each draft to the task, exact gap event/checksum and discovery policy, so
+retries reuse the file and move on to another gap. The worker limits each tick
+to one bounded discovery call and uses a nonblocking cross-process directory
+lock. Retention stops at 128 drafts or 64 MiB. The SPDX filter only restricts GitHub search
+metadata; repository content and README/license previews remain untrusted. This
+option does not create a reviewed catalog, acquire training data, index
+knowledge, enqueue a training job, register a candidate, or grant permissions.
+Curator review and the existing explicit catalog/acquisition gates remain
+required.
+
 ## Serve with continuous Evolution workers
 
 The local Unix service can run the existing bounded acquisition and training

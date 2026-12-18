@@ -34,6 +34,8 @@ const MAX_LICENSE_BYTES: usize = 16 * 1024;
 const MAX_CONTENT_SNAPSHOTS: usize = 2;
 const MAX_TOTAL_SNAPSHOT_BYTES: usize =
     MAX_CONTENT_SNAPSHOTS * (MAX_README_BYTES + MAX_LICENSE_BYTES);
+const MAX_RETAINED_PUBLIC_DISCOVERY_DRAFTS: usize = 128;
+const MAX_RETAINED_PUBLIC_DISCOVERY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DESCRIPTION_BYTES: usize = 512;
 const DISCOVERY_DEADLINE: Duration = Duration::from_secs(8);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -59,7 +61,7 @@ pub struct DiscoveryPolicy {
 }
 
 impl DiscoveryPolicy {
-    fn validate(&self) -> Result<Vec<&'static str>> {
+    pub fn validate(&self) -> Result<Vec<&'static str>> {
         ensure!(
             !self.allowed_spdx_ids.is_empty() && self.allowed_spdx_ids.len() <= MAX_LICENSES,
             "Public discovery requires 1..=4 explicit SPDX licenses"
@@ -483,6 +485,322 @@ pub async fn discover_public_sources_for_gap(
     );
     let mut draft = discover_public_sources_for_curation(capability, policy).await?;
     attach_current_gap_pins(store, task, capability, gap, &mut draft)?;
+    Ok(draft)
+}
+
+/// Discover at most one previously unseen current capability gap and retain
+/// its hash-pinned, untrusted source draft below a private output root. This
+/// is suitable for a bounded Evolution worker tick: repeated ticks skip exact
+/// drafts and continue to older eligible gaps without acquiring sources or
+/// granting training authority.
+pub async fn discover_recent_public_gap_sources_once(
+    store: &crate::store::Store,
+    output_root: &Path,
+    policy: &DiscoveryPolicy,
+    scan_limit: usize,
+) -> Result<Value> {
+    let pins = crate::gaps::recent_capability_gap_pins(store, scan_limit)?;
+    prepare_public_discovery_root(output_root)?;
+    let Some(_directory_lock) = PublicDiscoveryDirectoryLock::try_acquire(output_root)? else {
+        return Ok(json!({
+            "scanned": pins.len(),
+            "created": false,
+            "busy": true,
+            "network_used": false,
+            "acquisition_approved": false,
+            "training_approved": false,
+        }));
+    };
+    let (selected, already_retained, skipped) =
+        next_unretained_gap_draft(store, output_root, policy, &pins)?;
+    let Some((pin, output)) = selected else {
+        return Ok(json!({
+            "scanned": pins.len(),
+            "already_retained": already_retained,
+            "skipped": skipped,
+            "created": false,
+            "idle": true,
+            "network_used": false,
+            "acquisition_approved": false,
+            "training_approved": false,
+        }));
+    };
+
+    let deadline = tokio::time::Instant::now() + DISCOVERY_DEADLINE;
+    let addresses =
+        crate::evolution::acquisition::resolve_public_addresses("api.github.com", deadline).await?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let transport = GitHubSearchTransport::new(&addresses, remaining)?;
+    let draft = discover_sources_for_gap_with_transport(
+        store,
+        &pin.task_id,
+        &pin.capability,
+        policy,
+        &transport,
+        deadline,
+    )
+    .await?;
+    let draft_sha256 = write_draft_new(&output, &draft)?;
+    Ok(json!({
+        "scanned": pins.len(),
+        "already_retained": already_retained,
+        "skipped": skipped,
+        "created": true,
+        "idle": false,
+        "task_id": pin.task_id,
+        "capability": pin.capability,
+        "gap_event_id": pin.gap_event_id,
+        "gap_checksum": pin.gap_checksum,
+        "draft_sha256": draft_sha256,
+        "output": output,
+        "network_used": true,
+        "acquisition_approved": false,
+        "training_approved": false,
+    }))
+}
+
+/// Deterministic transport seam for continuous public-gap discovery fixtures.
+pub async fn discover_recent_gap_sources_once_with_transport<T>(
+    store: &crate::store::Store,
+    output_root: &Path,
+    policy: &DiscoveryPolicy,
+    scan_limit: usize,
+    transport: &T,
+    deadline: tokio::time::Instant,
+) -> Result<Value>
+where
+    T: RepositorySearchTransport + RepositorySnapshotTransport,
+{
+    let pins = crate::gaps::recent_capability_gap_pins(store, scan_limit)?;
+    prepare_public_discovery_root(output_root)?;
+    let Some(_directory_lock) = PublicDiscoveryDirectoryLock::try_acquire(output_root)? else {
+        return Ok(json!({
+            "scanned": pins.len(),
+            "created": false,
+            "busy": true,
+            "network_used": false,
+            "acquisition_approved": false,
+            "training_approved": false,
+        }));
+    };
+    let (selected, already_retained, skipped) =
+        next_unretained_gap_draft(store, output_root, policy, &pins)?;
+    let Some((pin, output)) = selected else {
+        return Ok(json!({
+            "scanned": pins.len(),
+            "already_retained": already_retained,
+            "skipped": skipped,
+            "created": false,
+            "idle": true,
+            "network_used": false,
+            "acquisition_approved": false,
+            "training_approved": false,
+        }));
+    };
+    let draft = discover_sources_for_gap_with_transport(
+        store,
+        &pin.task_id,
+        &pin.capability,
+        policy,
+        transport,
+        deadline,
+    )
+    .await?;
+    let draft_sha256 = write_draft_new(&output, &draft)?;
+    Ok(json!({
+        "scanned": pins.len(),
+        "already_retained": already_retained,
+        "skipped": skipped,
+        "created": true,
+        "idle": false,
+        "task_id": pin.task_id,
+        "capability": pin.capability,
+        "gap_event_id": pin.gap_event_id,
+        "gap_checksum": pin.gap_checksum,
+        "draft_sha256": draft_sha256,
+        "output": output,
+        "network_used": true,
+        "acquisition_approved": false,
+        "training_approved": false,
+    }))
+}
+
+fn prepare_public_discovery_root(root: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    match fs::symlink_metadata(root) {
+        Ok(metadata) => ensure!(
+            metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == unsafe { libc::geteuid() },
+            "Public discovery output root must be a real directory owned by this user"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new().mode(0o700).create(root)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let metadata = fs::symlink_metadata(root)?;
+    ensure!(
+        metadata.is_dir()
+            && !metadata.file_type().is_symlink()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.permissions().mode() & 0o077 == 0,
+        "Public discovery output root must be owned and private"
+    );
+    Ok(())
+}
+
+struct PublicDiscoveryDirectoryLock(fs::File);
+
+impl PublicDiscoveryDirectoryLock {
+    fn try_acquire(root: &Path) -> Result<Option<Self>> {
+        use std::os::{
+            fd::AsRawFd,
+            unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        };
+
+        let path = root.join(".worker.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)?;
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.permissions().mode() & 0o077 == 0,
+            "Public discovery lock must be a private file owned by this user"
+        );
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result == 0 {
+            return Ok(Some(Self(file)));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        Err(error.into())
+    }
+}
+
+impl Drop for PublicDiscoveryDirectoryLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn next_unretained_gap_draft(
+    store: &crate::store::Store,
+    output_root: &Path,
+    policy: &DiscoveryPolicy,
+    pins: &[crate::gaps::CapabilityGapPin],
+) -> Result<(
+    Option<(crate::gaps::CapabilityGapPin, std::path::PathBuf)>,
+    usize,
+    usize,
+)> {
+    policy.validate()?;
+    let mut already_retained = 0usize;
+    let mut skipped = 0usize;
+    for pin in pins {
+        let current = crate::gaps::prepare_for_evolution(store, &pin.task_id, &pin.capability)?;
+        if current.available_now
+            || current.gap_event_id != pin.gap_event_id
+            || current.gap_checksum != pin.gap_checksum
+        {
+            skipped += 1;
+            continue;
+        }
+        let identity = serde_json::to_vec(&json!({
+            "task_id":pin.task_id,
+            "capability":pin.capability,
+            "gap_event_id":pin.gap_event_id,
+            "gap_checksum":pin.gap_checksum,
+            "allowed_spdx_ids":policy.allowed_spdx_ids,
+            "max_results":policy.max_results,
+        }))?;
+        let name = format!(
+            "gap-{}.json",
+            &format!("{:x}", Sha256::digest(identity))[..32]
+        );
+        let output = output_root.join(name);
+        match fs::symlink_metadata(&output) {
+            Ok(metadata) => {
+                ensure!(
+                    metadata.is_file() && !metadata.file_type().is_symlink(),
+                    "Existing public discovery draft must be a regular file"
+                );
+                let bytes = crate::security::read_regular_bytes(&output, MAX_DRAFT_BYTES)?;
+                let draft = verify_draft_bytes(&bytes)
+                    .context("Retained public discovery draft failed integrity validation")?;
+                ensure!(
+                    draft.task_id.as_deref() == Some(pin.task_id.as_str())
+                        && draft.capability == pin.capability
+                        && draft.gap_event_id == Some(pin.gap_event_id)
+                        && draft.gap_checksum.as_deref() == Some(pin.gap_checksum.as_str())
+                        && draft.allowed_spdx_ids == policy.allowed_spdx_ids,
+                    "Retained public discovery draft does not match its exact gap and policy"
+                );
+                already_retained += 1;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure_public_discovery_quota(output_root)?;
+                return Ok((Some((pin.clone(), output)), already_retained, skipped));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok((None, already_retained, skipped))
+}
+
+fn ensure_public_discovery_quota(root: &Path) -> Result<()> {
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_name() == ".worker.lock" {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink(),
+            "Public discovery output root contains a non-file entry"
+        );
+        count = count.saturating_add(1);
+        total_bytes = total_bytes.saturating_add(metadata.len());
+        ensure!(
+            count <= MAX_RETAINED_PUBLIC_DISCOVERY_DRAFTS
+                && total_bytes <= MAX_RETAINED_PUBLIC_DISCOVERY_BYTES,
+            "Public discovery draft retention quota is exhausted"
+        );
+    }
+    ensure!(
+        count < MAX_RETAINED_PUBLIC_DISCOVERY_DRAFTS
+            && total_bytes.saturating_add(MAX_DRAFT_BYTES as u64)
+                <= MAX_RETAINED_PUBLIC_DISCOVERY_BYTES,
+        "Public discovery draft retention quota is exhausted"
+    );
+    Ok(())
+}
+
+/// Parse, hash-validate and return a canonical serialized discovery draft.
+pub fn verify_draft_bytes(bytes: &[u8]) -> Result<PublicSourceDiscoveryDraft> {
+    let value = crate::strict_json::value(bytes, MAX_DRAFT_BYTES)?;
+    let draft: PublicSourceDiscoveryDraft =
+        serde_json::from_value(value).context("Public discovery draft has an invalid schema")?;
+    validate_draft(&draft)?;
+    let mut canonical = serde_json::to_vec_pretty(&draft)?;
+    canonical.push(b'\n');
+    ensure!(
+        canonical == bytes,
+        "Public discovery draft bytes are not canonical"
+    );
     Ok(draft)
 }
 
@@ -1805,6 +2123,143 @@ mod tests {
         assert!(!draft.acquisition_approved && !draft.catalog_created);
         assert!(!draft.candidate_created && !draft.permissions_granted);
         validate_draft(&draft).unwrap();
+    }
+
+    #[tokio::test]
+    async fn automatic_recent_gap_discovery_retains_one_exact_private_draft_idempotently() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let store = crate::store::Store::in_memory().unwrap();
+        crate::store::bootstrap(&store).unwrap();
+        let task = store
+            .create_task("Find a missing compiler reference", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                serde_json::json!({"missing":["rust.compiler"]}),
+            )
+            .unwrap();
+        let response = br#"{"items":[{"full_name":"org/parser","license":{"spdx_id":"MIT"},"default_branch":"main"}]}"#.to_vec();
+        let fixture = FixtureTransport::with_snapshots(
+            [response],
+            [fixture_snapshot("org/parser", "MIT", "# parser\n")],
+        );
+        let root = std::env::temp_dir().join(format!(
+            "cgf-web-auto-gap-discovery-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let policy = DiscoveryPolicy {
+            allowed_spdx_ids: vec!["MIT".into()],
+            max_results: 2,
+        };
+        let first = discover_recent_gap_sources_once_with_transport(
+            &store,
+            &root,
+            &policy,
+            8,
+            &fixture,
+            tokio::time::Instant::now() + DISCOVERY_DEADLINE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first["created"], true);
+        assert_eq!(first["network_used"], true);
+        assert_eq!(first["acquisition_approved"], false);
+        assert_eq!(first["training_approved"], false);
+        let output = Path::new(first["output"].as_str().unwrap());
+        let saved_bytes = fs::read(output).unwrap();
+        assert_eq!(first["draft_sha256"], sha256_bytes(&saved_bytes));
+        let saved = verify_draft_bytes(&saved_bytes).unwrap();
+        assert_eq!(saved.task_id.as_deref(), Some(task.as_str()));
+        assert_eq!(saved.capability, "rust.compiler");
+        assert!(!saved.acquisition_approved && !saved.catalog_created);
+        assert!(!saved.candidate_created && !saved.permissions_granted);
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(output).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let second = discover_recent_gap_sources_once_with_transport(
+            &store,
+            &root,
+            &policy,
+            8,
+            &fixture,
+            tokio::time::Instant::now() + DISCOVERY_DEADLINE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second["created"], false);
+        assert_eq!(second["idle"], true);
+        assert_eq!(second["already_retained"], 1);
+        assert_eq!(second["network_used"], false);
+        assert_eq!(fixture.queries.lock().unwrap().len(), 1);
+        fs::write(output, b"{}").unwrap();
+        assert!(discover_recent_gap_sources_once_with_transport(
+            &store,
+            &root,
+            &policy,
+            8,
+            &fixture,
+            tokio::time::Instant::now() + DISCOVERY_DEADLINE,
+        )
+        .await
+        .is_err());
+        assert_eq!(fixture.queries.lock().unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_public_gap_discovery_skips_without_starting_network_work() {
+        let store = crate::store::Store::in_memory().unwrap();
+        crate::store::bootstrap(&store).unwrap();
+        let task = store
+            .create_task("Find a missing compiler reference", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                serde_json::json!({"missing":["rust.compiler"]}),
+            )
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cgf-web-auto-gap-lock-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        prepare_public_discovery_root(&root).unwrap();
+        let lock = PublicDiscoveryDirectoryLock::try_acquire(&root)
+            .unwrap()
+            .unwrap();
+        let fixture = FixtureTransport::new([]);
+        let result = discover_recent_gap_sources_once_with_transport(
+            &store,
+            &root,
+            &DiscoveryPolicy {
+                allowed_spdx_ids: vec!["MIT".into()],
+                max_results: 1,
+            },
+            8,
+            &fixture,
+            tokio::time::Instant::now() + DISCOVERY_DEADLINE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["busy"], true);
+        assert_eq!(result["network_used"], false);
+        assert!(fixture.queries.lock().unwrap().is_empty());
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
