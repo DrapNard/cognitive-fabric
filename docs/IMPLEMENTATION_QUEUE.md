@@ -343,6 +343,17 @@ verifies that orphan recovery refuses
 while it is live, then verifies adoption of the exact newer valid checkpoint
 after it exits.
 
+The continuous worker can now consume one operator-pinned version-2 training
+profile (`--auto-training-profile` plus exact SHA-256) and provision
+idempotent Expert Requirement jobs for recent matching gaps. It rechecks the
+current gap event/checksum and relies on Store's reviewed-profile validation
+and exact registered-runner gate. `--approve-training` remains required; no
+training was run to validate this addition. A focused fixture verifies exact
+gap binding, repeat-scan idempotence, and that no candidate is created. The
+same option is available through `serve --continuous-evolution`. Dataset
+preparation and profile choice remain operator supplied; evaluator, selection,
+load and rollback gates remain separate.
+
 `tests/training_job_recovery_cli.rs`,
 `tests/training_job_pair_recovery_cli.rs`, and
 `tests/praxis_training_recovery_cli.rs` now cover manual CLI restart with real

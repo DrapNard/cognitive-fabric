@@ -1916,6 +1916,18 @@ enum Command {
         #[arg(
             long,
             requires = "continuous_evolution",
+            requires = "evolution_auto_training_profile_sha256"
+        )]
+        evolution_auto_training_profile: Option<PathBuf>,
+        #[arg(
+            long,
+            requires = "evolution_auto_training_profile",
+            requires = "continuous_evolution"
+        )]
+        evolution_auto_training_profile_sha256: Option<String>,
+        #[arg(
+            long,
+            requires = "continuous_evolution",
             requires = "evolution_episode_assembler_sha256",
             requires = "evolution_episode_training_template",
             requires = "evolution_episode_training_template_sha256",
@@ -2281,6 +2293,11 @@ enum EvolutionAction {
         auto_skill: Option<String>,
         #[arg(long, default_value_t = 64)]
         scan_limit: usize,
+        /// Automatically provision exact-gap jobs from this operator-pinned native training profile.
+        #[arg(long, requires = "auto_training_profile_sha256")]
+        auto_training_profile: Option<PathBuf>,
+        #[arg(long, requires = "auto_training_profile")]
+        auto_training_profile_sha256: Option<String>,
         /// Explicitly approve this process to consume already approved acquisition jobs.
         #[arg(long)]
         approve_acquisition: bool,
@@ -10184,6 +10201,90 @@ mod native_candidate_registration_profile_tests {
 /// Each bounded tick gives both existing workers one job opportunity; source
 /// acquisition and background training may proceed concurrently, while the
 /// training runner's inference-demand lease remains the resource authority.
+fn enqueue_recent_auto_gap_training_jobs(
+    store: &Store,
+    profile: &cogfabric::store::training_jobs::TrainingJobSpec,
+    profile_sha256: &str,
+    scan_limit: usize,
+) -> Result<Value> {
+    anyhow::ensure!(
+        (1..=256).contains(&scan_limit),
+        "Training-profile gap scan limit must be from 1 to 256"
+    );
+    anyhow::ensure!(
+        profile.format_version == 2 && profile.validate().is_ok(),
+        "Automatic gap training requires a valid version-2 profile"
+    );
+    anyhow::ensure!(
+        profile_sha256.len() == 64 && profile_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Automatic training profile SHA-256 pin is invalid"
+    );
+    let pins = cogfabric::gaps::recent_capability_gap_pins(store, scan_limit)?;
+    let mut jobs = Vec::new();
+    let mut skipped = 0usize;
+    for pin in &pins {
+        if pin.capability != profile.capability {
+            continue;
+        }
+        let current = cogfabric::gaps::prepare_for_evolution(store, &pin.task_id, &pin.capability)?;
+        if current.available_now
+            || current.gap_event_id != pin.gap_event_id
+            || current.gap_checksum != pin.gap_checksum
+        {
+            skipped += 1;
+            continue;
+        }
+        let requirement = store.create_expert_requirement_from_gap_exact(
+            &pin.task_id,
+            profile.clone(),
+            pin.gap_event_id,
+            &pin.gap_checksum,
+        )?;
+        let job = store.create_training_job_from_expert_requirement(&requirement.id)?;
+        jobs.push(json!({
+            "job_id": job.id,
+            "job_state": job.state,
+            "requirement_id": requirement.id,
+            "task_id": pin.task_id,
+            "capability": pin.capability,
+            "gap_event_id": pin.gap_event_id,
+            "gap_checksum": pin.gap_checksum,
+        }));
+    }
+    Ok(json!({
+        "scanned": pins.len(),
+        "profile_sha256": profile_sha256,
+        "profile_capability": profile.capability,
+        "queued_or_existing": jobs.len(),
+        "skipped": skipped,
+        "jobs": jobs,
+        "automatic_promotion": false,
+        "permissions_granted": false,
+    }))
+}
+
+fn load_pinned_auto_gap_training_profile(
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<(cogfabric::store::training_jobs::TrainingJobSpec, String)> {
+    let bytes =
+        security::read_regular_bytes(path, cogfabric::store::training_jobs::MAX_JOB_SPEC_BYTES)?;
+    let actual_sha256 = store::sha256(&bytes);
+    anyhow::ensure!(
+        actual_sha256 == expected_sha256,
+        "Automatic training profile does not match its SHA-256 pin"
+    );
+    let parsed =
+        cogfabric::strict_json::value(&bytes, cogfabric::store::training_jobs::MAX_JOB_SPEC_BYTES)?;
+    let profile: cogfabric::store::training_jobs::TrainingJobSpec = serde_json::from_value(parsed)?;
+    profile.validate()?;
+    anyhow::ensure!(
+        profile.format_version == 2,
+        "Automatic gap training requires a version-2 profile"
+    );
+    Ok((profile, actual_sha256))
+}
+
 async fn run_continuous_evolution_worker(
     store: &Store,
     cfg: &Config,
@@ -10191,6 +10292,11 @@ async fn run_continuous_evolution_worker(
     poll_interval_ms: u64,
     once: bool,
     auto_catalog: Option<(&Path, &str, &str, usize)>,
+    auto_training_profile: Option<(
+        &cogfabric::store::training_jobs::TrainingJobSpec,
+        &str,
+        usize,
+    )>,
     episode_assembler: Option<(&Path, &str, &Path, &str, u64, f64, f64)>,
 ) -> Result<Value> {
     anyhow::ensure!(
@@ -10227,6 +10333,7 @@ async fn run_continuous_evolution_worker(
     let mut episode_assembly_queued = 0u64;
     let mut acquisition_reports = Vec::new();
     let mut training_reports = Vec::new();
+    let mut auto_training_reports = Vec::new();
     let mut episode_assembly_reports = Vec::new();
     loop {
         let episode_assembly = if let Some((
@@ -10254,6 +10361,17 @@ async fn run_continuous_evolution_worker(
         } else {
             None
         };
+        let auto_training =
+            if let Some((profile, profile_sha256, scan_limit)) = auto_training_profile {
+                Some(enqueue_recent_auto_gap_training_jobs(
+                    store,
+                    profile,
+                    profile_sha256,
+                    scan_limit,
+                )?)
+            } else {
+                None
+            };
         let (acquisition, training) = tokio::join!(
             run_evolution_acquisition_worker(
                 store,
@@ -10308,6 +10426,11 @@ async fn run_continuous_evolution_worker(
                 episode_assembly_reports.push(assembly);
             }
         }
+        if let Some(report) = auto_training {
+            if auto_training_reports.len() < 256 {
+                auto_training_reports.push(report);
+            }
+        }
         if acquisition_reports.len() < 256 {
             acquisition_reports.push(acquisition);
         }
@@ -10331,6 +10454,7 @@ async fn run_continuous_evolution_worker(
                 "interrupted": interrupted,
                 "acquisition_reports": acquisition_reports,
                 "training_reports": training_reports,
+                "auto_training_reports": auto_training_reports,
                 "episode_assembly_reports": episode_assembly_reports,
                 "inference_demand_directory": store.training_demand_directory(),
                 "candidate_activation_performed": false,
@@ -10353,6 +10477,7 @@ async fn run_continuous_evolution_worker(
                     "interrupted": true,
                     "acquisition_reports": acquisition_reports,
                     "training_reports": training_reports,
+                    "auto_training_reports": auto_training_reports,
                     "episode_assembly_reports": episode_assembly_reports,
                     "inference_demand_directory": store.training_demand_directory(),
                     "candidate_activation_performed": false,
@@ -10711,6 +10836,8 @@ async fn run_cli() -> Result<()> {
                 auto_catalog_sha256,
                 auto_skill,
                 scan_limit,
+                auto_training_profile,
+                auto_training_profile_sha256,
                 approve_acquisition,
                 approve_training,
                 episode_assembler,
@@ -10743,6 +10870,11 @@ async fn run_cli() -> Result<()> {
             (None, None, None) => None,
             _ => anyhow::bail!("Automatic scan requires --auto-catalog, --auto-catalog-sha256, and --auto-skill together"),
         };
+        let auto_training = match (auto_training_profile, auto_training_profile_sha256) {
+            (Some(path), Some(hash)) => Some(load_pinned_auto_gap_training_profile(path, hash)?),
+            (None, None) => None,
+            _ => anyhow::bail!("Automatic gap training requires --auto-training-profile and --auto-training-profile-sha256 together"),
+        };
         let assembler = match (
             episode_assembler,
             episode_assembler_sha256,
@@ -10774,6 +10906,9 @@ async fn run_cli() -> Result<()> {
                 *poll_interval_ms,
                 *once,
                 auto,
+                auto_training
+                    .as_ref()
+                    .map(|(profile, hash)| (profile, hash.as_str(), *scan_limit)),
                 assembler,
             )
             .await?,
@@ -13500,6 +13635,8 @@ async fn run_cli() -> Result<()> {
             evolution_auto_catalog_sha256,
             evolution_auto_skill,
             evolution_scan_limit,
+            evolution_auto_training_profile,
+            evolution_auto_training_profile_sha256,
             evolution_episode_assembler,
             evolution_episode_assembler_sha256,
             evolution_episode_training_template,
@@ -13544,6 +13681,16 @@ async fn run_cli() -> Result<()> {
                         "Automatic Evolution scan requires catalog, SHA-256 pin, and skill together"
                     ),
                 };
+                let auto_training = match (
+                    evolution_auto_training_profile,
+                    evolution_auto_training_profile_sha256,
+                ) {
+                    (Some(path), Some(hash)) => {
+                        Some(load_pinned_auto_gap_training_profile(&path, &hash)?)
+                    }
+                    (None, None) => None,
+                    _ => bail!("Automatic gap training requires profile and SHA-256 pin together"),
+                };
                 let assembler = match (
                     evolution_episode_assembler,
                     evolution_episode_assembler_sha256,
@@ -13572,6 +13719,9 @@ async fn run_cli() -> Result<()> {
                     let auto = auto.as_ref().map(|(catalog, hash, skill, limit)| {
                         (catalog.as_path(), hash.as_str(), skill.as_str(), *limit)
                     });
+                    let auto_training = auto_training
+                        .as_ref()
+                        .map(|(profile, hash)| (profile, hash.as_str(), evolution_scan_limit));
                     let assembler = assembler.as_ref().map(
                         |(binary, binary_sha, template, template_sha, seed, train, validation)| {
                             (
@@ -13592,6 +13742,7 @@ async fn run_cli() -> Result<()> {
                         poll_interval_ms,
                         false,
                         auto,
+                        auto_training,
                         assembler,
                     )
                     .await
@@ -15395,7 +15546,7 @@ mod noesis_orphan_recovery_tests {
 
 #[cfg(test)]
 mod continuous_evolution_serve_tests {
-    use super::{serve_with_evolution_worker, Cli, Command};
+    use super::{serve_with_evolution_worker, store, Cli, Command, Config, Store};
     use clap::Parser;
     use serde_json::Value;
     use std::{
@@ -15406,6 +15557,121 @@ mod continuous_evolution_serve_tests {
         },
         time::Duration,
     };
+
+    #[test]
+    fn pinned_gap_profile_queues_exact_runner_gated_job_idempotently_without_training() {
+        use cogfabric::store::training_jobs::{
+            TrainingJobConfig, TrainingJobSpec, NOESIS_ROLE_ARCHITECTURE_ID,
+            NOESIS_ROLE_PARAMETER_COUNT, NOESIS_ROLE_TRAINER_ID, NOESIS_ROLE_TRAINER_REVISION,
+        };
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let home = std::env::temp_dir().join(format!(
+            "cogfabric-auto-gap-training-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = Config {
+            home: home.clone(),
+            backend: "demo".into(),
+            ..Default::default()
+        };
+        cfg.prepare().unwrap();
+        let store = Store::open(&cfg.db()).unwrap();
+        store::bootstrap(&store).unwrap();
+        let runner_root = home.join("training-runners");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        store
+            .register_training_runner(
+                NOESIS_ROLE_TRAINER_ID,
+                NOESIS_ROLE_TRAINER_REVISION,
+                b"\x7fELF-pinned-runner-fixture",
+                &runner_root,
+            )
+            .unwrap();
+        let task = store
+            .create_task("Find a maze solver expert", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                serde_json::json!({"format_version":1,"missing":["maze.solve"]}),
+            )
+            .unwrap();
+        let gap = cogfabric::gaps::prepare(&store, &task, "maze.solve").unwrap();
+        let profile = TrainingJobSpec {
+            format_version: 2,
+            capability: "maze.solve".into(),
+            role: "solver".into(),
+            architecture_id: NOESIS_ROLE_ARCHITECTURE_ID.into(),
+            architecture_revision: "2".into(),
+            trainer_id: NOESIS_ROLE_TRAINER_ID.into(),
+            trainer_revision: NOESIS_ROLE_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::NoesisRoles {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+            }),
+            dataset_sha256: store::sha256(b"prepared dataset"),
+            train_split_sha256: store::sha256(b"train split"),
+            validation_split_sha256: store::sha256(b"validation split"),
+            test_split_sha256: store::sha256(b"test split"),
+            source: "reviewed-fixture".into(),
+            license: "CC0".into(),
+            seed: 9,
+            max_epochs: 2,
+            max_updates: 16,
+            max_trainable_parameters: NOESIS_ROLE_PARAMETER_COUNT,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        profile.validate().unwrap();
+        let profile_path = home.join("auto-training-profile.json");
+        let profile_bytes = serde_json::to_vec(&profile).unwrap();
+        std::fs::write(&profile_path, &profile_bytes).unwrap();
+        std::fs::set_permissions(&profile_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let expected_profile_sha256 = store::sha256(&profile_bytes);
+        let (profile, profile_sha256) =
+            super::load_pinned_auto_gap_training_profile(&profile_path, &expected_profile_sha256)
+                .unwrap();
+        assert!(
+            super::load_pinned_auto_gap_training_profile(&profile_path, &"0".repeat(64)).is_err()
+        );
+
+        let first =
+            super::enqueue_recent_auto_gap_training_jobs(&store, &profile, &profile_sha256, 64)
+                .unwrap();
+        assert_eq!(first["queued_or_existing"], 1);
+        assert_eq!(first["automatic_promotion"], false);
+        let job_id = first["jobs"][0]["job_id"].as_str().unwrap();
+        let job = store.training_job(job_id).unwrap();
+        assert_eq!(
+            job.state,
+            cogfabric::store::training_jobs::TrainingJobState::Queued
+        );
+        let requirement = job.expert_requirement.unwrap();
+        assert_eq!(requirement.gap_task_id, task);
+        assert_eq!(requirement.gap_event_id, gap.gap_event_id);
+        assert_eq!(requirement.gap_checksum, gap.gap_checksum);
+
+        let second =
+            super::enqueue_recent_auto_gap_training_jobs(&store, &profile, &profile_sha256, 64)
+                .unwrap();
+        assert_eq!(second["jobs"][0]["job_id"], job_id);
+        assert_eq!(second["queued_or_existing"], 1);
+        assert_eq!(
+            store.training_job(job_id).unwrap().state,
+            cogfabric::store::training_jobs::TrainingJobState::Queued
+        );
+        assert!(store.native_model_candidates().unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     struct DropSignal(Arc<AtomicBool>);
 
@@ -15432,6 +15698,16 @@ mod continuous_evolution_serve_tests {
                 assert!(
                     Cli::try_parse_from(["cogfabric", "serve", "--continuous-evolution"]).is_err()
                 );
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "serve",
+                    "--continuous-evolution",
+                    "--evolution-approve-acquisition",
+                    "--evolution-approve-training",
+                    "--evolution-auto-training-profile",
+                    "profile.json",
+                ])
+                .is_err());
 
                 let parsed = Cli::try_parse_from([
                     "cogfabric",
@@ -15450,6 +15726,35 @@ mod continuous_evolution_serve_tests {
                         ..
                     }
                 ));
+
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "--home",
+                    "/tmp/cgf-auto-gap-test",
+                    "evolution",
+                    "continuous-worker",
+                    "--once",
+                    "--approve-acquisition",
+                    "--approve-training",
+                    "--auto-training-profile",
+                    "profile.json",
+                ])
+                .is_err());
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "--home",
+                    "/tmp/cgf-auto-gap-test",
+                    "evolution",
+                    "continuous-worker",
+                    "--once",
+                    "--approve-acquisition",
+                    "--approve-training",
+                    "--auto-training-profile",
+                    "profile.json",
+                    "--auto-training-profile-sha256",
+                    &"a".repeat(64),
+                ])
+                .is_ok());
             })
             .unwrap()
             .join()
@@ -15487,6 +15792,7 @@ mod continuous_evolution_serve_tests {
                 "evolution.serve.fixture",
                 250,
                 true,
+                None,
                 None,
                 None,
             )
