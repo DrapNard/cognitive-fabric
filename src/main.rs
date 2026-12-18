@@ -344,6 +344,7 @@ fn run_joint_developer_candidate_evaluation_once(
     test_suite_sha256: &str,
     suite_manifest: &Path,
     suite_manifest_sha256: &str,
+    dispose_failed_candidate: bool,
 ) -> Result<Value> {
     ensure!(
         evaluator_sha256.len() == 64
@@ -397,19 +398,49 @@ fn run_joint_developer_candidate_evaluation_once(
             && candidate.role == "expert"
             && candidate.id != baseline_candidate_id
     }) {
-        if store
-            .joint_developer_evaluation_for_pins(
-                &candidate.id,
-                baseline_candidate_id,
-                evaluator_sha256,
-                test_suite_sha256,
-                suite_manifest_sha256,
-            )?
-            .is_some()
-        {
+        if store.native_candidate_disposition(&candidate.id)?.is_some() {
             continue;
         }
-        if store.native_candidate_disposition(&candidate.id)?.is_some() {
+        let prior_receipt = store.joint_developer_evaluation_for_pins(
+            &candidate.id,
+            baseline_candidate_id,
+            evaluator_sha256,
+            test_suite_sha256,
+            suite_manifest_sha256,
+        )?;
+        if let Some(receipt) = prior_receipt {
+            if !receipt.passed && dispose_failed_candidate {
+                let disposition_kind = if store.native_candidate_was_ever_selected(&candidate.id)? {
+                    "retired"
+                } else {
+                    "rejected"
+                };
+                let disposition = store.dispose_native_candidate(
+                    &candidate.id,
+                    disposition_kind,
+                    &format!(
+                        "Failed pinned external joint evaluation receipt {}",
+                        receipt.id
+                    ),
+                    true,
+                )?;
+                return Ok(json!({
+                    "status":disposition.disposition.as_str(),
+                    "evaluation_id":receipt.id,
+                    "candidate_id":receipt.candidate_id,
+                    "baseline_candidate_id":receipt.baseline_candidate_id,
+                    "passed":false,
+                    "disposition":disposition.disposition,
+                    "disposition_authorized_by":disposition.authorized_by,
+                    "independent_evaluation":receipt.independent_evaluation,
+                    "dataset_sha256":receipt.dataset_sha256,
+                    "suite_manifest_sha256":receipt.split_manifest_sha256,
+                    "evaluator_sha256":receipt.evaluator_sha256,
+                    "report_sha256":receipt.report_sha256,
+                    "candidate_selection_performed":false,
+                    "permissions_granted":false,
+                }));
+            }
             continue;
         }
         let (candidate, candidate_artifact) =
@@ -488,12 +519,32 @@ fn run_joint_developer_candidate_evaluation_once(
             baseline_candidate_id,
             &report_bytes,
         )?;
+        let disposition = if !receipt.passed && dispose_failed_candidate {
+            let disposition_kind = if store.native_candidate_was_ever_selected(&candidate.id)? {
+                "retired"
+            } else {
+                "rejected"
+            };
+            Some(store.dispose_native_candidate(
+                &candidate.id,
+                disposition_kind,
+                &format!(
+                    "Failed pinned external joint evaluation receipt {}",
+                    receipt.id
+                ),
+                true,
+            )?)
+        } else {
+            None
+        };
         return Ok(json!({
-            "status":"recorded",
+            "status":disposition.as_ref().map(|value|value.disposition.as_str()).unwrap_or("recorded"),
             "evaluation_id":receipt.id,
             "candidate_id":receipt.candidate_id,
             "baseline_candidate_id":receipt.baseline_candidate_id,
             "passed":receipt.passed,
+            "disposition":disposition.as_ref().map(|value|value.disposition.as_str()),
+            "disposition_authorized_by":disposition.as_ref().map(|value|value.authorized_by.as_str()),
             "independent_evaluation":receipt.independent_evaluation,
             "dataset_sha256":receipt.dataset_sha256,
             "suite_manifest_sha256":receipt.split_manifest_sha256,
@@ -2363,6 +2414,22 @@ enum Command {
             ]
         )]
         evolution_approve_joint_developer_evaluation: bool,
+        /// Explicitly reject failed pinned comparisons so the assembler can create later generations.
+        #[arg(
+            long,
+            requires_all = [
+                "continuous_evolution",
+                "evolution_joint_developer_evaluator",
+                "evolution_joint_developer_evaluator_sha256",
+                "evolution_joint_developer_baseline_candidate_id",
+                "evolution_joint_developer_test_suite",
+                "evolution_joint_developer_test_suite_sha256",
+                "evolution_joint_developer_suite_manifest",
+                "evolution_joint_developer_suite_manifest_sha256",
+                "evolution_approve_joint_developer_evaluation"
+            ]
+        )]
+        evolution_dispose_failed_joint_developer_candidate: bool,
     },
     ServiceStatus,
     Modules {
@@ -2804,6 +2871,21 @@ enum EvolutionAction {
             ]
         )]
         approve_joint_developer_evaluation: bool,
+        /// Explicitly reject a candidate when its pinned comparison fails, allowing later generations.
+        #[arg(
+            long,
+            requires_all = [
+                "joint_developer_evaluator",
+                "joint_developer_evaluator_sha256",
+                "joint_developer_baseline_candidate_id",
+                "joint_developer_test_suite",
+                "joint_developer_test_suite_sha256",
+                "joint_developer_suite_manifest",
+                "joint_developer_suite_manifest_sha256",
+                "approve_joint_developer_evaluation"
+            ]
+        )]
+        dispose_failed_joint_developer_candidate: bool,
         /// Explicitly approve this process to consume already approved acquisition jobs.
         #[arg(long)]
         approve_acquisition: bool,
@@ -3027,6 +3109,7 @@ mod public_source_discovery_cli_tests {
                     "--joint-developer-baseline-candidate-id",
                     &baseline,
                     "--approve-joint-developer-evaluation",
+                    "--dispose-failed-joint-developer-candidate",
                 ]);
                 assert!(incomplete.is_err());
 
@@ -3049,6 +3132,7 @@ mod public_source_discovery_cli_tests {
                     "--joint-developer-suite-manifest-sha256",
                     &manifest_sha,
                     "--approve-joint-developer-evaluation",
+                    "--dispose-failed-joint-developer-candidate",
                 ])
                 .unwrap();
                 assert!(matches!(
@@ -3056,6 +3140,7 @@ mod public_source_discovery_cli_tests {
                     Command::Evolution {
                         action: EvolutionAction::ContinuousWorker {
                             approve_joint_developer_evaluation: true,
+                            dispose_failed_joint_developer_candidate: true,
                             joint_developer_test_suite: Some(_),
                             joint_developer_suite_manifest: Some(_),
                             ..
@@ -3084,6 +3169,7 @@ mod public_source_discovery_cli_tests {
                     "--evolution-joint-developer-suite-manifest-sha256",
                     &manifest_sha,
                     "--evolution-approve-joint-developer-evaluation",
+                    "--evolution-dispose-failed-joint-developer-candidate",
                 ])
                 .unwrap();
                 assert!(matches!(
@@ -3091,6 +3177,7 @@ mod public_source_discovery_cli_tests {
                     Command::Serve {
                         continuous_evolution: true,
                         evolution_approve_joint_developer_evaluation: true,
+                        evolution_dispose_failed_joint_developer_candidate: true,
                         evolution_joint_developer_test_suite: Some(_),
                         evolution_joint_developer_suite_manifest: Some(_),
                         ..
@@ -10912,7 +10999,7 @@ async fn run_continuous_evolution_worker(
         usize,
     )>,
     episode_assembler: Option<(&Path, &str, &Path, &str, u64, f64, f64)>,
-    joint_developer_evaluator: Option<(&Path, &str, &str, &Path, &str, &Path, &str)>,
+    joint_developer_evaluator: Option<(&Path, &str, &str, &Path, &str, &Path, &str, bool)>,
 ) -> Result<Value> {
     anyhow::ensure!(
         (250..=60_000).contains(&poll_interval_ms),
@@ -11011,6 +11098,7 @@ async fn run_continuous_evolution_worker(
             test_suite_sha256,
             suite_manifest,
             suite_manifest_sha256,
+            dispose_failed_candidate,
         )) = joint_developer_evaluator
         {
             let database_path = cfg.db();
@@ -11023,6 +11111,7 @@ async fn run_continuous_evolution_worker(
             let test_suite_sha256 = test_suite_sha256.to_owned();
             let suite_manifest = suite_manifest.to_path_buf();
             let suite_manifest_sha256 = suite_manifest_sha256.to_owned();
+            let dispose_failed_candidate = dispose_failed_candidate;
             Some(
                 tokio::task::spawn_blocking(move || {
                     let store =
@@ -11037,6 +11126,7 @@ async fn run_continuous_evolution_worker(
                         &test_suite_sha256,
                         &suite_manifest,
                         &suite_manifest_sha256,
+                        dispose_failed_candidate,
                     )
                 })
                 .await
@@ -11511,6 +11601,7 @@ async fn run_cli() -> Result<()> {
                 joint_developer_suite_manifest,
                 joint_developer_suite_manifest_sha256,
                 approve_joint_developer_evaluation,
+                dispose_failed_joint_developer_candidate,
                 approve_acquisition,
                 approve_training,
                 episode_assembler,
@@ -11580,6 +11671,7 @@ async fn run_cli() -> Result<()> {
             joint_developer_test_suite_sha256,
             joint_developer_suite_manifest,
             joint_developer_suite_manifest_sha256,
+            *dispose_failed_joint_developer_candidate,
         ) {
             (
                 Some(binary),
@@ -11589,6 +11681,7 @@ async fn run_cli() -> Result<()> {
                 Some(test_suite_sha256),
                 Some(suite_manifest),
                 Some(suite_manifest_sha256),
+                dispose_failed_candidate,
             ) => Some((
                 binary.as_path(),
                 binary_sha.as_str(),
@@ -11597,8 +11690,9 @@ async fn run_cli() -> Result<()> {
                 test_suite_sha256.as_str(),
                 suite_manifest.as_path(),
                 suite_manifest_sha256.as_str(),
+                dispose_failed_candidate,
             )),
-            (None, None, None, None, None, None, None) => None,
+            (None, None, None, None, None, None, None, _) => None,
             _ => anyhow::bail!(
                 "Joint developer evaluation requires pinned evaluator and external suite inputs, plus an exact baseline candidate"
             ),
@@ -14362,6 +14456,7 @@ async fn run_cli() -> Result<()> {
             evolution_joint_developer_suite_manifest,
             evolution_joint_developer_suite_manifest_sha256,
             evolution_approve_joint_developer_evaluation,
+            evolution_dispose_failed_joint_developer_candidate,
             ..
         } => {
             if continuous_evolution {
@@ -14441,6 +14536,7 @@ async fn run_cli() -> Result<()> {
                     evolution_joint_developer_test_suite_sha256,
                     evolution_joint_developer_suite_manifest,
                     evolution_joint_developer_suite_manifest_sha256,
+                    evolution_dispose_failed_joint_developer_candidate,
                 ) {
                     (
                         Some(binary),
@@ -14450,6 +14546,7 @@ async fn run_cli() -> Result<()> {
                         Some(test_suite_sha),
                         Some(suite_manifest),
                         Some(suite_manifest_sha),
+                        dispose_failed_candidate,
                     ) => Some((
                         binary.clone(),
                         binary_sha.clone(),
@@ -14458,8 +14555,9 @@ async fn run_cli() -> Result<()> {
                         test_suite_sha.clone(),
                         suite_manifest.clone(),
                         suite_manifest_sha.clone(),
+                        dispose_failed_candidate,
                     )),
-                    (None, None, None, None, None, None, None) => None,
+                    (None, None, None, None, None, None, None, _) => None,
                     _ => bail!(
                         "Joint developer evaluation requires pinned evaluator and external suite inputs, plus an exact baseline candidate"
                     ),
@@ -14497,6 +14595,7 @@ async fn run_cli() -> Result<()> {
                             test_suite_sha,
                             manifest,
                             manifest_sha,
+                            dispose_failed_candidate,
                         )| {
                             (
                                 binary.as_path(),
@@ -14506,6 +14605,7 @@ async fn run_cli() -> Result<()> {
                                 test_suite_sha.as_str(),
                                 manifest.as_path(),
                                 manifest_sha.as_str(),
+                                *dispose_failed_candidate,
                             )
                         },
                     );

@@ -511,6 +511,11 @@ receipts keep `independent_evaluation=false`, and automatic selection,
 hot-swap, rollback, and measurable competence gains remain open. The evaluator
 still runs with operator OS permissions; its wall/CPU/address-space/file bounds
 are not an OS filesystem or network sandbox.
+An additional explicit `--dispose-failed-joint-developer-candidate` switch can
+reject never-selected failures or retire previously selected, no-longer-current
+artifacts after recording the failed receipt. This makes later generations
+eligible while preserving the operator gate; it does not automatically choose
+or load a candidate.
 
 Evidence to advance: `src/registry.rs`, `src/gaps.rs`,
 `src/store/native_candidates.rs`, `src/store/noesis_pair_candidates.rs`, and

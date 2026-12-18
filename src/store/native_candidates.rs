@@ -1432,6 +1432,19 @@ impl Store {
         Ok(row)
     }
 
+    /// Return whether a candidate has ever appeared in the immutable selection ledger.
+    pub fn native_candidate_was_ever_selected(&self, candidate_id: &str) -> Result<bool> {
+        crate::security::authorize("human-cli", "model.select")?;
+        Uuid::parse_str(candidate_id)?;
+        let db = self.lock()?;
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_model_selections WHERE candidate_id=?1)",
+            [candidate_id],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
     /// Record a same-runtime or external-suite joint developer comparison
     /// against an exact registered baseline. The receipt never approves promotion.
     pub fn record_joint_developer_evaluation(
@@ -4237,6 +4250,9 @@ mod tests {
         let candidate = store
             .register_native_candidate(&candidate_job, &artifact_root)
             .unwrap();
+        assert!(!store
+            .native_candidate_was_ever_selected(&candidate.id)
+            .unwrap());
         let mut no_improvement: serde_json::Value =
             serde_json::from_slice(&joint_external_comparison_report(
                 &candidate.artifact_sha256,
@@ -4317,6 +4333,9 @@ mod tests {
                 &artifact_root,
             )
             .unwrap();
+        assert!(store
+            .native_candidate_was_ever_selected(&candidate.id)
+            .unwrap());
         assert_eq!(selection.candidate_id, candidate.id);
         assert_eq!(selection.revision, 1);
         assert!(store
