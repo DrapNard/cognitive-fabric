@@ -1123,6 +1123,21 @@ fn validate_joint_developer_evaluator_binding(
         cogfabric::store::native_candidates::MAX_NATIVE_EVALUATION_REPORT_BYTES,
     )?;
     let actual = format!("{:x}", Sha256::digest(binary_bytes));
+    if report["evaluation_kind"].as_str()
+        == Some("joint_developer_external_suite_candidate_vs_baseline")
+    {
+        let declared = report
+            .get("evaluator_sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                anyhow!("External joint developer report is missing evaluator_sha256")
+            })?;
+        ensure!(
+            declared == actual,
+            "External joint developer report evaluator hash does not match the supplied binary"
+        );
+        return Ok(());
+    }
     for side in ["candidate", "baseline"] {
         let declared = report
             .get(side)
@@ -1139,7 +1154,10 @@ fn validate_joint_developer_evaluator_binding(
 
 #[cfg(test)]
 mod evaluator_binary_binding_tests {
-    use super::{run_bounded_evaluator_process, validate_evaluator_binary_report_binding};
+    use super::{
+        run_bounded_evaluator_process, validate_evaluator_binary_report_binding,
+        validate_joint_developer_evaluator_binding,
+    };
     use sha2::{Digest, Sha256};
     use std::{fs, os::unix::fs::DirBuilderExt, time::Duration};
 
@@ -1156,6 +1174,21 @@ mod evaluator_binary_binding_tests {
         assert!(
             validate_evaluator_binary_report_binding(b"{\"evaluator_sha256\":", binary).is_err()
         );
+    }
+
+    #[test]
+    fn external_joint_report_must_bind_the_supplied_evaluator_binary() {
+        let binary = b"external joint evaluator fixture";
+        let report = serde_json::json!({
+            "evaluation_kind":"joint_developer_external_suite_candidate_vs_baseline",
+            "evaluator_sha256":format!("{:x}", Sha256::digest(binary))
+        });
+        let report = serde_json::to_vec(&report).unwrap();
+        assert!(validate_joint_developer_evaluator_binding(&report, binary).is_ok());
+        assert!(
+            validate_joint_developer_evaluator_binding(&report, b"different evaluator").is_err()
+        );
+        assert!(validate_joint_developer_evaluator_binding(b"{}", binary).is_err());
     }
 
     #[test]
@@ -2550,7 +2583,7 @@ enum NativeCandidateAction {
         #[arg(long, required = true)]
         approve: bool,
     },
-    /// Record a candidate-versus-exact-baseline joint developer no-regression receipt.
+    /// Record a candidate-versus-exact-baseline joint developer evaluation receipt.
     RecordJointDeveloperEvaluation {
         candidate_id: String,
         baseline_candidate_id: String,

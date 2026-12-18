@@ -52,6 +52,13 @@ fn joint_developer_candidate_pin(
 fn validate_joint_developer_comparison_report(
     report: &serde_json::Value,
 ) -> Result<(String, String, String, String, String, String, bool)> {
+    if report
+        .get("evaluation_kind")
+        .and_then(serde_json::Value::as_str)
+        == Some("joint_developer_external_suite_candidate_vs_baseline")
+    {
+        return validate_joint_developer_external_comparison_report(report);
+    }
     let get_str = |value: &serde_json::Value, key: &str| -> Result<String> {
         value
             .get(key)
@@ -348,6 +355,259 @@ fn validate_joint_developer_comparison_report(
         evaluator_sha,
         "cpu".into(),
         expected_pass && primary_improved,
+    ))
+}
+
+fn validate_joint_developer_external_comparison_report(
+    report: &serde_json::Value,
+) -> Result<(String, String, String, String, String, String, bool)> {
+    let get_str = |value: &serde_json::Value, key: &str| -> Result<String> {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("External comparison report is missing string field {key}"))
+    };
+    ensure!(
+        report["format_version"].as_u64() == Some(1)
+            && report["independent_evaluation"].as_bool() == Some(false)
+            && report["device"].as_str() == Some("cpu")
+            && report["suite_input_mode"].as_str()
+                == Some("separately_supplied_external_dataset_and_manifest"),
+        "External comparison report metadata is unsupported"
+    );
+    let candidate = report
+        .get("candidate")
+        .context("External comparison report has no candidate metrics")?;
+    let baseline = report
+        .get("baseline")
+        .context("External comparison report has no baseline metrics")?;
+    let candidate_artifact = get_str(candidate, "artifact_sha256")?;
+    let baseline_artifact = get_str(baseline, "artifact_sha256")?;
+    let dataset_sha = get_str(report, "suite_dataset_sha256")?;
+    let split_sha = get_str(report, "suite_manifest_sha256")?;
+    let evaluator_sha = get_str(report, "evaluator_sha256")?;
+    let suite_source_sha = get_str(report, "suite_source_sha256")?;
+    for digest in [
+        &candidate_artifact,
+        &baseline_artifact,
+        &dataset_sha,
+        &split_sha,
+        &evaluator_sha,
+        &suite_source_sha,
+    ] {
+        ensure!(
+            valid_sha256(digest),
+            "External comparison report contains an invalid digest"
+        );
+    }
+    ensure!(
+        candidate_artifact != baseline_artifact
+            && get_str(candidate, "artifact_declared_test_dataset_sha256")? != dataset_sha
+            && get_str(baseline, "artifact_declared_test_dataset_sha256")? != dataset_sha,
+        "External comparison artifacts or dataset overlap pins are invalid"
+    );
+    ensure!(
+        (1..=100_000).contains(&report["suite_episodes"].as_u64().unwrap_or(0))
+            && report["suite_repository_groups"].as_u64().unwrap_or(0) > 0
+            && report["suite_episodes"].as_u64()
+                == candidate
+                    .get("episodes")
+                    .and_then(serde_json::Value::as_u64)
+            && report["suite_repository_groups"].as_u64()
+                == candidate
+                    .get("repository_groups")
+                    .and_then(serde_json::Value::as_u64)
+            && report["suite_episodes"].as_u64()
+                == baseline.get("episodes").and_then(serde_json::Value::as_u64)
+            && report["suite_repository_groups"].as_u64()
+                == baseline
+                    .get("repository_groups")
+                    .and_then(serde_json::Value::as_u64)
+            && !get_str(report, "suite_id")?.trim().is_empty()
+            && !get_str(report, "suite_revision")?.trim().is_empty()
+            && !get_str(report, "suite_publisher")?.trim().is_empty()
+            && !get_str(report, "suite_license")?.trim().is_empty(),
+        "External comparison suite metadata is incomplete"
+    );
+    for field in [
+        "episodes",
+        "repository_groups",
+        "turns",
+        "tool_call_targets",
+    ] {
+        ensure!(
+            candidate.get(field).and_then(serde_json::Value::as_u64)
+                == baseline.get(field).and_then(serde_json::Value::as_u64),
+            "External candidate and baseline case counts differ"
+        );
+    }
+    let metric = |metrics: &serde_json::Value, key: &str| -> Result<f64> {
+        let value = metrics
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .ok_or_else(|| anyhow!("External comparison metric {key} is missing"))?;
+        ensure!(
+            value.is_finite() && (0.0..=1.0).contains(&value),
+            "External comparison metric {key} is out of range"
+        );
+        Ok(value)
+    };
+    let optional_metric = |metrics: &serde_json::Value, key: &str| -> Result<Option<f64>> {
+        let field = metrics
+            .get(key)
+            .ok_or_else(|| anyhow!("External comparison metric {key} is missing"))?;
+        if field.is_null() {
+            return Ok(None);
+        }
+        let value = field
+            .as_f64()
+            .ok_or_else(|| anyhow!("External comparison metric {key} is not numeric"))?;
+        ensure!(
+            value.is_finite() && (0.0..=1.0).contains(&value),
+            "External comparison metric {key} is out of range"
+        );
+        Ok(Some(value))
+    };
+    for side in [candidate, baseline] {
+        ensure!(
+            side["episodes"].as_u64().unwrap_or(0) > 0
+                && side["repository_groups"].as_u64().unwrap_or(0) > 0
+                && side["turns"].as_u64().unwrap_or(0) > 0
+                && side["generated_target_matches"]
+                    .as_u64()
+                    .unwrap_or(u64::MAX)
+                    <= side["turns"].as_u64().unwrap_or(0)
+                && side["byte_token_count"].as_u64().unwrap_or(0) > 0
+                && side["byte_token_matches"].as_u64().unwrap_or(u64::MAX)
+                    <= side["byte_token_count"].as_u64().unwrap_or(0)
+                && side["tool_call_target_matches"]
+                    .as_u64()
+                    .unwrap_or(u64::MAX)
+                    <= side["tool_call_targets"].as_u64().unwrap_or(0),
+            "External comparison report contains invalid metric counts"
+        );
+        let turns = side["turns"].as_u64().unwrap_or(0) as f64;
+        let byte_count = side["byte_token_count"].as_u64().unwrap_or(0) as f64;
+        ensure!(
+            (metric(side, "exact_target_accuracy")?
+                - side["generated_target_matches"].as_u64().unwrap_or(0) as f64 / turns)
+                .abs()
+                < 1e-12
+                && (metric(side, "byte_token_accuracy")?
+                    - side["byte_token_matches"].as_u64().unwrap_or(0) as f64 / byte_count)
+                    .abs()
+                    < 1e-12,
+            "External comparison aggregate metrics do not match their counts"
+        );
+        let targets = side["tool_call_targets"].as_u64().unwrap_or(0);
+        let tool_accuracy = optional_metric(side, "tool_call_target_accuracy")?;
+        ensure!(
+            tool_accuracy.is_none() == (targets == 0)
+                && tool_accuracy.is_none_or(|accuracy| {
+                    (accuracy
+                        - side["tool_call_target_matches"].as_u64().unwrap_or(0) as f64
+                            / targets as f64)
+                        .abs()
+                        < 1e-12
+                }),
+            "External comparison tool metric does not match its counts"
+        );
+        for label in ["praxis_action", "noesis_candidate", "noesis_control"] {
+            let total = side[label]["total"].as_u64().unwrap_or(0);
+            let correct = side[label]["correct"].as_u64().unwrap_or(u64::MAX);
+            let accuracy = side[label]["accuracy"].as_f64();
+            ensure!(
+                correct <= total
+                    && (if total == 0 {
+                        accuracy.is_none()
+                    } else {
+                        accuracy.is_some_and(|value| {
+                            value.is_finite()
+                                && (value - correct as f64 / total as f64).abs() < 1e-12
+                        })
+                    }),
+                "External comparison {label} metric does not match its counts"
+            );
+        }
+    }
+    let compare = |left: Option<f64>, right: Option<f64>| match (left, right) {
+        (Some(left), Some(right)) => left >= right,
+        (None, None) => true,
+        _ => false,
+    };
+    let no_regression = metric(candidate, "exact_target_accuracy")?
+        >= metric(baseline, "exact_target_accuracy")?
+        && metric(candidate, "byte_token_accuracy")? >= metric(baseline, "byte_token_accuracy")?
+        && compare(
+            optional_metric(candidate, "tool_call_target_accuracy")?,
+            optional_metric(baseline, "tool_call_target_accuracy")?,
+        )
+        && ["praxis_action", "noesis_candidate", "noesis_control"]
+            .into_iter()
+            .all(|label| {
+                compare(
+                    candidate[label]["accuracy"].as_f64(),
+                    baseline[label]["accuracy"].as_f64(),
+                )
+            });
+    let improved = metric(candidate, "exact_target_accuracy")?
+        > metric(baseline, "exact_target_accuracy")?
+        || metric(candidate, "byte_token_accuracy")? > metric(baseline, "byte_token_accuracy")?;
+    ensure!(
+        report["no_regression_passed"].as_bool() == Some(no_regression)
+            && report["improvement_passed"].as_bool() == Some(no_regression && improved),
+        "External comparison outcome does not match recomputed metrics"
+    );
+    let verify_delta = |field: &str, left: Option<f64>, right: Option<f64>| -> Result<()> {
+        let reported_value = report
+            .get(field)
+            .ok_or_else(|| anyhow!("External comparison delta {field} is missing"))?;
+        let expected = left.zip(right).map(|(left, right)| left - right);
+        let reported = if reported_value.is_null() {
+            None
+        } else {
+            Some(
+                reported_value
+                    .as_f64()
+                    .ok_or_else(|| anyhow!("External comparison delta {field} is not numeric"))?,
+            )
+        };
+        ensure!(
+            match (reported, expected) {
+                (Some(reported), Some(expected)) => {
+                    reported.is_finite() && (reported - expected).abs() < 1e-12
+                }
+                (None, None) => true,
+                _ => false,
+            },
+            "External comparison delta {field} does not match candidate metrics"
+        );
+        Ok(())
+    };
+    verify_delta(
+        "exact_target_accuracy_delta",
+        Some(metric(candidate, "exact_target_accuracy")?),
+        Some(metric(baseline, "exact_target_accuracy")?),
+    )?;
+    verify_delta(
+        "byte_token_accuracy_delta",
+        Some(metric(candidate, "byte_token_accuracy")?),
+        Some(metric(baseline, "byte_token_accuracy")?),
+    )?;
+    verify_delta(
+        "tool_call_accuracy_delta",
+        optional_metric(candidate, "tool_call_target_accuracy")?,
+        optional_metric(baseline, "tool_call_target_accuracy")?,
+    )?;
+    Ok((
+        candidate_artifact,
+        baseline_artifact,
+        dataset_sha,
+        split_sha,
+        evaluator_sha,
+        "cpu".into(),
+        no_regression && improved,
     ))
 }
 
@@ -1172,8 +1432,8 @@ impl Store {
         Ok(row)
     }
 
-    /// Record a same-runtime joint developer no-regression comparison against
-    /// an exact registered baseline. This receipt never approves promotion.
+    /// Record a same-runtime or external-suite joint developer comparison
+    /// against an exact registered baseline. The receipt never approves promotion.
     pub fn record_joint_developer_evaluation(
         &self,
         candidate_id: &str,
@@ -3860,6 +4120,166 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    fn joint_external_comparison_report(candidate_sha: &str, baseline_sha: &str) -> Vec<u8> {
+        let metrics = |artifact_sha: &str, exact: u64, bytes: u64| {
+            json!({
+                "artifact_sha256":artifact_sha,
+                "artifact_train_dataset_sha256":"d".repeat(64),
+                "artifact_validation_dataset_sha256":"e".repeat(64),
+                "artifact_declared_test_dataset_sha256":"f".repeat(64),
+                "episodes":1,
+                "repository_groups":1,
+                "turns":2,
+                "generated_target_matches":exact,
+                "exact_target_accuracy":exact as f64 / 2.0,
+                "byte_token_matches":bytes,
+                "byte_token_count":2,
+                "byte_token_accuracy":bytes as f64 / 2.0,
+                "tool_call_target_matches":0,
+                "tool_call_targets":0,
+                "tool_call_target_accuracy":null,
+                "praxis_action":{"correct":1,"total":1,"accuracy":1.0},
+                "noesis_candidate":{"correct":1,"total":1,"accuracy":1.0},
+                "noesis_control":{"correct":1,"total":1,"accuracy":1.0},
+                "generated_byte_tokens":2,
+                "load_and_inference_wall_time_ms":2,
+                "inference_wall_time_ms":1,
+                "process_peak_rss_kib":null
+            })
+        };
+        serde_json::to_vec(&json!({
+            "format_version":1,
+            "evaluation_kind":"joint_developer_external_suite_candidate_vs_baseline",
+            "independent_evaluation":false,
+            "suite_input_mode":"separately_supplied_external_dataset_and_manifest",
+            "provenance_status":"caller_supplied_claims",
+            "trust_limit":"fixture report; no independence proof",
+            "evaluator_sha256":"a".repeat(64),
+            "device":"cpu",
+            "suite_manifest_sha256":"b".repeat(64),
+            "suite_dataset_sha256":"c".repeat(64),
+            "suite_id":"external.fixture",
+            "suite_revision":"1",
+            "suite_publisher":"fixture-publisher",
+            "suite_source_sha256":"9".repeat(64),
+            "suite_license":"CC0",
+            "suite_episodes":1,
+            "suite_repository_groups":1,
+            "exact_target_accuracy_delta":0.5,
+            "byte_token_accuracy_delta":0.5,
+            "tool_call_accuracy_delta":null,
+            "generated_byte_tokens_delta":0,
+            "load_and_inference_wall_time_ms_delta":0,
+            "inference_wall_time_ms_delta":0,
+            "process_peak_rss_kib_delta":null,
+            "no_regression_passed":true,
+            "improvement_passed":true,
+            "candidate":metrics(candidate_sha, 2, 2),
+            "baseline":metrics(baseline_sha, 1, 1)
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn external_joint_evaluation_receipt_is_persisted_and_can_gate_explicit_selection() {
+        let (artifact_root, runner_root) = joint_candidate_fixture_roots();
+        let (store, runner_sha256) = joint_candidate_store(&runner_root);
+        let baseline_job = completed_joint_developer_job(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+        );
+        let baseline = store
+            .register_native_candidate(&baseline_job, &artifact_root)
+            .unwrap();
+        let candidate_job = completed_joint_developer_job_with_seed(
+            &store,
+            &artifact_root,
+            &runner_sha256,
+            "joint",
+            JOINT_INPUT_SCHEMA_ID,
+            false,
+            30,
+            Vec::new(),
+        );
+        let candidate = store
+            .register_native_candidate(&candidate_job, &artifact_root)
+            .unwrap();
+        let mut no_improvement: serde_json::Value =
+            serde_json::from_slice(&joint_external_comparison_report(
+                &candidate.artifact_sha256,
+                &baseline.artifact_sha256,
+            ))
+            .unwrap();
+        no_improvement["candidate"] = no_improvement["baseline"].clone();
+        no_improvement["candidate"]["artifact_sha256"] = json!(candidate.artifact_sha256.clone());
+        no_improvement["exact_target_accuracy_delta"] = json!(0.0);
+        no_improvement["byte_token_accuracy_delta"] = json!(0.0);
+        no_improvement["improvement_passed"] = json!(false);
+        let rejected = store
+            .record_joint_developer_evaluation(
+                &candidate.id,
+                &baseline.id,
+                &serde_json::to_vec(&no_improvement).unwrap(),
+            )
+            .unwrap();
+        assert!(!rejected.passed);
+        assert!(store
+            .select_joint_developer_candidate(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                &rejected.id,
+                0,
+                true,
+                &artifact_root,
+            )
+            .is_err());
+        let report =
+            joint_external_comparison_report(&candidate.artifact_sha256, &baseline.artifact_sha256);
+        let receipt = store
+            .record_joint_developer_evaluation(&candidate.id, &baseline.id, &report)
+            .unwrap();
+        assert!(receipt.passed);
+        assert!(!receipt.independent_evaluation);
+        assert_eq!(receipt.dataset_sha256, "c".repeat(64));
+        assert_eq!(
+            store
+                .joint_developer_evaluation_report(&receipt.id)
+                .unwrap(),
+            report
+        );
+
+        let selection = store
+            .select_joint_developer_candidate(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                &receipt.id,
+                0,
+                true,
+                &artifact_root,
+            )
+            .unwrap();
+        assert_eq!(selection.candidate_id, candidate.id);
+        assert_eq!(selection.revision, 1);
+        assert!(store
+            .select_joint_developer_candidate(
+                &candidate.id,
+                candidate.version,
+                &candidate.artifact_sha256,
+                &receipt.id,
+                1,
+                false,
+                &artifact_root,
+            )
+            .is_err());
+        let _ = std::fs::remove_dir_all(artifact_root.parent().unwrap());
     }
 
     #[test]
