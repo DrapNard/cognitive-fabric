@@ -1551,6 +1551,33 @@ impl Store {
         Ok(receipt)
     }
 
+    /// Return an immutable comparison for exact candidate/baseline and
+    /// evaluator/suite pins so background retries do not repeat completed work.
+    pub fn joint_developer_evaluation_for_pins(
+        &self,
+        candidate_id: &str,
+        baseline_candidate_id: &str,
+        evaluator_sha256: &str,
+        dataset_sha256: &str,
+        suite_manifest_sha256: &str,
+    ) -> Result<Option<JointDeveloperEvaluationReceipt>> {
+        crate::security::authorize("human-cli", "model.select")?;
+        Uuid::parse_str(candidate_id)?;
+        Uuid::parse_str(baseline_candidate_id)?;
+        let db = self.lock()?;
+        let evaluation_id: Option<String> = db
+            .query_row(
+                "SELECT id FROM joint_developer_candidate_evaluation_receipts WHERE candidate_id=?1 AND baseline_candidate_id=?2 AND evaluator_sha256=?3 AND dataset_sha256=?4 AND split_manifest_sha256=?5 ORDER BY created DESC,id DESC LIMIT 1",
+                params![candidate_id, baseline_candidate_id, evaluator_sha256, dataset_sha256, suite_manifest_sha256],
+                |row| row.get(0),
+            )
+            .optional()?;
+        drop(db);
+        evaluation_id
+            .map(|id| self.joint_developer_evaluation_receipt(&id))
+            .transpose()
+    }
+
     pub fn joint_developer_evaluation_report(&self, evaluation_id: &str) -> Result<Vec<u8>> {
         let receipt = self.joint_developer_evaluation_receipt(evaluation_id)?;
         let db = self.lock()?;
@@ -4248,6 +4275,30 @@ mod tests {
         assert!(receipt.passed);
         assert!(!receipt.independent_evaluation);
         assert_eq!(receipt.dataset_sha256, "c".repeat(64));
+        assert_eq!(
+            store
+                .joint_developer_evaluation_for_pins(
+                    &candidate.id,
+                    &baseline.id,
+                    &receipt.evaluator_sha256,
+                    &receipt.dataset_sha256,
+                    &receipt.split_manifest_sha256,
+                )
+                .unwrap()
+                .unwrap()
+                .id,
+            receipt.id
+        );
+        assert!(store
+            .joint_developer_evaluation_for_pins(
+                &candidate.id,
+                &baseline.id,
+                &"d".repeat(64),
+                &receipt.dataset_sha256,
+                &receipt.split_manifest_sha256,
+            )
+            .unwrap()
+            .is_none());
         assert_eq!(
             store
                 .joint_developer_evaluation_report(&receipt.id)

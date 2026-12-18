@@ -13,7 +13,7 @@ use std::{
     fs,
     io::Read,
     os::unix::{
-        fs::{DirBuilderExt, OpenOptionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -331,6 +331,187 @@ fn run_episode_assembler_once(
         "elapsed_ms": output.elapsed.as_millis(),
         "permissions_granted": false,
         "training_started": false
+    }))
+}
+
+fn run_joint_developer_candidate_evaluation_once(
+    store: &Store,
+    cfg: &Config,
+    evaluator: &Path,
+    evaluator_sha256: &str,
+    baseline_candidate_id: &str,
+    test_suite: &Path,
+    test_suite_sha256: &str,
+    suite_manifest: &Path,
+    suite_manifest_sha256: &str,
+) -> Result<Value> {
+    ensure!(
+        evaluator_sha256.len() == 64
+            && evaluator_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit()),
+        "Joint developer evaluator pin must be a SHA-256 digest"
+    );
+    uuid::Uuid::parse_str(baseline_candidate_id)?;
+    let baseline_selection =
+        store.native_candidate_selection_current("developer.agent", "expert")?;
+    if let Some(selection) = baseline_selection {
+        ensure!(
+            selection.candidate_id == baseline_candidate_id,
+            "Joint developer evaluation baseline must be the exact current selection"
+        );
+    }
+    let (baseline, baseline_artifact) = store
+        .native_candidate_bundle(baseline_candidate_id, &cfg.home.join("training-artifacts"))?;
+    ensure!(
+        baseline.capability == "developer.agent" && baseline.role == "expert",
+        "Joint developer evaluation baseline has an unsupported identity"
+    );
+    let evaluator_path = pin_episode_assembler_file(
+        cfg,
+        evaluator,
+        evaluator_sha256,
+        "joint-developer-evaluators",
+        cogfabric::store::training_jobs::MAX_TRAINER_BINARY_BYTES,
+        0o500,
+    )?;
+    let evaluator_bytes = security::read_regular_bytes(
+        &evaluator_path,
+        cogfabric::store::training_jobs::MAX_TRAINER_BINARY_BYTES,
+    )?;
+    ensure!(
+        evaluator_bytes.starts_with(b"\x7fELF"),
+        "Pinned joint developer evaluator must be a native ELF executable"
+    );
+    let suite_bytes = security::read_regular_bytes(test_suite, 256 * 1024 * 1024)?;
+    let suite_manifest_bytes = security::read_regular_bytes(suite_manifest, 16 * 1024 * 1024)?;
+    ensure!(
+        store::sha256(&suite_bytes) == test_suite_sha256
+            && store::sha256(&suite_manifest_bytes) == suite_manifest_sha256,
+        "External joint developer evaluation suite does not match its SHA-256 pins"
+    );
+
+    let candidates = store.native_model_candidates()?;
+    for candidate in candidates.into_iter().filter(|candidate| {
+        candidate.capability == "developer.agent"
+            && candidate.role == "expert"
+            && candidate.id != baseline_candidate_id
+    }) {
+        if store
+            .joint_developer_evaluation_for_pins(
+                &candidate.id,
+                baseline_candidate_id,
+                evaluator_sha256,
+                test_suite_sha256,
+                suite_manifest_sha256,
+            )?
+            .is_some()
+        {
+            continue;
+        }
+        if store.native_candidate_disposition(&candidate.id)?.is_some() {
+            continue;
+        }
+        let (candidate, candidate_artifact) =
+            store.native_candidate_bundle(&candidate.id, &cfg.home.join("training-artifacts"))?;
+        let root = cfg.home.join("joint-developer-evaluation-runs");
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) => ensure!(
+                metadata.is_dir()
+                    && !metadata.file_type().is_symlink()
+                    && metadata.uid() == unsafe { libc::geteuid() },
+                "Joint developer evaluation run root must be a real user-owned directory"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::DirBuilder::new().mode(0o700).create(&root)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        let run_path = root.join(uuid::Uuid::new_v4().to_string());
+        fs::DirBuilder::new().mode(0o700).create(&run_path)?;
+        let _run_directory = PraxisEvaluationRunDirectory(run_path.clone());
+        let paths = [
+            run_path.join("candidate.artifact"),
+            run_path.join("baseline.artifact"),
+            run_path.join("external-test.json"),
+            run_path.join("external-suite-manifest.json"),
+        ];
+        for (path, bytes) in [
+            (&paths[0], candidate_artifact.as_slice()),
+            (&paths[1], baseline_artifact.as_slice()),
+            (&paths[2], suite_bytes.as_slice()),
+            (&paths[3], suite_manifest_bytes.as_slice()),
+        ] {
+            write_new_private_file(path, bytes, 0o400)?;
+        }
+        let report_path = run_path.join("evaluation-report.json");
+        let args = [
+            "--artifact".to_owned(),
+            paths[0].display().to_string(),
+            "--artifact-sha256".to_owned(),
+            candidate.artifact_sha256.clone(),
+            "--baseline-artifact".to_owned(),
+            paths[1].display().to_string(),
+            "--baseline-artifact-sha256".to_owned(),
+            baseline.artifact_sha256.clone(),
+            "--test-dataset".to_owned(),
+            paths[2].display().to_string(),
+            "--test-dataset-sha256".to_owned(),
+            test_suite_sha256.to_owned(),
+            "--suite-manifest".to_owned(),
+            paths[3].display().to_string(),
+            "--suite-manifest-sha256".to_owned(),
+            suite_manifest_sha256.to_owned(),
+            "--report".to_owned(),
+            report_path.display().to_string(),
+        ];
+        let borrowed_args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let run = run_bounded_evaluator_process_with_file_limit(
+            &evaluator_path,
+            &borrowed_args,
+            &cfg.home,
+            64 * 1024 * 1024,
+        )?;
+        ensure!(
+            run.status.success(),
+            "Joint developer evaluator exited unsuccessfully: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let report_bytes = security::read_regular_bytes(
+            &report_path,
+            cogfabric::store::native_candidates::MAX_NATIVE_EVALUATION_REPORT_BYTES,
+        )?;
+        validate_joint_developer_evaluator_binding(&report_bytes, &evaluator_bytes)?;
+        let receipt = store.record_joint_developer_evaluation(
+            &candidate.id,
+            baseline_candidate_id,
+            &report_bytes,
+        )?;
+        return Ok(json!({
+            "status":"recorded",
+            "evaluation_id":receipt.id,
+            "candidate_id":receipt.candidate_id,
+            "baseline_candidate_id":receipt.baseline_candidate_id,
+            "passed":receipt.passed,
+            "independent_evaluation":receipt.independent_evaluation,
+            "dataset_sha256":receipt.dataset_sha256,
+            "suite_manifest_sha256":receipt.split_manifest_sha256,
+            "evaluator_sha256":receipt.evaluator_sha256,
+            "report_sha256":receipt.report_sha256,
+            "elapsed_ms":run.elapsed.as_millis(),
+            "candidate_selection_performed":false,
+            "permissions_granted":false,
+        }));
+    }
+    Ok(json!({
+        "status":"idle",
+        "reason":"no_unevaluated_candidate_for_baseline",
+        "baseline_candidate_id":baseline_candidate_id,
+        "dataset_sha256":test_suite_sha256,
+        "suite_manifest_sha256":suite_manifest_sha256,
+        "candidate_selection_performed":false,
+        "permissions_granted":false,
     }))
 }
 
@@ -2069,6 +2250,119 @@ enum Command {
         evolution_episode_train_fraction: f64,
         #[arg(long, default_value_t = 0.1, requires = "continuous_evolution")]
         evolution_episode_validation_fraction: f64,
+        /// Compare inactive developer candidates using a pinned external held-out suite.
+        #[arg(
+            long,
+            requires_all = [
+                "continuous_evolution",
+                "evolution_joint_developer_evaluator_sha256",
+                "evolution_joint_developer_baseline_candidate_id",
+                "evolution_joint_developer_test_suite",
+                "evolution_joint_developer_test_suite_sha256",
+                "evolution_joint_developer_suite_manifest",
+                "evolution_joint_developer_suite_manifest_sha256",
+                "evolution_approve_joint_developer_evaluation"
+            ]
+        )]
+        evolution_joint_developer_evaluator: Option<PathBuf>,
+        #[arg(
+            long,
+            requires_all = [
+                "continuous_evolution",
+                "evolution_joint_developer_evaluator",
+                "evolution_joint_developer_baseline_candidate_id",
+                "evolution_joint_developer_test_suite",
+                "evolution_joint_developer_test_suite_sha256",
+                "evolution_joint_developer_suite_manifest",
+                "evolution_joint_developer_suite_manifest_sha256",
+                "evolution_approve_joint_developer_evaluation"
+            ]
+        )]
+        evolution_joint_developer_evaluator_sha256: Option<String>,
+        #[arg(
+            long,
+            requires_all = [
+                "continuous_evolution",
+                "evolution_joint_developer_evaluator",
+                "evolution_joint_developer_evaluator_sha256",
+                "evolution_joint_developer_test_suite",
+                "evolution_joint_developer_test_suite_sha256",
+                "evolution_joint_developer_suite_manifest",
+                "evolution_joint_developer_suite_manifest_sha256",
+                "evolution_approve_joint_developer_evaluation"
+            ]
+        )]
+        evolution_joint_developer_baseline_candidate_id: Option<String>,
+        #[arg(
+            long,
+            requires_all = [
+                "continuous_evolution",
+                "evolution_joint_developer_evaluator",
+                "evolution_joint_developer_evaluator_sha256",
+                "evolution_joint_developer_baseline_candidate_id",
+                "evolution_joint_developer_test_suite_sha256",
+                "evolution_joint_developer_suite_manifest",
+                "evolution_joint_developer_suite_manifest_sha256",
+                "evolution_approve_joint_developer_evaluation"
+            ]
+        )]
+        evolution_joint_developer_test_suite: Option<PathBuf>,
+        #[arg(
+            long,
+            requires_all = [
+                "continuous_evolution",
+                "evolution_joint_developer_evaluator",
+                "evolution_joint_developer_evaluator_sha256",
+                "evolution_joint_developer_baseline_candidate_id",
+                "evolution_joint_developer_test_suite",
+                "evolution_joint_developer_suite_manifest",
+                "evolution_joint_developer_suite_manifest_sha256",
+                "evolution_approve_joint_developer_evaluation"
+            ]
+        )]
+        evolution_joint_developer_test_suite_sha256: Option<String>,
+        #[arg(
+            long,
+            requires_all = [
+                "continuous_evolution",
+                "evolution_joint_developer_evaluator",
+                "evolution_joint_developer_evaluator_sha256",
+                "evolution_joint_developer_baseline_candidate_id",
+                "evolution_joint_developer_test_suite",
+                "evolution_joint_developer_test_suite_sha256",
+                "evolution_joint_developer_suite_manifest_sha256",
+                "evolution_approve_joint_developer_evaluation"
+            ]
+        )]
+        evolution_joint_developer_suite_manifest: Option<PathBuf>,
+        #[arg(
+            long,
+            requires_all = [
+                "continuous_evolution",
+                "evolution_joint_developer_evaluator",
+                "evolution_joint_developer_evaluator_sha256",
+                "evolution_joint_developer_baseline_candidate_id",
+                "evolution_joint_developer_test_suite",
+                "evolution_joint_developer_test_suite_sha256",
+                "evolution_joint_developer_suite_manifest",
+                "evolution_approve_joint_developer_evaluation"
+            ]
+        )]
+        evolution_joint_developer_suite_manifest_sha256: Option<String>,
+        #[arg(
+            long,
+            requires_all = [
+                "continuous_evolution",
+                "evolution_joint_developer_evaluator",
+                "evolution_joint_developer_evaluator_sha256",
+                "evolution_joint_developer_baseline_candidate_id",
+                "evolution_joint_developer_test_suite",
+                "evolution_joint_developer_test_suite_sha256",
+                "evolution_joint_developer_suite_manifest",
+                "evolution_joint_developer_suite_manifest_sha256"
+            ]
+        )]
+        evolution_approve_joint_developer_evaluation: bool,
     },
     ServiceStatus,
     Modules {
@@ -2403,6 +2697,113 @@ enum EvolutionAction {
         auto_training_profile: Option<PathBuf>,
         #[arg(long, requires = "auto_training_profile")]
         auto_training_profile_sha256: Option<String>,
+        /// Automatically compare one inactive developer candidate against this exact baseline.
+        #[arg(
+            long,
+            requires_all = [
+                "joint_developer_evaluator_sha256",
+                "joint_developer_baseline_candidate_id",
+                "joint_developer_test_suite",
+                "joint_developer_test_suite_sha256",
+                "joint_developer_suite_manifest",
+                "joint_developer_suite_manifest_sha256",
+                "approve_joint_developer_evaluation"
+            ]
+        )]
+        joint_developer_evaluator: Option<PathBuf>,
+        #[arg(
+            long,
+            requires_all = [
+                "joint_developer_evaluator",
+                "joint_developer_baseline_candidate_id",
+                "joint_developer_test_suite",
+                "joint_developer_test_suite_sha256",
+                "joint_developer_suite_manifest",
+                "joint_developer_suite_manifest_sha256",
+                "approve_joint_developer_evaluation"
+            ]
+        )]
+        joint_developer_evaluator_sha256: Option<String>,
+        #[arg(
+            long,
+            requires_all = [
+                "joint_developer_evaluator",
+                "joint_developer_evaluator_sha256",
+                "joint_developer_test_suite",
+                "joint_developer_test_suite_sha256",
+                "joint_developer_suite_manifest",
+                "joint_developer_suite_manifest_sha256",
+                "approve_joint_developer_evaluation"
+            ]
+        )]
+        joint_developer_baseline_candidate_id: Option<String>,
+        /// External held-out comparison suite and exact byte pins used by the evaluator.
+        #[arg(
+            long,
+            requires_all = [
+                "joint_developer_evaluator",
+                "joint_developer_evaluator_sha256",
+                "joint_developer_baseline_candidate_id",
+                "joint_developer_test_suite_sha256",
+                "joint_developer_suite_manifest",
+                "joint_developer_suite_manifest_sha256",
+                "approve_joint_developer_evaluation"
+            ]
+        )]
+        joint_developer_test_suite: Option<PathBuf>,
+        #[arg(
+            long,
+            requires_all = [
+                "joint_developer_evaluator",
+                "joint_developer_evaluator_sha256",
+                "joint_developer_baseline_candidate_id",
+                "joint_developer_test_suite",
+                "joint_developer_suite_manifest",
+                "joint_developer_suite_manifest_sha256",
+                "approve_joint_developer_evaluation"
+            ]
+        )]
+        joint_developer_test_suite_sha256: Option<String>,
+        #[arg(
+            long,
+            requires_all = [
+                "joint_developer_evaluator",
+                "joint_developer_evaluator_sha256",
+                "joint_developer_baseline_candidate_id",
+                "joint_developer_test_suite",
+                "joint_developer_test_suite_sha256",
+                "joint_developer_suite_manifest_sha256",
+                "approve_joint_developer_evaluation"
+            ]
+        )]
+        joint_developer_suite_manifest: Option<PathBuf>,
+        #[arg(
+            long,
+            requires_all = [
+                "joint_developer_evaluator",
+                "joint_developer_evaluator_sha256",
+                "joint_developer_baseline_candidate_id",
+                "joint_developer_test_suite",
+                "joint_developer_test_suite_sha256",
+                "joint_developer_suite_manifest",
+                "approve_joint_developer_evaluation"
+            ]
+        )]
+        joint_developer_suite_manifest_sha256: Option<String>,
+        /// Explicitly approve recording bounded candidate-versus-baseline comparison receipts.
+        #[arg(
+            long,
+            requires_all = [
+                "joint_developer_evaluator",
+                "joint_developer_evaluator_sha256",
+                "joint_developer_baseline_candidate_id",
+                "joint_developer_test_suite",
+                "joint_developer_test_suite_sha256",
+                "joint_developer_suite_manifest",
+                "joint_developer_suite_manifest_sha256"
+            ]
+        )]
+        approve_joint_developer_evaluation: bool,
         /// Explicitly approve this process to consume already approved acquisition jobs.
         #[arg(long)]
         approve_acquisition: bool,
@@ -2598,6 +2999,101 @@ mod public_source_discovery_cli_tests {
                             approve_training: false,
                             ..
                         }
+                    }
+                ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn continuous_candidate_evaluation_requires_external_suite_pins_and_approval() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let evaluator_sha = "a".repeat(64);
+                let dataset_sha = "b".repeat(64);
+                let manifest_sha = "c".repeat(64);
+                let baseline = uuid::Uuid::new_v4().to_string();
+                let incomplete = Cli::try_parse_from([
+                    "cogfabric",
+                    "evolution",
+                    "continuous-worker",
+                    "--joint-developer-evaluator",
+                    "evaluator",
+                    "--joint-developer-evaluator-sha256",
+                    &evaluator_sha,
+                    "--joint-developer-baseline-candidate-id",
+                    &baseline,
+                    "--approve-joint-developer-evaluation",
+                ]);
+                assert!(incomplete.is_err());
+
+                let complete = Cli::try_parse_from([
+                    "cogfabric",
+                    "evolution",
+                    "continuous-worker",
+                    "--joint-developer-evaluator",
+                    "evaluator",
+                    "--joint-developer-evaluator-sha256",
+                    &evaluator_sha,
+                    "--joint-developer-baseline-candidate-id",
+                    &baseline,
+                    "--joint-developer-test-suite",
+                    "held-out.json",
+                    "--joint-developer-test-suite-sha256",
+                    &dataset_sha,
+                    "--joint-developer-suite-manifest",
+                    "suite-manifest.json",
+                    "--joint-developer-suite-manifest-sha256",
+                    &manifest_sha,
+                    "--approve-joint-developer-evaluation",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    complete.command,
+                    Command::Evolution {
+                        action: EvolutionAction::ContinuousWorker {
+                            approve_joint_developer_evaluation: true,
+                            joint_developer_test_suite: Some(_),
+                            joint_developer_suite_manifest: Some(_),
+                            ..
+                        }
+                    }
+                ));
+
+                let serve = Cli::try_parse_from([
+                    "cogfabric",
+                    "serve",
+                    "--continuous-evolution",
+                    "--evolution-approve-acquisition",
+                    "--evolution-approve-training",
+                    "--evolution-joint-developer-evaluator",
+                    "evaluator",
+                    "--evolution-joint-developer-evaluator-sha256",
+                    &evaluator_sha,
+                    "--evolution-joint-developer-baseline-candidate-id",
+                    &baseline,
+                    "--evolution-joint-developer-test-suite",
+                    "held-out.json",
+                    "--evolution-joint-developer-test-suite-sha256",
+                    &dataset_sha,
+                    "--evolution-joint-developer-suite-manifest",
+                    "suite-manifest.json",
+                    "--evolution-joint-developer-suite-manifest-sha256",
+                    &manifest_sha,
+                    "--evolution-approve-joint-developer-evaluation",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    serve.command,
+                    Command::Serve {
+                        continuous_evolution: true,
+                        evolution_approve_joint_developer_evaluation: true,
+                        evolution_joint_developer_test_suite: Some(_),
+                        evolution_joint_developer_suite_manifest: Some(_),
+                        ..
                     }
                 ));
             })
@@ -10416,6 +10912,7 @@ async fn run_continuous_evolution_worker(
         usize,
     )>,
     episode_assembler: Option<(&Path, &str, &Path, &str, u64, f64, f64)>,
+    joint_developer_evaluator: Option<(&Path, &str, &str, &Path, &str, &Path, &str)>,
 ) -> Result<Value> {
     anyhow::ensure!(
         (250..=60_000).contains(&poll_interval_ms),
@@ -10453,6 +10950,7 @@ async fn run_continuous_evolution_worker(
     let mut training_reports = Vec::new();
     let mut auto_training_reports = Vec::new();
     let mut episode_assembly_reports = Vec::new();
+    let mut joint_developer_evaluation_reports = Vec::new();
     loop {
         let episode_assembly = if let Some((
             binary,
@@ -10505,6 +11003,48 @@ async fn run_continuous_evolution_worker(
         );
         let acquisition = acquisition.context("Continuous acquisition worker failed")?;
         let training = training.context("Continuous training worker failed")?;
+        let candidate_evaluation = if let Some((
+            evaluator,
+            evaluator_sha256,
+            baseline_id,
+            test_suite,
+            test_suite_sha256,
+            suite_manifest,
+            suite_manifest_sha256,
+        )) = joint_developer_evaluator
+        {
+            let database_path = cfg.db();
+            let maximum_database_bytes = cfg.max_database_bytes;
+            let cfg = (*cfg).clone();
+            let evaluator = evaluator.to_path_buf();
+            let evaluator_sha256 = evaluator_sha256.to_owned();
+            let baseline_id = baseline_id.to_owned();
+            let test_suite = test_suite.to_path_buf();
+            let test_suite_sha256 = test_suite_sha256.to_owned();
+            let suite_manifest = suite_manifest.to_path_buf();
+            let suite_manifest_sha256 = suite_manifest_sha256.to_owned();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    let store =
+                        Store::open_existing_with_limit(&database_path, maximum_database_bytes)?;
+                    run_joint_developer_candidate_evaluation_once(
+                        &store,
+                        &cfg,
+                        &evaluator,
+                        &evaluator_sha256,
+                        &baseline_id,
+                        &test_suite,
+                        &test_suite_sha256,
+                        &suite_manifest,
+                        &suite_manifest_sha256,
+                    )
+                })
+                .await
+                .context("Joint developer evaluation worker panicked")??,
+            )
+        } else {
+            None
+        };
         ticks = ticks.saturating_add(1);
         acquisition_attempted = acquisition_attempted.saturating_add(
             acquisition
@@ -10549,6 +11089,11 @@ async fn run_continuous_evolution_worker(
                 auto_training_reports.push(report);
             }
         }
+        if let Some(report) = candidate_evaluation {
+            if joint_developer_evaluation_reports.len() < 256 {
+                joint_developer_evaluation_reports.push(report);
+            }
+        }
         if acquisition_reports.len() < 256 {
             acquisition_reports.push(acquisition);
         }
@@ -10574,6 +11119,7 @@ async fn run_continuous_evolution_worker(
                 "training_reports": training_reports,
                 "auto_training_reports": auto_training_reports,
                 "episode_assembly_reports": episode_assembly_reports,
+                "joint_developer_evaluation_reports": joint_developer_evaluation_reports,
                 "inference_demand_directory": store.training_demand_directory(),
                 "candidate_activation_performed": false,
                 "permissions_granted": false,
@@ -10597,6 +11143,7 @@ async fn run_continuous_evolution_worker(
                     "training_reports": training_reports,
                     "auto_training_reports": auto_training_reports,
                     "episode_assembly_reports": episode_assembly_reports,
+                    "joint_developer_evaluation_reports": joint_developer_evaluation_reports,
                     "inference_demand_directory": store.training_demand_directory(),
                     "candidate_activation_performed": false,
                     "permissions_granted": false,
@@ -10956,6 +11503,14 @@ async fn run_cli() -> Result<()> {
                 scan_limit,
                 auto_training_profile,
                 auto_training_profile_sha256,
+                joint_developer_evaluator,
+                joint_developer_evaluator_sha256,
+                joint_developer_baseline_candidate_id,
+                joint_developer_test_suite,
+                joint_developer_test_suite_sha256,
+                joint_developer_suite_manifest,
+                joint_developer_suite_manifest_sha256,
+                approve_joint_developer_evaluation,
                 approve_acquisition,
                 approve_training,
                 episode_assembler,
@@ -10976,6 +11531,10 @@ async fn run_cli() -> Result<()> {
         anyhow::ensure!(
             episode_assembler.is_none() || *approve_episode_assembly,
             "Store-backed episode assembly requires explicit --approve-episode-assembly"
+        );
+        anyhow::ensure!(
+            joint_developer_evaluator.is_none() || *approve_joint_developer_evaluation,
+            "Joint developer candidate evaluation requires explicit --approve-joint-developer-evaluation"
         );
         anyhow::ensure!(
             (1..=256).contains(scan_limit),
@@ -11013,6 +11572,37 @@ async fn run_cli() -> Result<()> {
                 "Episode assembly requires binary and template paths with SHA-256 pins"
             ),
         };
+        let candidate_evaluator = match (
+            joint_developer_evaluator,
+            joint_developer_evaluator_sha256,
+            joint_developer_baseline_candidate_id,
+            joint_developer_test_suite,
+            joint_developer_test_suite_sha256,
+            joint_developer_suite_manifest,
+            joint_developer_suite_manifest_sha256,
+        ) {
+            (
+                Some(binary),
+                Some(binary_sha),
+                Some(baseline_id),
+                Some(test_suite),
+                Some(test_suite_sha256),
+                Some(suite_manifest),
+                Some(suite_manifest_sha256),
+            ) => Some((
+                binary.as_path(),
+                binary_sha.as_str(),
+                baseline_id.as_str(),
+                test_suite.as_path(),
+                test_suite_sha256.as_str(),
+                suite_manifest.as_path(),
+                suite_manifest_sha256.as_str(),
+            )),
+            (None, None, None, None, None, None, None) => None,
+            _ => anyhow::bail!(
+                "Joint developer evaluation requires pinned evaluator and external suite inputs, plus an exact baseline candidate"
+            ),
+        };
         let cfg = Config::load(cli.home.clone(), cli.backend.clone())?;
         cfg.prepare()?;
         let store = Store::open_with_limit(&cfg.db(), cfg.max_database_bytes)?;
@@ -11028,6 +11618,7 @@ async fn run_cli() -> Result<()> {
                     .as_ref()
                     .map(|(profile, hash)| (profile, hash.as_str(), *scan_limit)),
                 assembler,
+                candidate_evaluator,
             )
             .await?,
             cli.json,
@@ -13763,6 +14354,14 @@ async fn run_cli() -> Result<()> {
             evolution_episode_seed,
             evolution_episode_train_fraction,
             evolution_episode_validation_fraction,
+            evolution_joint_developer_evaluator,
+            evolution_joint_developer_evaluator_sha256,
+            evolution_joint_developer_baseline_candidate_id,
+            evolution_joint_developer_test_suite,
+            evolution_joint_developer_test_suite_sha256,
+            evolution_joint_developer_suite_manifest,
+            evolution_joint_developer_suite_manifest_sha256,
+            evolution_approve_joint_developer_evaluation,
             ..
         } => {
             if continuous_evolution {
@@ -13774,6 +14373,11 @@ async fn run_cli() -> Result<()> {
                     evolution_episode_assembler.is_none()
                         || evolution_approve_episode_assembly,
                     "Serving with Store-backed episode assembly requires --evolution-approve-episode-assembly"
+                );
+                anyhow::ensure!(
+                    evolution_joint_developer_evaluator.is_none()
+                        || evolution_approve_joint_developer_evaluation,
+                    "Serving with joint developer evaluation requires --evolution-approve-joint-developer-evaluation"
                 );
                 anyhow::ensure!(
                     (1..=256).contains(&evolution_scan_limit),
@@ -13829,6 +14433,37 @@ async fn run_cli() -> Result<()> {
                         "Episode assembly requires binary and template paths with SHA-256 pins"
                     ),
                 };
+                let candidate_evaluator = match (
+                    evolution_joint_developer_evaluator,
+                    evolution_joint_developer_evaluator_sha256,
+                    evolution_joint_developer_baseline_candidate_id,
+                    evolution_joint_developer_test_suite,
+                    evolution_joint_developer_test_suite_sha256,
+                    evolution_joint_developer_suite_manifest,
+                    evolution_joint_developer_suite_manifest_sha256,
+                ) {
+                    (
+                        Some(binary),
+                        Some(binary_sha),
+                        Some(baseline_id),
+                        Some(test_suite),
+                        Some(test_suite_sha),
+                        Some(suite_manifest),
+                        Some(suite_manifest_sha),
+                    ) => Some((
+                        binary.clone(),
+                        binary_sha.clone(),
+                        baseline_id.clone(),
+                        test_suite.clone(),
+                        test_suite_sha.clone(),
+                        suite_manifest.clone(),
+                        suite_manifest_sha.clone(),
+                    )),
+                    (None, None, None, None, None, None, None) => None,
+                    _ => bail!(
+                        "Joint developer evaluation requires pinned evaluator and external suite inputs, plus an exact baseline candidate"
+                    ),
+                };
                 let worker_store = store.clone();
                 let worker_cfg = cfg.clone();
                 let worker_id = evolution_worker_id.clone();
@@ -13853,6 +14488,27 @@ async fn run_cli() -> Result<()> {
                             )
                         },
                     );
+                    let candidate_evaluator = candidate_evaluator.as_ref().map(
+                        |(
+                            binary,
+                            binary_sha,
+                            baseline,
+                            test_suite,
+                            test_suite_sha,
+                            manifest,
+                            manifest_sha,
+                        )| {
+                            (
+                                binary.as_path(),
+                                binary_sha.as_str(),
+                                baseline.as_str(),
+                                test_suite.as_path(),
+                                test_suite_sha.as_str(),
+                                manifest.as_path(),
+                                manifest_sha.as_str(),
+                            )
+                        },
+                    );
                     run_continuous_evolution_worker(
                         worker_store.as_ref(),
                         &worker_cfg,
@@ -13862,6 +14518,7 @@ async fn run_cli() -> Result<()> {
                         auto,
                         auto_training,
                         assembler,
+                        candidate_evaluator,
                     )
                     .await
                 };
@@ -16073,6 +16730,7 @@ mod continuous_evolution_serve_tests {
                 "evolution.serve.fixture",
                 250,
                 true,
+                None,
                 None,
                 None,
                 None,

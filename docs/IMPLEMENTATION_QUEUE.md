@@ -499,6 +499,19 @@ count, estimated weight bytes and configured budget.
 additional task families and test in-flight version pinning, replacement and
 rollback. Catalog presence alone must never authorize execution.
 
+The continuous worker can now compare one inactive developer candidate per
+tick with an operator-pinned external evaluator and held-out suite. Both
+`evolution continuous-worker` and `serve --continuous-evolution` require the
+exact candidate baseline, evaluator/dataset/manifest SHA-256 pins, and a
+separate evaluation approval. The worker privately stages inputs, invokes the
+existing bounded process runner, and persists the immutable comparison
+receipt; exact matching receipts are reused after retries. This does not
+select or load candidates. Evaluator/suite provenance is still caller supplied,
+receipts keep `independent_evaluation=false`, and automatic selection,
+hot-swap, rollback, and measurable competence gains remain open. The evaluator
+still runs with operator OS permissions; its wall/CPU/address-space/file bounds
+are not an OS filesystem or network sandbox.
+
 Evidence to advance: `src/registry.rs`, `src/gaps.rs`,
 `src/store/native_candidates.rs`, `src/store/noesis_pair_candidates.rs`, and
 `src/security.rs`.
