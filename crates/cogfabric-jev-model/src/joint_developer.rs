@@ -875,6 +875,7 @@ mod tests {
 
     #[cfg(feature = "cuda")]
     #[test]
+    #[ignore = "requires an explicitly requested physical CUDA device"]
     fn cuda_joint_developer_inference_executes_all_native_roles_and_decoder() {
         let device = Device::cuda(0);
         device.seed(41);
