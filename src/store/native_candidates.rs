@@ -5591,7 +5591,7 @@ mod tests {
         let store = std::sync::Arc::new(Store::in_memory().unwrap());
         let root = std::env::temp_dir().join(format!("graph-path-candidate-{}", Uuid::new_v4()));
         let runner_root = root.join("runners");
-        let artifact_root = root.join("artifacts");
+        let artifact_root = root.join("training-artifacts");
         std::fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)
@@ -5768,21 +5768,27 @@ mod tests {
             release: std::sync::Mutex::new(release_rx),
             used: std::sync::atomic::AtomicBool::new(false),
         });
-        let engine = crate::engine::Engine::new(crate::config::Config::default(), store.clone())
-            .with_registered_modular_noesis_candidates_with_selections(
-                [(
-                    cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver,
-                    (
-                        selected_candidate,
-                        selected_bundle,
-                        Some(selected.selection.clone()),
-                    ),
-                )]
-                .into(),
-                true,
-            )
-            .unwrap()
-            .with_graph_inference_test_gate(gate.clone());
+        let engine = crate::engine::Engine::new(
+            crate::config::Config {
+                home: root.clone(),
+                ..crate::config::Config::default()
+            },
+            store.clone(),
+        )
+        .with_registered_modular_noesis_candidates_with_selections(
+            [(
+                cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver,
+                (
+                    selected_candidate,
+                    selected_bundle,
+                    Some(selected.selection.clone()),
+                ),
+            )]
+            .into(),
+            true,
+        )
+        .unwrap()
+        .with_graph_inference_test_gate(gate.clone());
         let initial_residency = engine.native_model_residency_snapshot().unwrap();
         assert_eq!(initial_residency.registered_role_candidates, 2);
         assert_eq!(initial_residency.registered_noesis_pairs, 0);
@@ -5887,6 +5893,33 @@ mod tests {
         );
         assert_eq!(replacement_pin["payload"]["selection_id"], selected_v2.id);
 
+        let unloaded = engine
+            .unload_current_native_noesis_candidate(
+                "path.solve",
+                NoesisMechanism::Solver,
+                selected_v2.revision,
+                true,
+            )
+            .unwrap();
+        assert_eq!(unloaded.native_candidate, Some((replacement.id.clone(), 2)));
+        assert!(engine
+            .native_model_residency_snapshot()
+            .unwrap()
+            .resident_roles
+            .is_empty());
+        let cold_loaded_outcome = engine
+            .run(
+                r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
+                "research",
+            )
+            .await
+            .unwrap();
+        assert_eq!(cold_loaded_outcome.status, "completed");
+        assert_eq!(
+            trace_pin(&cold_loaded_outcome.task_id)["payload"]["candidate_id"],
+            replacement.id
+        );
+
         let rollback = store
             .rollback_native_candidate_selection(
                 "path.solve",
@@ -5897,26 +5930,6 @@ mod tests {
                 &artifact_root,
             )
             .unwrap();
-        let rollback_identity = engine
-            .reload_current_native_noesis_candidate(
-                "path.solve",
-                NoesisMechanism::Solver,
-                rollback.revision,
-                &artifact_root,
-                true,
-            )
-            .unwrap();
-        assert_eq!(
-            rollback_identity.native_candidate,
-            Some((candidate.id.clone(), 1))
-        );
-        let rollback_residency = engine.native_model_residency_snapshot().unwrap();
-        assert_eq!(rollback_residency.registered_role_candidates, 2);
-        assert_eq!(rollback_residency.resident_roles.len(), 1);
-        assert_eq!(
-            rollback_residency.resident_roles[0].native_candidate,
-            Some((candidate.id.clone(), 1))
-        );
         let rollback_outcome = engine
             .run(
                 r#"path:{"nodes":["a","b"],"edges":[["a","b"]],"start":"a","goal":"b"}"#,
@@ -5926,6 +5939,12 @@ mod tests {
             .unwrap();
         assert_eq!(rollback_outcome.status, "completed");
         let rollback_pin = trace_pin(&rollback_outcome.task_id);
+        let rollback_residency = engine.native_model_residency_snapshot().unwrap();
+        assert_eq!(rollback_residency.resident_roles.len(), 1);
+        assert_eq!(
+            rollback_residency.resident_roles[0].native_candidate,
+            Some((candidate.id.clone(), 1))
+        );
         assert_eq!(rollback_pin["payload"]["candidate_id"], candidate.id);
         assert_eq!(rollback_pin["payload"]["candidate_version"], 1);
         assert_eq!(

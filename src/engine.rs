@@ -16,6 +16,7 @@ use std::{path::Path, sync::Arc, time::Instant};
 
 const MAX_GRAPH_PATH_MIDTASK_EXPERT_DELEGATIONS: usize = 2;
 const MAX_GRAPH_PATH_EXPLORER_CYCLES_PER_DELEGATION: usize = 2;
+const MAX_NATIVE_NOESIS_EXPERT_RESIDENTS: usize = 32;
 
 #[derive(Clone)]
 struct ExperimentalJevModel {
@@ -850,6 +851,14 @@ pub struct Engine {
                 (String, cogfabric_jev_model::modular_noesis::NoesisMechanism),
                 LoadedNoesisMechanism,
             >,
+        >,
+    >,
+    native_noesis_expert_lru: Arc<
+        std::sync::RwLock<
+            std::collections::VecDeque<(
+                String,
+                cogfabric_jev_model::modular_noesis::NoesisMechanism,
+            )>,
         >,
     >,
     modular_noesis_pair: Option<Arc<std::sync::RwLock<LoadedNoesisPair>>>,
@@ -2614,7 +2623,7 @@ impl Engine {
             "Native Noesis expert population requires explicit operator approval"
         );
         anyhow::ensure!(
-            !candidates.is_empty() && candidates.len() <= 32,
+            !candidates.is_empty() && candidates.len() <= MAX_NATIVE_NOESIS_EXPERT_RESIDENTS,
             "Select one to thirty-two native Noesis experts"
         );
         anyhow::ensure!(
@@ -2704,7 +2713,9 @@ impl Engine {
                 primary_models.insert(mechanism, loaded);
             }
         }
+        let resident_order = population.keys().cloned().collect();
         self.native_noesis_expert_population = Arc::new(std::sync::RwLock::new(population));
+        self.native_noesis_expert_lru = Arc::new(std::sync::RwLock::new(resident_order));
         self.modular_noesis_models = Some(Arc::new(std::sync::RwLock::new(primary_models)));
         Ok(self)
     }
@@ -2772,6 +2783,12 @@ impl Engine {
         let mut loaded = population_candidate
             .filter(&matches_selection)
             .or_else(|| role_candidate.filter(matches_selection));
+        if loaded.is_none() {
+            if let Some(selection) = selection.as_ref() {
+                loaded =
+                    self.load_selected_native_noesis_expert(capability, mechanism, selection)?;
+            }
+        }
         if let Some(model) = &mut loaded {
             let Some(candidate) = model.native_candidate.as_ref() else {
                 return Ok(None);
@@ -2805,8 +2822,126 @@ impl Engine {
                 ) && model.model.manifest.training_steps > 0,
                 "Loaded native Noesis expert does not match its registered capability contract"
             );
+            self.touch_native_noesis_expert(capability, mechanism)?;
         }
         Ok(loaded)
+    }
+
+    /// Cold-load only the exact operator-selected candidate for this
+    /// capability. Candidate discovery, selection and permissions remain in
+    /// Store; this path only admits the already-current immutable artifact.
+    fn load_selected_native_noesis_expert(
+        &self,
+        capability: &str,
+        mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+        selection: &crate::store::native_candidates::NativeModelSelection,
+    ) -> Result<Option<LoadedNoesisMechanism>> {
+        use cogfabric_jev_model::modular_noesis::{decode_artifact_bundle, LoadedModularNoesis};
+
+        if self.modular_noesis_pair.is_some()
+            && matches!(
+                mechanism,
+                cogfabric_jev_model::modular_noesis::NoesisMechanism::Solver
+                    | cogfabric_jev_model::modular_noesis::NoesisMechanism::Critic
+            )
+        {
+            return Ok(None);
+        }
+        let (candidate, bundle) = self.store.native_candidate_bundle(
+            &selection.candidate_id,
+            &self.cfg.home.join("training-artifacts"),
+        )?;
+        anyhow::ensure!(
+            candidate.capability == capability
+                && candidate.role == native_noesis_mechanism_role(mechanism)
+                && candidate.version == selection.candidate_version
+                && candidate.artifact_sha256 == selection.artifact_sha256
+                && candidate.architecture_id
+                    == cogfabric_jev_model::modular_noesis::MODULAR_NOESIS_ARCHITECTURE_ID
+                && candidate.state == "inactive"
+                && candidate.artifact_bytes == bundle.len() as u64,
+            "Selected Noesis candidate no longer matches its pinned bundle"
+        );
+        let (manifest_bytes, checkpoint_bytes) = decode_artifact_bundle(&bundle)?;
+        let model = LoadedModularNoesis::load_bytes_flex(&manifest_bytes, &checkpoint_bytes)?;
+        anyhow::ensure!(
+            model.manifest.mechanism == mechanism
+                && model.manifest.training_steps > 0
+                && model.manifest.architecture_id == candidate.architecture_id
+                && native_noesis_candidate_schema_matches(capability, mechanism, &model.manifest),
+            "Selected Noesis candidate manifest does not match its registered capability"
+        );
+        let current = self.store.native_candidate_selection_current_for_runtime(
+            capability,
+            native_noesis_mechanism_role(mechanism),
+        )?;
+        if !current.as_ref().is_some_and(|current| {
+            current.id == selection.id
+                && current.revision == selection.revision
+                && current.candidate_id == selection.candidate_id
+                && current.candidate_version == selection.candidate_version
+                && current.artifact_sha256 == selection.artifact_sha256
+        }) || self
+            .store
+            .native_candidate_disposed_for_runtime(&candidate.id)?
+        {
+            return Ok(None);
+        }
+
+        let key = (capability.to_owned(), mechanism);
+        let loaded = LoadedNoesisMechanism {
+            model: Arc::new(model),
+            artifact_sha256: candidate.artifact_sha256.clone(),
+            native_candidate: Some((candidate.id, candidate.version)),
+            native_capability: Some(capability.to_owned()),
+            native_selection: Some(NativeSelectionIdentity::from(selection)),
+        };
+        let mut population = self
+            .native_noesis_expert_population
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis expert population lock poisoned"))?;
+        if let Some(resident) = population.get(&key) {
+            if resident.native_candidate.as_ref()
+                == Some(&(selection.candidate_id.clone(), selection.candidate_version))
+                && resident.artifact_sha256 == selection.artifact_sha256
+                && resident
+                    .native_selection
+                    .as_ref()
+                    .is_some_and(|pin| pin.id == selection.id && pin.revision == selection.revision)
+            {
+                return Ok(Some(resident.clone()));
+            }
+        }
+        population.insert(key, loaded.clone());
+        drop(population);
+        Ok(Some(loaded))
+    }
+
+    fn touch_native_noesis_expert(
+        &self,
+        capability: &str,
+        mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
+    ) -> Result<()> {
+        let key = (capability.to_owned(), mechanism);
+        let mut population = self
+            .native_noesis_expert_population
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis expert population lock poisoned"))?;
+        let mut lru = self
+            .native_noesis_expert_lru
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis expert residency lock poisoned"))?;
+        lru.retain(|resident| resident != &key);
+        if population.contains_key(&key) {
+            lru.push_back(key);
+        }
+        while population.len() > MAX_NATIVE_NOESIS_EXPERT_RESIDENTS {
+            let Some(evicted) = lru.pop_front() else {
+                break;
+            };
+            population.remove(&evicted);
+        }
+        Ok(())
     }
 
     fn loaded_native_waypoint_planner(&self) -> Result<Option<LoadedNoesisMechanism>> {
@@ -5190,6 +5325,19 @@ impl Engine {
             }
             return Err(error.into());
         }
+        let population_key = (capability.to_owned(), mechanism);
+        let mut lru = self
+            .native_noesis_expert_lru
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis expert residency lock poisoned"))?;
+        lru.retain(|resident| resident != &population_key);
+        lru.push_back(population_key);
+        while population.len() > MAX_NATIVE_NOESIS_EXPERT_RESIDENTS {
+            let Some(evicted) = lru.pop_front() else {
+                break;
+            };
+            population.remove(&evicted);
+        }
         Ok(ModularNoesisIdentity {
             mechanism,
             model_id,
@@ -5487,6 +5635,11 @@ impl Engine {
             }
             return Err(error.into());
         }
+        let mut lru = self
+            .native_noesis_expert_lru
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis expert residency lock poisoned"))?;
+        lru.retain(|resident| resident != &population_key);
         Ok(ModularNoesisIdentity {
             mechanism,
             model_id: loaded.model.manifest.model_id.clone(),
@@ -7818,6 +7971,9 @@ impl Engine {
             modular_noesis_models: None,
             native_noesis_expert_population: Arc::new(std::sync::RwLock::new(
                 std::collections::BTreeMap::new(),
+            )),
+            native_noesis_expert_lru: Arc::new(std::sync::RwLock::new(
+                std::collections::VecDeque::new(),
             )),
             modular_noesis_pair: None,
             joint_developer_models: Arc::new(std::sync::RwLock::new(
@@ -11032,10 +11188,11 @@ mod tests {
             unloaded.native_candidate.as_ref().unwrap().0,
             path_candidate.id
         );
-        assert!(engine
-            .loaded_native_noesis_expert("path.solve")
+        assert!(!engine
+            .native_noesis_expert_population
+            .read()
             .unwrap()
-            .is_none());
+            .contains_key(&("path.solve".into(), NoesisMechanism::Solver)));
         assert_eq!(
             engine
                 .loaded_native_noesis_expert("maze.solve")
@@ -11046,6 +11203,51 @@ mod tests {
                 .0,
             maze_candidate.id
         );
+    }
+
+    #[test]
+    fn native_noesis_residency_cache_is_bounded_lru() {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (candidate, bundle) = graph_explorer_candidate_fixture();
+        let selection_id = uuid::Uuid::new_v4().to_string();
+        seed_native_candidate_selection(&store, &candidate, &selection_id, 1);
+        let selection = store
+            .native_candidate_selection_current("path.explore", "explorer")
+            .unwrap()
+            .unwrap();
+        let engine = Engine::new(Config::default(), store)
+            .with_registered_modular_noesis_expert_population(
+                vec![(NoesisMechanism::Explorer, candidate, bundle, selection)],
+                true,
+            )
+            .unwrap();
+        let template = engine
+            .loaded_native_noesis_expert("path.explore")
+            .unwrap()
+            .unwrap();
+        for index in 0..=MAX_NATIVE_NOESIS_EXPERT_RESIDENTS {
+            let capability = format!("cache.route.{index}");
+            let key = (capability.clone(), NoesisMechanism::Explorer);
+            engine
+                .native_noesis_expert_population
+                .write()
+                .unwrap()
+                .insert(key, template.clone());
+            engine
+                .touch_native_noesis_expert(&capability, NoesisMechanism::Explorer)
+                .unwrap();
+        }
+
+        let population = engine.native_noesis_expert_population.read().unwrap();
+        assert_eq!(population.len(), MAX_NATIVE_NOESIS_EXPERT_RESIDENTS);
+        assert!(!population.contains_key(&("path.explore".into(), NoesisMechanism::Explorer)));
+        assert!(!population.contains_key(&("cache.route.0".into(), NoesisMechanism::Explorer)));
+        assert!(population.contains_key(&(
+            format!("cache.route.{MAX_NATIVE_NOESIS_EXPERT_RESIDENTS}"),
+            NoesisMechanism::Explorer
+        )));
     }
 
     #[test]
