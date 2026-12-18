@@ -42,6 +42,7 @@ fn request(effort: Option<&str>, max_tokens: usize) -> Turn {
         temperature: Some(0.3),
         parallel_tool_calls: Some(false),
         reasoning_effort: effort.map(str::to_owned),
+        repository_context: None,
     }
 }
 

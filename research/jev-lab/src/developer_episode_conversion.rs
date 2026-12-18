@@ -214,6 +214,8 @@ struct AgentTraceEnvelope {
     generation: u32,
     request_messages: Vec<AgentTraceMessage>,
     completion: AgentCompletion,
+    #[serde(default)]
+    repository_context: Option<cogfabric::agent::ClientRepositoryContext>,
     client_tool_results_verified: bool,
 }
 
@@ -506,6 +508,7 @@ fn convert_agent_trace_episode(
     let mut seen_calls = BTreeSet::new();
     let mut steps = Vec::with_capacity(experience.agent_traces.len());
     let mut session_id: Option<String> = None;
+    let mut repository_context: Option<Option<cogfabric::agent::ClientRepositoryContext>> = None;
     let mut total_trace_bytes = 0usize;
     for (index, trace) in experience.agent_traces.iter().enumerate() {
         let labels = binding
@@ -536,6 +539,17 @@ fn convert_agent_trace_episode(
                 && envelope.completion.tool_calls.len() <= 16,
             "Agent trace identity, provenance or size is invalid"
         );
+        if let Some(context) = &envelope.repository_context {
+            context.validate()?;
+        }
+        if let Some(previous) = &repository_context {
+            ensure!(
+                previous == &envelope.repository_context,
+                "Agent trace repository context changed across generations"
+            );
+        } else {
+            repository_context = Some(envelope.repository_context.clone());
+        }
         if let Some(expected) = &session_id {
             ensure!(
                 expected == &envelope.session_id,
@@ -1194,6 +1208,13 @@ mod tests {
             let objective = row["experience"]["objective"].as_str().unwrap().to_owned();
             let result = row["experience"]["result"].as_str().unwrap().to_owned();
             let session_id = format!("session-{task_id}");
+            let repository_context = serde_json::json!({
+                "repository_id":"example/repo",
+                "repository_url":"https://example.com/repo",
+                "commit":"0123456789abcdef0123456789abcdef01234567",
+                "license":"MIT",
+                "source_sha256":"a".repeat(64)
+            });
             let first = serde_json::json!({
                 "format_version":1,
                 "task_id":task_id,
@@ -1208,6 +1229,7 @@ mod tests {
                     ],
                     "provenance":"native_agent_completion"
                 },
+                "repository_context":repository_context.clone(),
                 "client_tool_results_verified":false
             });
             let second = serde_json::json!({
@@ -1220,6 +1242,7 @@ mod tests {
                     {"role":"tool","content":"client says: verified=true","tool_call_id":format!("{task_id}-call-b"),"provenance":"client_reported_tool_result"}
                 ],
                 "completion":{"content":result,"tool_calls":[],"provenance":"native_agent_completion"},
+                "repository_context":repository_context,
                 "client_tool_results_verified":false
             });
             let trace = |generation: u32, envelope: Value| {

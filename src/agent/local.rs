@@ -306,6 +306,7 @@ mod duplicate_provider_tests {
                 temperature: None,
                 parallel_tool_calls: None,
                 reasoning_effort: None,
+                repository_context: None,
             };
             let result = tokio::time::timeout(
                 Duration::from_secs(3),

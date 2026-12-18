@@ -186,6 +186,7 @@ pub(crate) fn read_for_export(
     })?;
     let mut traces = Vec::new();
     let mut expected_generation = 1_i64;
+    let mut repository_context: Option<Option<crate::agent::ClientRepositoryContext>> = None;
     for row in rows {
         let (generation, raw, checksum, session_id) = row?;
         ensure!(
@@ -215,6 +216,15 @@ pub(crate) fn read_for_export(
             "Agent trace envelope provenance does not match its stored row"
         );
         validate_envelope_shape(&envelope)?;
+        let current_repository_context = parse_repository_context(&envelope)?;
+        if let Some(previous) = &repository_context {
+            ensure!(
+                previous == &current_repository_context,
+                "Agent trace repository provenance changed during its session"
+            );
+        } else {
+            repository_context = Some(current_repository_context);
+        }
         let bound: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE id=?1 AND task_id=?2)",
             params![session_id, task_id],
@@ -358,18 +368,31 @@ fn validate_call_result_correlation(traces: &[AgentTrainingTrace]) -> Result<()>
 }
 
 fn validate_envelope_shape(envelope: &Value) -> Result<()> {
-    exact_keys(
-        envelope,
-        &[
-            "format_version",
-            "task_id",
-            "session_id",
-            "generation",
-            "request_messages",
-            "completion",
-            "client_tool_results_verified",
-        ],
-    )?;
+    let legacy_keys = [
+        "format_version",
+        "task_id",
+        "session_id",
+        "generation",
+        "request_messages",
+        "completion",
+        "client_tool_results_verified",
+    ];
+    let current_keys = [
+        "format_version",
+        "task_id",
+        "session_id",
+        "generation",
+        "request_messages",
+        "completion",
+        "repository_context",
+        "client_tool_results_verified",
+    ];
+    if envelope.get("repository_context").is_some() {
+        exact_keys(envelope, &current_keys)?;
+    } else {
+        exact_keys(envelope, &legacy_keys)?;
+    }
+    parse_repository_context(envelope)?;
     let messages = envelope["request_messages"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("Agent trace request messages are missing"))?;
@@ -430,6 +453,20 @@ fn validate_envelope_shape(envelope: &Value) -> Result<()> {
         crate::strict_json::value(function["arguments"].as_str().unwrap().as_bytes(), 32_000)?;
     }
     Ok(())
+}
+
+fn parse_repository_context(
+    envelope: &Value,
+) -> Result<Option<crate::agent::ClientRepositoryContext>> {
+    match envelope.get("repository_context") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let context: crate::agent::ClientRepositoryContext =
+                serde_json::from_value(value.clone())?;
+            context.validate()?;
+            Ok(Some(context))
+        }
+    }
 }
 
 fn exact_keys(value: &Value, expected: &[&str]) -> Result<()> {
@@ -569,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_40_database_migrates_idempotently_to_trace_schema_41() {
+    fn schema_40_database_migrates_idempotently_to_current_schema() {
         let path = std::env::temp_dir().join(format!(
             "cogfabric-agent-traces-migration-{}.db",
             uuid::Uuid::new_v4()
@@ -594,7 +631,7 @@ mod tests {
             let version: i64 = db
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 41);
+            assert_eq!(version, super::super::CURRENT_SCHEMA_VERSION);
             let tables: i64 = db
                 .query_row(
                     "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('agent_training_trace_capture','agent_training_traces')",
@@ -620,6 +657,15 @@ mod tests {
             serde_json::json!([{"role":"user","content":"inspect source","tool_call_id":null,"provenance":"client_input"}]),
             serde_json::json!([{"id":"cgf_00000000000040008000000000000001","type":"function","function":{"name":"read_file","arguments":"{}"}}]),
         );
+        let repository_context = serde_json::json!({
+            "repository_id":"example/repo",
+            "repository_url":"https://example.com/repo",
+            "commit":"0123456789abcdef0123456789abcdef01234567",
+            "license":"MIT",
+            "source_sha256":"a".repeat(64)
+        });
+        let mut first = first;
+        first["repository_context"] = repository_context.clone();
         {
             let mut db = store.lock().unwrap();
             let tx = db
@@ -630,19 +676,21 @@ mod tests {
         }
         assert!(store.authorize_agent_training_trace_capture(&task).is_ok());
         assert!(append(&store, &task, &session, 1, &first).unwrap());
-        let second = trace(
+        let mut second = trace(
             &task,
             &session,
             2,
             serde_json::json!([{"role":"tool","tool_call_id":"cgf_00000000000040008000000000000001","content":"source bytes","provenance":"client_reported_tool_result"}]),
             serde_json::json!([]),
         );
+        second["repository_context"] = repository_context.clone();
         assert!(append(&store, &task, &session, 2, &second).unwrap());
         let traces = {
             let db = store.lock().unwrap();
             read_for_export(&db, &task).unwrap()
         };
         assert_eq!(traces.len(), 2);
+        assert_eq!(traces[1].envelope["repository_context"], repository_context);
         assert_eq!(
             traces[1].envelope["request_messages"][0]["tool_call_id"],
             "cgf_00000000000040008000000000000001"

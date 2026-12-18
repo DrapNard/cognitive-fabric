@@ -56,6 +56,11 @@ pub(super) struct State {
     core_reused_calls: BTreeSet<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     typed_routes_sha256: Option<String>,
+    /// Client-declared repository identity captured as an untrusted claim for
+    /// later curator review. It grants no permissions and cannot change while
+    /// a tool-call checkpoint is waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository_context: Option<super::ClientRepositoryContext>,
     history_len: usize,
     history_sha256: String,
     pending: Vec<String>,
@@ -940,6 +945,10 @@ impl State {
                         .bytes()
                         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             })
+            || self
+                .repository_context
+                .as_ref()
+                .is_some_and(|context| context.validate().is_err())
             || self.history_len > 255
             || self.pending.iter().any(|id| !valid_id(id))
         {
@@ -1084,6 +1093,14 @@ impl Lease {
                     || state.temperature != temperature)
             {
                 bail!("Collective continuation configuration, model or effort changed")
+            }
+            if status != "closed"
+                && request
+                    .repository_context
+                    .as_ref()
+                    .is_some_and(|context| state.repository_context.as_ref() != Some(context))
+            {
+                bail!("Collective continuation repository provenance changed")
             }
             if request.messages.len() < state.history_len
                 || history_hash(&request.messages[..state.history_len])? != state.history_sha256
@@ -1294,6 +1311,7 @@ impl Lease {
             core_pending_bytes: BTreeMap::new(),
             core_reused_calls: BTreeSet::new(),
             typed_routes_sha256: typed_routes_metadata.as_ref().map(|raw| sha256(raw)),
+            repository_context: request.repository_context.clone(),
             history_len: 0,
             history_sha256: sha256(b"[]"),
             pending: vec![],
@@ -2971,6 +2989,7 @@ impl Lease {
                 "tool_calls": completion.tool_calls,
                 "provenance": "native_agent_completion"
             },
+            "repository_context": self.state.repository_context,
             "client_tool_results_verified": false
         });
         let trace_retained = crate::store::agent_training_traces::append_in(

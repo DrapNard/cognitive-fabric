@@ -120,7 +120,11 @@ pub struct DeveloperEpisodeBindingDraftRequest {
     pub reviewer: String,
     pub dataset_id: String,
     pub context_source_ids: Vec<String>,
-    pub repository: CuratedRepositoryBinding,
+    /// Optional curator override. When omitted, the repository identity is
+    /// copied from an opted-in client trace as an untrusted claim; final
+    /// binding persistence still requires explicit human approval.
+    #[serde(default)]
+    pub repository: Option<CuratedRepositoryBinding>,
     #[serde(default)]
     pub final_target_kind: DeveloperEpisodeTargetKind,
     #[serde(default)]
@@ -178,22 +182,6 @@ impl Store {
                 .all(|id| valid_token(id, 64) && selected_ids.insert(id.clone())),
             "Developer episode draft source IDs are invalid or duplicated"
         );
-        ensure!(
-            valid_token(&request.repository.repository_id, 256)
-                && valid_token(&request.repository.commit, 128)
-                && valid_sha256(&request.repository.source_sha256),
-            "Developer episode draft repository metadata is invalid"
-        );
-        let repository_url = url::Url::parse(&request.repository.repository_url)?;
-        ensure!(
-            repository_url.scheme() == "https" && repository_url.host_str().is_some(),
-            "Developer episode draft repository URL must use HTTPS"
-        );
-        crate::security::validate_provenance(
-            &request.repository.repository_url,
-            &request.repository.license,
-        )?;
-
         let experience = self
             .export_verified_training_experience(&request.task_id)?
             .context("Task has no current compiled-verified training experience")?;
@@ -201,6 +189,42 @@ impl Store {
             !experience.agent_traces.is_empty(),
             "Developer episode draft requires an explicitly retained native agent trace"
         );
+        let repository = match request.repository {
+            Some(repository) => repository,
+            None => {
+                let context = experience.agent_traces[0]
+                    .envelope
+                    .get("repository_context")
+                    .filter(|value| !value.is_null())
+                    .cloned()
+                    .context(
+                        "Repository metadata must be supplied by the curator or included in the retained agent trace",
+                    )?;
+                let context: crate::agent::ClientRepositoryContext =
+                    serde_json::from_value(context)
+                        .context("Parse untrusted repository context from agent trace")?;
+                context.validate()?;
+                CuratedRepositoryBinding {
+                    repository_id: context.repository_id,
+                    repository_url: context.repository_url,
+                    commit: context.commit,
+                    license: context.license,
+                    source_sha256: context.source_sha256,
+                }
+            }
+        };
+        ensure!(
+            valid_token(&repository.repository_id, 256)
+                && valid_token(&repository.commit, 128)
+                && valid_sha256(&repository.source_sha256),
+            "Developer episode draft repository metadata is invalid"
+        );
+        let repository_url = url::Url::parse(&repository.repository_url)?;
+        ensure!(
+            repository_url.scheme() == "https" && repository_url.host_str().is_some(),
+            "Developer episode draft repository URL must use HTTPS"
+        );
+        crate::security::validate_provenance(&repository.repository_url, &repository.license)?;
         let acquisition = {
             let db = self.lock()?;
             db.query_row(
@@ -241,7 +265,7 @@ impl Store {
             prepared_report_sha256,
             reference_context_sha256,
             context_source_ids: request.context_source_ids,
-            repository: request.repository,
+            repository,
             final_target_kind: request.final_target_kind,
             final_patch_path: request.final_patch_path,
         };
@@ -1000,6 +1024,13 @@ mod tests {
             "generation":1,
             "request_messages":[{"role":"user","content":objective,"tool_call_id":null,"provenance":"client_input"}],
             "completion":{"content":"[1,2]","tool_calls":[],"provenance":"native_agent_completion"},
+            "repository_context":{
+                "repository_id":"example/repo",
+                "repository_url":"https://example.com/repo",
+                "commit":"0123456789abcdef0123456789abcdef01234567",
+                "license":"MIT",
+                "source_sha256":sha256(b"Reference documentation selected by a curator.")
+            },
             "client_tool_results_verified":false
         });
         let mut db = store.lock().unwrap();
@@ -1161,7 +1192,7 @@ mod tests {
             repository: CuratedRepositoryBinding {
                 repository_id: "example/repo".into(),
                 repository_url: "https://example.com/repo".into(),
-                commit: "0123456789abcdef".into(),
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
                 license: "MIT".into(),
                 source_sha256: source_hash,
             },
@@ -1275,7 +1306,7 @@ mod tests {
                 reviewer: binding.reviewer.clone(),
                 dataset_id: binding.dataset_id.clone(),
                 context_source_ids: binding.context_source_ids.clone(),
-                repository: binding.repository.clone(),
+                repository: None,
                 final_target_kind: binding.final_target_kind,
                 final_patch_path: binding.final_patch_path.clone(),
             })
@@ -1301,7 +1332,7 @@ mod tests {
                 reviewer: binding.reviewer.clone(),
                 dataset_id: binding.dataset_id.clone(),
                 context_source_ids: binding.context_source_ids.clone(),
-                repository: binding.repository.clone(),
+                repository: Some(binding.repository.clone()),
                 final_target_kind: binding.final_target_kind,
                 final_patch_path: binding.final_patch_path.clone(),
             })
@@ -1321,7 +1352,7 @@ mod tests {
                 reviewer: binding.reviewer.clone(),
                 dataset_id: binding.dataset_id.clone(),
                 context_source_ids: binding.context_source_ids.clone(),
-                repository: binding.repository.clone(),
+                repository: Some(binding.repository.clone()),
                 final_target_kind: binding.final_target_kind,
                 final_patch_path: binding.final_patch_path.clone(),
             })

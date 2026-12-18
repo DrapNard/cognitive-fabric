@@ -190,6 +190,15 @@ pub fn encode(packet: &Packet) -> Result<Vec<u8>> {
                     temperature: turn.temperature,
                     parallel_tool_calls: turn.parallel_tool_calls,
                     reasoning_effort: reasoning_effort(turn.reasoning_effort.as_deref())?,
+                    repository_context: turn.repository_context.as_ref().map(|repository| {
+                        Box::new(fb::RepositoryContextT {
+                            repository_id: repository.repository_id.clone(),
+                            repository_url: repository.repository_url.clone(),
+                            commit: repository.commit.clone(),
+                            license: repository.license.clone(),
+                            source_sha256: repository.source_sha256.clone(),
+                        })
+                    }),
                 }),
             }));
         }
@@ -318,6 +327,18 @@ pub fn decode(bytes: &[u8]) -> Result<Packet> {
             }
             _ => bail!("Invalid native tool-choice shape"),
         };
+        let repository_context = t
+            .repository_context()
+            .map(|repository| -> Result<super::ClientRepositoryContext> {
+                Ok(super::ClientRepositoryContext {
+                    repository_id: budget.text(repository.repository_id(), 256)?,
+                    repository_url: budget.text(repository.repository_url(), 2048)?,
+                    commit: budget.text(repository.commit(), 64)?,
+                    license: budget.text(repository.license(), 128)?,
+                    source_sha256: budget.text(repository.source_sha256(), 64)?,
+                })
+            })
+            .transpose()?;
         let turn = Turn {
             messages,
             tools,
@@ -326,6 +347,7 @@ pub fn decode(bytes: &[u8]) -> Result<Packet> {
             temperature: t.temperature(),
             parallel_tool_calls: t.parallel_tool_calls(),
             reasoning_effort: reasoning_effort_value(t.reasoning_effort())?,
+            repository_context,
         };
         turn.validate()?;
         if turn

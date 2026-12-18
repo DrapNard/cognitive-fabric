@@ -2725,6 +2725,10 @@ struct ChatRequest {
     /// Optional immutable project context for one-goal Engine aliases only.
     #[serde(default)]
     cgf_project: Option<String>,
+    /// Client-declared source-repository provenance for later reviewed episode
+    /// curation. It is untrusted metadata and never grants runtime authority.
+    #[serde(default)]
+    cgf_repository: Option<cogfabric::agent::ClientRepositoryContext>,
     /// Durable native session returned by `cogfabric-native`. Supplying this
     /// on `cogfabric-agent` selects native processing for correlated results.
     #[serde(default, alias = "cgf_native_session_id")]
@@ -3038,6 +3042,7 @@ fn normalize(raw: ChatRequest) -> anyhow::Result<NormalizedChat> {
         temperature: raw.temperature,
         reasoning_effort: raw.reasoning_effort,
         parallel_tool_calls: raw.parallel_tool_calls,
+        repository_context: raw.cgf_repository,
     };
     request.validate()?;
     let output_constraint = native_output_constraint(raw.native_output, raw.response_format)?;
@@ -5269,8 +5274,8 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
 #[cfg(test)]
 mod native_chat_routing_tests {
     use super::{
-        joint_developer_call_id, parse_joint_tool_output, select_native_tool_by_goal,
-        utf8_next_bytes_with_limit,
+        joint_developer_call_id, normalize, parse_joint_tool_output, select_native_tool_by_goal,
+        utf8_next_bytes_with_limit, ChatRequest,
     };
 
     #[test]
@@ -5332,6 +5337,46 @@ mod native_chat_routing_tests {
         }))
         .unwrap();
         assert!(select_native_tool_by_goal(&request).is_none());
+    }
+
+    #[test]
+    fn repository_claims_are_optional_bounded_api_metadata() {
+        let base = serde_json::json!({
+            "model":"cogfabric-native",
+            "messages":[{"role":"user","content":"inspect source"}]
+        });
+        let legacy: ChatRequest = serde_json::from_value(base.clone()).unwrap();
+        let (_, legacy_turn, ..) = normalize(legacy).unwrap();
+        assert!(legacy_turn.repository_context.is_none());
+
+        let mut valid = base.clone();
+        valid["cgf_repository"] = serde_json::json!({
+            "repository_id":"example/project",
+            "repository_url":"https://example.com/example/project",
+            "commit":"a".repeat(40),
+            "license":"MIT",
+            "source_sha256":"b".repeat(64)
+        });
+        let request: ChatRequest = serde_json::from_value(valid).unwrap();
+        let (_, turn, ..) = normalize(request).unwrap();
+        assert_eq!(
+            turn.repository_context.unwrap().repository_id,
+            "example/project"
+        );
+
+        for repository in [
+            serde_json::json!({"repository_id":"x","repository_url":"http://example.com/r","commit":"a".repeat(40),"license":"MIT","source_sha256":"b".repeat(64)}),
+            serde_json::json!({"repository_id":"x","repository_url":"https://example.com/r","commit":"bad","license":"MIT","source_sha256":"b".repeat(64)}),
+            serde_json::json!({"repository_id":"x".repeat(257),"repository_url":"https://example.com/r","commit":"a".repeat(40),"license":"MIT","source_sha256":"b".repeat(64)}),
+        ] {
+            let mut malformed = base.clone();
+            malformed["cgf_repository"] = repository;
+            let request: ChatRequest = serde_json::from_value(malformed).unwrap();
+            assert!(normalize(request).is_err());
+        }
+        let mut extra = base;
+        extra["cgf_repository"] = serde_json::json!({"repository_id":"x".repeat(4097)});
+        assert!(serde_json::from_value::<ChatRequest>(extra).is_err());
     }
 
     #[test]

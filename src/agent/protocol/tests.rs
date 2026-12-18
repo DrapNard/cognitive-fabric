@@ -82,6 +82,46 @@ fn native_turns_and_tool_only_completions_preserve_typed_fields() {
 }
 
 #[test]
+fn repository_context_roundtrips_and_absent_field_remains_compatible() {
+    let mut with_context = turn();
+    with_context.repository_context = Some(super::super::ClientRepositoryContext {
+        repository_id: "example/project".into(),
+        repository_url: "https://example.com/example/project".into(),
+        commit: "a".repeat(40),
+        license: "MIT".into(),
+        source_sha256: "b".repeat(64),
+    });
+    let packet = Packet {
+        identity: identity(),
+        payload: Payload::Request {
+            turn: with_context.clone(),
+            allocation: 128,
+        },
+    };
+    let Payload::Request { turn: decoded, .. } = decode(&encode(&packet).unwrap()).unwrap().payload
+    else {
+        panic!("Expected native request")
+    };
+    assert_eq!(decoded.repository_context, with_context.repository_context);
+
+    // A prior schema writer leaves the appended optional vtable field absent.
+    let mut legacy_turn = turn();
+    legacy_turn.repository_context = None;
+    let packet = Packet {
+        identity: identity(),
+        payload: Payload::Request {
+            turn: legacy_turn,
+            allocation: 128,
+        },
+    };
+    let Payload::Request { turn: decoded, .. } = decode(&encode(&packet).unwrap()).unwrap().payload
+    else {
+        panic!("Expected legacy native request")
+    };
+    assert!(decoded.repository_context.is_none());
+}
+
+#[test]
 fn native_protocol_roundtrips_128_client_tools_and_rejects_129_on_encode_and_decode() {
     let mut turn = turn();
     turn.tools = (0..super::super::MAX_CLIENT_TOOLS)

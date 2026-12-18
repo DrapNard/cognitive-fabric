@@ -38,6 +38,7 @@ fn request() -> Turn {
         temperature: Some(0.2),
         parallel_tool_calls: Some(false),
         reasoning_effort: Some("high".into()),
+        repository_context: None,
     }
 }
 
@@ -158,7 +159,16 @@ async fn historical_waiting_fixture_in(
     cfg: Config,
     store: Arc<Store>,
 ) -> (Arc<Store>, Turn, ToolCall, String) {
-    let initial = request();
+    historical_waiting_fixture_with_context(cfg, store, None).await
+}
+
+async fn historical_waiting_fixture_with_context(
+    cfg: Config,
+    store: Arc<Store>,
+    repository_context: Option<crate::agent::ClientRepositoryContext>,
+) -> (Arc<Store>, Turn, ToolCall, String) {
+    let mut initial = request();
+    initial.repository_context = repository_context;
     let backend = Arc::new(ScriptBackend::new([]));
     let runtime = AgentRuntime::with_backend(cfg.clone(), store.clone(), backend.clone()).unwrap();
     let error = match runtime
@@ -342,6 +352,41 @@ async fn historical_waiting_session_is_denied_without_new_model_charges() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn repository_claim_is_pinned_across_tool_resume() {
+    let repository = crate::agent::ClientRepositoryContext {
+        repository_id: "example/repo".into(),
+        repository_url: "https://example.com/repo".into(),
+        commit: "0123456789abcdef0123456789abcdef01234567".into(),
+        license: "MIT".into(),
+        source_sha256: "a".repeat(64),
+    };
+    let (store, initial, call, task) = historical_waiting_fixture_with_context(
+        config(),
+        Arc::new(Store::in_memory().unwrap()),
+        Some(repository.clone()),
+    )
+    .await;
+    assert_eq!(
+        state(&store, &task)["repository_context"],
+        json!(repository)
+    );
+
+    let mut changed = repository;
+    changed.repository_id = "other/repo".into();
+    let mut continued = append_tool_result(&initial, &call, "untrusted result");
+    continued.repository_context = Some(changed);
+    let backend = Arc::new(ScriptBackend::new([answer("Must not run")]));
+    let runtime = AgentRuntime::with_backend(config(), store.clone(), backend.clone()).unwrap();
+    let error = match runtime.run_until(continued, std::future::pending()).await {
+        Ok(_) => panic!("a changed repository claim must be denied"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("repository provenance changed"));
+    assert_eq!(backend.observed(), 0);
+    assert_eq!(state(&store, &task)["calls"], 3);
 }
 
 #[tokio::test]
@@ -583,6 +628,7 @@ async fn language_interface_cancellation_drops_the_pending_provider_call() {
         temperature: None,
         parallel_tool_calls: None,
         reasoning_effort: Some("none".into()),
+        repository_context: None,
     };
     let (cancel, cancelled) = oneshot::channel();
     let running = runtime.clone();

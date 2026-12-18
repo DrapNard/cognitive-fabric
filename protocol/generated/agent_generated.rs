@@ -1260,6 +1260,258 @@ impl ToolT {
     })
   }
 }
+pub enum RepositoryContextOffset {}
+#[derive(Copy, Clone, PartialEq)]
+
+pub struct RepositoryContext<'a> {
+  pub _tab: ::flatbuffers::Table<'a>,
+}
+
+impl<'a> ::flatbuffers::Follow<'a> for RepositoryContext<'a> {
+  type Inner = RepositoryContext<'a>;
+  #[inline]
+  unsafe fn follow(buf: &'a [u8], loc: usize) -> Self::Inner {
+    Self { _tab: unsafe { ::flatbuffers::Table::new(buf, loc) } }
+  }
+}
+
+impl<'a> RepositoryContext<'a> {
+  pub const VT_REPOSITORY_ID: ::flatbuffers::VOffsetT = 4;
+  pub const VT_REPOSITORY_URL: ::flatbuffers::VOffsetT = 6;
+  pub const VT_COMMIT: ::flatbuffers::VOffsetT = 8;
+  pub const VT_LICENSE: ::flatbuffers::VOffsetT = 10;
+  pub const VT_SOURCE_SHA256: ::flatbuffers::VOffsetT = 12;
+
+  #[inline]
+  pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
+    RepositoryContext { _tab: table }
+  }
+  #[allow(unused_mut)]
+  pub fn create<'bldr: 'args, 'args: 'mut_bldr, 'mut_bldr, A: ::flatbuffers::Allocator + 'bldr>(
+    _fbb: &'mut_bldr mut ::flatbuffers::FlatBufferBuilder<'bldr, A>,
+    args: &'args RepositoryContextArgs<'args>
+  ) -> ::flatbuffers::WIPOffset<RepositoryContext<'bldr>> {
+    let mut builder = RepositoryContextBuilder::new(_fbb);
+    if let Some(x) = args.source_sha256 { builder.add_source_sha256(x); }
+    if let Some(x) = args.license { builder.add_license(x); }
+    if let Some(x) = args.commit { builder.add_commit(x); }
+    if let Some(x) = args.repository_url { builder.add_repository_url(x); }
+    if let Some(x) = args.repository_id { builder.add_repository_id(x); }
+    builder.finish()
+  }
+
+  pub fn unpack(&self) -> RepositoryContextT {
+    let repository_id = {
+      let x = self.repository_id();
+      alloc::string::ToString::to_string(x)
+    };
+    let repository_url = {
+      let x = self.repository_url();
+      alloc::string::ToString::to_string(x)
+    };
+    let commit = {
+      let x = self.commit();
+      alloc::string::ToString::to_string(x)
+    };
+    let license = {
+      let x = self.license();
+      alloc::string::ToString::to_string(x)
+    };
+    let source_sha256 = {
+      let x = self.source_sha256();
+      alloc::string::ToString::to_string(x)
+    };
+    RepositoryContextT {
+      repository_id,
+      repository_url,
+      commit,
+      license,
+      source_sha256,
+    }
+  }
+
+  #[inline]
+  pub fn repository_id(&self) -> &'a str {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<&str>>(RepositoryContext::VT_REPOSITORY_ID, None).unwrap()}
+  }
+  #[inline]
+  pub fn repository_url(&self) -> &'a str {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<&str>>(RepositoryContext::VT_REPOSITORY_URL, None).unwrap()}
+  }
+  #[inline]
+  pub fn commit(&self) -> &'a str {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<&str>>(RepositoryContext::VT_COMMIT, None).unwrap()}
+  }
+  #[inline]
+  pub fn license(&self) -> &'a str {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<&str>>(RepositoryContext::VT_LICENSE, None).unwrap()}
+  }
+  #[inline]
+  pub fn source_sha256(&self) -> &'a str {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<&str>>(RepositoryContext::VT_SOURCE_SHA256, None).unwrap()}
+  }
+}
+
+impl ::flatbuffers::Verifiable for RepositoryContext<'_> {
+  #[inline]
+  fn run_verifier(
+    v: &mut ::flatbuffers::Verifier, pos: usize
+  ) -> Result<(), ::flatbuffers::InvalidFlatbuffer> {
+    v.visit_table(pos)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("repository_id", Self::VT_REPOSITORY_ID, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("repository_url", Self::VT_REPOSITORY_URL, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("commit", Self::VT_COMMIT, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("license", Self::VT_LICENSE, true)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<&str>>("source_sha256", Self::VT_SOURCE_SHA256, true)?
+     .finish();
+    Ok(())
+  }
+}
+pub struct RepositoryContextArgs<'a> {
+    pub repository_id: Option<::flatbuffers::WIPOffset<&'a str>>,
+    pub repository_url: Option<::flatbuffers::WIPOffset<&'a str>>,
+    pub commit: Option<::flatbuffers::WIPOffset<&'a str>>,
+    pub license: Option<::flatbuffers::WIPOffset<&'a str>>,
+    pub source_sha256: Option<::flatbuffers::WIPOffset<&'a str>>,
+}
+impl<'a> Default for RepositoryContextArgs<'a> {
+  #[inline]
+  fn default() -> Self {
+    RepositoryContextArgs {
+      repository_id: None, // required field
+      repository_url: None, // required field
+      commit: None, // required field
+      license: None, // required field
+      source_sha256: None, // required field
+    }
+  }
+}
+
+pub struct RepositoryContextBuilder<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> {
+  fbb_: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>,
+  start_: ::flatbuffers::WIPOffset<::flatbuffers::TableUnfinishedWIPOffset>,
+}
+impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> RepositoryContextBuilder<'a, 'b, A> {
+  #[inline]
+  pub fn add_repository_id(&mut self, repository_id: ::flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(RepositoryContext::VT_REPOSITORY_ID, repository_id);
+  }
+  #[inline]
+  pub fn add_repository_url(&mut self, repository_url: ::flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(RepositoryContext::VT_REPOSITORY_URL, repository_url);
+  }
+  #[inline]
+  pub fn add_commit(&mut self, commit: ::flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(RepositoryContext::VT_COMMIT, commit);
+  }
+  #[inline]
+  pub fn add_license(&mut self, license: ::flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(RepositoryContext::VT_LICENSE, license);
+  }
+  #[inline]
+  pub fn add_source_sha256(&mut self, source_sha256: ::flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<_>>(RepositoryContext::VT_SOURCE_SHA256, source_sha256);
+  }
+  #[inline]
+  pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> RepositoryContextBuilder<'a, 'b, A> {
+    let start = _fbb.start_table();
+    RepositoryContextBuilder {
+      fbb_: _fbb,
+      start_: start,
+    }
+  }
+  #[inline]
+  pub fn finish(self) -> ::flatbuffers::WIPOffset<RepositoryContext<'a>> {
+    let o = self.fbb_.end_table(self.start_);
+    self.fbb_.required(o, RepositoryContext::VT_REPOSITORY_ID,"repository_id");
+    self.fbb_.required(o, RepositoryContext::VT_REPOSITORY_URL,"repository_url");
+    self.fbb_.required(o, RepositoryContext::VT_COMMIT,"commit");
+    self.fbb_.required(o, RepositoryContext::VT_LICENSE,"license");
+    self.fbb_.required(o, RepositoryContext::VT_SOURCE_SHA256,"source_sha256");
+    ::flatbuffers::WIPOffset::new(o.value())
+  }
+}
+
+impl ::core::fmt::Debug for RepositoryContext<'_> {
+  fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+    let mut ds = f.debug_struct("RepositoryContext");
+      ds.field("repository_id", &self.repository_id());
+      ds.field("repository_url", &self.repository_url());
+      ds.field("commit", &self.commit());
+      ds.field("license", &self.license());
+      ds.field("source_sha256", &self.source_sha256());
+      ds.finish()
+  }
+}
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepositoryContextT {
+  pub repository_id: alloc::string::String,
+  pub repository_url: alloc::string::String,
+  pub commit: alloc::string::String,
+  pub license: alloc::string::String,
+  pub source_sha256: alloc::string::String,
+}
+impl Default for RepositoryContextT {
+  fn default() -> Self {
+    Self {
+      repository_id: alloc::string::ToString::to_string(""),
+      repository_url: alloc::string::ToString::to_string(""),
+      commit: alloc::string::ToString::to_string(""),
+      license: alloc::string::ToString::to_string(""),
+      source_sha256: alloc::string::ToString::to_string(""),
+    }
+  }
+}
+impl RepositoryContextT {
+  pub fn pack<'b, A: ::flatbuffers::Allocator + 'b>(
+    &self,
+    _fbb: &mut ::flatbuffers::FlatBufferBuilder<'b, A>
+  ) -> ::flatbuffers::WIPOffset<RepositoryContext<'b>> {
+    let repository_id = Some({
+      let x = &self.repository_id;
+      _fbb.create_string(x)
+    });
+    let repository_url = Some({
+      let x = &self.repository_url;
+      _fbb.create_string(x)
+    });
+    let commit = Some({
+      let x = &self.commit;
+      _fbb.create_string(x)
+    });
+    let license = Some({
+      let x = &self.license;
+      _fbb.create_string(x)
+    });
+    let source_sha256 = Some({
+      let x = &self.source_sha256;
+      _fbb.create_string(x)
+    });
+    RepositoryContext::create(_fbb, &RepositoryContextArgs{
+      repository_id,
+      repository_url,
+      commit,
+      license,
+      source_sha256,
+    })
+  }
+}
 pub enum TurnOffset {}
 #[derive(Copy, Clone, PartialEq)]
 
@@ -1284,6 +1536,7 @@ impl<'a> Turn<'a> {
   pub const VT_TEMPERATURE: ::flatbuffers::VOffsetT = 14;
   pub const VT_PARALLEL_TOOL_CALLS: ::flatbuffers::VOffsetT = 16;
   pub const VT_REASONING_EFFORT: ::flatbuffers::VOffsetT = 18;
+  pub const VT_REPOSITORY_CONTEXT: ::flatbuffers::VOffsetT = 20;
 
   #[inline]
   pub unsafe fn init_from_table(table: ::flatbuffers::Table<'a>) -> Self {
@@ -1296,6 +1549,7 @@ impl<'a> Turn<'a> {
   ) -> ::flatbuffers::WIPOffset<Turn<'bldr>> {
     let mut builder = TurnBuilder::new(_fbb);
     if let Some(x) = args.temperature { builder.add_temperature(x); }
+    if let Some(x) = args.repository_context { builder.add_repository_context(x); }
     if let Some(x) = args.max_tokens { builder.add_max_tokens(x); }
     if let Some(x) = args.choice_name { builder.add_choice_name(x); }
     if let Some(x) = args.tools { builder.add_tools(x); }
@@ -1322,6 +1576,9 @@ impl<'a> Turn<'a> {
     let temperature = self.temperature();
     let parallel_tool_calls = self.parallel_tool_calls();
     let reasoning_effort = self.reasoning_effort();
+    let repository_context = self.repository_context().map(|x| {
+      alloc::boxed::Box::new(x.unpack())
+    });
     TurnT {
       messages,
       tools,
@@ -1331,6 +1588,7 @@ impl<'a> Turn<'a> {
       temperature,
       parallel_tool_calls,
       reasoning_effort,
+      repository_context,
     }
   }
 
@@ -1390,6 +1648,13 @@ impl<'a> Turn<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<ReasoningEffort>(Turn::VT_REASONING_EFFORT, Some(ReasoningEffort::Unspecified)).unwrap()}
   }
+  #[inline]
+  pub fn repository_context(&self) -> Option<RepositoryContext<'a>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<RepositoryContext>>(Turn::VT_REPOSITORY_CONTEXT, None)}
+  }
 }
 
 impl ::flatbuffers::Verifiable for Turn<'_> {
@@ -1406,6 +1671,7 @@ impl ::flatbuffers::Verifiable for Turn<'_> {
      .visit_field::<f64>("temperature", Self::VT_TEMPERATURE, false)?
      .visit_field::<bool>("parallel_tool_calls", Self::VT_PARALLEL_TOOL_CALLS, false)?
      .visit_field::<ReasoningEffort>("reasoning_effort", Self::VT_REASONING_EFFORT, false)?
+     .visit_field::<::flatbuffers::ForwardsUOffset<RepositoryContext>>("repository_context", Self::VT_REPOSITORY_CONTEXT, false)?
      .finish();
     Ok(())
   }
@@ -1419,6 +1685,7 @@ pub struct TurnArgs<'a> {
     pub temperature: Option<f64>,
     pub parallel_tool_calls: Option<bool>,
     pub reasoning_effort: ReasoningEffort,
+    pub repository_context: Option<::flatbuffers::WIPOffset<RepositoryContext<'a>>>,
 }
 impl<'a> Default for TurnArgs<'a> {
   #[inline]
@@ -1432,6 +1699,7 @@ impl<'a> Default for TurnArgs<'a> {
       temperature: None,
       parallel_tool_calls: None,
       reasoning_effort: ReasoningEffort::Unspecified,
+      repository_context: None,
     }
   }
 }
@@ -1474,6 +1742,10 @@ impl<'a: 'b, 'b, A: ::flatbuffers::Allocator + 'a> TurnBuilder<'a, 'b, A> {
     self.fbb_.push_slot::<ReasoningEffort>(Turn::VT_REASONING_EFFORT, reasoning_effort, ReasoningEffort::Unspecified);
   }
   #[inline]
+  pub fn add_repository_context(&mut self, repository_context: ::flatbuffers::WIPOffset<RepositoryContext<'b >>) {
+    self.fbb_.push_slot_always::<::flatbuffers::WIPOffset<RepositoryContext>>(Turn::VT_REPOSITORY_CONTEXT, repository_context);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut ::flatbuffers::FlatBufferBuilder<'a, A>) -> TurnBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     TurnBuilder {
@@ -1500,6 +1772,7 @@ impl ::core::fmt::Debug for Turn<'_> {
       ds.field("temperature", &self.temperature());
       ds.field("parallel_tool_calls", &self.parallel_tool_calls());
       ds.field("reasoning_effort", &self.reasoning_effort());
+      ds.field("repository_context", &self.repository_context());
       ds.finish()
   }
 }
@@ -1514,6 +1787,7 @@ pub struct TurnT {
   pub temperature: Option<f64>,
   pub parallel_tool_calls: Option<bool>,
   pub reasoning_effort: ReasoningEffort,
+  pub repository_context: Option<alloc::boxed::Box<RepositoryContextT>>,
 }
 impl Default for TurnT {
   fn default() -> Self {
@@ -1526,6 +1800,7 @@ impl Default for TurnT {
       temperature: None,
       parallel_tool_calls: None,
       reasoning_effort: ReasoningEffort::Unspecified,
+      repository_context: None,
     }
   }
 }
@@ -1549,6 +1824,9 @@ impl TurnT {
     let temperature = self.temperature;
     let parallel_tool_calls = self.parallel_tool_calls;
     let reasoning_effort = self.reasoning_effort;
+    let repository_context = self.repository_context.as_ref().map(|x|{
+      x.pack(_fbb)
+    });
     Turn::create(_fbb, &TurnArgs{
       messages,
       tools,
@@ -1558,6 +1836,7 @@ impl TurnT {
       temperature,
       parallel_tool_calls,
       reasoning_effort,
+      repository_context,
     })
   }
 }

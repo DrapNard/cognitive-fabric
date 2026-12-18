@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +49,62 @@ pub struct Tool {
     pub kind: String,
     pub function: Function,
 }
+
+/// Client-declared repository identity captured as untrusted provenance.
+/// These fields never grant permissions and do not establish license or
+/// repository ownership; a curator must verify them before training use.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientRepositoryContext {
+    pub repository_id: String,
+    pub repository_url: String,
+    pub commit: String,
+    pub license: String,
+    pub source_sha256: String,
+}
+
+impl ClientRepositoryContext {
+    pub fn validate(&self) -> Result<()> {
+        fn bounded_text(value: &str, max_bytes: usize) -> bool {
+            !value.trim().is_empty()
+                && value.len() <= max_bytes
+                && value.trim() == value
+                && !value.chars().any(char::is_control)
+        }
+
+        let url = url::Url::parse(&self.repository_url)?;
+        ensure!(
+            bounded_text(&self.repository_id, 256)
+                && self
+                    .repository_id
+                    .bytes()
+                    .all(|byte| { byte.is_ascii_alphanumeric() || b"._/-".contains(&byte) })
+                && url.scheme() == "https"
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && self.repository_url.len() <= 2048
+                && bounded_text(&self.commit, 64)
+                && (self.commit.len() == 40 || self.commit.len() == 64)
+                && self
+                    .commit
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                && bounded_text(&self.license, 128)
+                && self.source_sha256.len() == 64
+                && self
+                    .source_sha256
+                    .bytes()
+                    .all(|byte| { byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase() })
+                && serde_json::to_vec(self)?.len() <= 4096,
+            "Client repository context is malformed or exceeds its bound"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Turn {
@@ -67,6 +123,10 @@ pub struct Turn {
     /// configured model; it never selects a different model or changes budgets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Optional client-declared, untrusted repository provenance. This value
+    /// has no effect on model, route, permissions, or resource budgets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_context: Option<ClientRepositoryContext>,
 }
 #[derive(Clone, Debug)]
 pub struct Completion {
@@ -141,6 +201,9 @@ impl Turn {
             .is_some_and(|effort| !valid_reasoning_effort(effort))
         {
             bail!("Unsupported provider reasoning effort")
+        }
+        if let Some(repository) = &self.repository_context {
+            repository.validate()?;
         }
         let mut tools = BTreeSet::new();
         for t in &self.tools {
@@ -317,6 +380,7 @@ mod duplicate_argument_tests {
             temperature: None,
             parallel_tool_calls: None,
             reasoning_effort: None,
+            repository_context: None,
         };
         for args in [
             r#"{"path":"a","path":"b"}"#,
@@ -358,6 +422,52 @@ mod duplicate_argument_tests {
             ]);
             assert_eq!(history.validate().is_ok(), valid);
         }
+    }
+}
+
+#[cfg(test)]
+mod client_repository_context_tests {
+    use super::*;
+
+    fn valid_context() -> ClientRepositoryContext {
+        ClientRepositoryContext {
+            repository_id: "example/project".into(),
+            repository_url: "https://example.com/example/project".into(),
+            commit: "a".repeat(40),
+            license: "MIT".into(),
+            source_sha256: "b".repeat(64),
+        }
+    }
+
+    #[test]
+    fn accepts_bounded_repository_claims_and_legacy_turn_without_them() {
+        valid_context().validate().unwrap();
+        let legacy: Turn = serde_json::from_value(
+            serde_json::json!({"messages":[{"role":"user","content":"hello"}]}),
+        )
+        .unwrap();
+        assert!(legacy.repository_context.is_none());
+        legacy.validate().unwrap();
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("repository_context")
+            .is_none());
+    }
+
+    #[test]
+    fn rejects_malformed_or_oversized_repository_claims() {
+        let mut context = valid_context();
+        context.repository_url = "http://example.com/repo".into();
+        assert!(context.validate().is_err());
+        let mut context = valid_context();
+        context.source_sha256 = "z".repeat(64);
+        assert!(context.validate().is_err());
+        let mut context = valid_context();
+        context.repository_id = "a".repeat(257);
+        assert!(context.validate().is_err());
+        let mut context = valid_context();
+        context.repository_url = format!("https://example.com/{}", "a".repeat(2048));
+        assert!(context.validate().is_err());
     }
 }
 
