@@ -151,6 +151,14 @@ selected source IDs, and license before making it eligible for
 neither a training job nor training approval; the watch profile and
 `training-job work --approve-training` remain separately pinned and authorized.
 
+Bindings default to `final_target_kind: "text"`. A curator may set it to
+`"code"`, or to `"patch"` with a safe relative `final_patch_path`. The
+converter then places the exact Store-verified result in that typed episode
+target and binds the compiled-verification hash to the same bytes. This
+annotation does not upgrade client-reported tool results: those remain
+untrusted observations, while tool-call identities and result correlations are
+checked against the retained session trace.
+
 ## Episode-backed project lessons
 
 Episodes contain only hashes and tags. To make one useful to later tasks,

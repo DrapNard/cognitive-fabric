@@ -51,6 +51,26 @@ pub struct CuratedDeveloperEpisodeBinding {
     pub reference_context_sha256: String,
     pub context_source_ids: Vec<String>,
     pub repository: CuratedRepositoryBinding,
+    /// Reviewer-declared representation for the exact compiled-verified result.
+    /// The default is omitted from serialization to preserve existing binding hashes.
+    #[serde(default, skip_serializing_if = "is_text_target")]
+    pub final_target_kind: DeveloperEpisodeTargetKind,
+    /// Required only when `final_target_kind` is `patch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_patch_path: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeveloperEpisodeTargetKind {
+    #[default]
+    Text,
+    Code,
+    Patch,
+}
+
+fn is_text_target(kind: &DeveloperEpisodeTargetKind) -> bool {
+    *kind == DeveloperEpisodeTargetKind::Text
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -477,6 +497,17 @@ fn validate_binding(binding: &CuratedDeveloperEpisodeBinding) -> Result<()> {
             && valid_sha256(&binding.repository.source_sha256),
         "Curated developer episode binding identity or digest is invalid"
     );
+    match (
+        binding.final_target_kind,
+        binding.final_patch_path.as_deref(),
+    ) {
+        (DeveloperEpisodeTargetKind::Text | DeveloperEpisodeTargetKind::Code, None) => {}
+        (DeveloperEpisodeTargetKind::Patch, Some(path)) => ensure!(
+            safe_relative_path(path),
+            "Curated patch target path must be a bounded relative path"
+        ),
+        _ => anyhow::bail!("Curated patch path does not match the final target kind"),
+    }
     let url = url::Url::parse(&binding.repository.repository_url)?;
     ensure!(
         url.scheme() == "https" && url.host_str().is_some(),
@@ -494,6 +525,16 @@ fn validate_binding(binding: &CuratedDeveloperEpisodeBinding) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn safe_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 1024
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 #[allow(clippy::type_complexity)]
@@ -984,6 +1025,8 @@ mod tests {
                 license: "MIT".into(),
                 source_sha256: source_hash,
             },
+            final_target_kind: DeveloperEpisodeTargetKind::Text,
+            final_patch_path: None,
         };
         Fixture {
             store,
@@ -1051,6 +1094,27 @@ mod tests {
             .store
             .store_curated_developer_episode_binding(fixture.binding.clone())
             .is_err());
+    }
+
+    #[test]
+    fn curated_patch_targets_require_a_safe_relative_path() {
+        let fixture = fixture(true);
+        let mut binding = fixture.binding.clone();
+        binding.final_target_kind = DeveloperEpisodeTargetKind::Patch;
+        binding.final_patch_path = Some("src/lib.rs".into());
+        assert!(validate_binding(&binding).is_ok());
+        binding.final_patch_path = Some("../secrets.txt".into());
+        assert!(validate_binding(&binding).is_err());
+        binding.final_target_kind = DeveloperEpisodeTargetKind::Code;
+        assert!(validate_binding(&binding).is_err());
+    }
+
+    #[test]
+    fn default_text_target_preserves_legacy_binding_serialization() {
+        let fixture = fixture(true);
+        let value = serde_json::to_value(&fixture.binding).unwrap();
+        assert!(value.get("final_target_kind").is_none());
+        assert!(value.get("final_patch_path").is_none());
     }
 
     #[test]

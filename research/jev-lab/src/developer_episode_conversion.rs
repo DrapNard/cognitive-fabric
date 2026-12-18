@@ -6,6 +6,7 @@ use crate::developer_episode::{
     ToolResult, VerificationOutcome,
 };
 use anyhow::{ensure, Context, Result};
+use cogfabric::store::developer_episode_bindings::DeveloperEpisodeTargetKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -150,11 +151,48 @@ struct TaskBinding {
     source_sha256: String,
     context_source_ids: Vec<String>,
     #[serde(default)]
+    final_target_kind: DeveloperEpisodeTargetKind,
+    #[serde(default)]
+    final_patch_path: Option<String>,
+    #[serde(default)]
     answer_labels: Option<StepLabels>,
     #[serde(default)]
     verification_labels: Option<StepLabels>,
     #[serde(default)]
     agent_trace_labels: Vec<Option<StepLabels>>,
+}
+
+fn apply_verified_result_target(
+    step: &mut EpisodeStep,
+    binding: &TaskBinding,
+    result: &str,
+) -> Result<()> {
+    step.target_text = None;
+    step.target_code = None;
+    step.target_patch = None;
+    match (
+        binding.final_target_kind,
+        binding.final_patch_path.as_deref(),
+    ) {
+        (DeveloperEpisodeTargetKind::Text, None) => step.target_text = Some(result.to_owned()),
+        (DeveloperEpisodeTargetKind::Code, None) => step.target_code = Some(result.to_owned()),
+        (DeveloperEpisodeTargetKind::Patch, Some(path)) if safe_relative_path(path) => {
+            step.target_patch = Some(CodePatch {
+                path: path.to_owned(),
+                unified_diff: result.to_owned(),
+            });
+        }
+        _ => anyhow::bail!("Curated verified result target kind/path is inconsistent"),
+    }
+    Ok(())
+}
+
+fn target_kind_name(kind: DeveloperEpisodeTargetKind) -> &'static str {
+    match kind {
+        DeveloperEpisodeTargetKind::Text => "text",
+        DeveloperEpisodeTargetKind::Code => "code",
+        DeveloperEpisodeTargetKind::Patch => "patch",
+    }
 }
 
 #[derive(Deserialize)]
@@ -347,7 +385,7 @@ pub fn convert(
             format!("{}:answer", experience.task_id),
             experience.objective.clone(),
             Vec::new(),
-            Some(experience.result.clone()),
+            None,
             None,
             binding.answer_labels.as_ref(),
             // The answer is not verified until the following compiled
@@ -355,6 +393,8 @@ pub fn convert(
             // an answer whose result is simply pending verification.
             None,
         );
+        let mut answer_step = answer_step;
+        apply_verified_result_target(&mut answer_step, &binding, &experience.result)?;
         let verification_step = episode_step(
             format!("{}:verification", experience.task_id),
             "Submit the result to the recorded compiled verifier".into(),
@@ -637,6 +677,7 @@ fn convert_agent_trace_episode(
         && final_step.target_tool_calls.is_empty()
         && pending.is_empty();
     let final_step_id = if trace_is_verified_target {
+        apply_verified_result_target(final_step, binding, &experience.result)?;
         final_step.verification_succeeded = Some(true);
         final_step.step_id.clone()
     } else {
@@ -645,15 +686,16 @@ fn convert_agent_trace_episode(
         // Store's exact verified result, never to the mismatched trace bytes.
         final_step.verification_succeeded = None;
         let verified_step_id = format!("{}:compiled-final", experience.task_id);
-        let verified_step = episode_step(
+        let mut verified_step = episode_step(
             verified_step_id.clone(),
             "Use the exact completion retained by the compiled verifier".into(),
             Vec::new(),
-            Some(experience.result.clone()),
+            None,
             None,
             None,
             Some(true),
         );
+        apply_verified_result_target(&mut verified_step, binding, &experience.result)?;
         steps.push(verified_step);
         verified_step_id
     };
@@ -675,7 +717,7 @@ fn convert_agent_trace_episode(
         verification_outcomes: Vec::new(),
         compiled_verification: Some(CompiledVerification {
             final_step_id,
-            final_target_kind: "text".into(),
+            final_target_kind: target_kind_name(binding.final_target_kind).into(),
             checker,
             criterion,
             result_sha256: experience.result_sha256.clone(),
@@ -1253,6 +1295,98 @@ mod tests {
             )
         );
         assert_eq!(attestation.verification_event_sha256, "c".repeat(64));
+
+        let mut curated_code_export = trace_export.clone();
+        let code_row = &mut curated_code_export["experiences"][0];
+        code_row["binding"]["final_target_kind"] = Value::String("code".into());
+        code_row["binding"]["final_patch_path"] = Value::Null;
+        let curated_code_bytes = serde_json::to_vec(&curated_code_export).unwrap();
+        let converted_code = convert(
+            &report_bytes,
+            &context_bytes,
+            artifact.as_bytes(),
+            &curated_code_bytes,
+            &hash(&String::from_utf8_lossy(&report_bytes)),
+            &hash(&String::from_utf8_lossy(&curated_code_bytes)),
+        )
+        .unwrap();
+        let code_episode = &converted_code.dataset.episodes[0];
+        let final_code_step = code_episode.steps.last().unwrap();
+        assert!(final_code_step.target_text.is_none());
+        assert!(final_code_step.target_patch.is_none());
+        assert_eq!(
+            final_code_step.target_code.as_deref(),
+            Some(
+                trace_export["experiences"][0]["experience"]["result"]
+                    .as_str()
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            code_episode
+                .compiled_verification
+                .as_ref()
+                .unwrap()
+                .final_target_kind,
+            "code"
+        );
+        assert!(crate::developer_episode::prepare(
+            &serde_json::to_vec(&converted_code.dataset).unwrap(),
+            14,
+            0.8,
+            0.1
+        )
+        .is_ok());
+
+        let patch_text = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let mut curated_patch_export = trace_export.clone();
+        let first = &mut curated_patch_export["experiences"][0];
+        first["experience"]["result"] = Value::String(patch_text.to_owned());
+        first["experience"]["result_sha256"] = Value::String(hash(patch_text));
+        first["binding"]["final_target_kind"] = Value::String("patch".into());
+        first["binding"]["final_patch_path"] = Value::String("src/lib.rs".into());
+        let traces = first["experience"]["agent_traces"].as_array_mut().unwrap();
+        let final_trace = traces.last_mut().unwrap();
+        final_trace["envelope"]["completion"]["content"] = Value::String(patch_text.into());
+        final_trace["envelope_sha256"] = Value::String(hash(
+            &String::from_utf8(serde_json::to_vec(&final_trace["envelope"]).unwrap()).unwrap(),
+        ));
+        let curated_patch_bytes = serde_json::to_vec(&curated_patch_export).unwrap();
+        let converted_patch = convert(
+            &report_bytes,
+            &context_bytes,
+            artifact.as_bytes(),
+            &curated_patch_bytes,
+            &hash(&String::from_utf8_lossy(&report_bytes)),
+            &hash(&String::from_utf8_lossy(&curated_patch_bytes)),
+        )
+        .unwrap();
+        let patch_episode = &converted_patch.dataset.episodes[0];
+        let final_patch_step = patch_episode.steps.last().unwrap();
+        assert_eq!(
+            final_patch_step.target_patch.as_ref().unwrap().path,
+            "src/lib.rs"
+        );
+        assert_eq!(
+            final_patch_step.target_patch.as_ref().unwrap().unified_diff,
+            patch_text
+        );
+        assert_eq!(
+            patch_episode
+                .compiled_verification
+                .as_ref()
+                .unwrap()
+                .final_target_kind,
+            "patch"
+        );
+        assert!(crate::developer_episode::prepare(
+            &serde_json::to_vec(&converted_patch.dataset).unwrap(),
+            14,
+            0.8,
+            0.1
+        )
+        .is_ok());
+
         let final_result = traced_episode
             .steps
             .last()

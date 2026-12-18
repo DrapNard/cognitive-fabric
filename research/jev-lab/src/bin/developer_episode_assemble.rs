@@ -978,6 +978,9 @@ mod tests {
                     license: "MIT".into(),
                     source_sha256: "f".repeat(64),
                 },
+                final_target_kind:
+                    cogfabric::store::developer_episode_bindings::DeveloperEpisodeTargetKind::Text,
+                final_patch_path: None,
             },
             experience: VerifiedTrainingExperience {
                 format_version: 1,
