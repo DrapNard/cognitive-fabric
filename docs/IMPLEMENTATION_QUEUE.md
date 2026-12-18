@@ -352,7 +352,10 @@ training was run to validate this addition. A focused fixture verifies exact
 gap binding, repeat-scan idempotence, and that no candidate is created. The
 same option is available through `serve --continuous-evolution`. Dataset
 preparation and profile choice remain operator supplied; evaluator, selection,
-load and rollback gates remain separate.
+load and rollback gates remain separate. The profile-only provisioning path
+rejects `JointDeveloperEpisodes` because those jobs require attached
+repository-disjoint split bytes; developer-agent training still uses the
+separate Store-backed episode assembler.
 
 `tests/training_job_recovery_cli.rs`,
 `tests/training_job_pair_recovery_cli.rs`, and

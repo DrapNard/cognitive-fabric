@@ -10211,10 +10211,7 @@ fn enqueue_recent_auto_gap_training_jobs(
         (1..=256).contains(&scan_limit),
         "Training-profile gap scan limit must be from 1 to 256"
     );
-    anyhow::ensure!(
-        profile.format_version == 2 && profile.validate().is_ok(),
-        "Automatic gap training requires a valid version-2 profile"
-    );
+    validate_auto_gap_training_profile(profile)?;
     anyhow::ensure!(
         profile_sha256.len() == 64 && profile_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "Automatic training profile SHA-256 pin is invalid"
@@ -10263,6 +10260,26 @@ fn enqueue_recent_auto_gap_training_jobs(
     }))
 }
 
+fn validate_auto_gap_training_profile(
+    profile: &cogfabric::store::training_jobs::TrainingJobSpec,
+) -> Result<()> {
+    anyhow::ensure!(
+        profile.format_version == 2,
+        "Automatic gap training requires a version-2 profile"
+    );
+    profile.validate()?;
+    anyhow::ensure!(
+        !matches!(
+            profile.trainer_config.as_ref(),
+            Some(
+                cogfabric::store::training_jobs::TrainingJobConfig::JointDeveloperEpisodes { .. }
+            )
+        ),
+        "Joint developer profiles require repository-disjoint splits from the Store-backed episode assembler"
+    );
+    Ok(())
+}
+
 fn load_pinned_auto_gap_training_profile(
     path: &Path,
     expected_sha256: &str,
@@ -10277,11 +10294,7 @@ fn load_pinned_auto_gap_training_profile(
     let parsed =
         cogfabric::strict_json::value(&bytes, cogfabric::store::training_jobs::MAX_JOB_SPEC_BYTES)?;
     let profile: cogfabric::store::training_jobs::TrainingJobSpec = serde_json::from_value(parsed)?;
-    profile.validate()?;
-    anyhow::ensure!(
-        profile.format_version == 2,
-        "Automatic gap training requires a version-2 profile"
-    );
+    validate_auto_gap_training_profile(&profile)?;
     Ok((profile, actual_sha256))
 }
 
@@ -15671,6 +15684,72 @@ mod continuous_evolution_serve_tests {
         assert!(store.native_model_candidates().unwrap().is_empty());
         drop(store);
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn profile_only_gap_provisioning_rejects_joint_jobs_without_attached_splits() {
+        use cogfabric::store::training_jobs::{
+            joint_developer_parameter_count, TrainingJobConfig, TrainingJobSpec,
+            JOINT_DEVELOPER_ARCHITECTURE_ID, JOINT_DEVELOPER_ARCHITECTURE_REVISION,
+            JOINT_DEVELOPER_TRAINER_ID, JOINT_DEVELOPER_TRAINER_REVISION,
+        };
+        use cogfabric_jev_model::joint_developer::JointDeveloperDimensions;
+
+        let dimensions = JointDeveloperDimensions {
+            encoder_width: 4,
+            encoder_embedding_width: 2,
+            encoder_hidden_width: 4,
+            encoder_window: 16,
+            praxis_hidden_width: 4,
+            praxis_message_width: 2,
+            praxis_actions: 2,
+            noesis_candidate_width: 2,
+            noesis_hidden_width: 4,
+            noesis_message_width: 2,
+            noesis_candidates: 2,
+            decoder_conditioning_width: 4,
+            decoder_hidden_width: 4,
+            decoder_embedding_width: 2,
+        };
+        let spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "developer.agent".into(),
+            role: "expert".into(),
+            architecture_id: JOINT_DEVELOPER_ARCHITECTURE_ID.into(),
+            architecture_revision: JOINT_DEVELOPER_ARCHITECTURE_REVISION.into(),
+            trainer_id: JOINT_DEVELOPER_TRAINER_ID.into(),
+            trainer_revision: JOINT_DEVELOPER_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::JointDeveloperEpisodes {
+                train_episodes: 1,
+                validation_episodes: 1,
+                test_episodes: 1,
+                learning_rate_micros: 1_000,
+                max_episode_context_bytes: 4096,
+                max_episode_target_bytes: 1024,
+                gradient_accumulation: 1,
+                micro_batch_size: 1,
+                dimensions: dimensions.clone(),
+                execution: Default::default(),
+                parent_candidates: Vec::new(),
+            }),
+            dataset_sha256: store::sha256(b"joint-manifest"),
+            train_split_sha256: store::sha256(b"joint-train"),
+            validation_split_sha256: store::sha256(b"joint-validation"),
+            test_split_sha256: store::sha256(b"joint-test"),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            seed: 7,
+            max_epochs: 1,
+            max_updates: 1,
+            max_trainable_parameters: joint_developer_parameter_count(&dimensions).unwrap() as u32,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        spec.validate().unwrap();
+        let error = super::validate_auto_gap_training_profile(&spec).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("repository-disjoint splits from the Store-backed episode assembler"));
     }
 
     struct DropSignal(Arc<AtomicBool>);
