@@ -5501,11 +5501,14 @@ async fn run_training_job_worker(
                     Some(TrainingJobConfig::SourceContinuation { .. })
                 );
             let executable_native_profile = graph_path_profile || joint_developer_profile;
+            let candidate_registration_profile = job.spec.format_version == 2
+                && job.expert_requirement.is_some()
+                && job.spec.role != "pretraining"
+                && supports_native_candidate_registration(job.spec.trainer_config.as_ref());
             let supported_training_profile =
                 executable_native_profile || source_continuation_profile;
             if matches!(job.state, TrainingJobState::Completed)
-                && job.expert_requirement.is_some()
-                && executable_native_profile
+                && candidate_registration_profile
                 && !candidate_job_ids.contains(&job.id)
             {
                 // Candidate registration is idempotent and leaves the model
@@ -5599,7 +5602,7 @@ async fn run_training_job_worker(
                 Ok(finished) if matches!(finished.state, TrainingJobState::Completed) => {
                     completed += 1;
                     completed_ids.push(finished.id.clone());
-                    if finished.expert_requirement.is_some() && executable_native_profile {
+                    if candidate_registration_profile {
                         match store.register_native_candidate(
                             &finished.id,
                             &cfg.home.join("training-artifacts"),
@@ -9994,6 +9997,153 @@ async fn run_evolution_acquisition_worker(
                 }));
             }
         }
+    }
+}
+
+/// Return whether a format-2 training profile has a Store validator that can
+/// register it as an inactive native candidate. This profile check only avoids
+/// repeatedly attempting registration for non-model jobs; Store registration
+/// remains the authority for trainer, artifact, report, and schema validation.
+fn supports_native_candidate_registration(
+    config: Option<&cogfabric::store::training_jobs::TrainingJobConfig>,
+) -> bool {
+    use cogfabric::store::training_jobs::TrainingJobConfig;
+
+    matches!(
+        config,
+        Some(
+            TrainingJobConfig::NoesisRoles { .. }
+                | TrainingJobConfig::NoesisGraphPath { .. }
+                | TrainingJobConfig::NoesisGraphCritic { .. }
+                | TrainingJobConfig::NoesisWaypointPlan { .. }
+                | TrainingJobConfig::NoesisWaypointReflect { .. }
+                | TrainingJobConfig::PraxisOrchestration { .. }
+                | TrainingJobConfig::PraxisMazeDispatch { .. }
+                | TrainingJobConfig::PraxisGraphDispatch { .. }
+                | TrainingJobConfig::JointDeveloperEpisodes { .. }
+        )
+    )
+}
+
+#[cfg(test)]
+mod native_candidate_registration_profile_tests {
+    use super::supports_native_candidate_registration as supported;
+    use cogfabric::store::training_jobs::TrainingJobConfig;
+    use cogfabric_jev_model::joint_developer::JointDeveloperDimensions;
+
+    fn tiny_dimensions() -> JointDeveloperDimensions {
+        JointDeveloperDimensions {
+            encoder_width: 8,
+            encoder_embedding_width: 4,
+            encoder_hidden_width: 8,
+            encoder_window: 16,
+            praxis_hidden_width: 8,
+            praxis_message_width: 4,
+            praxis_actions: 2,
+            noesis_candidate_width: 4,
+            noesis_hidden_width: 8,
+            noesis_message_width: 4,
+            noesis_candidates: 2,
+            decoder_conditioning_width: 8,
+            decoder_hidden_width: 8,
+            decoder_embedding_width: 4,
+        }
+    }
+
+    #[test]
+    fn completed_single_candidate_profiles_are_eligible_for_inactive_registration() {
+        let configs = [
+            TrainingJobConfig::NoesisRoles {
+                train_instances: 8,
+                validation_instances: 4,
+                test_instances: 4,
+                learning_rate_micros: 1_000,
+            },
+            TrainingJobConfig::NoesisGraphPath {
+                train_graphs: 8,
+                validation_graphs: 4,
+                test_graphs: 4,
+                learning_rate_micros: 1_000,
+                task_schema_id: "fixture.schema/v1".into(),
+            },
+            TrainingJobConfig::NoesisGraphCritic {
+                train_graphs: 8,
+                validation_graphs: 4,
+                test_graphs: 4,
+                learning_rate_micros: 1_000,
+                task_schema_id: "fixture.schema/v1".into(),
+            },
+            TrainingJobConfig::NoesisWaypointPlan {
+                train_mazes: 16,
+                validation_mazes: 8,
+                test_mazes: 8,
+                learning_rate_micros: 1_000,
+                task_schema_id: "fixture.schema/v1".into(),
+            },
+            TrainingJobConfig::NoesisWaypointReflect {
+                train_mazes: 16,
+                validation_mazes: 8,
+                test_mazes: 8,
+                learning_rate_micros: 1_000,
+                task_schema_id: "fixture.schema/v1".into(),
+            },
+            TrainingJobConfig::PraxisOrchestration {
+                train_episodes: 16,
+                validation_episodes: 8,
+                test_episodes: 8,
+                learning_rate_micros: 1_000,
+            },
+            TrainingJobConfig::PraxisMazeDispatch {
+                train_examples: 8,
+                validation_examples: 4,
+                test_examples: 4,
+                learning_rate_micros: 1_000,
+            },
+            TrainingJobConfig::PraxisGraphDispatch {
+                train_examples: 8,
+                validation_examples: 4,
+                test_examples: 4,
+                learning_rate_micros: 1_000,
+            },
+            TrainingJobConfig::JointDeveloperEpisodes {
+                train_episodes: 2,
+                validation_episodes: 1,
+                test_episodes: 1,
+                learning_rate_micros: 1_000,
+                max_episode_context_bytes: 4096,
+                max_episode_target_bytes: 1024,
+                gradient_accumulation: 1,
+                micro_batch_size: 1,
+                dimensions: tiny_dimensions(),
+                execution: Default::default(),
+                parent_candidates: Vec::new(),
+            },
+        ];
+
+        assert!(configs.iter().all(|config| supported(Some(config))));
+    }
+
+    #[test]
+    fn paired_and_pretraining_profiles_do_not_enter_single_candidate_registration() {
+        let pair = TrainingJobConfig::NoesisSolverCriticPair {
+            train_instances: 8,
+            validation_instances: 4,
+            test_instances: 4,
+            learning_rate_micros: 1_000,
+            pair_run_sha256: "a".repeat(64),
+            teacher_model_sha256: "b".repeat(64),
+        };
+        let source = TrainingJobConfig::SourceContinuation {
+            train_examples: 8,
+            validation_examples: 4,
+            test_examples: 4,
+            learning_rate_micros: 1_000,
+            dimensions: tiny_dimensions(),
+        };
+
+        assert!(!supported(Some(&pair)));
+        assert!(!supported(Some(&source)));
+        assert!(!supported(None));
     }
 }
 
