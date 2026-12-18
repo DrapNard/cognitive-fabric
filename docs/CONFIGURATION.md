@@ -31,6 +31,12 @@ max_calls, max_cycles, max_tokens (reserved output tokens), max_input_bytes,
 max_tool_calls, timeout_seconds and max_wall_seconds. Zero call/cycle/token/byte/tool
 budgets intentionally prevent the corresponding work. A zero `max_tool_calls`
 skips optional reference/episodic retrieval instead of rejecting plain inference.
+`native_noesis_expert_weight_budget_bytes` defaults to 536870912 (512 MiB) and
+sets the estimated f32 weight ceiling for the capability-scoped native Noesis
+expert LRU. It accepts values from 1 byte through 24 GiB; admission estimates
+manifest parameter count × four bytes and the cache evicts least-recently-used
+experts to fit. This setting does not cap process RSS, CUDA allocations, paired
+Solver/Critic residency or in-flight model snapshots.
 An explanation can still return unverified output within its model-call, token,
 input and wall-time ceilings. Explicit arithmetic/SQL dispatch and structured
 verification remain denied; no check is silently treated as passed. The skip is

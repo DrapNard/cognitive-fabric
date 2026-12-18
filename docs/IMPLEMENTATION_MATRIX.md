@@ -1,18 +1,20 @@
 # Implementation matrix — 1.1.0-alpha.1
 
-## Native Noesis LRU eviction releases duplicate role aliases — Implemented experimentally, 2026-12-18
+## Native Noesis LRU enforces an estimated weight budget — Implemented experimentally, 2026-12-18
 
-When a capability-scoped Noesis expert leaves the bounded resident LRU,
-`src/engine.rs::touch_native_noesis_expert` now removes a matching copy from the
-compatibility role map only when capability, candidate ID/version and artifact
-digest all match. Unrelated role models remain loaded, while in-flight tasks
-retain their own `Arc` snapshot. `engine::tests::native_noesis_residency_cache_is_bounded_lru`
-proves that the evicted expert is absent from both registries; the
-same-role/multi-capability routing and stale-selection regressions also pass.
+`Config::native_noesis_expert_weight_budget_bytes` defaults to 512 MiB and is
+bounded from 1 byte to 24 GiB. The capability-scoped expert LRU now admits
+against manifest parameter count × four bytes before loading selected artifacts,
+and evicts least-recently-used entries until both the weight and 32-entry limits
+hold. Eviction removes a compatibility role-map alias only when capability,
+candidate ID/version and artifact digest match. Config compatibility, byte-budget
+eviction, entry-budget eviction, same-role/multi-capability routing and stale
+selection regressions pass.
 
-The entry limit is still 32 rather than byte- or VRAM-based. In-flight
-snapshots can outlive eviction, graph-pair retention is separate, and physical
-memory release is not measured or guaranteed.
+This estimate covers f32 model weights in the capability-scoped LRU only. It is
+not physical RSS or VRAM enforcement; in-flight `Arc` snapshots and the paired
+Solver/Critic registry have separate lifetimes, and their memory release is not
+measured or guaranteed.
 
 ## Installed smoke follows the native-only reasoning boundary — Implemented, 2026-12-18
 

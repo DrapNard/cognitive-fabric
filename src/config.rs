@@ -79,6 +79,10 @@ pub struct Config {
     /// setup. Omission retains the legacy maximum-of-group-widths behavior.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared_inference_parallelism: Option<usize>,
+    /// Estimated f32 weight budget for capability-scoped native Noesis experts.
+    /// The bounded expert LRU evicts least-recently-used entries above this
+    /// amount; this is not physical RSS or accelerator-memory enforcement.
+    pub native_noesis_expert_weight_budget_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advice_guard: Option<crate::reasoning::advice_guard::Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,6 +150,7 @@ impl Default for Config {
             subtask_parallelism: None,
             expert_parallelism: None,
             shared_inference_parallelism: None,
+            native_noesis_expert_weight_budget_bytes: 512 * 1024 * 1024,
             advice_guard: None,
             progress_stopping: None,
             finite_search: None,
@@ -426,6 +431,8 @@ impl Config {
             || self.max_tool_calls > 64
             || self.max_artifact_bytes > 2_000_000_000
             || !(64_000_000..=2_000_000_000).contains(&self.max_database_bytes)
+            || !(1..=24 * 1024 * 1024 * 1024)
+                .contains(&self.native_noesis_expert_weight_budget_bytes)
             || !(1..=300).contains(&self.timeout_seconds)
             || !(1..=3600).contains(&self.max_wall_seconds)
         {
@@ -629,6 +636,32 @@ mod tests {
             cfg.reasoning_effort = Some(effort.into());
             assert!(cfg.validate().is_err());
         }
+    }
+
+    #[test]
+    fn noesis_expert_weight_budget_is_bounded_and_legacy_compatible() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.native_noesis_expert_weight_budget_bytes,
+            512 * 1024 * 1024
+        );
+        let mut legacy = serde_json::to_value(&cfg).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("native_noesis_expert_weight_budget_bytes");
+        assert_eq!(
+            serde_json::from_value::<Config>(legacy)
+                .unwrap()
+                .native_noesis_expert_weight_budget_bytes,
+            512 * 1024 * 1024
+        );
+
+        cfg.validate().unwrap();
+        cfg.native_noesis_expert_weight_budget_bytes = 0;
+        assert!(cfg.validate().is_err());
+        cfg.native_noesis_expert_weight_budget_bytes = 24 * 1024 * 1024 * 1024 + 1;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

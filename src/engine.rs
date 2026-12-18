@@ -18,6 +18,77 @@ const MAX_GRAPH_PATH_MIDTASK_EXPERT_DELEGATIONS: usize = 2;
 const MAX_GRAPH_PATH_EXPLORER_CYCLES_PER_DELEGATION: usize = 2;
 const MAX_NATIVE_NOESIS_EXPERT_RESIDENTS: usize = 32;
 
+fn native_noesis_expert_weight_bytes(model: &LoadedNoesisMechanism) -> u64 {
+    u64::try_from(model.model.manifest.parameter_count)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(4)
+}
+
+fn native_noesis_manifest_weight_bytes(manifest_bytes: &[u8]) -> Result<u64> {
+    let manifest: cogfabric_jev_model::modular_noesis::ModularNoesisManifest =
+        serde_json::from_slice(manifest_bytes)?;
+    Ok(u64::try_from(manifest.parameter_count)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(4))
+}
+
+fn enforce_native_noesis_expert_residency(
+    population: &mut std::collections::BTreeMap<
+        (String, cogfabric_jev_model::modular_noesis::NoesisMechanism),
+        LoadedNoesisMechanism,
+    >,
+    lru: &mut std::collections::VecDeque<(
+        String,
+        cogfabric_jev_model::modular_noesis::NoesisMechanism,
+    )>,
+    mut role_models: Option<
+        &mut std::collections::BTreeMap<
+            cogfabric_jev_model::modular_noesis::NoesisMechanism,
+            LoadedNoesisMechanism,
+        >,
+    >,
+    protected: &(String, cogfabric_jev_model::modular_noesis::NoesisMechanism),
+    max_weight_bytes: u64,
+) -> Result<()> {
+    anyhow::ensure!(
+        population
+            .get(protected)
+            .is_some_and(|model| native_noesis_expert_weight_bytes(model) <= max_weight_bytes),
+        "Native Noesis expert exceeds the configured resident weight budget"
+    );
+
+    let mut resident_weight_bytes = population.values().fold(0_u64, |sum, model| {
+        sum.saturating_add(native_noesis_expert_weight_bytes(model))
+    });
+    while population.len() > MAX_NATIVE_NOESIS_EXPERT_RESIDENTS
+        || resident_weight_bytes > max_weight_bytes
+    {
+        let Some(index) = lru.iter().position(|key| key != protected) else {
+            bail!("Native Noesis expert residency budget cannot retain the requested model")
+        };
+        let Some(evicted) = lru.remove(index) else {
+            bail!("Native Noesis expert LRU is inconsistent")
+        };
+        let Some(removed) = population.remove(&evicted) else {
+            continue;
+        };
+        resident_weight_bytes =
+            resident_weight_bytes.saturating_sub(native_noesis_expert_weight_bytes(&removed));
+
+        if let Some(models) = role_models.as_deref_mut() {
+            let remove_role_alias = models.get(&evicted.1).is_some_and(|alias| {
+                alias.native_capability.as_deref() == Some(evicted.0.as_str())
+                    && alias.native_candidate.as_ref() == removed.native_candidate.as_ref()
+                    && alias.artifact_sha256 == removed.artifact_sha256
+            });
+            if remove_role_alias {
+                models.remove(&evicted.1);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 struct ExperimentalJevModel {
     model: Arc<cogfabric_jev_model::LoadedJevArtifact>,
@@ -2539,6 +2610,17 @@ impl Engine {
         if candidates.is_empty() || candidates.len() > 5 {
             bail!("Select one to five registered native Noesis candidates")
         }
+        let mut estimated_weight_bytes = 0_u64;
+        for (_, (_, bundle, _)) in &candidates {
+            let (manifest_bytes, _) =
+                cogfabric_jev_model::modular_noesis::decode_artifact_bundle(bundle)?;
+            estimated_weight_bytes = estimated_weight_bytes
+                .saturating_add(native_noesis_manifest_weight_bytes(&manifest_bytes)?);
+        }
+        anyhow::ensure!(
+            estimated_weight_bytes <= self.cfg.native_noesis_expert_weight_budget_bytes,
+            "Native Noesis candidate roles exceed the configured resident weight budget"
+        );
         let bundles = candidates
             .iter()
             .map(|(mechanism, (_, bundle, _))| (*mechanism, bundle.clone()))
@@ -2636,6 +2718,9 @@ impl Engine {
             .read()
             .map_err(|_| anyhow::anyhow!("Noesis expert population lock poisoned"))?
             .clone();
+        let mut resident_weight_bytes = population.values().fold(0_u64, |sum, model| {
+            sum.saturating_add(native_noesis_expert_weight_bytes(model))
+        });
         let mut primary_models = self
             .modular_noesis_models
             .as_ref()
@@ -2684,6 +2769,13 @@ impl Engine {
                 "Disposed native Noesis experts cannot be loaded"
             );
             let (manifest_bytes, checkpoint_bytes) = decode_artifact_bundle(&bundle)?;
+            let candidate_weight_bytes = native_noesis_manifest_weight_bytes(&manifest_bytes)?;
+            resident_weight_bytes = resident_weight_bytes.saturating_add(candidate_weight_bytes);
+            anyhow::ensure!(
+                candidate_weight_bytes <= self.cfg.native_noesis_expert_weight_budget_bytes
+                    && resident_weight_bytes <= self.cfg.native_noesis_expert_weight_budget_bytes,
+                "Native Noesis expert population exceeds the configured resident weight budget"
+            );
             let model = LoadedModularNoesis::load_bytes_flex(&manifest_bytes, &checkpoint_bytes)?;
             anyhow::ensure!(
                 model.manifest.mechanism == mechanism
@@ -2863,6 +2955,11 @@ impl Engine {
             "Selected Noesis candidate no longer matches its pinned bundle"
         );
         let (manifest_bytes, checkpoint_bytes) = decode_artifact_bundle(&bundle)?;
+        anyhow::ensure!(
+            native_noesis_manifest_weight_bytes(&manifest_bytes)?
+                <= self.cfg.native_noesis_expert_weight_budget_bytes,
+            "Selected Noesis expert exceeds the configured resident weight budget"
+        );
         let model = LoadedModularNoesis::load_bytes_flex(&manifest_bytes, &checkpoint_bytes)?;
         anyhow::ensure!(
             model.manifest.mechanism == mechanism
@@ -2870,6 +2967,13 @@ impl Engine {
                 && model.manifest.architecture_id == candidate.architecture_id
                 && native_noesis_candidate_schema_matches(capability, mechanism, &model.manifest),
             "Selected Noesis candidate manifest does not match its registered capability"
+        );
+        anyhow::ensure!(
+            u64::try_from(model.manifest.parameter_count)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(4)
+                <= self.cfg.native_noesis_expert_weight_budget_bytes,
+            "Selected Noesis expert exceeds the configured resident weight budget"
         );
         let current = self.store.native_candidate_selection_current_for_runtime(
             capability,
@@ -2940,27 +3044,27 @@ impl Engine {
             .write()
             .map_err(|_| anyhow::anyhow!("Noesis expert residency lock poisoned"))?;
         lru.retain(|resident| resident != &key);
-        if population.contains_key(&key) {
-            lru.push_back(key);
-        }
-        while population.len() > MAX_NATIVE_NOESIS_EXPERT_RESIDENTS {
-            let Some(evicted) = lru.pop_front() else {
-                break;
-            };
-            let Some(removed) = population.remove(&evicted) else {
-                continue;
-            };
-            if let Some(models) = models.as_mut() {
-                let remove_role_alias = models.get(&evicted.1).is_some_and(|alias| {
-                    alias.native_capability.as_deref() == Some(evicted.0.as_str())
-                        && alias.native_candidate.as_ref() == removed.native_candidate.as_ref()
-                        && alias.artifact_sha256.as_str() == removed.artifact_sha256.as_str()
-                });
-                if remove_role_alias {
-                    models.remove(&evicted.1);
-                }
+        if !population.contains_key(&key) {
+            if let Some(alias) = models
+                .as_ref()
+                .and_then(|models| models.get(&mechanism))
+                .filter(|model| model.native_capability.as_deref() == Some(capability))
+            {
+                population.insert(key.clone(), alias.clone());
+            } else {
+                return Ok(());
             }
         }
+        if population.contains_key(&key) {
+            lru.push_back(key.clone());
+        }
+        enforce_native_noesis_expert_residency(
+            &mut population,
+            &mut lru,
+            models.as_deref_mut(),
+            &key,
+            self.cfg.native_noesis_expert_weight_budget_bytes,
+        )?;
         Ok(())
     }
 
@@ -5273,6 +5377,11 @@ impl Engine {
             "Selected Noesis candidate no longer matches its pinned bundle"
         );
         let (manifest_bytes, checkpoint_bytes) = decode_artifact_bundle(&bundle)?;
+        anyhow::ensure!(
+            native_noesis_manifest_weight_bytes(&manifest_bytes)?
+                <= self.cfg.native_noesis_expert_weight_budget_bytes,
+            "Selected Noesis expert exceeds the configured resident weight budget"
+        );
         let model = LoadedModularNoesis::load_bytes_flex(&manifest_bytes, &checkpoint_bytes)?;
         anyhow::ensure!(
             model.manifest.mechanism == mechanism
@@ -5280,6 +5389,13 @@ impl Engine {
                 && model.manifest.architecture_id == candidate.architecture_id
                 && native_noesis_candidate_schema_matches(capability, mechanism, &model.manifest,),
             "Selected Noesis candidate manifest does not match its registry identity"
+        );
+        anyhow::ensure!(
+            u64::try_from(model.manifest.parameter_count)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(4)
+                <= self.cfg.native_noesis_expert_weight_budget_bytes,
+            "Selected Noesis expert exceeds the configured resident weight budget"
         );
         let artifact_sha256 = crate::store::sha256(&bundle);
         let registry = self
@@ -5351,13 +5467,14 @@ impl Engine {
             .write()
             .map_err(|_| anyhow::anyhow!("Noesis expert residency lock poisoned"))?;
         lru.retain(|resident| resident != &population_key);
-        lru.push_back(population_key);
-        while population.len() > MAX_NATIVE_NOESIS_EXPERT_RESIDENTS {
-            let Some(evicted) = lru.pop_front() else {
-                break;
-            };
-            population.remove(&evicted);
-        }
+        lru.push_back(population_key.clone());
+        enforce_native_noesis_expert_residency(
+            &mut population,
+            &mut lru,
+            Some(&mut models),
+            &population_key,
+            self.cfg.native_noesis_expert_weight_budget_bytes,
+        )?;
         Ok(ModularNoesisIdentity {
             mechanism,
             model_id,
@@ -11286,6 +11403,95 @@ mod tests {
                 .is_none(),
             "eviction must release the compatibility alias for the same expert"
         );
+    }
+
+    #[test]
+    fn native_noesis_residency_cache_enforces_estimated_weight_budget() {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (candidate, bundle) = graph_explorer_candidate_fixture();
+        let selection_id = uuid::Uuid::new_v4().to_string();
+        seed_native_candidate_selection(&store, &candidate, &selection_id, 1);
+        let selection = store
+            .native_candidate_selection_current("path.explore", "explorer")
+            .unwrap()
+            .unwrap();
+        let mut engine = Engine::new(Config::default(), store)
+            .with_registered_modular_noesis_expert_population(
+                vec![(NoesisMechanism::Explorer, candidate, bundle, selection)],
+                true,
+            )
+            .unwrap();
+        let template = engine
+            .loaded_native_noesis_expert("path.explore")
+            .unwrap()
+            .unwrap();
+        let single_weight = native_noesis_expert_weight_bytes(&template);
+        engine.cfg.native_noesis_expert_weight_budget_bytes = single_weight.saturating_mul(2);
+
+        for index in 0..3 {
+            let capability = format!("weight.cache.{index}");
+            engine
+                .native_noesis_expert_population
+                .write()
+                .unwrap()
+                .insert(
+                    (capability.clone(), NoesisMechanism::Explorer),
+                    template.clone(),
+                );
+            engine
+                .touch_native_noesis_expert(&capability, NoesisMechanism::Explorer)
+                .unwrap();
+        }
+
+        let population = engine.native_noesis_expert_population.read().unwrap();
+        let estimated_bytes = population.values().fold(0_u64, |sum, model| {
+            sum.saturating_add(native_noesis_expert_weight_bytes(model))
+        });
+        assert!(estimated_bytes <= engine.cfg.native_noesis_expert_weight_budget_bytes);
+        assert_eq!(population.len(), 2);
+        assert!(!population.contains_key(&("path.explore".into(), NoesisMechanism::Explorer)));
+        assert!(!population.contains_key(&("weight.cache.0".into(), NoesisMechanism::Explorer)));
+        assert!(population.contains_key(&("weight.cache.1".into(), NoesisMechanism::Explorer)));
+        assert!(population.contains_key(&("weight.cache.2".into(), NoesisMechanism::Explorer)));
+        drop(population);
+        assert!(engine
+            .modular_noesis_models
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .get(&NoesisMechanism::Explorer)
+            .is_none());
+    }
+
+    #[test]
+    fn registered_noesis_population_rejects_weight_budget_overflow() {
+        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (candidate, bundle) = graph_explorer_candidate_fixture();
+        let selection_id = uuid::Uuid::new_v4().to_string();
+        seed_native_candidate_selection(&store, &candidate, &selection_id, 1);
+        let selection = store
+            .native_candidate_selection_current("path.explore", "explorer")
+            .unwrap()
+            .unwrap();
+        let mut config = Config::default();
+        config.native_noesis_expert_weight_budget_bytes = 1;
+
+        let result = Engine::new(config, store).with_registered_modular_noesis_expert_population(
+            vec![(NoesisMechanism::Explorer, candidate, bundle, selection)],
+            true,
+        );
+        let error = match result {
+            Ok(_) => panic!("oversized native Noesis population was admitted"),
+            Err(error) => error,
+        };
+        assert!(error
+            .to_string()
+            .contains("configured resident weight budget"));
     }
 
     #[test]

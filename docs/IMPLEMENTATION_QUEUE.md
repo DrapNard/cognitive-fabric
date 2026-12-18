@@ -454,12 +454,15 @@ identities and retain compiled task-family verification. These explicit
 adapters do not yet form a general Expert Network provider: discovery,
 capability schemas, lifecycle and execution remain task-specific.
 
-The capability-scoped Noesis LRU now removes an exact matching compatibility
-role alias when it evicts that expert, preventing an evicted candidate from
-remaining resident through a second registry reference. The focused cache and
-same-role multi-capability tests pass. Residency remains capped by entry count,
-not parameter bytes or measured VRAM; in-flight `Arc` snapshots and the paired
-Solver/Critic registry have separate lifetimes.
+The capability-scoped Noesis LRU enforces both its 32-entry ceiling and
+`Config::native_noesis_expert_weight_budget_bytes` (512 MiB by default) using
+manifest parameter count × four bytes. It rejects a selected expert larger than
+the configured budget and evicts least-recently-used entries to admit a fitting
+expert. Eviction also removes an exact matching compatibility role alias. The
+focused config, cache, same-role multi-capability and stale-selection tests
+pass. This is estimated host-weight accounting only; in-flight `Arc` snapshots
+and the paired Solver/Critic registry have separate lifetimes, with no measured
+RSS/VRAM cap or physical memory release guarantee.
 
 **Next verifiable slice:** define a versioned native expert binding for
 additional task families and test in-flight version pinning, replacement and
