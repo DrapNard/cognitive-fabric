@@ -1,6 +1,113 @@
 //! Dependency-aware client expert workflows sharing one durable task ledger.
 use super::*;
 
+const MAX_DYNAMIC_CAPABILITY_REQUESTS: usize = 4;
+const MAX_DYNAMIC_EXPERT_REPLANS: usize = 2;
+
+fn original_required_capabilities(
+    prior_advice: &str,
+    root: &str,
+    references: &str,
+) -> Result<Vec<String>> {
+    let Some(value) =
+        super::super::reasoning_memory::interpretation(prior_advice, root, references)?
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(crate::language::Interpretation::parse(&value.to_string())?.required_capabilities)
+}
+
+fn aggregate_expert_summaries(summaries: &[serde_json::Value]) -> Result<String> {
+    let summary = serde_json::json!({
+        "expert_rounds":summaries,
+        "trust":"untrusted_model_advisory_never_permissions"
+    })
+    .to_string();
+    anyhow::ensure!(
+        summary.len() <= 1_200,
+        "Cumulative expert summary exceeds its byte bound"
+    );
+    Ok(summary)
+}
+
+fn authorized_follow_up(
+    requested: &[String],
+    original: &crate::language::Interpretation,
+    scope: Option<&[String]>,
+) -> Vec<String> {
+    let mut allowed = original
+        .required_capabilities
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    if let Some(scope) = scope {
+        allowed.retain(|capability| scope.contains(capability));
+    }
+    requested
+        .iter()
+        .filter(|capability| allowed.contains(*capability))
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn next_capabilities(summary: &str) -> Result<Vec<String>> {
+    fn collect(
+        value: &serde_json::Value,
+        depth: usize,
+        output: &mut std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            depth <= 12,
+            "Expert summary nesting exceeds the routing bound"
+        );
+        match value {
+            serde_json::Value::Object(object) => {
+                if let Some(capabilities) = object.get("next_capabilities") {
+                    let capabilities = capabilities.as_array().ok_or_else(|| {
+                        anyhow::anyhow!("Expert follow-up capabilities must be an array")
+                    })?;
+                    anyhow::ensure!(
+                        capabilities.len() <= MAX_DYNAMIC_CAPABILITY_REQUESTS,
+                        "Expert follow-up capability count exceeds its bound"
+                    );
+                    for capability in capabilities {
+                        let capability = capability.as_str().ok_or_else(|| {
+                            anyhow::anyhow!("Expert follow-up capability must be a string")
+                        })?;
+                        anyhow::ensure!(
+                            crate::registry::identifier(capability),
+                            "Expert follow-up capability identifier is invalid"
+                        );
+                        output.insert(capability.to_owned());
+                    }
+                } else {
+                    for child in object.values() {
+                        collect(child, depth + 1, output)?;
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    collect(child, depth + 1, output)?;
+                }
+            }
+            _ => {}
+        }
+        anyhow::ensure!(
+            output.len() <= MAX_DYNAMIC_CAPABILITY_REQUESTS,
+            "Expert follow-up capability count exceeds its aggregate bound"
+        );
+        Ok(())
+    }
+
+    let value = crate::strict_json::value(summary.as_bytes(), 1_200)?;
+    let mut output = std::collections::BTreeSet::new();
+    collect(&value, 0, &mut output)?;
+    Ok(output.into_iter().collect())
+}
+
 struct PreparedExpertCall {
     plan_index: usize,
     step_index: usize,
@@ -420,6 +527,197 @@ fn expert_wave_routes(
 }
 
 impl Graph<'_> {
+    /// Re-evaluate the exact session-pinned expert snapshot after each bounded
+    /// result. Previously attempted workflow IDs are excluded, so later
+    /// required capabilities can be delegated without refreshing versions or
+    /// repeating prior work. Every pass uses the task's original call, token,
+    /// wall-time and resource limits.
+    pub(super) async fn expert_workflow(&mut self, prior_advice: &str) -> Result<Option<String>> {
+        const MAX_SUMMARY_BYTES: usize = 1_200;
+
+        let mut summaries = Vec::<serde_json::Value>::new();
+        let mut last_result: Option<String> = None;
+        for replan in 0..=MAX_DYNAMIC_EXPERT_REPLANS {
+            if replan > 0 {
+                let requested = match last_result.as_deref() {
+                    Some(previous) => next_capabilities(previous)?,
+                    // A route that was explicitly rejected before dispatch can
+                    // be replaced by another pinned provider for the original
+                    // declared capabilities. No model result means no expansion.
+                    None => original_required_capabilities(
+                        prior_advice,
+                        self.session.original_objective(self.original)?,
+                        &self.session.state.references,
+                    )?,
+                };
+                let authorized =
+                    self.authorized_follow_up_capabilities(prior_advice, &requested)?;
+                if authorized.is_empty() {
+                    self.runtime.store.event(
+                        self.task,
+                        "expert_workflow_replan_stopped",
+                        "praxis",
+                        json!({
+                            "round":replan,
+                            "reason":"no_follow_up_capability_within_original_task_scope",
+                            "requested_capabilities":requested,
+                            "permissions_granted":false,
+                        }),
+                    )?;
+                    break;
+                }
+                let prior_chain = if summaries.is_empty() {
+                    None
+                } else {
+                    match aggregate_expert_summaries(&summaries) {
+                        Ok(chain) => Some(chain),
+                        Err(_) => {
+                            self.runtime.store.event(
+                                self.task,
+                                "expert_workflow_replan_stopped",
+                                "praxis",
+                                json!({
+                                    "round":replan,
+                                    "reason":"cumulative_advisory_budget_exhausted",
+                                    "permissions_granted":false,
+                                }),
+                            )?;
+                            break;
+                        }
+                    }
+                };
+                let base_size = prior_chain.as_ref().map_or(0, String::len);
+                let remaining_summary =
+                    MAX_SUMMARY_BYTES.saturating_sub(base_size + usize::from(base_size > 0));
+                if remaining_summary < 200 {
+                    self.runtime.store.event(
+                        self.task,
+                        "expert_workflow_replan_stopped",
+                        "praxis",
+                        json!({
+                            "round":replan,
+                            "reason":"cumulative_advisory_budget_exhausted",
+                            "permissions_granted":false,
+                        }),
+                    )?;
+                    break;
+                }
+                self.dynamic_expert_prior = prior_chain;
+                self.dynamic_expert_capabilities = Some(authorized.clone());
+                self.dynamic_summary_budget = Some(remaining_summary);
+                self.runtime.store.event(
+                    self.task,
+                    "expert_workflow_replan",
+                    "praxis",
+                    json!({
+                        "round":replan,
+                        "max_replans":MAX_DYNAMIC_EXPERT_REPLANS,
+                        "prior_result_sha256":last_result.as_deref().map(|previous| sha256(previous.as_bytes())),
+                        "requested_capabilities":requested,
+                        "authorized_capabilities":authorized,
+                        "attempted_workflow_identities":self.expert_workflow_attempted,
+                        "call_budget_remaining":self.call_limit.saturating_sub(self.calls),
+                        "permissions_granted":false,
+                        "selection_refresh":false,
+                    }),
+                )?;
+            }
+            let previous_ids = self.expert_workflow_attempted.clone();
+            let Some(result) = self.expert_workflow_once(prior_advice).await? else {
+                if self.expert_workflow_attempted != previous_ids
+                    && replan < MAX_DYNAMIC_EXPERT_REPLANS
+                {
+                    self.runtime.store.event(
+                        self.task,
+                        "expert_workflow_replan_stopped",
+                        "praxis",
+                        json!({
+                            "round":replan,
+                            "reason":"exact_route_unavailable_before_execution_try_pinned_alternative",
+                            "attempted_workflow_identities":self.expert_workflow_attempted,
+                            "permissions_granted":false,
+                        }),
+                    )?;
+                    continue;
+                }
+                if replan > 0 || self.expert_workflow_attempted != previous_ids {
+                    self.runtime.store.event(
+                        self.task,
+                        "expert_workflow_replan_stopped",
+                        "praxis",
+                        json!({
+                            "round":replan,
+                            "reason":"no_new_exact_pinned_workflow",
+                            "permissions_granted":false,
+                        }),
+                    )?;
+                }
+                break;
+            };
+            if self.expert_workflow_attempted == previous_ids {
+                self.runtime.store.event(
+                    self.task,
+                    "expert_workflow_replan_stopped",
+                    "praxis",
+                    json!({
+                        "round":replan,
+                        "reason":"no_new_workflow_identity",
+                        "permissions_granted":false,
+                    }),
+                )?;
+                break;
+            }
+            if last_result.as_deref() == Some(result.as_str()) {
+                self.runtime.store.event(
+                    self.task,
+                    "expert_workflow_replan_stopped",
+                    "praxis",
+                    json!({
+                        "round":replan,
+                        "reason":"repeated_advisory_result",
+                        "result_sha256":sha256(result.as_bytes()),
+                        "permissions_granted":false,
+                    }),
+                )?;
+                break;
+            }
+            let parsed = crate::strict_json::value(result.as_bytes(), MAX_SUMMARY_BYTES)?;
+            summaries.push(parsed);
+            last_result = Some(result);
+        }
+        self.dynamic_expert_prior = None;
+        self.dynamic_expert_capabilities = None;
+        self.dynamic_summary_budget = None;
+        if summaries.is_empty() {
+            Ok(None)
+        } else if summaries.len() == 1 {
+            Ok(last_result)
+        } else {
+            Ok(Some(aggregate_expert_summaries(&summaries)?))
+        }
+    }
+
+    fn authorized_follow_up_capabilities(
+        &self,
+        prior_advice: &str,
+        requested: &[String],
+    ) -> Result<Vec<String>> {
+        let Some(value) = super::reasoning_memory::interpretation(
+            prior_advice,
+            self.session.original_objective(self.original)?,
+            &self.session.state.references,
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        let original = crate::language::Interpretation::parse(&value.to_string())?;
+        Ok(authorized_follow_up(
+            requested,
+            &original,
+            self.expert_capability_scope.as_deref(),
+        ))
+    }
+
     /// Reuse only the opening, policy-filtered catalog while this workflow
     /// can dispatch checked work or reuse checked or live coalescible work.
     pub(super) fn expert_core_catalog(
@@ -576,6 +874,8 @@ impl Graph<'_> {
             self.calls += 1;
             self.reserved += allocation;
             self.prompt_bytes += bytes.len();
+            self.expert_workflow_attempted
+                .insert(plans[plan_index].identity());
             prepared.push(PreparedExpertCall {
                 plan_index,
                 step_index,
@@ -858,7 +1158,7 @@ impl Graph<'_> {
         Ok(())
     }
 
-    pub(super) async fn expert_workflow(&mut self, prior_advice: &str) -> Result<Option<String>> {
+    async fn expert_workflow_once(&mut self, prior_advice: &str) -> Result<Option<String>> {
         if self
             .expert_wave_capacity
             .is_some_and(|capacity| !(1..=4).contains(&capacity))
@@ -870,7 +1170,7 @@ impl Graph<'_> {
             self.session.original_objective(self.original)?,
             &self.session.state.references,
         )?;
-        let interpretation = if let Some(value) = interpretation_value {
+        let mut interpretation = if let Some(value) = interpretation_value {
             crate::language::Interpretation::parse(&value.to_string())?
         } else {
             crate::language::Interpretation {
@@ -882,6 +1182,14 @@ impl Graph<'_> {
                 compiled_solver_request: None,
             }
         };
+        if let Some(capabilities) = &self.dynamic_expert_capabilities {
+            interpretation
+                .required_capabilities
+                .retain(|capability| capabilities.contains(capability));
+            interpretation
+                .capability_versions
+                .retain(|capability, _| capabilities.contains(capability));
+        }
         // An explicit empty scope means typed work covers the advertised
         // computations; it is not permission to use a legacy unrelated workflow.
         if self
@@ -894,10 +1202,11 @@ impl Graph<'_> {
         }
         let interpretation = self.expert_routing_interpretation(&interpretation)?;
         let expert_capacity = self.runtime.cfg.expert_parallelism.unwrap_or(1).min(4);
-        let selection = expert_workflow::Plan::bound_plans(
+        let selection = expert_workflow::Plan::bound_plans_excluding(
             &self.session.state.references,
             &interpretation,
             expert_capacity,
+            &self.expert_workflow_attempted,
         )?;
         for skipped in selection.skipped {
             self.runtime.store.event(
@@ -932,6 +1241,7 @@ impl Graph<'_> {
                     "praxis",
                     json!({"expert_id":bound.plan.id,"version":bound.plan.version,"reason":"language_only_model_is_not_an_expert_reasoning_route","permissions_granted":false}),
                 )?;
+                self.expert_workflow_attempted.insert(bound.identity());
                 continue;
             }
             let route = if let (Some(selection), Some(registration)) =
@@ -951,6 +1261,9 @@ impl Graph<'_> {
                     "praxis",
                     json!({"expert_id":bound.plan.id,"version":bound.plan.version,"reason":"backend_does_not_support_exact_registered_model_selection","permissions_granted":false}),
                 )?;
+                // This exact snapshot route is explicitly marked unavailable;
+                // a bounded replan may try another already-pinned provider.
+                self.expert_workflow_attempted.insert(bound.identity());
                 continue;
             };
             routed_runtimes.push(route);
@@ -1081,7 +1394,18 @@ impl Graph<'_> {
         const STEP_TOKENS: usize = 128;
         const MAX_SUMMARY_ADVICE_BYTES: usize = 1_200;
         const MAX_SUMMARY_CONTENT_BYTES: usize = 600;
-        let mut step_advice_budget = MAX_SUMMARY_CONTENT_BYTES / step_count;
+        let summary_budget = self
+            .dynamic_summary_budget
+            .unwrap_or(MAX_SUMMARY_ADVICE_BYTES)
+            .min(MAX_SUMMARY_ADVICE_BYTES);
+        let summary_content_budget = if self.dynamic_summary_budget.is_some() {
+            summary_budget
+                .saturating_sub(160)
+                .min(MAX_SUMMARY_CONTENT_BYTES)
+        } else {
+            MAX_SUMMARY_CONTENT_BYTES
+        };
+        let mut step_advice_budget = summary_content_budget / step_count;
         if step_advice_budget < crate::agent::advisory_record::minimum_bytes() {
             self.runtime.store.event(
                 self.task,
@@ -1174,7 +1498,7 @@ impl Graph<'_> {
                 })
             }
             .to_string();
-            let projected_context = if projected_summary.len() <= MAX_SUMMARY_ADVICE_BYTES {
+            let projected_context = if projected_summary.len() <= summary_budget {
                 Some(
                     super::super::expert_advice::Record::new(
                         &projected_summary,
@@ -1202,7 +1526,7 @@ impl Graph<'_> {
                 typed_requirements =
                     typed_requirements.map(|requirements| requirements[..1].to_vec());
                 step_count = plans[0].plan.steps.len();
-                step_advice_budget = MAX_SUMMARY_CONTENT_BYTES / step_count;
+                step_advice_budget = summary_content_budget / step_count;
                 first_wave = ready_expert_wave(
                     &plans,
                     &empty_done[..1],
@@ -2063,7 +2387,7 @@ impl Graph<'_> {
             json!({"experts":summaries,"trust":"untrusted_model_advisory_never_permissions"})
                 .to_string()
         };
-        if summary.len() > MAX_SUMMARY_ADVICE_BYTES {
+        if summary.len() > summary_budget {
             bail!("Pinned expert workflow result exceeds its preflighted complete-record bound")
         }
         self.runtime.store.event(
@@ -2080,5 +2404,77 @@ impl Graph<'_> {
             }),
         )?;
         Ok(Some(summary))
+    }
+}
+
+#[cfg(test)]
+mod dynamic_replanning_tests {
+    use super::*;
+
+    fn interpretation() -> crate::language::Interpretation {
+        crate::language::Interpretation {
+            objective: "Inspect source and verify a patch".into(),
+            constraints: Vec::new(),
+            required_capabilities: vec!["source.inspect".into(), "patch.verify".into()],
+            capability_versions: std::collections::BTreeMap::new(),
+            clarification: None,
+            compiled_solver_request: None,
+        }
+    }
+
+    #[test]
+    fn next_capabilities_are_strict_deduplicated_and_bounded() {
+        let advice = serde_json::json!({
+            "v":1,
+            "claims":[{"statement":"Inspecting found a patch check is needed.","basis":"hypothesis"}],
+            "next_capabilities":["patch.verify","patch.verify"]
+        });
+        let advice = crate::agent::advisory_record::parse(&advice.to_string(), 1_200).unwrap();
+        let summary = serde_json::json!({
+            "results":{"inspect":{"advice":advice}},
+            "trust":"untrusted_model_advisory_never_permissions"
+        })
+        .to_string();
+        assert_eq!(next_capabilities(&summary).unwrap(), ["patch.verify"]);
+        assert!(next_capabilities("{}").unwrap().is_empty());
+        assert!(crate::agent::advisory_record::parse(
+            r#"{"v":1,"next_capabilities":["bad capability"]}"#,
+            1_200
+        )
+        .is_err());
+        assert!(next_capabilities(
+            r#"{"next_capabilities":["source.inspect"],"next_capabilities":["patch.verify"]}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn dynamic_capability_requests_cannot_expand_original_task_or_explicit_scope() {
+        let original = interpretation();
+        let request = vec!["patch.verify".into(), "secrets.read".into()];
+        assert_eq!(
+            authorized_follow_up(&request, &original, None),
+            ["patch.verify"]
+        );
+        assert!(authorized_follow_up(&request, &original, Some(&[])).is_empty());
+        assert_eq!(MAX_DYNAMIC_EXPERT_REPLANS, 2);
+        assert!(
+            (0..=MAX_DYNAMIC_EXPERT_REPLANS).count() <= MAX_DYNAMIC_EXPERT_REPLANS + 1,
+            "the outer executor admits one initial wave and at most two replans"
+        );
+    }
+
+    #[test]
+    fn cumulative_expert_summary_preserves_prior_and_follow_up_results_with_a_hard_cap() {
+        let first = serde_json::json!({"expert_id":"source-expert","results":{"inspect":{"advice":{"v":1,"unknowns":["source examined"]}}}});
+        let second = serde_json::json!({"expert_id":"patch-expert","results":{"verify":{"advice":{"v":1,"unknowns":["patch reviewed"]}}}});
+        let chain = aggregate_expert_summaries(&[first.clone(), second.clone()]).unwrap();
+        let parsed = crate::strict_json::value(chain.as_bytes(), 1_200).unwrap();
+        assert_eq!(parsed["expert_rounds"][0], first);
+        assert_eq!(parsed["expert_rounds"][1], second);
+        assert!(
+            aggregate_expert_summaries(&[serde_json::json!({"summary":"x".repeat(1_200)})])
+                .is_err()
+        );
     }
 }

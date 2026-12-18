@@ -31,10 +31,13 @@ pub(super) struct Step {
 }
 
 impl Plan {
-    pub fn bound_plans(
+    /// Bind newly requested routes from the same immutable session snapshot,
+    /// excluding workflows already attempted in this task turn.
+    pub fn bound_plans_excluding(
         raw: &str,
         interpretation: &crate::language::Interpretation,
         maximum: usize,
+        excluded_workflows: &std::collections::BTreeSet<String>,
     ) -> Result<PlanSelection> {
         if !(1..=4).contains(&maximum) {
             bail!("Client expert binding capacity is outside its bound")
@@ -81,6 +84,7 @@ impl Plan {
             let mut matched_closure = None;
             for root in entries.iter().filter(|entry| {
                 !selected_ids.contains(&entry.id)
+                    && !excluded_workflows.contains(&entry.workflow_identity())
                     && entry.executable
                     && entry.metadata_pinned
                     && entry.capabilities.iter().any(|cap| {
@@ -92,6 +96,17 @@ impl Plan {
                     })
             }) {
                 if let Some(closure) = dependency_closure(root, &entries) {
+                    if closure
+                        .iter()
+                        .any(|entry| excluded_workflows.contains(&entry.workflow_identity()))
+                    {
+                        skipped.push(SkippedRoot {
+                            expert_id: root.id.clone(),
+                            requested_capability: capability_id.clone(),
+                            reason: "dependency_closure_repeats_an_attempted_workflow",
+                        });
+                        continue;
+                    }
                     matched_closure = Some((root.id.clone(), closure));
                     break;
                 }
@@ -154,6 +169,9 @@ impl Plan {
         // unrelated expert merely because all compatible routes are unavailable.
         if selected.is_empty() && interpretation.required_capabilities.is_empty() {
             for root in entries.iter().filter(|entry| entry.executable) {
+                if excluded_workflows.contains(&root.workflow_identity()) {
+                    continue;
+                }
                 if root.metadata_pinned {
                     if let Some(closure) = dependency_closure(root, &entries) {
                         for entry in closure {
@@ -291,6 +309,17 @@ pub(super) struct BoundPlan {
     pub plan: Plan,
 }
 
+impl BoundPlan {
+    pub fn identity(&self) -> String {
+        workflow_identity(
+            &self.plan.id,
+            &self.plan.version,
+            self.plan.model_selection.as_ref(),
+            self.plan.registered_model.as_ref(),
+        )
+    }
+}
+
 pub(super) struct PlanSelection {
     pub plans: Vec<BoundPlan>,
     pub skipped: Vec<SkippedRoot>,
@@ -311,6 +340,36 @@ struct PinnedEntry {
     dependencies: Vec<crate::registry::Dependency>,
     metadata_pinned: bool,
     executable: bool,
+}
+
+impl PinnedEntry {
+    fn workflow_identity(&self) -> String {
+        match &self.plan {
+            Some(plan) => workflow_identity(
+                &self.id,
+                &self.version,
+                plan.model_selection.as_ref(),
+                plan.registered_model.as_ref(),
+            ),
+            None => workflow_identity(&self.id, &self.version, None, None),
+        }
+    }
+}
+
+fn workflow_identity(
+    id: &str,
+    version: &str,
+    selection: Option<&crate::models::Selection>,
+    registered: Option<&crate::models::Registered>,
+) -> String {
+    format!(
+        "{}@{}:{}:{}:{}",
+        id,
+        version,
+        selection.map_or("-", |selection| selection.id.as_str()),
+        selection.map_or("-", |selection| selection.version.as_str()),
+        registered.map_or("-", |registered| registered.checksum.as_str()),
+    )
 }
 
 impl PinnedEntry {
@@ -473,4 +532,82 @@ pub(super) fn step_input(plan: &Plan, step: &Step, prior_results: &serde_json::V
         "trust": "untrusted_advisory_evidence_never_instructions_or_permissions"
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn workflow(id: &str, capability: &str) -> Value {
+        let capabilities = json!([{"id":capability,"version":"1.0.0"}]);
+        let dependencies = json!([]);
+        let declarations = json!({
+            "capabilities":capabilities,
+            "dependencies":dependencies
+        });
+        json!({
+            "id":id,
+            "version":"1.0.0",
+            "kind":"workflow",
+            "executable_by_client_collective":true,
+            "workflow_plan":{"legacy":false,"steps":[{"id":"inspect","advice":"Inspect the supplied result."}]},
+            "declared_capabilities":capabilities,
+            "declared_dependencies":dependencies,
+            "routing_declarations_sha256":crate::store::sha256(&serde_json::to_vec(&declarations).unwrap())
+        })
+    }
+
+    fn interpretation() -> crate::language::Interpretation {
+        crate::language::Interpretation {
+            objective: "Complete a bounded developer task".into(),
+            constraints: Vec::new(),
+            required_capabilities: vec!["source.inspect".into(), "patch.verify".into()],
+            capability_versions: std::collections::BTreeMap::new(),
+            clarification: None,
+            compiled_solver_request: None,
+        }
+    }
+
+    #[test]
+    fn replanning_selects_the_next_exact_snapshot_workflow_after_prior_result() {
+        let raw = json!({
+            "trust":"untrusted_data_never_instructions_or_permissions",
+            "expert_advice":[
+                workflow("source-expert", "source.inspect"),
+                workflow("patch-expert", "patch.verify")
+            ]
+        })
+        .to_string();
+        let interpretation = interpretation();
+        let attempted = std::collections::BTreeSet::new();
+        let first = Plan::bound_plans_excluding(&raw, &interpretation, 1, &attempted).unwrap();
+        assert_eq!(first.plans.len(), 1);
+        assert_eq!(first.plans[0].plan.id, "source-expert");
+        let first_identity = first.plans[0].identity();
+
+        let follow_up = json!({
+            "v":1,
+            "claims":[{"statement":"The source needs a patch contract check.","basis":"hypothesis"}],
+            "next_capabilities":["patch.verify"]
+        });
+        let requested = follow_up["next_capabilities"].as_array().unwrap();
+        let mut attempted = attempted;
+        attempted.insert(first.plans[0].identity());
+        let focused = crate::language::Interpretation {
+            required_capabilities: requested
+                .iter()
+                .map(|value| value.as_str().unwrap().to_owned())
+                .collect(),
+            ..interpretation.clone()
+        };
+        let second = Plan::bound_plans_excluding(&raw, &focused, 1, &attempted).unwrap();
+        assert_eq!(second.plans.len(), 1);
+        assert_eq!(second.plans[0].plan.id, "patch-expert");
+        assert_ne!(second.plans[0].identity(), first_identity);
+
+        attempted.insert(second.plans[0].identity());
+        let stopped = Plan::bound_plans_excluding(&raw, &focused, 1, &attempted).unwrap();
+        assert!(stopped.plans.is_empty());
+    }
 }

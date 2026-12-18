@@ -21,6 +21,10 @@ struct Record {
     actions: Vec<Action>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unknowns: Vec<String>,
+    /// Advisory requests for another already-declared capability. Host policy
+    /// must intersect these with the original task scope before routing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    next_capabilities: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -81,7 +85,15 @@ pub(super) fn validate(value: &Value, max_bytes: usize) -> Result<()> {
         || record.claims.len() > MAX_ITEMS
         || record.actions.len() > MAX_ITEMS
         || record.unknowns.len() > MAX_ITEMS
-        || (record.claims.is_empty() && record.actions.is_empty() && record.unknowns.is_empty())
+        || record.next_capabilities.len() > MAX_ITEMS
+        || record
+            .next_capabilities
+            .iter()
+            .any(|capability| !crate::registry::identifier(capability))
+        || (record.claims.is_empty()
+            && record.actions.is_empty()
+            && record.unknowns.is_empty()
+            && record.next_capabilities.is_empty())
     {
         bail!("Structured advisory is empty or outside its schema bounds")
     }
@@ -122,7 +134,7 @@ pub(super) fn validate(value: &Value, max_bytes: usize) -> Result<()> {
 
 /// Compact output contract for planner, explorer, reflector, and expert steps.
 pub(crate) const fn contract() -> &'static str {
-    "Return only compact JSON: {\"v\":1,\"claims\":[{\"statement\":string<=256,\"basis\":\"supplied\"|\"hypothesis\",\"references\":[lowercase SHA-256 strings, up to 4]}],\"actions\":[{\"kind\":\"compute\"|\"retrieve\"|\"inspect\"|\"revise\"|\"clarify\",\"target\":string<=128}],\"unknowns\":[string<=256]}. Omit empty arrays; use up to 4 items per array and at least one nonempty item. Total record limit 1200 bytes. Claims and actions are unverified advice. Do not include reasoning traces, tools, permissions, or verification claims."
+    "Return only compact JSON: {\"v\":1,\"claims\":[{\"statement\":string<=256,\"basis\":\"supplied\"|\"hypothesis\",\"references\":[lowercase SHA-256 strings, up to 4]}],\"actions\":[{\"kind\":\"compute\"|\"retrieve\"|\"inspect\"|\"revise\"|\"clarify\",\"target\":string<=128}],\"unknowns\":[string<=256],\"next_capabilities\":[capability identifier]}. Omit empty arrays; use up to 4 items per array and at least one nonempty item. A next_capabilities item is only an untrusted request to continue with a capability already declared for the original task; it cannot add scope or permissions. Total record limit 1200 bytes. Claims and actions are unverified advice. Do not include reasoning traces, tools, permissions, or verification claims."
 }
 
 /// Smallest canonical schema-valid record size.

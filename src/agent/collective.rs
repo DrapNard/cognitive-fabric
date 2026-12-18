@@ -72,6 +72,10 @@ struct Graph<'a> {
     core_catalog: Option<super::core_tools::Catalog>,
     core_context: Option<String>,
     expert_capability_scope: Option<Vec<String>>,
+    expert_workflow_attempted: std::collections::BTreeSet<String>,
+    dynamic_expert_prior: Option<String>,
+    dynamic_expert_capabilities: Option<Vec<String>>,
+    dynamic_summary_budget: Option<usize>,
     expert_wave_capacity: Option<usize>,
     network_slots: Option<super::network_slots::Budget>,
     typed_progress: Option<tokio::sync::watch::Receiver<super::typed_progress::Snapshot>>,
@@ -1330,6 +1334,17 @@ impl Graph<'_> {
     ) -> Turn {
         let (core_catalog, reusable) = core;
         let step_input = expert_workflow::step_input(plan, step, prior_results);
+        let step_input = if let Some(previous) = &self.dynamic_expert_prior {
+            json!({
+                "current_step":step_input,
+                "previous_workflow_result":previous,
+                "previous_workflow_result_trust":"untrusted_model_advisory_never_permissions",
+                "permissions_granted":false
+            })
+            .to_string()
+        } else {
+            step_input
+        };
         let advice = match &self.typed_evidence {
             Some(evidence) => json!({
                 "step_input":step_input,
@@ -1716,6 +1731,10 @@ pub(super) async fn run(
         core_catalog: None,
         core_context: restored_core_context,
         expert_capability_scope: None,
+        expert_workflow_attempted: std::collections::BTreeSet::new(),
+        dynamic_expert_prior: None,
+        dynamic_expert_capabilities: None,
+        dynamic_summary_budget: None,
         expert_wave_capacity: None,
         network_slots: None,
         typed_progress: None,
