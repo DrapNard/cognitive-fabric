@@ -1,5 +1,19 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Installed smoke follows the native-only reasoning boundary — Implemented, 2026-12-18
+
+`scripts/installed-smoke.sh` now expects the current 31-case security evaluation
+to report 26 expected denials and explicitly checks that a generic Noesis task
+cannot reach `llm.generate` through either the CLI or Unix socket. It also
+checks that the denied route starts no worker process. Arithmetic, SQL, tool
+workers, persistence, recovery, and socket operations continue through the
+installed binary smoke. The full script passed against the binaries installed
+from commit `c2bf626` and fresh temporary state.
+
+This verifies the fail-closed routing boundary and installed command plumbing;
+it does not evaluate native cognitive competence, external provider behavior,
+or neural safety.
+
 ## Immediate retrieval from reviewed source bundles — 2026-12-16
 
 | Requirement | Status | Evidence | Remaining work |

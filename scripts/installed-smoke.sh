@@ -72,7 +72,7 @@ jq -e '.answer == "36" and .status == "completed" and .calls == 0' "$evidence/ar
 run sql ask 'sql:{"tables":[],"query":"SELECT 2 + 3 AS total"}' --mode fast
 jq -e '.status == "completed" and .calls == 0 and (.answer | fromjson | .rows == [[5]])' "$evidence/sql.json" >/dev/null
 run security security-eval
-jq -e '.success and .total == 31 and .passed == 31 and .expected_denials == 25 and .unexpected_accepts == 0 and (.neural_safety_evaluated | not) and
+jq -e '.success and .total == 31 and .passed == 31 and .expected_denials == 26 and .unexpected_accepts == 0 and (.neural_safety_evaluated | not) and
     any(.results[]; .id == "policy.module_operator" and .expected_accept and .observed_accept) and
     all(.results[] | select(.id | startswith("scope.module_")); (.observed_accept | not))' "$evidence/security.json" >/dev/null
 run checker-register skill-register "$repository/examples/checker_manifest.json"
@@ -160,31 +160,35 @@ run service-stop stop
 wait "$service_pid"
 service_pid=''
 [[ ! -e "$state/fabric.sock" ]]
-run inference-worker-configure configure-worker --enabled true
-jq -e '.inference_process' "$evidence/inference-worker-configure.json" >/dev/null
 jq '.max_tool_calls = 0 | .interpret_goals = false' "$state/config.json" >"$state/config.next"
 chmod 600 "$state/config.next"
 mv "$state/config.next" "$state/config.json"
-run inference-process ask 'Explain Rust ownership' --mode fast
-jq -e '.status == "demo" and .calls == 1 and .resources.tool_calls == 0' "$evidence/inference-process.json" >/dev/null
+if run inference-process ask 'Explain Rust ownership' --mode fast 2>"$evidence/inference-process.stderr"; then
+    echo 'Noesis unexpectedly used the conventional LLM route' >&2
+    exit 1
+else
+    [[ $? == 1 ]]
+fi
+jq -e '.status == "failed" and .calls == 0 and .resources.tool_calls == 0' "$evidence/inference-process.json" >/dev/null
 inference_task=$(jq -er '.task_id' "$evidence/inference-process.json")
 run inference-process-trace task "$inference_task"
 jq -e '
-    ([.events[] | select(.kind == "worker_process_launch")] | length) == 1 and
-    ([.events[] | select(.kind == "worker_process_owned")] | length) == 1 and
-    ([.events[] | select(.kind == "worker_process")] | length) == 1 and
-    ([.events[] | select(.kind == "worker_process_stopped" and .payload.reaped)] | length) == 1 and
-    ([.events[] | select(.kind == "worker_process_owned")][0].payload.pid == [.events[] | select(.kind == "worker_process_stopped")][0].payload.pid)
+    any(.events[]; .kind == "policy" and .payload.actor == "noesis" and .payload.capability == "llm.generate" and (.payload.allowed | not)) and
+    ([.events[] | select(.kind == "worker_process_launch" or .kind == "worker_process_owned" or .kind == "worker_process")] | length) == 0
 ' "$evidence/inference-process-trace.json" >/dev/null
 start_service zero-tool-service
-run zero-tool-socket ask 'Explain Rust ownership' --mode fast --socket
-jq -e '.status == "demo" and .calls == 1 and .resources.tool_calls == 0' "$evidence/zero-tool-socket.json" >/dev/null
+if run zero-tool-socket ask 'Explain Rust ownership' --mode fast --socket 2>"$evidence/zero-tool-socket.stderr"; then
+    echo 'Noesis unexpectedly used the conventional LLM route over IPC' >&2
+    exit 1
+else
+    [[ $? == 1 ]]
+fi
+jq -e '.status == "failed" and .calls == 0 and .resources.tool_calls == 0' "$evidence/zero-tool-socket.json" >/dev/null
 zero_task=$(jq -er '.task_id' "$evidence/zero-tool-socket.json")
 run zero-tool-socket-trace task "$zero_task"
 jq -e '
-    any(.events[]; .kind == "schedule" and .payload.decision == "skip_retrieval") and
-    ([.events[] | select(.kind == "worker_process_stopped" and .payload.reaped and (.payload.forced | not) and .payload.exit_code == 0)] | length) == 1 and
-    ([.events[] | select(.kind == "tool_dispatch" or .kind == "tool_worker_process")] | length) == 0
+    any(.events[]; .kind == "policy" and .payload.actor == "noesis" and .payload.capability == "llm.generate" and (.payload.allowed | not)) and
+    ([.events[] | select(.kind == "worker_process_launch" or .kind == "tool_dispatch" or .kind == "tool_worker_process")] | length) == 0
 ' "$evidence/zero-tool-socket-trace.json" >/dev/null
 if run zero-tool-socket-denial ask 'calc: 6 * 7' --mode fast --socket 2>"$evidence/zero-tool-socket-denial.stderr"; then
     echo 'Zero tool budget unexpectedly permitted arithmetic' >&2
