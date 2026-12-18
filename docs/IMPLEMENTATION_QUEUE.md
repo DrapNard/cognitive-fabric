@@ -355,7 +355,14 @@ preparation and profile choice remain operator supplied; evaluator, selection,
 load and rollback gates remain separate. The profile-only provisioning path
 rejects `JointDeveloperEpisodes` because those jobs require attached
 repository-disjoint split bytes; developer-agent training still uses the
-separate Store-backed episode assembler.
+Store-backed episode assembler. That path now waits for a current unavailable
+`developer.agent` gap, then binds the assembler's already-created, exact
+repository-disjoint queued job to an immutable Expert Requirement. Store checks
+the exact gap revision/checksum, job profile, stored split hashes, and exact
+registered trainer before writing the immutable binding. The ordinary approved
+training worker can then execute the job and register its candidate inactive.
+Focused Store/CLI fixtures verify the binding retry and the no-gap idle path;
+they do not execute the trainer or demonstrate competence.
 
 `tests/training_job_recovery_cli.rs`,
 `tests/training_job_pair_recovery_cli.rs`, and

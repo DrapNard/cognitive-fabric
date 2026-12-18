@@ -1390,6 +1390,125 @@ impl Store {
         self.training_job(&id)
     }
 
+    /// Bind an already assembled queued joint-developer job to one exact
+    /// capability-gap requirement. The stored repository-disjoint dataset,
+    /// trainer registration, job spec and current gap are revalidated before
+    /// the immutable binding is committed.
+    pub fn bind_queued_joint_developer_job_to_requirement(
+        &self,
+        job_id: &str,
+        requirement_id: &str,
+        expected_gap_event_id: i64,
+        expected_gap_checksum: &str,
+    ) -> Result<TrainingJob> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        uuid::Uuid::parse_str(job_id)?;
+        uuid::Uuid::parse_str(requirement_id)?;
+        let requirement = self.expert_requirement(requirement_id)?;
+        ensure!(
+            requirement.gap_event_id == expected_gap_event_id
+                && requirement.gap_checksum == expected_gap_checksum,
+            "Expert requirement does not match the requested exact gap"
+        );
+        ensure!(
+            matches!(
+                requirement.spec.trainer_config.as_ref(),
+                Some(TrainingJobConfig::JointDeveloperEpisodes { .. })
+            ),
+            "Only joint developer episode jobs can be bound through this path"
+        );
+        let _ = self.joint_developer_episode_splits(job_id)?;
+
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let job = read_job(&tx, job_id)?.ok_or_else(|| anyhow::anyhow!("Unknown training job"))?;
+        let current_requirement =
+            super::expert_requirements::read_requirement(&tx, requirement_id)?
+                .ok_or_else(|| anyhow::anyhow!("Unknown expert requirement"))?;
+        ensure!(
+            job.state == TrainingJobState::Queued
+                && job.spec_sha256 == current_requirement.requirement_sha256
+                && job.spec_sha256 == requirement.requirement_sha256,
+            "Only the exact queued job described by this expert requirement may be bound"
+        );
+        ensure!(
+            current_requirement.gap_event_id == expected_gap_event_id
+                && current_requirement.gap_checksum == expected_gap_checksum,
+            "Expert requirement gap changed before job binding"
+        );
+        super::expert_requirements::validate_current_gap_pin(
+            &tx,
+            &current_requirement.gap_task_id,
+            expected_gap_event_id,
+            expected_gap_checksum,
+            &current_requirement.capability,
+        )?;
+        let dataset_pins: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT train_sha256,validation_sha256,test_sha256,manifest_sha256 FROM joint_developer_episode_datasets WHERE job_id=?1",
+                [job_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let dataset_pins = dataset_pins.ok_or_else(|| {
+            anyhow::anyhow!("Joint developer job has no attached episode dataset")
+        })?;
+        ensure!(
+            dataset_pins.0 == job.spec.train_split_sha256
+                && dataset_pins.1 == job.spec.validation_split_sha256
+                && dataset_pins.2 == job.spec.test_split_sha256
+                && dataset_pins.3 == job.spec.dataset_sha256,
+            "Joint developer dataset identity differs from the queued job"
+        );
+        let runner_registered: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM training_runners WHERE trainer_id=?1 AND trainer_revision=?2)",
+            params![job.spec.trainer_id, job.spec.trainer_revision],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            runner_registered,
+            "Joint developer job trainer is not installed with the exact pinned revision"
+        );
+        let existing: Option<(String, u32, String, String, i64, String)> = tx
+            .query_row(
+                "SELECT requirement_id,requirement_version,requirement_sha256,gap_task_id,gap_event_id,gap_checksum FROM training_job_expert_requirements WHERE job_id=?1",
+                [job_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            ensure!(
+                existing.0 == current_requirement.id
+                    && existing.1 == current_requirement.version
+                    && existing.2 == current_requirement.requirement_sha256
+                    && existing.3 == current_requirement.gap_task_id
+                    && existing.4 == current_requirement.gap_event_id
+                    && existing.5 == current_requirement.gap_checksum,
+                "Queued joint developer job is already bound to another requirement"
+            );
+            tx.commit()?;
+            drop(connection);
+            return self.training_job(job_id);
+        }
+        let requirement_already_bound: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM training_job_expert_requirements WHERE requirement_id=?1)",
+            [requirement_id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !requirement_already_bound,
+            "Expert requirement is already bound to another training job"
+        );
+        let timestamp = now();
+        tx.execute(
+            "INSERT INTO training_job_expert_requirements(job_id,requirement_id,requirement_version,requirement_sha256,gap_task_id,gap_event_id,gap_checksum,created) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![job.id,current_requirement.id,current_requirement.version,current_requirement.requirement_sha256,current_requirement.gap_task_id,current_requirement.gap_event_id,current_requirement.gap_checksum,timestamp],
+        )?;
+        tx.commit()?;
+        drop(connection);
+        self.training_job(job_id)
+    }
+
     /// Register immutable native trainer bytes under a human-controlled identity.
     pub fn register_training_runner(
         &self,

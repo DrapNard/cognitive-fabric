@@ -773,6 +773,89 @@ mod tests {
     }
 
     #[test]
+    fn assembled_developer_job_binds_to_exact_current_gap_idempotently() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let path = temp_database();
+        let runner_root = path.with_extension("runners");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&runner_root)
+            .unwrap();
+        let store = Store::open(&path).unwrap();
+        store
+            .register_training_runner(
+                JOINT_DEVELOPER_TRAINER_ID,
+                JOINT_DEVELOPER_TRAINER_REVISION,
+                b"\x7fELF-joint-developer-binding-fixture",
+                &runner_root,
+            )
+            .unwrap();
+        let task = store
+            .create_task("Need a native developer agent", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                json!({"format_version":1,"missing":["developer.agent"]}),
+            )
+            .unwrap();
+        let gap = crate::gaps::prepare(&store, &task, "developer.agent").unwrap();
+        let splits = fixture();
+        let spec = create_spec(&splits);
+        let (job, _) = store
+            .create_joint_developer_training_job_with_episode_splits(spec.clone(), splits)
+            .unwrap();
+        let requirement = store
+            .create_expert_requirement_from_gap_exact(
+                &task,
+                spec,
+                gap.gap_event_id,
+                &gap.gap_checksum,
+            )
+            .unwrap();
+
+        let bound = store
+            .bind_queued_joint_developer_job_to_requirement(
+                &job.id,
+                &requirement.id,
+                gap.gap_event_id,
+                &gap.gap_checksum,
+            )
+            .unwrap();
+        let provenance = bound.expert_requirement.unwrap();
+        assert_eq!(provenance.requirement_id, requirement.id);
+        assert_eq!(provenance.gap_task_id, task);
+        assert_eq!(provenance.gap_event_id, gap.gap_event_id);
+        assert_eq!(provenance.gap_checksum, gap.gap_checksum);
+        assert_eq!(
+            store
+                .joint_developer_episode_splits(&job.id)
+                .unwrap()
+                .manifest,
+            fixture().manifest
+        );
+
+        let replay = store
+            .bind_queued_joint_developer_job_to_requirement(
+                &job.id,
+                &requirement.id,
+                gap.gap_event_id,
+                &gap.gap_checksum,
+            )
+            .unwrap();
+        assert_eq!(
+            replay.expert_requirement.unwrap().requirement_id,
+            requirement.id
+        );
+        drop(store);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir_all(runner_root).unwrap();
+    }
+
+    #[test]
     fn episode_assembly_watermark_commits_atomically_and_recovers_exact_retry() {
         let path = temp_database();
         let store = Store::open(&path).unwrap();

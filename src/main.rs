@@ -101,6 +101,25 @@ fn pin_episode_assembler_file(
     Ok(target)
 }
 
+fn recent_unfulfilled_gap_for_capability(
+    store: &Store,
+    capability: &str,
+) -> Result<Option<cogfabric::gaps::CapabilityGapPin>> {
+    for pin in cogfabric::gaps::recent_capability_gap_pins(store, 256)? {
+        if pin.capability != capability {
+            continue;
+        }
+        let current = cogfabric::gaps::prepare_for_evolution(store, &pin.task_id, capability)?;
+        if !current.available_now
+            && current.gap_event_id == pin.gap_event_id
+            && current.gap_checksum == pin.gap_checksum
+        {
+            return Ok(Some(pin));
+        }
+    }
+    Ok(None)
+}
+
 fn run_episode_assembler_once(
     store: &Store,
     cfg: &Config,
@@ -128,6 +147,31 @@ fn run_episode_assembler_once(
     );
     let spec: store::training_jobs::TrainingJobSpec = serde_json::from_slice(&template_bytes)?;
     spec.validate()?;
+    ensure!(
+        spec.capability == "developer.agent"
+            && matches!(
+                spec.trainer_config.as_ref(),
+                Some(store::training_jobs::TrainingJobConfig::JointDeveloperEpisodes { .. })
+            ),
+        "Store-backed automatic episode assembly requires the reviewed developer.agent joint profile"
+    );
+    let Some(gap_pin) = recent_unfulfilled_gap_for_capability(store, &spec.capability)? else {
+        return Ok(json!({
+            "status":"idle",
+            "reason":"no_current_developer_agent_gap",
+            "episode_assembly_attempted":false,
+            "queued_training_job_id":null,
+            "permissions_granted":false,
+            "candidate_created":false,
+            "model_promoted":false,
+            "training_started":false,
+        }));
+    };
+    let _runner = store.training_runner(
+        &spec.trainer_id,
+        &spec.trainer_revision,
+        &cfg.home.join("training-runners"),
+    )?;
     let binary_path = pin_episode_assembler_file(
         cfg,
         binary,
@@ -184,13 +228,16 @@ fn run_episode_assembler_once(
             && report.get("model_promoted").and_then(Value::as_bool) == Some(false),
         "Episode assembler report attempted an unauthorized side effect"
     );
-    match report.get("status").and_then(Value::as_str) {
-        Some("idle") => ensure!(
-            report
-                .get("queued_training_job_id")
-                .is_some_and(Value::is_null),
-            "Idle episode assembly must not return a job id"
-        ),
+    let gap_binding = match report.get("status").and_then(Value::as_str) {
+        Some("idle") => {
+            ensure!(
+                report
+                    .get("queued_training_job_id")
+                    .is_some_and(Value::is_null),
+                "Idle episode assembly must not return a job id"
+            );
+            Value::Null
+        }
         Some("queued") => {
             let job_id = report
                 .pointer("/assembly/queued_training_job_id")
@@ -215,12 +262,51 @@ fn run_episode_assembler_once(
                     && store::sha256(&splits.test) == job.spec.test_split_sha256,
                 "Durable episode split snapshots do not match the queued job pins"
             );
+            let current = cogfabric::gaps::prepare_for_evolution(
+                store,
+                &gap_pin.task_id,
+                &gap_pin.capability,
+            )?;
+            ensure!(
+                !current.available_now
+                    && current.gap_event_id == gap_pin.gap_event_id
+                    && current.gap_checksum == gap_pin.gap_checksum,
+                "Developer capability gap changed while episodes were assembled"
+            );
+            let requirement = store.create_expert_requirement_from_gap_exact(
+                &gap_pin.task_id,
+                job.spec.clone(),
+                gap_pin.gap_event_id,
+                &gap_pin.gap_checksum,
+            )?;
+            let bound = store.bind_queued_joint_developer_job_to_requirement(
+                job_id,
+                &requirement.id,
+                gap_pin.gap_event_id,
+                &gap_pin.gap_checksum,
+            )?;
+            ensure!(
+                bound.expert_requirement.as_ref().is_some_and(|pin| {
+                    pin.requirement_id == requirement.id
+                        && pin.gap_task_id == gap_pin.task_id
+                        && pin.gap_event_id == gap_pin.gap_event_id
+                        && pin.gap_checksum == gap_pin.gap_checksum
+                }),
+                "Episode training job was not durably bound to its exact capability gap"
+            );
+            json!({
+                "requirement_id":requirement.id,
+                "gap_task_id":gap_pin.task_id,
+                "gap_event_id":gap_pin.gap_event_id,
+                "gap_checksum":gap_pin.gap_checksum,
+            })
         }
         _ => bail!("Episode assembler returned an unknown status"),
-    }
+    };
     Ok(json!({
         "status": report["status"],
         "report": report,
+        "gap_binding": gap_binding,
         "binary_sha256": binary_sha256,
         "template_sha256": template_sha256,
         "elapsed_ms": output.elapsed.as_millis(),
@@ -15750,6 +15836,103 @@ mod continuous_evolution_serve_tests {
         assert!(error
             .to_string()
             .contains("repository-disjoint splits from the Store-backed episode assembler"));
+    }
+
+    #[test]
+    fn episode_assembler_waits_for_a_current_developer_gap() {
+        use cogfabric::store::training_jobs::{
+            joint_developer_parameter_count, TrainingJobConfig, TrainingJobSpec,
+            JOINT_DEVELOPER_ARCHITECTURE_ID, JOINT_DEVELOPER_ARCHITECTURE_REVISION,
+            JOINT_DEVELOPER_TRAINER_ID, JOINT_DEVELOPER_TRAINER_REVISION,
+        };
+        use cogfabric_jev_model::joint_developer::JointDeveloperDimensions;
+
+        let home = std::env::temp_dir().join(format!(
+            "cogfabric-episode-gap-required-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = Config {
+            home: home.clone(),
+            backend: "demo".into(),
+            ..Default::default()
+        };
+        cfg.prepare().unwrap();
+        let store = Store::open(&cfg.db()).unwrap();
+        store::bootstrap(&store).unwrap();
+        let dimensions = JointDeveloperDimensions {
+            encoder_width: 4,
+            encoder_embedding_width: 2,
+            encoder_hidden_width: 4,
+            encoder_window: 16,
+            praxis_hidden_width: 4,
+            praxis_message_width: 2,
+            praxis_actions: 2,
+            noesis_candidate_width: 2,
+            noesis_hidden_width: 4,
+            noesis_message_width: 2,
+            noesis_candidates: 2,
+            decoder_conditioning_width: 4,
+            decoder_hidden_width: 4,
+            decoder_embedding_width: 2,
+        };
+        let spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "developer.agent".into(),
+            role: "expert".into(),
+            architecture_id: JOINT_DEVELOPER_ARCHITECTURE_ID.into(),
+            architecture_revision: JOINT_DEVELOPER_ARCHITECTURE_REVISION.into(),
+            trainer_id: JOINT_DEVELOPER_TRAINER_ID.into(),
+            trainer_revision: JOINT_DEVELOPER_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::JointDeveloperEpisodes {
+                train_episodes: 1,
+                validation_episodes: 1,
+                test_episodes: 1,
+                learning_rate_micros: 1_000,
+                max_episode_context_bytes: 4096,
+                max_episode_target_bytes: 1024,
+                gradient_accumulation: 1,
+                micro_batch_size: 1,
+                dimensions: dimensions.clone(),
+                execution: Default::default(),
+                parent_candidates: Vec::new(),
+            }),
+            dataset_sha256: store::sha256(b"manifest"),
+            train_split_sha256: store::sha256(b"train"),
+            validation_split_sha256: store::sha256(b"validation"),
+            test_split_sha256: store::sha256(b"test"),
+            source: "fixture".into(),
+            license: "CC0".into(),
+            seed: 11,
+            max_epochs: 1,
+            max_updates: 1,
+            max_trainable_parameters: joint_developer_parameter_count(&dimensions).unwrap() as u32,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        spec.validate().unwrap();
+        let template = home.join("template.json");
+        let template_bytes = serde_json::to_vec(&spec).unwrap();
+        fs::write(&template, &template_bytes).unwrap();
+        let assembler = home.join("assembler");
+        fs::write(&assembler, b"this must not be executed").unwrap();
+
+        let report = super::run_episode_assembler_once(
+            &store,
+            &cfg,
+            &assembler,
+            &store::sha256(b"this must not be executed"),
+            &template,
+            &store::sha256(&template_bytes),
+            7,
+            0.8,
+            0.1,
+        )
+        .unwrap();
+        assert_eq!(report["status"], "idle");
+        assert_eq!(report["reason"], "no_current_developer_agent_gap");
+        assert_eq!(store.training_jobs_for_worker().unwrap().len(), 0);
+        drop(store);
+        fs::remove_dir_all(home).unwrap();
     }
 
     struct DropSignal(Arc<AtomicBool>);
