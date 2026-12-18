@@ -577,7 +577,6 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         .bearer_auth(key)
         .json(&json!({
             "model":"cogfabric-agent",
-            "native_session_id":native_session_id,
             "messages":[
                 {"role":"user","modality":"source_code","content":"fn main() {}"},
                 {"role":"assistant","content":generated_code},
@@ -593,6 +592,11 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         .unwrap();
     assert_eq!(tool_response.status(), reqwest::StatusCode::OK);
     let tool_chunks = read_sse(&tool_response.text().await.unwrap());
+    let tool_session_id = tool_chunks
+        .iter()
+        .find_map(|chunk| chunk["choices"][0]["delta"]["native_session_id"].as_str())
+        .expect("OpenCode-compatible tool turn returns its durable native session ID")
+        .to_owned();
     let tool_call_id = tool_chunks
         .iter()
         .find_map(|chunk| chunk["choices"][0]["delta"]["tool_calls"][0]["id"].as_str())
@@ -627,7 +631,7 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         .bearer_auth(key)
         .json(&json!({
             "model":"cogfabric-agent",
-            "native_session_id":native_session_id,
+            "native_session_id":tool_session_id,
             "messages":[
                 {"role":"user","modality":"source_code","content":"fn main() {}"},
                 {"role":"assistant","content":generated_code},
@@ -664,7 +668,6 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
         .bearer_auth(key)
         .json(&json!({
             "model":"cogfabric-agent",
-            "native_session_id":native_session_id,
             "messages":[
                 {"role":"user","modality":"source_code","content":"fn main() {}"},
                 {"role":"assistant","content":generated_code},
@@ -700,7 +703,7 @@ async fn approved_experimental_jev_pair_starts_and_serves_native_graph_inference
 
     let retained = client
         .get(format!(
-            "{sessions_url}/{native_session_id}/data?from_cycle=1&limit=64"
+            "{sessions_url}/{tool_session_id}/data?from_cycle=1&limit=64"
         ))
         .bearer_auth(key)
         .send()

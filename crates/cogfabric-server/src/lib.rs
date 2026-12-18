@@ -3007,11 +3007,6 @@ fn normalize(raw: ChatRequest) -> anyhow::Result<NormalizedChat> {
         } else if !role.starts_with("assistant") {
             anyhow::bail!("Message content is required")
         }
-        if role == "tool" && !native_route {
-            anyhow::bail!(
-                "Tool results require a native_session_id; no language-model fallback is available"
-            )
-        }
         for (part_index, (input_id, modality, payload, media_type)) in
             native_parts.into_iter().enumerate()
         {
@@ -5012,10 +5007,21 @@ async fn chat(State(server): State<Server>, headers: HeaderMap, bytes: Bytes) ->
                 .engine
                 .joint_developer_runtime_identity("developer.agent")
                 .is_ok());
+    let has_client_tool_flow = !request.tools.is_empty()
+        || request
+            .tool_choice
+            .as_ref()
+            .is_some_and(|choice| choice == "auto" || choice == "required")
+        || request.messages.iter().any(|message| {
+            message.role == "tool"
+                || message.tool_call_id.is_some()
+                || !message.tool_calls.is_empty()
+        });
     let native_route = developer_route
         || model == NATIVE_MODEL
         || native_session_id.is_some()
-        || !native_inputs.is_empty();
+        || !native_inputs.is_empty()
+        || has_client_tool_flow;
     if server.native_pipeline_only && !native_route {
         return error(
             StatusCode::BAD_REQUEST,

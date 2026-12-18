@@ -1809,7 +1809,7 @@ fn language_body() -> Value {
     json!({"model":MODEL,"messages":[{"role":"user","content":"Explain the fixture result briefly."}],"max_completion_tokens":128,"store":false})
 }
 #[tokio::test]
-async fn tool_selection_is_rejected_before_language_provider_dispatch() {
+async fn tool_selection_requires_native_artifacts_without_provider_fallback() {
     let (base, _store, fixture, stop, handle) = setup(false).await;
     let client = reqwest::Client::new();
     let url = format!("{base}/v1/chat/completions");
@@ -1820,8 +1820,12 @@ async fn tool_selection_is_rejected_before_language_provider_dispatch() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-    assert!(response.text().await.unwrap().contains("tool selection"));
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response
+        .text()
+        .await
+        .unwrap()
+        .contains("external LLM fallback is disabled"));
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
     stop.send(()).unwrap();
     handle.await.unwrap().unwrap();

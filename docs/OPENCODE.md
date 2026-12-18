@@ -116,6 +116,12 @@ model turn; an explicitly configured client collective adds bounded Praxis and N
 orchestration. General heterogeneous reasoning and recovery remain incomplete.
 The selected model still needs reliable tool-calling ability for client tools.
 
+When `cogfabric-agent` receives OpenCode tool definitions, source code, or a
+correlated text tool result, it uses the native encoders and decoder. Missing
+native artifacts cause an explicit error; the server does not translate these
+inputs through the configured language provider. OpenCode continues to own
+tool permissions and execution.
+
 ## Direct native input path
 
 An OpenCode bridge that already has a native Praxis–Noesis session can forward a
