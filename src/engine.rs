@@ -2923,6 +2923,14 @@ impl Engine {
         mechanism: cogfabric_jev_model::modular_noesis::NoesisMechanism,
     ) -> Result<()> {
         let key = (capability.to_owned(), mechanism);
+        let registry = self.modular_noesis_models.as_ref();
+        let mut models = registry
+            .map(|registry| {
+                registry
+                    .write()
+                    .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))
+            })
+            .transpose()?;
         let mut population = self
             .native_noesis_expert_population
             .write()
@@ -2939,7 +2947,19 @@ impl Engine {
             let Some(evicted) = lru.pop_front() else {
                 break;
             };
-            population.remove(&evicted);
+            let Some(removed) = population.remove(&evicted) else {
+                continue;
+            };
+            if let Some(models) = models.as_mut() {
+                let remove_role_alias = models.get(&evicted.1).is_some_and(|alias| {
+                    alias.native_capability.as_deref() == Some(evicted.0.as_str())
+                        && alias.native_candidate.as_ref() == removed.native_candidate.as_ref()
+                        && alias.artifact_sha256.as_str() == removed.artifact_sha256.as_str()
+                });
+                if remove_role_alias {
+                    models.remove(&evicted.1);
+                }
+            }
         }
         Ok(())
     }
@@ -11227,6 +11247,14 @@ mod tests {
             .loaded_native_noesis_expert("path.explore")
             .unwrap()
             .unwrap();
+        assert!(engine
+            .modular_noesis_models
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap()
+            .get(&NoesisMechanism::Explorer)
+            .is_some_and(|alias| alias.native_capability.as_deref() == Some("path.explore")));
         for index in 0..=MAX_NATIVE_NOESIS_EXPERT_RESIDENTS {
             let capability = format!("cache.route.{index}");
             let key = (capability.clone(), NoesisMechanism::Explorer);
@@ -11248,6 +11276,18 @@ mod tests {
             format!("cache.route.{MAX_NATIVE_NOESIS_EXPERT_RESIDENTS}"),
             NoesisMechanism::Explorer
         )));
+        drop(population);
+        assert!(
+            engine
+                .modular_noesis_models
+                .as_ref()
+                .unwrap()
+                .read()
+                .unwrap()
+                .get(&NoesisMechanism::Explorer)
+                .is_none(),
+            "eviction must release the compatibility alias for the same expert"
+        );
     }
 
     #[test]

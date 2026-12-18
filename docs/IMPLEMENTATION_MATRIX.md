@@ -1,5 +1,19 @@
 # Implementation matrix — 1.1.0-alpha.1
 
+## Native Noesis LRU eviction releases duplicate role aliases — Implemented experimentally, 2026-12-18
+
+When a capability-scoped Noesis expert leaves the bounded resident LRU,
+`src/engine.rs::touch_native_noesis_expert` now removes a matching copy from the
+compatibility role map only when capability, candidate ID/version and artifact
+digest all match. Unrelated role models remain loaded, while in-flight tasks
+retain their own `Arc` snapshot. `engine::tests::native_noesis_residency_cache_is_bounded_lru`
+proves that the evicted expert is absent from both registries; the
+same-role/multi-capability routing regression also passes.
+
+The entry limit is still 32 rather than byte- or VRAM-based. In-flight
+snapshots can outlive eviction, graph-pair retention is separate, and physical
+memory release is not measured or guaranteed.
+
 ## Installed smoke follows the native-only reasoning boundary — Implemented, 2026-12-18
 
 `scripts/installed-smoke.sh` now expects the current 31-case security evaluation

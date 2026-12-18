@@ -1,6 +1,6 @@
 # Cognitive Fabric v1.0 implementation queue
 
-Last reviewed against `develop/v1.0` on 2026-12-15. This queue
+Last reviewed against `develop/v1.0` on 2026-12-18. This queue
 prioritizes verifiable work toward the complete architecture; it does not narrow
 the canonical scope in [ARCHITECTURE.md](ARCHITECTURE.md). Status details and
 older evidence remain in [IMPLEMENTATION_MATRIX.md](IMPLEMENTATION_MATRIX.md).
@@ -453,6 +453,13 @@ Planner and optional Reflector. Routes pin exact artifact and selection
 identities and retain compiled task-family verification. These explicit
 adapters do not yet form a general Expert Network provider: discovery,
 capability schemas, lifecycle and execution remain task-specific.
+
+The capability-scoped Noesis LRU now removes an exact matching compatibility
+role alias when it evicts that expert, preventing an evicted candidate from
+remaining resident through a second registry reference. The focused cache and
+same-role multi-capability tests pass. Residency remains capped by entry count,
+not parameter bytes or measured VRAM; in-flight `Arc` snapshots and the paired
+Solver/Critic registry have separate lifetimes.
 
 **Next verifiable slice:** define a versioned native expert binding for
 additional task families and test in-flight version pinning, replacement and
