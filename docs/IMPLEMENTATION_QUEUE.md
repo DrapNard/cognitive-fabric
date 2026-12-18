@@ -505,7 +505,9 @@ tick with an operator-pinned external evaluator and held-out suite. Both
 exact candidate baseline, evaluator/dataset/manifest SHA-256 pins, and a
 separate evaluation approval. The worker privately stages inputs, invokes the
 existing bounded process runner, and persists the immutable comparison
-receipt; exact matching receipts are reused after retries. This does not
+receipt together with content-addressed, immutable copies of the exact suite
+dataset and manifest; `native-candidate joint-developer-evaluation-suite`
+exports verified retained bytes. Exact matching receipts and input objects are reused after retries. This does not
 select or load candidates. Evaluator/suite provenance is still caller supplied,
 receipts keep `independent_evaluation=false`, and automatic selection,
 hot-swap, rollback, and measurable competence gains remain open. The evaluator
@@ -516,6 +518,9 @@ reject never-selected failures or retire previously selected, no-longer-current
 artifacts after recording the failed receipt. This makes later generations
 eligible while preserving the operator gate; it does not automatically choose
 or load a candidate.
+Durable suite inputs are bounded to 64 MB for dataset bytes, 16 MB for
+manifest bytes, and 128 MB total retained objects; report-only CLI receipts do
+not include input snapshots.
 
 Evidence to advance: `src/registry.rs`, `src/gaps.rs`,
 `src/store/native_candidates.rs`, `src/store/noesis_pair_candidates.rs`, and

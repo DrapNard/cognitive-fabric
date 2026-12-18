@@ -384,8 +384,14 @@ fn run_joint_developer_candidate_evaluation_once(
         evaluator_bytes.starts_with(b"\x7fELF"),
         "Pinned joint developer evaluator must be a native ELF executable"
     );
-    let suite_bytes = security::read_regular_bytes(test_suite, 256 * 1024 * 1024)?;
-    let suite_manifest_bytes = security::read_regular_bytes(suite_manifest, 16 * 1024 * 1024)?;
+    let suite_bytes = security::read_regular_bytes(
+        test_suite,
+        cogfabric::store::native_candidates::MAX_JOINT_EXTERNAL_EVALUATION_DATASET_BYTES,
+    )?;
+    let suite_manifest_bytes = security::read_regular_bytes(
+        suite_manifest,
+        cogfabric::store::native_candidates::MAX_JOINT_EXTERNAL_EVALUATION_MANIFEST_BYTES,
+    )?;
     ensure!(
         store::sha256(&suite_bytes) == test_suite_sha256
             && store::sha256(&suite_manifest_bytes) == suite_manifest_sha256,
@@ -409,6 +415,11 @@ fn run_joint_developer_candidate_evaluation_once(
             suite_manifest_sha256,
         )?;
         if let Some(receipt) = prior_receipt {
+            store.retain_joint_developer_external_evaluation_inputs(
+                &receipt.id,
+                &suite_bytes,
+                &suite_manifest_bytes,
+            )?;
             if !receipt.passed && dispose_failed_candidate {
                 let disposition_kind = if store.native_candidate_was_ever_selected(&candidate.id)? {
                     "retired"
@@ -518,6 +529,11 @@ fn run_joint_developer_candidate_evaluation_once(
             &candidate.id,
             baseline_candidate_id,
             &report_bytes,
+        )?;
+        store.retain_joint_developer_external_evaluation_inputs(
+            &receipt.id,
+            &suite_bytes,
+            &suite_manifest_bytes,
         )?;
         let disposition = if !receipt.passed && dispose_failed_candidate {
             let disposition_kind = if store.native_candidate_was_ever_selected(&candidate.id)? {
@@ -2944,7 +2960,7 @@ enum EvolutionAction {
 
 #[cfg(test)]
 mod public_source_discovery_cli_tests {
-    use super::{Cli, Command, EvolutionAction};
+    use super::{Cli, Command, EvolutionAction, NativeCandidateAction};
     use clap::Parser;
     use std::path::PathBuf;
 
@@ -3188,6 +3204,43 @@ mod public_source_discovery_cli_tests {
             .join()
             .unwrap();
     }
+
+    #[test]
+    fn external_evaluation_suite_export_requires_both_output_paths() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let parsed = Cli::try_parse_from([
+                    "cogfabric",
+                    "native-candidate",
+                    "joint-developer-evaluation-suite",
+                    "00000000-0000-4000-8000-000000000001",
+                    "--dataset-output",
+                    "suite.json",
+                    "--manifest-output",
+                    "manifest.json",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    parsed.command,
+                    Command::NativeCandidate {
+                        action: NativeCandidateAction::JointDeveloperEvaluationSuite { .. }
+                    }
+                ));
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "native-candidate",
+                    "joint-developer-evaluation-suite",
+                    "00000000-0000-4000-8000-000000000001",
+                    "--dataset-output",
+                    "suite.json",
+                ])
+                .is_err());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 
 #[derive(Subcommand)]
@@ -3305,6 +3358,14 @@ enum NativeCandidateAction {
     /// Export the exact report retained by a joint developer comparison receipt.
     JointDeveloperEvaluationReport {
         evaluation_id: String,
+    },
+    /// Export the exact held-out dataset and suite manifest retained by an external comparison.
+    JointDeveloperEvaluationSuite {
+        evaluation_id: String,
+        #[arg(long)]
+        dataset_output: PathBuf,
+        #[arg(long)]
+        manifest_output: PathBuf,
     },
     /// Record a composite graph outcome report and its frozen Moving AI inputs; this never promotes models.
     RecordGraphOutcomeEvaluation {
@@ -12230,6 +12291,26 @@ async fn run_cli() -> Result<()> {
                 use std::io::Write;
                 std::io::stdout().write_all(&bytes)?;
                 return Ok(());
+            }
+            NativeCandidateAction::JointDeveloperEvaluationSuite {
+                evaluation_id,
+                dataset_output,
+                manifest_output,
+            } => {
+                let Some((dataset_bytes, manifest_bytes)) =
+                    store.joint_developer_external_evaluation_inputs(evaluation_id)?
+                else {
+                    bail!("Evaluation receipt has no retained external suite snapshots");
+                };
+                write_new_private_file(dataset_output, &dataset_bytes, 0o600)?;
+                write_new_private_file(manifest_output, &manifest_bytes, 0o600)?;
+                json!({
+                    "evaluation_id":evaluation_id,
+                    "dataset_output":dataset_output,
+                    "dataset_sha256":store::sha256(&dataset_bytes),
+                    "manifest_output":manifest_output,
+                    "manifest_sha256":store::sha256(&manifest_bytes),
+                })
             }
             NativeCandidateAction::RecordGraphOutcomeEvaluation {
                 report,

@@ -943,6 +943,8 @@ struct WaypointPlannerCaseScore {
 }
 
 pub const MAX_NATIVE_EVALUATION_REPORT_BYTES: usize = 2_000_000;
+pub const MAX_JOINT_EXTERNAL_EVALUATION_DATASET_BYTES: usize = 64_000_000;
+pub const MAX_JOINT_EXTERNAL_EVALUATION_MANIFEST_BYTES: usize = 16_000_000;
 /// Bound the separately supervised evaluator executable while allowing the
 /// debug-built graph Verifier evaluator used by reproducible lifecycle tests.
 pub const MAX_NATIVE_EVALUATOR_BINARY_BYTES: usize = 384 * 1024 * 1024;
@@ -1604,6 +1606,119 @@ impl Store {
             "Joint developer report hash mismatch"
         );
         Ok(bytes)
+    }
+
+    /// Retain the exact externally evaluated dataset and manifest as
+    /// content-addressed, immutable objects linked to the comparison receipt.
+    pub fn retain_joint_developer_external_evaluation_inputs(
+        &self,
+        evaluation_id: &str,
+        dataset_bytes: &[u8],
+        manifest_bytes: &[u8],
+    ) -> Result<()> {
+        crate::security::authorize("human-cli", "model.register")?;
+        let receipt = self.joint_developer_evaluation_receipt(evaluation_id)?;
+        ensure!(
+            !dataset_bytes.is_empty()
+                && dataset_bytes.len() <= MAX_JOINT_EXTERNAL_EVALUATION_DATASET_BYTES
+                && !manifest_bytes.is_empty()
+                && manifest_bytes.len() <= MAX_JOINT_EXTERNAL_EVALUATION_MANIFEST_BYTES,
+            "External evaluation inputs exceed their retention limits"
+        );
+        let report = crate::strict_json::value(
+            &self.joint_developer_evaluation_report(evaluation_id)?,
+            MAX_NATIVE_EVALUATION_REPORT_BYTES,
+        )?;
+        ensure!(
+            report["evaluation_kind"].as_str()
+                == Some("joint_developer_external_suite_candidate_vs_baseline")
+                && super::sha256(dataset_bytes) == receipt.dataset_sha256
+                && super::sha256(manifest_bytes) == receipt.split_manifest_sha256,
+            "External evaluation input bytes do not match the retained report pins"
+        );
+
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (kind, digest, bytes) in [
+            ("dataset", receipt.dataset_sha256.as_str(), dataset_bytes),
+            (
+                "manifest",
+                receipt.split_manifest_sha256.as_str(),
+                manifest_bytes,
+            ),
+        ] {
+            tx.execute(
+                "INSERT OR IGNORE INTO joint_developer_evaluation_snapshot_objects(kind,sha256,bytes) VALUES(?1,?2,?3)",
+                params![kind, digest, bytes],
+            )?;
+            let stored: Vec<u8> = tx.query_row(
+                "SELECT bytes FROM joint_developer_evaluation_snapshot_objects WHERE kind=?1 AND sha256=?2",
+                params![kind, digest],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                stored.as_slice() == bytes,
+                "Content-addressed evaluation input bytes conflict with their digest"
+            );
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO joint_developer_evaluation_inputs(evaluation_id,dataset_sha256,manifest_sha256,created) VALUES(?1,?2,?3,?4)",
+            params![evaluation_id, receipt.dataset_sha256, receipt.split_manifest_sha256, now()],
+        )?;
+        let stored_pins: (String, String) = tx.query_row(
+            "SELECT dataset_sha256,manifest_sha256 FROM joint_developer_evaluation_inputs WHERE evaluation_id=?1",
+            [evaluation_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        ensure!(
+            stored_pins.0 == receipt.dataset_sha256
+                && stored_pins.1 == receipt.split_manifest_sha256,
+            "Evaluation receipt is already bound to different suite input pins"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Retrieve retained external suite bytes after verifying their receipt pins.
+    pub fn joint_developer_external_evaluation_inputs(
+        &self,
+        evaluation_id: &str,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let receipt = self.joint_developer_evaluation_receipt(evaluation_id)?;
+        let db = self.lock()?;
+        let hashes: Option<(String, String)> = db
+            .query_row(
+                "SELECT dataset_sha256,manifest_sha256 FROM joint_developer_evaluation_inputs WHERE evaluation_id=?1",
+                [evaluation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((dataset_sha256, manifest_sha256)) = hashes else {
+            return Ok(None);
+        };
+        ensure!(
+            dataset_sha256 == receipt.dataset_sha256
+                && manifest_sha256 == receipt.split_manifest_sha256,
+            "Stored external evaluation input pins differ from the receipt"
+        );
+        let dataset_bytes: Vec<u8> = db.query_row(
+            "SELECT bytes FROM joint_developer_evaluation_snapshot_objects WHERE kind='dataset' AND sha256=?1",
+            [&dataset_sha256],
+            |row| row.get(0),
+        )?;
+        let manifest_bytes: Vec<u8> = db.query_row(
+            "SELECT bytes FROM joint_developer_evaluation_snapshot_objects WHERE kind='manifest' AND sha256=?1",
+            [&manifest_sha256],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            dataset_bytes.len() <= MAX_JOINT_EXTERNAL_EVALUATION_DATASET_BYTES
+                && manifest_bytes.len() <= MAX_JOINT_EXTERNAL_EVALUATION_MANIFEST_BYTES
+                && super::sha256(&dataset_bytes) == receipt.dataset_sha256
+                && super::sha256(&manifest_bytes) == receipt.split_manifest_sha256,
+            "Stored external evaluation suite content failed integrity validation"
+        );
+        Ok(Some((dataset_bytes, manifest_bytes)))
     }
 
     fn validate_joint_developer_evaluation_pin(
@@ -4283,14 +4398,52 @@ mod tests {
                 &artifact_root,
             )
             .is_err());
-        let report =
-            joint_external_comparison_report(&candidate.artifact_sha256, &baseline.artifact_sha256);
+        let dataset_bytes = b"repository-disjoint held-out episode fixture";
+        let manifest_bytes = b"suite manifest fixture";
+        let mut report_value: serde_json::Value =
+            serde_json::from_slice(&joint_external_comparison_report(
+                &candidate.artifact_sha256,
+                &baseline.artifact_sha256,
+            ))
+            .unwrap();
+        report_value["suite_dataset_sha256"] = json!(hash(dataset_bytes));
+        report_value["suite_manifest_sha256"] = json!(hash(manifest_bytes));
+        let report = serde_json::to_vec(&report_value).unwrap();
         let receipt = store
             .record_joint_developer_evaluation(&candidate.id, &baseline.id, &report)
             .unwrap();
         assert!(receipt.passed);
         assert!(!receipt.independent_evaluation);
-        assert_eq!(receipt.dataset_sha256, "c".repeat(64));
+        assert_eq!(receipt.dataset_sha256, hash(dataset_bytes));
+        assert_eq!(receipt.split_manifest_sha256, hash(manifest_bytes));
+        store
+            .retain_joint_developer_external_evaluation_inputs(
+                &receipt.id,
+                dataset_bytes,
+                manifest_bytes,
+            )
+            .unwrap();
+        store
+            .retain_joint_developer_external_evaluation_inputs(
+                &receipt.id,
+                dataset_bytes,
+                manifest_bytes,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .joint_developer_external_evaluation_inputs(&receipt.id)
+                .unwrap()
+                .unwrap(),
+            (dataset_bytes.to_vec(), manifest_bytes.to_vec())
+        );
+        assert!(store
+            .retain_joint_developer_external_evaluation_inputs(
+                &receipt.id,
+                b"different dataset bytes",
+                manifest_bytes,
+            )
+            .is_err());
         assert_eq!(
             store
                 .joint_developer_evaluation_for_pins(

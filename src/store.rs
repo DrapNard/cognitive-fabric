@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
 "#;
 
 /// Latest schema understood by writable and read-only Store entry points.
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 52;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 53;
 
 const JEV_PAIR_SESSIONS_SCHEMA_V39: &str = r#"
 CREATE TABLE jev_pair_sessions (
@@ -2667,6 +2667,58 @@ impl Store {
                 tx.pragma_update(None, "user_version", 52)?;
             }
         }
+        if version < 53 {
+            let schema_objects: (i64, i64) = tx.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('joint_developer_evaluation_snapshot_objects','joint_developer_evaluation_inputs')),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('joint_developer_evaluation_snapshot_objects_quota','joint_developer_evaluation_snapshot_objects_no_update','joint_developer_evaluation_snapshot_objects_no_delete','joint_developer_evaluation_inputs_quota','joint_developer_evaluation_inputs_validate','joint_developer_evaluation_inputs_no_update','joint_developer_evaluation_inputs_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            anyhow::ensure!(
+                matches!(schema_objects, (0, 0) | (2, 7)),
+                "Joint developer evaluation snapshot migration is partially applied"
+            );
+            if schema_objects == (0, 0) {
+                tx.execute_batch(
+                    "CREATE TABLE joint_developer_evaluation_snapshot_objects (
+                        kind TEXT NOT NULL CHECK(kind IN ('dataset','manifest')),
+                        sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+                        bytes BLOB NOT NULL CHECK((kind='dataset' AND length(bytes) BETWEEN 1 AND 64000000) OR (kind='manifest' AND length(bytes) BETWEEN 1 AND 16000000)),
+                        PRIMARY KEY(kind,sha256)
+                    );
+                    CREATE TRIGGER joint_developer_evaluation_snapshot_objects_quota BEFORE INSERT ON joint_developer_evaluation_snapshot_objects
+                    WHEN (SELECT count(*) FROM joint_developer_evaluation_snapshot_objects)>=8192
+                      OR (SELECT coalesce(sum(length(bytes)),0) FROM joint_developer_evaluation_snapshot_objects)+length(NEW.bytes)>128000000
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation snapshot capacity exhausted'); END;
+                    CREATE TRIGGER joint_developer_evaluation_snapshot_objects_no_update BEFORE UPDATE ON joint_developer_evaluation_snapshot_objects
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation snapshots are immutable'); END;
+                    CREATE TRIGGER joint_developer_evaluation_snapshot_objects_no_delete BEFORE DELETE ON joint_developer_evaluation_snapshot_objects
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation snapshots are retained'); END;
+                    CREATE TABLE joint_developer_evaluation_inputs (
+                        evaluation_id TEXT PRIMARY KEY REFERENCES joint_developer_candidate_evaluation_receipts(id) ON DELETE RESTRICT CHECK(length(CAST(evaluation_id AS BLOB))=36),
+                        dataset_kind TEXT NOT NULL DEFAULT 'dataset' CHECK(dataset_kind='dataset'),
+                        dataset_sha256 TEXT NOT NULL CHECK(length(dataset_sha256)=64 AND dataset_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        manifest_kind TEXT NOT NULL DEFAULT 'manifest' CHECK(manifest_kind='manifest'),
+                        manifest_sha256 TEXT NOT NULL CHECK(length(manifest_sha256)=64 AND manifest_sha256 NOT GLOB '*[^0-9a-f]*'),
+                        created REAL NOT NULL,
+                        FOREIGN KEY(dataset_kind,dataset_sha256) REFERENCES joint_developer_evaluation_snapshot_objects(kind,sha256) ON DELETE RESTRICT,
+                        FOREIGN KEY(manifest_kind,manifest_sha256) REFERENCES joint_developer_evaluation_snapshot_objects(kind,sha256) ON DELETE RESTRICT
+                    );
+                    CREATE TRIGGER joint_developer_evaluation_inputs_quota BEFORE INSERT ON joint_developer_evaluation_inputs
+                    WHEN (SELECT count(*) FROM joint_developer_evaluation_inputs)>=4096
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation input-pin capacity exhausted'); END;
+                    CREATE TRIGGER joint_developer_evaluation_inputs_validate BEFORE INSERT ON joint_developer_evaluation_inputs
+                    WHEN NOT EXISTS(SELECT 1 FROM joint_developer_candidate_evaluation_receipts r WHERE r.id=NEW.evaluation_id AND r.dataset_sha256=NEW.dataset_sha256 AND r.split_manifest_sha256=NEW.manifest_sha256)
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation inputs do not match receipt pins'); END;
+                    CREATE TRIGGER joint_developer_evaluation_inputs_no_update BEFORE UPDATE ON joint_developer_evaluation_inputs
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation input pins are immutable'); END;
+                    CREATE TRIGGER joint_developer_evaluation_inputs_no_delete BEFORE DELETE ON joint_developer_evaluation_inputs
+                    BEGIN SELECT RAISE(ABORT,'Joint developer evaluation input pins are retained'); END;
+                    PRAGMA user_version=53;",
+                )?;
+            } else {
+                tx.pragma_update(None, "user_version", 53)?;
+            }
+        }
         tx.commit()?;
         Ok(Self {
             db: Mutex::new(db),
@@ -4277,6 +4329,46 @@ pub fn route(skills: &[Skill], query: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_fifty_two_adds_joint_external_evaluation_snapshot_retention() {
+        let path = database_path();
+        drop(Store::open(&path).unwrap());
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER joint_developer_evaluation_inputs_no_delete;
+             DROP TRIGGER joint_developer_evaluation_inputs_no_update;
+             DROP TRIGGER joint_developer_evaluation_inputs_validate;
+             DROP TRIGGER joint_developer_evaluation_inputs_quota;
+             DROP TRIGGER joint_developer_evaluation_snapshot_objects_no_delete;
+             DROP TRIGGER joint_developer_evaluation_snapshot_objects_no_update;
+             DROP TRIGGER joint_developer_evaluation_snapshot_objects_quota;
+             DROP TABLE joint_developer_evaluation_inputs;
+             DROP TABLE joint_developer_evaluation_snapshot_objects;
+             PRAGMA user_version=52;",
+        )
+        .unwrap();
+        drop(db);
+
+        let upgraded = Store::open(&path).unwrap();
+        let db = upgraded.lock().unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        let schema_objects: (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('joint_developer_evaluation_snapshot_objects','joint_developer_evaluation_inputs')),(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('joint_developer_evaluation_snapshot_objects_quota','joint_developer_evaluation_snapshot_objects_no_update','joint_developer_evaluation_snapshot_objects_no_delete','joint_developer_evaluation_inputs_quota','joint_developer_evaluation_inputs_validate','joint_developer_evaluation_inputs_no_update','joint_developer_evaluation_inputs_no_delete'))",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(schema_objects, (2, 7));
+        drop(db);
+        drop(upgraded);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn schema_forty_nine_adds_immutable_episode_assembly_watermarks_on_upgrade() {
