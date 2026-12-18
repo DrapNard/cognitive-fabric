@@ -2,7 +2,11 @@
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use cogfabric::{config::Config, security, store::Store};
+use cogfabric::{
+    config::Config,
+    security,
+    store::{developer_episode_bindings::DeveloperEpisodeBindingDraftRequest, Store},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet, fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf,
@@ -48,6 +52,15 @@ enum Command {
         /// Explicitly approve this immutable binding for episode assembly.
         #[arg(long)]
         approve: bool,
+    },
+    /// Create an unapproved proposal using exact Store-tracked task and acquisition pins.
+    ProposeBinding {
+        /// JSON with task/acquisition IDs and curator-selected repository/source metadata.
+        #[arg(long)]
+        request: PathBuf,
+        /// New output path for the binding draft; existing files are refused.
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Export every current operator-bound experience and its exact acquired source bundle.
     ExportCurated {
@@ -165,6 +178,42 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 bind_reviewed(&store, &binding, &binding_sha256, approve)?
+            );
+            return Ok(());
+        }
+        Some(Command::ProposeBinding { request, output }) => {
+            let request_bytes =
+                security::read_regular_bytes(&request, MAX_REVIEWED_EPISODE_BINDING_BYTES)?;
+            let request: DeveloperEpisodeBindingDraftRequest =
+                serde_json::from_slice(&request_bytes)
+                    .context("Parse developer binding draft request")?;
+            let binding = store.propose_curated_developer_episode_binding(request)?;
+            let binding_bytes = serde_json::to_vec_pretty(&binding)?;
+            ensure!(
+                binding_bytes.len() <= MAX_REVIEWED_EPISODE_BINDING_BYTES,
+                "Proposed developer episode binding exceeds 16 KiB"
+            );
+            let binding_sha256 = cogfabric::store::sha256(&binding_bytes);
+            write_new(&output, &binding_bytes)
+                .context("Write unapproved developer episode binding draft")?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "format_version":1,
+                    "status":"binding_draft_proposed",
+                    "output":output,
+                    "binding_sha256":binding_sha256,
+                    "task_id":binding.task_id,
+                    "acquisition_job_id":binding.acquisition_job_id,
+                    "current_compiled_verification_rechecked":true,
+                    "exact_acquisition_and_source_pins_rechecked":true,
+                    "stored":false,
+                    "approval_required":true,
+                    "training_job_created":false,
+                    "candidate_created":false,
+                    "model_promoted":false,
+                    "permissions_granted":false
+                })
             );
             return Ok(());
         }
@@ -548,6 +597,20 @@ mod tests {
             .to_string()
             .contains("checksum mismatch"));
         std::fs::remove_dir_all(directory).unwrap();
+
+        let proposal = Args::try_parse_from([
+            "cogfabric-episode-export",
+            "propose-binding",
+            "--request",
+            "proposal.json",
+            "--output",
+            "binding-draft.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            proposal.command,
+            Some(Command::ProposeBinding { .. })
+        ));
     }
 
     #[test]

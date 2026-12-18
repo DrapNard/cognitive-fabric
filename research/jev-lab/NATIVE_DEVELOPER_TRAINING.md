@@ -151,10 +151,36 @@ bounded paging and revalidation directly from Store without writing an export
 JSON file. It requires an operator-reviewed training-job template, and job
 creation remains subject to `training.job.manage` authorization.
 
+To prepare a reviewed binding, `propose-binding` takes only curator annotations
+(reviewer, dataset and repository family metadata, selected acquired source IDs,
+and the final target kind). Store supplies the current verification, acquisition,
+gap, report and context hashes, then checks that the selected sources still
+exist in the exact acquired context and share the declared license. The proposal
+is written as a new private JSON file and is not stored, approved, or eligible
+for training. Repository-family identity, commit and source provenance remain
+curator assertions and must be reviewed.
+
+The request contains `task_id`, `acquisition_job_id`, `reviewer`, `dataset_id`,
+`context_source_ids`, and `repository` (`repository_id`, `repository_url`,
+`commit`, `license`, `source_sha256`). Optional `final_target_kind` accepts
+`text`, `code` or `patch`; patches also require a safe relative
+`final_patch_path`.
+
 ```bash
 export D=/data/cgf/developer-v1
 export CGF_HOME=/data/cgf/state
 cargo build --bin cogfabric-episode-export
+target/debug/cogfabric-episode-export --home "$CGF_HOME" propose-binding \
+  --request "$D/binding-request.json" \
+  --output "$D/binding-draft.json"
+# Inspect binding-draft.json, then explicitly persist that exact reviewed file.
+target/debug/cogfabric-episode-export --home "$CGF_HOME" bind-reviewed \
+  --binding "$D/binding-draft.json" \
+  --binding-sha256 "$(sha256sum "$D/binding-draft.json" | cut -d ' ' -f1)" \
+  --approve
+```
+
+```bash
 cargo build --manifest-path research/jev-lab/Cargo.toml --bin developer_episode_assemble
 target/debug/cogfabric-episode-export --home "$CGF_HOME" export-curated \
   --output "$D/curated-eligible.json" --page-size 128

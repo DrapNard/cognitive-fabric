@@ -108,6 +108,23 @@ pub struct StoredDeveloperEpisodeBinding {
     pub created: f64,
 }
 
+/// Curator-supplied identity and source-selection fields for a binding draft.
+/// Store-derived acquisition and verification pins are never accepted here.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeveloperEpisodeBindingDraftRequest {
+    pub task_id: String,
+    pub acquisition_job_id: String,
+    pub reviewer: String,
+    pub dataset_id: String,
+    pub context_source_ids: Vec<String>,
+    pub repository: CuratedRepositoryBinding,
+    #[serde(default)]
+    pub final_target_kind: DeveloperEpisodeTargetKind,
+    #[serde(default)]
+    pub final_patch_path: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EligibleVerifiedDeveloperExperienceCursor {
     pub created: f64,
@@ -134,6 +151,112 @@ pub struct DeveloperEpisodeAssemblyWatermarkState {
 const MAX_BINDING_PAGE: usize = 1024;
 
 impl Store {
+    /// Build an unpersisted binding proposal from exact Store-tracked task,
+    /// verification, acquisition and source bytes plus curator annotations.
+    pub fn propose_curated_developer_episode_binding(
+        &self,
+        request: DeveloperEpisodeBindingDraftRequest,
+    ) -> Result<CuratedDeveloperEpisodeBinding> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        crate::security::authorize("human-cli", "episodic_memory.export_training")?;
+        uuid::Uuid::parse_str(&request.task_id)?;
+        uuid::Uuid::parse_str(&request.acquisition_job_id)?;
+        ensure!(
+            !request.reviewer.trim().is_empty()
+                && request.reviewer.len() <= 100
+                && valid_token(&request.dataset_id, 128)
+                && (1..=MAX_CONTEXT_SOURCES).contains(&request.context_source_ids.len()),
+            "Developer episode draft reviewer, dataset or source selection is invalid"
+        );
+        let mut selected_ids = BTreeSet::new();
+        ensure!(
+            request
+                .context_source_ids
+                .iter()
+                .all(|id| valid_token(id, 64) && selected_ids.insert(id.clone())),
+            "Developer episode draft source IDs are invalid or duplicated"
+        );
+        ensure!(
+            valid_token(&request.repository.repository_id, 256)
+                && valid_token(&request.repository.commit, 128)
+                && valid_sha256(&request.repository.source_sha256),
+            "Developer episode draft repository metadata is invalid"
+        );
+        let repository_url = url::Url::parse(&request.repository.repository_url)?;
+        ensure!(
+            repository_url.scheme() == "https" && repository_url.host_str().is_some(),
+            "Developer episode draft repository URL must use HTTPS"
+        );
+        crate::security::validate_provenance(
+            &request.repository.repository_url,
+            &request.repository.license,
+        )?;
+
+        let experience = self
+            .export_verified_training_experience(&request.task_id)?
+            .context("Task has no current compiled-verified training experience")?;
+        ensure!(
+            !experience.agent_traces.is_empty(),
+            "Developer episode draft requires an explicitly retained native agent trace"
+        );
+        let acquisition = {
+            let db = self.lock()?;
+            db.query_row(
+                "SELECT task_id,gap_event_id,gap_checksum,catalog_sha256,result_json FROM evolution_acquisition_jobs WHERE id=?1 AND state='succeeded'",
+                [&request.acquisition_job_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )?
+        };
+        let result: Value = crate::strict_json::value(acquisition.4.as_bytes(), 65_536)?;
+        let prepared_report_sha256 = result
+            .get("prepared_report_sha256")
+            .and_then(Value::as_str)
+            .context("Successful acquisition has no prepared report digest")?
+            .to_owned();
+        let reference_context_sha256 = result
+            .get("reference_context_sha256")
+            .and_then(Value::as_str)
+            .context("Successful acquisition has no reference context digest")?
+            .to_owned();
+        let binding = CuratedDeveloperEpisodeBinding {
+            format_version: 1,
+            task_id: request.task_id,
+            acquisition_task_id: acquisition.0,
+            acquisition_job_id: request.acquisition_job_id,
+            reviewer: request.reviewer,
+            dataset_id: request.dataset_id,
+            catalog_sha256: acquisition.3,
+            gap_event_id: acquisition.1,
+            gap_checksum: acquisition.2,
+            prepared_report_sha256,
+            reference_context_sha256,
+            context_source_ids: request.context_source_ids,
+            repository: request.repository,
+            final_target_kind: request.final_target_kind,
+            final_patch_path: request.final_patch_path,
+        };
+        validate_binding(&binding)?;
+        let (_, _, _, _, _, _, _, _, _, sources) = validate_current_acquisition(self, &binding)?;
+        ensure!(
+            selected_ids.iter().all(|selected| {
+                sources.iter().any(|source| {
+                    source.id.as_str() == selected.as_str()
+                        && source.license == binding.repository.license
+                })
+            }),
+            "Selected draft sources must exist in the exact acquired context and share the repository license"
+        );
+        Ok(binding)
+    }
+
     /// Persist one exact, explicitly approved binding manifest supplied by a
     /// human CLI action. This keeps approval and byte identity checks at the
     /// same boundary as the Store verification used by the assembler.
@@ -1115,6 +1238,71 @@ mod tests {
         let value = serde_json::to_value(&fixture.binding).unwrap();
         assert!(value.get("final_target_kind").is_none());
         assert!(value.get("final_patch_path").is_none());
+    }
+
+    #[test]
+    fn binding_proposal_uses_live_pins_without_persisting_or_approving() {
+        let fixture = fixture(true);
+        let binding = &fixture.binding;
+        let proposal = fixture
+            .store
+            .propose_curated_developer_episode_binding(DeveloperEpisodeBindingDraftRequest {
+                task_id: binding.task_id.clone(),
+                acquisition_job_id: binding.acquisition_job_id.clone(),
+                reviewer: binding.reviewer.clone(),
+                dataset_id: binding.dataset_id.clone(),
+                context_source_ids: binding.context_source_ids.clone(),
+                repository: binding.repository.clone(),
+                final_target_kind: binding.final_target_kind,
+                final_patch_path: binding.final_patch_path.clone(),
+            })
+            .unwrap();
+
+        assert_eq!(proposal, fixture.binding);
+        assert!(fixture
+            .store
+            .eligible_verified_developer_experience(&proposal.task_id, &proposal.acquisition_job_id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn binding_proposal_refuses_missing_trace_or_stale_acquired_context() {
+        let no_trace = fixture(false);
+        let binding = &no_trace.binding;
+        assert!(no_trace
+            .store
+            .propose_curated_developer_episode_binding(DeveloperEpisodeBindingDraftRequest {
+                task_id: binding.task_id.clone(),
+                acquisition_job_id: binding.acquisition_job_id.clone(),
+                reviewer: binding.reviewer.clone(),
+                dataset_id: binding.dataset_id.clone(),
+                context_source_ids: binding.context_source_ids.clone(),
+                repository: binding.repository.clone(),
+                final_target_kind: binding.final_target_kind,
+                final_patch_path: binding.final_patch_path.clone(),
+            })
+            .is_err());
+
+        let stale = fixture(true);
+        let binding = &stale.binding;
+        let context_path = stale
+            .directory
+            .join("bundle/prepared/reference-context.json");
+        fs::write(&context_path, b"{}").unwrap();
+        assert!(stale
+            .store
+            .propose_curated_developer_episode_binding(DeveloperEpisodeBindingDraftRequest {
+                task_id: binding.task_id.clone(),
+                acquisition_job_id: binding.acquisition_job_id.clone(),
+                reviewer: binding.reviewer.clone(),
+                dataset_id: binding.dataset_id.clone(),
+                context_source_ids: binding.context_source_ids.clone(),
+                repository: binding.repository.clone(),
+                final_target_kind: binding.final_target_kind,
+                final_patch_path: binding.final_patch_path.clone(),
+            })
+            .is_err());
     }
 
     #[test]
