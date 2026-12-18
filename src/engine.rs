@@ -505,6 +505,11 @@ pub struct NativeModelResidencySnapshot {
     pub resident_roles: Vec<NativeResidentRole>,
     pub estimated_host_weight_bytes: u64,
     pub estimated_device_weight_bytes: u64,
+    /// Capability-scoped Noesis cache size and admission estimate. These are
+    /// logical f32 weight estimates, not physical memory measurements.
+    pub native_noesis_expert_cache_entries: usize,
+    pub native_noesis_expert_cache_estimated_weight_bytes: u64,
+    pub native_noesis_expert_cache_weight_budget_bytes: u64,
     pub physical_residency_measured: bool,
     /// Process-wide Linux RSS and lifetime peak. These include the runtime,
     /// allocators, mapped files, and unrelated process allocations; they are
@@ -5951,11 +5956,15 @@ impl Engine {
                     .map(|(id, version)| (id.clone(), *version, resident.artifact_sha256.clone()))
             })
             .collect::<std::collections::BTreeSet<_>>();
-        {
+        let (native_noesis_expert_cache_entries, native_noesis_expert_cache_estimated_weight_bytes) = {
             let experts = self
                 .native_noesis_expert_population
                 .read()
                 .map_err(|_| anyhow::anyhow!("Noesis expert population lock poisoned"))?;
+            let entries = experts.len();
+            let weight_bytes = experts.values().fold(0_u64, |sum, model| {
+                sum.saturating_add(native_noesis_expert_weight_bytes(model))
+            });
             for ((capability, mechanism), loaded) in experts.iter() {
                 if loaded
                     .native_candidate
@@ -5989,7 +5998,8 @@ impl Engine {
                     execution_device: crate::native_input::ExecutionDevice::Cpu,
                 });
             }
-        }
+            (entries, weight_bytes)
+        };
 
         {
             let models = self
@@ -6051,6 +6061,11 @@ impl Engine {
             resident_roles,
             estimated_host_weight_bytes,
             estimated_device_weight_bytes,
+            native_noesis_expert_cache_entries,
+            native_noesis_expert_cache_estimated_weight_bytes,
+            native_noesis_expert_cache_weight_budget_bytes: self
+                .cfg
+                .native_noesis_expert_weight_budget_bytes,
             physical_residency_measured: false,
             host_process_memory: crate::telemetry::process_memory(),
             host_process_memory_scope: "whole_process_not_model_attributed",
@@ -11302,6 +11317,18 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(resident_experts.len(), 2);
+        assert_eq!(residency.native_noesis_expert_cache_entries, 2);
+        assert_eq!(
+            residency.native_noesis_expert_cache_estimated_weight_bytes,
+            resident_experts
+                .iter()
+                .map(|resident| resident.estimated_weight_bytes)
+                .sum::<u64>()
+        );
+        assert_eq!(
+            residency.native_noesis_expert_cache_weight_budget_bytes,
+            engine.cfg.native_noesis_expert_weight_budget_bytes
+        );
         assert!(resident_experts.iter().any(|resident| {
             resident.native_capability.as_deref() == Some("path.solve")
                 && resident.native_candidate.as_ref().unwrap().0 == path_candidate.id

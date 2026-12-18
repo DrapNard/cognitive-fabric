@@ -11,6 +11,11 @@ candidate ID/version and artifact digest match. Config compatibility, byte-budge
 eviction, entry-budget eviction, same-role/multi-capability routing and stale
 selection regressions pass.
 
+Authenticated `GET /v1/native-models/residency` also reports the Noesis
+expert-cache entry count, estimated weight bytes and configured weight budget.
+The endpoint fixture checks the empty-cache values and budget; the resident
+population fixture checks cache accounting against its loaded expert roles.
+
 This estimate covers f32 model weights in the capability-scoped LRU only. It is
 not physical RSS or VRAM enforcement; in-flight `Arc` snapshots and the paired
 Solver/Critic registry have separate lifetimes, and their memory release is not

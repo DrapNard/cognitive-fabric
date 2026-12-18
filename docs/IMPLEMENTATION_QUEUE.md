@@ -463,6 +463,8 @@ focused config, cache, same-role multi-capability and stale-selection tests
 pass. This is estimated host-weight accounting only; in-flight `Arc` snapshots
 and the paired Solver/Critic registry have separate lifetimes, with no measured
 RSS/VRAM cap or physical memory release guarantee.
+Authenticated `/v1/native-models/residency` also exposes this cache's entry
+count, estimated weight bytes and configured budget.
 
 **Next verifiable slice:** define a versioned native expert binding for
 additional task families and test in-flight version pinning, replacement and
