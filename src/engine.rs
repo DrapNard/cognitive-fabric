@@ -24,6 +24,28 @@ fn native_noesis_expert_weight_bytes(model: &LoadedNoesisMechanism) -> u64 {
         .saturating_mul(4)
 }
 
+fn remove_native_noesis_expert_role_alias(
+    role_models: Option<
+        &mut std::collections::BTreeMap<
+            cogfabric_jev_model::modular_noesis::NoesisMechanism,
+            LoadedNoesisMechanism,
+        >,
+    >,
+    key: &(String, cogfabric_jev_model::modular_noesis::NoesisMechanism),
+    removed: &LoadedNoesisMechanism,
+) {
+    if let Some(models) = role_models {
+        let remove_role_alias = models.get(&key.1).is_some_and(|alias| {
+            alias.native_capability.as_deref() == Some(key.0.as_str())
+                && alias.native_candidate.as_ref() == removed.native_candidate.as_ref()
+                && alias.artifact_sha256 == removed.artifact_sha256
+        });
+        if remove_role_alias {
+            models.remove(&key.1);
+        }
+    }
+}
+
 fn native_noesis_manifest_weight_bytes(manifest_bytes: &[u8]) -> Result<u64> {
     let manifest: cogfabric_jev_model::modular_noesis::ModularNoesisManifest =
         serde_json::from_slice(manifest_bytes)?;
@@ -49,21 +71,33 @@ fn enforce_native_noesis_expert_residency(
     >,
     protected: &(String, cogfabric_jev_model::modular_noesis::NoesisMechanism),
     max_weight_bytes: u64,
+    active_leases: &std::collections::BTreeMap<NativeNoesisExpertLeaseKey, (usize, u64)>,
 ) -> Result<()> {
-    anyhow::ensure!(
-        population
-            .get(protected)
-            .is_some_and(|model| native_noesis_expert_weight_bytes(model) <= max_weight_bytes),
-        "Native Noesis expert exceeds the configured resident weight budget"
-    );
+    let protected_weight_bytes = population
+        .get(protected)
+        .map(native_noesis_expert_weight_bytes)
+        .context("Protected native Noesis expert is not resident")?;
+    if protected_weight_bytes > max_weight_bytes {
+        if let Some(removed) = population.remove(protected) {
+            lru.retain(|key| key != protected);
+            remove_native_noesis_expert_role_alias(role_models.as_deref_mut(), protected, &removed);
+        }
+        bail!("Native Noesis expert exceeds the configured resident weight budget")
+    }
 
-    let mut resident_weight_bytes = population.values().fold(0_u64, |sum, model| {
-        sum.saturating_add(native_noesis_expert_weight_bytes(model))
-    });
+    let mut resident_weight_bytes = native_noesis_effective_weight_bytes(population, active_leases);
     while population.len() > MAX_NATIVE_NOESIS_EXPERT_RESIDENTS
         || resident_weight_bytes > max_weight_bytes
     {
         let Some(index) = lru.iter().position(|key| key != protected) else {
+            if let Some(removed) = population.remove(protected) {
+                lru.retain(|key| key != protected);
+                remove_native_noesis_expert_role_alias(
+                    role_models.as_deref_mut(),
+                    protected,
+                    &removed,
+                );
+            }
             bail!("Native Noesis expert residency budget cannot retain the requested model")
         };
         let Some(evicted) = lru.remove(index) else {
@@ -72,21 +106,71 @@ fn enforce_native_noesis_expert_residency(
         let Some(removed) = population.remove(&evicted) else {
             continue;
         };
-        resident_weight_bytes =
-            resident_weight_bytes.saturating_sub(native_noesis_expert_weight_bytes(&removed));
+        resident_weight_bytes = native_noesis_effective_weight_bytes(population, active_leases);
 
-        if let Some(models) = role_models.as_deref_mut() {
-            let remove_role_alias = models.get(&evicted.1).is_some_and(|alias| {
-                alias.native_capability.as_deref() == Some(evicted.0.as_str())
-                    && alias.native_candidate.as_ref() == removed.native_candidate.as_ref()
-                    && alias.artifact_sha256 == removed.artifact_sha256
-            });
-            if remove_role_alias {
-                models.remove(&evicted.1);
+        remove_native_noesis_expert_role_alias(role_models.as_deref_mut(), &evicted, &removed);
+    }
+    Ok(())
+}
+
+fn native_noesis_effective_weight_bytes(
+    population: &std::collections::BTreeMap<
+        (String, cogfabric_jev_model::modular_noesis::NoesisMechanism),
+        LoadedNoesisMechanism,
+    >,
+    active_leases: &std::collections::BTreeMap<NativeNoesisExpertLeaseKey, (usize, u64)>,
+) -> u64 {
+    let mut resident_instances = std::collections::BTreeMap::new();
+    for model in population.values() {
+        resident_instances
+            .entry(Arc::as_ptr(&model.model) as usize)
+            .or_insert_with(|| native_noesis_expert_weight_bytes(model));
+    }
+    let mut weight_bytes = resident_instances
+        .values()
+        .fold(0_u64, |sum, weight| sum.saturating_add(*weight));
+    for ((_, _, _, instance_id), (_, active_weight_bytes)) in active_leases {
+        if !resident_instances.contains_key(instance_id) {
+            weight_bytes = weight_bytes.saturating_add(*active_weight_bytes);
+        }
+    }
+    weight_bytes
+}
+
+type NativeNoesisExpertLeaseKey = (String, u32, String, usize);
+type NativeNoesisExpertLeaseRegistry = std::sync::Arc<
+    std::sync::RwLock<std::collections::BTreeMap<NativeNoesisExpertLeaseKey, (usize, u64)>>,
+>;
+
+struct NativeNoesisExpertLease {
+    registry: NativeNoesisExpertLeaseRegistry,
+    key: NativeNoesisExpertLeaseKey,
+}
+
+impl Drop for NativeNoesisExpertLease {
+    fn drop(&mut self) {
+        let Ok(mut registry) = self.registry.write() else {
+            // A poisoned counter must keep its last estimate; releasing the
+            // reservation would undercount memory still held by the model Arc.
+            return;
+        };
+        if let Some((leases, _)) = registry.get_mut(&self.key) {
+            *leases = leases.saturating_sub(1);
+            if *leases == 0 {
+                registry.remove(&self.key);
             }
         }
     }
-    Ok(())
+}
+
+fn native_noesis_active_weight_bytes(
+    active_leases: &std::collections::BTreeMap<NativeNoesisExpertLeaseKey, (usize, u64)>,
+) -> (usize, u64) {
+    active_leases
+        .values()
+        .fold((0_usize, 0_u64), |(count, weight), (leases, bytes)| {
+            (count.saturating_add(*leases), weight.saturating_add(*bytes))
+        })
 }
 
 #[derive(Clone)]
@@ -241,6 +325,7 @@ struct LoadedNoesisMechanism {
     native_candidate: Option<(String, u32)>,
     native_capability: Option<String>,
     native_selection: Option<NativeSelectionIdentity>,
+    active_snapshot_lease: Option<Arc<NativeNoesisExpertLease>>,
 }
 
 #[cfg(test)]
@@ -509,6 +594,10 @@ pub struct NativeModelResidencySnapshot {
     /// logical f32 weight estimates, not physical memory measurements.
     pub native_noesis_expert_cache_entries: usize,
     pub native_noesis_expert_cache_estimated_weight_bytes: u64,
+    /// Live task snapshots of capability-scoped Noesis experts, keyed by exact
+    /// candidate/version/artifact pins; these overlap cache residency.
+    pub native_noesis_expert_active_snapshots: usize,
+    pub native_noesis_expert_active_snapshot_weight_bytes: u64,
     pub native_noesis_expert_cache_weight_budget_bytes: u64,
     pub physical_residency_measured: bool,
     /// Process-wide Linux RSS and lifetime peak. These include the runtime,
@@ -937,6 +1026,7 @@ pub struct Engine {
             )>,
         >,
     >,
+    native_noesis_expert_active_leases: NativeNoesisExpertLeaseRegistry,
     modular_noesis_pair: Option<Arc<std::sync::RwLock<LoadedNoesisPair>>>,
     joint_developer_models:
         Arc<std::sync::RwLock<std::collections::BTreeMap<String, LoadedJointDeveloperRuntime>>>,
@@ -1839,6 +1929,7 @@ impl Engine {
             }
         }
         let model = pinned.model.clone();
+        let active_snapshot_lease = pinned.active_snapshot_lease.clone();
         let worker = tokio::task::spawn_blocking(move || {
             let started = Instant::now();
             let inference = model.infer_bounded(
@@ -1849,6 +1940,8 @@ impl Engine {
                 max_steps,
                 halt_threshold,
             );
+            drop(model);
+            drop(active_snapshot_lease);
             (inference, started.elapsed().as_secs_f64() * 1000.0)
         });
         let started = Instant::now();
@@ -2191,6 +2284,7 @@ impl Engine {
                     native_candidate: None,
                     native_capability: None,
                     native_selection: None,
+                    active_snapshot_lease: None,
                 },
             );
         }
@@ -2234,6 +2328,7 @@ impl Engine {
                     native_candidate: None,
                     native_capability: None,
                     native_selection: None,
+                    active_snapshot_lease: None,
                 },
             );
         }
@@ -2804,6 +2899,7 @@ impl Engine {
                 native_candidate: Some((candidate.id, candidate.version)),
                 native_capability: Some(candidate.capability),
                 native_selection: Some(NativeSelectionIdentity::from(&selection)),
+                active_snapshot_lease: None,
             };
             population.insert(key, loaded.clone());
             if primary_mechanisms.insert(mechanism) {
@@ -2919,9 +3015,57 @@ impl Engine {
                 ) && model.model.manifest.training_steps > 0,
                 "Loaded native Noesis expert does not match its registered capability contract"
             );
+            if model.active_snapshot_lease.is_none() {
+                model.active_snapshot_lease = Some(self.acquire_native_noesis_expert_lease(model)?);
+            }
             self.touch_native_noesis_expert(capability, mechanism)?;
         }
         Ok(loaded)
+    }
+
+    fn acquire_native_noesis_expert_lease(
+        &self,
+        model: &LoadedNoesisMechanism,
+    ) -> Result<Arc<NativeNoesisExpertLease>> {
+        let (candidate_id, version) = model
+            .native_candidate
+            .as_ref()
+            .context("Native Noesis inference requires a pinned candidate")?;
+        let key = (
+            candidate_id.clone(),
+            *version,
+            model.artifact_sha256.clone(),
+            Arc::as_ptr(&model.model) as usize,
+        );
+        let weight_bytes = native_noesis_expert_weight_bytes(model);
+        let mut leases = self
+            .native_noesis_expert_active_leases
+            .write()
+            .map_err(|_| anyhow::anyhow!("Noesis active inference lease registry poisoned"))?;
+        let entry = leases.entry(key.clone()).or_insert((0, weight_bytes));
+        anyhow::ensure!(
+            entry.1 == weight_bytes,
+            "Native Noesis candidate weight estimate changed for a pinned artifact"
+        );
+        entry.0 = entry.0.saturating_add(1);
+        Ok(Arc::new(NativeNoesisExpertLease {
+            registry: self.native_noesis_expert_active_leases.clone(),
+            key,
+        }))
+    }
+
+    fn ensure_active_noesis_weight_budget(&self, candidate_weight_bytes: u64) -> Result<()> {
+        let active = self
+            .native_noesis_expert_active_leases
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis active inference lease registry poisoned"))?;
+        let active_weight_bytes = native_noesis_active_weight_bytes(&active).1;
+        anyhow::ensure!(
+            active_weight_bytes.saturating_add(candidate_weight_bytes)
+                <= self.cfg.native_noesis_expert_weight_budget_bytes,
+            "Active Noesis expert snapshots leave insufficient weight budget for loading"
+        );
+        Ok(())
     }
 
     /// Cold-load only the exact operator-selected candidate for this
@@ -2960,11 +3104,12 @@ impl Engine {
             "Selected Noesis candidate no longer matches its pinned bundle"
         );
         let (manifest_bytes, checkpoint_bytes) = decode_artifact_bundle(&bundle)?;
+        let candidate_weight_bytes = native_noesis_manifest_weight_bytes(&manifest_bytes)?;
         anyhow::ensure!(
-            native_noesis_manifest_weight_bytes(&manifest_bytes)?
-                <= self.cfg.native_noesis_expert_weight_budget_bytes,
+            candidate_weight_bytes <= self.cfg.native_noesis_expert_weight_budget_bytes,
             "Selected Noesis expert exceeds the configured resident weight budget"
         );
+        self.ensure_active_noesis_weight_budget(candidate_weight_bytes)?;
         let model = LoadedModularNoesis::load_bytes_flex(&manifest_bytes, &checkpoint_bytes)?;
         anyhow::ensure!(
             model.manifest.mechanism == mechanism
@@ -3004,7 +3149,11 @@ impl Engine {
             native_candidate: Some((candidate.id, candidate.version)),
             native_capability: Some(capability.to_owned()),
             native_selection: Some(NativeSelectionIdentity::from(selection)),
+            active_snapshot_lease: None,
         };
+        let mut task_snapshot = loaded.clone();
+        task_snapshot.active_snapshot_lease =
+            Some(self.acquire_native_noesis_expert_lease(&loaded)?);
         let mut population = self
             .native_noesis_expert_population
             .write()
@@ -3018,12 +3167,15 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|pin| pin.id == selection.id && pin.revision == selection.revision)
             {
-                return Ok(Some(resident.clone()));
+                let mut task_snapshot = resident.clone();
+                task_snapshot.active_snapshot_lease =
+                    Some(self.acquire_native_noesis_expert_lease(resident)?);
+                return Ok(Some(task_snapshot));
             }
         }
         population.insert(key, loaded.clone());
         drop(population);
-        Ok(Some(loaded))
+        Ok(Some(task_snapshot))
     }
 
     fn touch_native_noesis_expert(
@@ -3063,12 +3215,17 @@ impl Engine {
         if population.contains_key(&key) {
             lru.push_back(key.clone());
         }
+        let active_leases = self
+            .native_noesis_expert_active_leases
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis active inference lease registry poisoned"))?;
         enforce_native_noesis_expert_residency(
             &mut population,
             &mut lru,
             models.as_deref_mut(),
             &key,
             self.cfg.native_noesis_expert_weight_budget_bytes,
+            &active_leases,
         )?;
         Ok(())
     }
@@ -3926,16 +4083,20 @@ impl Engine {
         session.resources.calls = session.resources.calls.saturating_add(1);
         session.resources.cycles = session.resources.cycles.saturating_add(max_steps as u32);
         let model = verifier.model.clone();
+        let active_snapshot_lease = verifier.active_snapshot_lease.clone();
         let peer_message = vec![0.0_f32; GRAPH_PATH_MESSAGE_WIDTH];
         let worker = tokio::task::spawn_blocking(move || {
-            model.infer_bounded(
+            let inference = model.infer_bounded(
                 &attention_mask,
                 &peer_message,
                 &input,
                 state,
                 max_steps,
                 0.0,
-            )
+            );
+            drop(model);
+            drop(active_snapshot_lease);
+            inference
         });
         let mut worker_owner = own_native_graph_inference(worker, slot, resource);
         let started = Instant::now();
@@ -4353,6 +4514,7 @@ impl Engine {
         session.resources.calls = session.resources.calls.saturating_add(1);
         session.resources.cycles = session.resources.cycles.saturating_add(max_steps as u32);
         let model = explorer.model.clone();
+        let active_snapshot_lease = explorer.active_snapshot_lease.clone();
         let peer_message = vec![0.0_f32; GRAPH_PATH_MESSAGE_WIDTH];
         #[cfg(test)]
         let inference_test_gate = self.graph_inference_test_gate.clone();
@@ -4366,14 +4528,17 @@ impl Engine {
                     let _ = gate.release.lock().expect("test gate lock").recv();
                 }
             }
-            model.infer_bounded(
+            let inference = model.infer_bounded(
                 &attention_mask,
                 &peer_message,
                 &input,
                 state,
                 max_steps,
                 0.0,
-            )
+            );
+            drop(model);
+            drop(active_snapshot_lease);
+            inference
         });
         let mut worker_owner = own_native_graph_inference(worker, slot, resource);
         let started = Instant::now();
@@ -4816,6 +4981,7 @@ impl Engine {
                     .checked_mul(dimensions.output_width)
                     .ok_or_else(|| anyhow::anyhow!("Graph Solver output row offset overflow"))?;
                 let model = loaded.model.clone();
+                let active_snapshot_lease = loaded.active_snapshot_lease.clone();
                 let peer_message = solver_peer_message.clone();
                 #[cfg(test)]
                 let inference_test_gate = self.graph_inference_test_gate.clone();
@@ -4830,14 +4996,17 @@ impl Engine {
                             let _ = gate.release.lock().expect("test gate lock").recv();
                         }
                     }
-                    model.infer_bounded(
+                    let inference = model.infer_bounded(
                         &attention_mask,
                         &peer_message,
                         &input,
                         state,
                         max_steps,
                         0.0,
-                    )
+                    );
+                    drop(model);
+                    drop(active_snapshot_lease);
+                    inference
                 });
                 let mut worker_owner = own_native_graph_inference(worker, slot, resource);
                 let started = Instant::now();
@@ -5382,11 +5551,12 @@ impl Engine {
             "Selected Noesis candidate no longer matches its pinned bundle"
         );
         let (manifest_bytes, checkpoint_bytes) = decode_artifact_bundle(&bundle)?;
+        let candidate_weight_bytes = native_noesis_manifest_weight_bytes(&manifest_bytes)?;
         anyhow::ensure!(
-            native_noesis_manifest_weight_bytes(&manifest_bytes)?
-                <= self.cfg.native_noesis_expert_weight_budget_bytes,
+            candidate_weight_bytes <= self.cfg.native_noesis_expert_weight_budget_bytes,
             "Selected Noesis expert exceeds the configured resident weight budget"
         );
+        self.ensure_active_noesis_weight_budget(candidate_weight_bytes)?;
         let model = LoadedModularNoesis::load_bytes_flex(&manifest_bytes, &checkpoint_bytes)?;
         anyhow::ensure!(
             model.manifest.mechanism == mechanism
@@ -5418,6 +5588,7 @@ impl Engine {
             native_candidate: Some((candidate.id.clone(), candidate.version)),
             native_capability: Some(candidate.capability.clone()),
             native_selection: Some(NativeSelectionIdentity::from(&selection)),
+            active_snapshot_lease: None,
         };
 
         let mut db = self.store.lock()?;
@@ -5473,12 +5644,17 @@ impl Engine {
             .map_err(|_| anyhow::anyhow!("Noesis expert residency lock poisoned"))?;
         lru.retain(|resident| resident != &population_key);
         lru.push_back(population_key.clone());
+        let active_leases = self
+            .native_noesis_expert_active_leases
+            .read()
+            .map_err(|_| anyhow::anyhow!("Noesis active inference lease registry poisoned"))?;
         enforce_native_noesis_expert_residency(
             &mut population,
             &mut lru,
             Some(&mut models),
             &population_key,
             self.cfg.native_noesis_expert_weight_budget_bytes,
+            &active_leases,
         )?;
         Ok(ModularNoesisIdentity {
             mechanism,
@@ -5627,6 +5803,7 @@ impl Engine {
                     crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.to_owned(),
                 ),
                 native_selection: Some(NativeSelectionIdentity::from(&selection)),
+                active_snapshot_lease: None,
             },
             critic: LoadedNoesisMechanism {
                 model: Arc::new(critic),
@@ -5636,6 +5813,7 @@ impl Engine {
                     crate::store::noesis_pair_candidates::NOESIS_PAIR_CAPABILITY.to_owned(),
                 ),
                 native_selection: Some(NativeSelectionIdentity::from(&selection)),
+                active_snapshot_lease: None,
             },
             contract,
             contract_sha256: contract_sha256.clone(),
@@ -5921,11 +6099,13 @@ impl Engine {
             }
         }
 
+        let mut accounted_expert_instances = std::collections::BTreeSet::new();
         if let Some(models) = &self.modular_noesis_models {
             let models = models
                 .read()
                 .map_err(|_| anyhow::anyhow!("Noesis model registry lock poisoned"))?;
             for (mechanism, loaded) in models.iter() {
+                accounted_expert_instances.insert(Arc::as_ptr(&loaded.model) as usize);
                 let manifest = &loaded.model.manifest;
                 let parameter_count = manifest.parameter_count;
                 let estimated_weight_bytes = u64::try_from(parameter_count)
@@ -5946,39 +6126,31 @@ impl Engine {
             }
         }
 
-        let primary_noesis_pins = resident_roles
-            .iter()
-            .filter(|resident| resident.family == "modular_noesis")
-            .filter_map(|resident| {
-                resident
-                    .native_candidate
-                    .as_ref()
-                    .map(|(id, version)| (id.clone(), *version, resident.artifact_sha256.clone()))
-            })
-            .collect::<std::collections::BTreeSet<_>>();
-        let (native_noesis_expert_cache_entries, native_noesis_expert_cache_estimated_weight_bytes) = {
+        let (
+            native_noesis_expert_cache_entries,
+            native_noesis_expert_cache_estimated_weight_bytes,
+            native_noesis_expert_active_snapshots,
+            native_noesis_expert_active_snapshot_weight_bytes,
+            mut accounted_expert_instances,
+        ) = {
             let experts = self
                 .native_noesis_expert_population
                 .read()
                 .map_err(|_| anyhow::anyhow!("Noesis expert population lock poisoned"))?;
+            let active = self
+                .native_noesis_expert_active_leases
+                .read()
+                .map_err(|_| anyhow::anyhow!("Noesis active inference lease registry poisoned"))?;
             let entries = experts.len();
-            let weight_bytes = experts.values().fold(0_u64, |sum, model| {
-                sum.saturating_add(native_noesis_expert_weight_bytes(model))
-            });
+            let weight_bytes = native_noesis_effective_weight_bytes(&experts, &active);
+            let (active_snapshots, active_weight_bytes) =
+                native_noesis_active_weight_bytes(&active);
+            let mut accounted_instances = accounted_expert_instances.clone();
             for ((capability, mechanism), loaded) in experts.iter() {
-                if loaded
-                    .native_candidate
-                    .as_ref()
-                    .is_some_and(|(id, version)| {
-                        primary_noesis_pins.contains(&(
-                            id.clone(),
-                            *version,
-                            loaded.artifact_sha256.clone(),
-                        ))
-                    })
-                {
+                let instance_id = Arc::as_ptr(&loaded.model) as usize;
+                if !accounted_instances.insert(instance_id) {
                     // The primary role map is a compatibility alias to the
-                    // same Arc; report the resident weights only once.
+                    // same model Arc; report the resident weights only once.
                     continue;
                 }
                 let manifest = &loaded.model.manifest;
@@ -5998,8 +6170,40 @@ impl Engine {
                     execution_device: crate::native_input::ExecutionDevice::Cpu,
                 });
             }
-            (entries, weight_bytes)
+            (
+                entries,
+                weight_bytes,
+                active_snapshots,
+                active_weight_bytes,
+                accounted_instances,
+            )
         };
+        {
+            let active = self
+                .native_noesis_expert_active_leases
+                .read()
+                .map_err(|_| anyhow::anyhow!("Noesis active inference lease registry poisoned"))?;
+            for ((candidate_id, version, artifact_sha256, instance_id), (_, weight_bytes)) in
+                active.iter()
+            {
+                if accounted_expert_instances.contains(instance_id) {
+                    continue;
+                }
+                resident_roles.push(NativeResidentRole {
+                    family: "modular_noesis_expert_active_snapshot".into(),
+                    role: format!("{candidate_id}/{version}"),
+                    model_id: candidate_id.clone(),
+                    artifact_sha256: artifact_sha256.clone(),
+                    native_candidate: Some((candidate_id.clone(), *version)),
+                    native_capability: None,
+                    native_selection: None,
+                    parameter_count: usize::try_from(weight_bytes / 4).unwrap_or(usize::MAX),
+                    estimated_weight_bytes: *weight_bytes,
+                    execution_device: crate::native_input::ExecutionDevice::Cpu,
+                });
+                accounted_expert_instances.insert(*instance_id);
+            }
+        }
 
         {
             let models = self
@@ -6063,6 +6267,8 @@ impl Engine {
             estimated_device_weight_bytes,
             native_noesis_expert_cache_entries,
             native_noesis_expert_cache_estimated_weight_bytes,
+            native_noesis_expert_active_snapshots,
+            native_noesis_expert_active_snapshot_weight_bytes,
             native_noesis_expert_cache_weight_budget_bytes: self
                 .cfg
                 .native_noesis_expert_weight_budget_bytes,
@@ -6071,7 +6277,7 @@ impl Engine {
             host_process_memory_scope: "whole_process_not_model_attributed",
             whole_device_gpu_telemetry: None,
             weight_size_estimator: "manifest.parameter_count * 4-byte f32; excludes activations and allocator overhead",
-            measurement_scope: "current Praxis, Noesis, and joint developer registries; in-flight Arc snapshots may temporarily retain replaced weights",
+            measurement_scope: "current Praxis, Noesis, and joint developer registries; active capability-scoped Noesis expert inference is tracked by exact candidate and artifact pin",
             existing_resource_pool,
         })
     }
@@ -8126,6 +8332,9 @@ impl Engine {
             )),
             native_noesis_expert_lru: Arc::new(std::sync::RwLock::new(
                 std::collections::VecDeque::new(),
+            )),
+            native_noesis_expert_active_leases: Arc::new(std::sync::RwLock::new(
+                std::collections::BTreeMap::new(),
             )),
             modular_noesis_pair: None,
             joint_developer_models: Arc::new(std::sync::RwLock::new(
@@ -11318,6 +11527,14 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(resident_experts.len(), 2);
         assert_eq!(residency.native_noesis_expert_cache_entries, 2);
+        assert_eq!(residency.native_noesis_expert_active_snapshots, 2);
+        assert_eq!(
+            residency.native_noesis_expert_active_snapshot_weight_bytes,
+            resident_experts
+                .iter()
+                .map(|resident| resident.estimated_weight_bytes)
+                .sum::<u64>()
+        );
         assert_eq!(
             residency.native_noesis_expert_cache_estimated_weight_bytes,
             resident_experts
@@ -11433,8 +11650,124 @@ mod tests {
     }
 
     #[test]
+    fn evicted_noesis_expert_weight_remains_admitted_until_snapshot_lease_drops() {
+        use cogfabric_jev_model::modular_noesis::{
+            decode_artifact_bundle, LoadedModularNoesis, NoesisMechanism,
+        };
+
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (solver_candidate, solver_bundle) = graph_solver_candidate_fixture();
+        let selection_id = uuid::Uuid::new_v4().to_string();
+        seed_native_candidate_selection(&store, &solver_candidate, &selection_id, 1);
+        let selection = store
+            .native_candidate_selection_current("path.solve", "solver")
+            .unwrap()
+            .unwrap();
+        let mut engine = Engine::new(Config::default(), store)
+            .with_registered_modular_noesis_expert_population(
+                vec![(
+                    NoesisMechanism::Solver,
+                    solver_candidate.clone(),
+                    solver_bundle,
+                    selection,
+                )],
+                true,
+            )
+            .unwrap();
+        let active_solver = engine
+            .loaded_native_noesis_expert("path.solve")
+            .unwrap()
+            .unwrap();
+        assert!(active_solver.active_snapshot_lease.is_some());
+
+        let (explorer_candidate, explorer_bundle) = graph_explorer_candidate_fixture();
+        let (manifest_bytes, checkpoint_bytes) = decode_artifact_bundle(&explorer_bundle).unwrap();
+        let explorer =
+            LoadedModularNoesis::load_bytes_flex(&manifest_bytes, &checkpoint_bytes).unwrap();
+        let explorer_loaded = LoadedNoesisMechanism {
+            model: Arc::new(explorer),
+            artifact_sha256: explorer_candidate.artifact_sha256,
+            native_candidate: Some((explorer_candidate.id, explorer_candidate.version)),
+            native_capability: Some("path.explore".into()),
+            native_selection: None,
+            active_snapshot_lease: None,
+        };
+        let solver_key = ("path.solve".into(), NoesisMechanism::Solver);
+        let explorer_key = ("path.explore".into(), NoesisMechanism::Explorer);
+        let solver_weight = native_noesis_expert_weight_bytes(&active_solver);
+        let explorer_weight = native_noesis_expert_weight_bytes(&explorer_loaded);
+        engine.cfg.native_noesis_expert_weight_budget_bytes = solver_weight.max(explorer_weight);
+        engine
+            .native_noesis_expert_population
+            .write()
+            .unwrap()
+            .insert(explorer_key.clone(), explorer_loaded.clone());
+        let mut lru = engine.native_noesis_expert_lru.write().unwrap();
+        lru.push_back(explorer_key.clone());
+
+        let active_leases = engine.native_noesis_expert_active_leases.read().unwrap();
+        let result = enforce_native_noesis_expert_residency(
+            &mut engine.native_noesis_expert_population.write().unwrap(),
+            &mut lru,
+            None,
+            &explorer_key,
+            engine.cfg.native_noesis_expert_weight_budget_bytes,
+            &active_leases,
+        );
+        assert!(result.is_err());
+        assert!(!engine
+            .native_noesis_expert_population
+            .read()
+            .unwrap()
+            .contains_key(&solver_key));
+        assert!(!engine
+            .native_noesis_expert_population
+            .read()
+            .unwrap()
+            .contains_key(&explorer_key));
+        assert_eq!(
+            native_noesis_effective_weight_bytes(
+                &engine.native_noesis_expert_population.read().unwrap(),
+                &active_leases,
+            ),
+            solver_weight
+        );
+        drop(active_leases);
+        drop(lru);
+        drop(active_solver);
+
+        let active_leases = engine.native_noesis_expert_active_leases.read().unwrap();
+        assert!(active_leases.is_empty());
+        let mut lru = engine.native_noesis_expert_lru.write().unwrap();
+        engine
+            .native_noesis_expert_population
+            .write()
+            .unwrap()
+            .insert(explorer_key.clone(), explorer_loaded);
+        lru.push_back(explorer_key.clone());
+        enforce_native_noesis_expert_residency(
+            &mut engine.native_noesis_expert_population.write().unwrap(),
+            &mut lru,
+            None,
+            &explorer_key,
+            engine.cfg.native_noesis_expert_weight_budget_bytes,
+            &active_leases,
+        )
+        .unwrap();
+        assert_eq!(
+            native_noesis_effective_weight_bytes(
+                &engine.native_noesis_expert_population.read().unwrap(),
+                &active_leases,
+            ),
+            explorer_weight
+        );
+    }
+
+    #[test]
     fn native_noesis_residency_cache_enforces_estimated_weight_budget() {
-        use cogfabric_jev_model::modular_noesis::NoesisMechanism;
+        use cogfabric_jev_model::modular_noesis::{
+            decode_artifact_bundle, LoadedModularNoesis, NoesisMechanism,
+        };
 
         let store = Arc::new(Store::in_memory().unwrap());
         let (candidate, bundle) = graph_explorer_candidate_fixture();
@@ -11446,7 +11779,12 @@ mod tests {
             .unwrap();
         let mut engine = Engine::new(Config::default(), store)
             .with_registered_modular_noesis_expert_population(
-                vec![(NoesisMechanism::Explorer, candidate, bundle, selection)],
+                vec![(
+                    NoesisMechanism::Explorer,
+                    candidate,
+                    bundle.clone(),
+                    selection,
+                )],
                 true,
             )
             .unwrap();
@@ -11456,16 +11794,28 @@ mod tests {
             .unwrap();
         let single_weight = native_noesis_expert_weight_bytes(&template);
         engine.cfg.native_noesis_expert_weight_budget_bytes = single_weight.saturating_mul(2);
+        drop(template);
 
         for index in 0..3 {
             let capability = format!("weight.cache.{index}");
+            let (candidate, bundle) = graph_explorer_candidate_fixture();
+            let (manifest_bytes, checkpoint_bytes) = decode_artifact_bundle(&bundle).unwrap();
+            let model =
+                LoadedModularNoesis::load_bytes_flex(&manifest_bytes, &checkpoint_bytes).unwrap();
             engine
                 .native_noesis_expert_population
                 .write()
                 .unwrap()
                 .insert(
                     (capability.clone(), NoesisMechanism::Explorer),
-                    template.clone(),
+                    LoadedNoesisMechanism {
+                        model: Arc::new(model),
+                        artifact_sha256: candidate.artifact_sha256,
+                        native_candidate: Some((uuid::Uuid::new_v4().to_string(), 1)),
+                        native_capability: Some(capability.clone()),
+                        native_selection: None,
+                        active_snapshot_lease: None,
+                    },
                 );
             engine
                 .touch_native_noesis_expert(&capability, NoesisMechanism::Explorer)
@@ -13257,6 +13607,7 @@ mod tests {
             native_candidate: Some((replacement_candidate.id.clone(), 1)),
             native_capability: Some("path.solve".into()),
             native_selection: None,
+            active_snapshot_lease: None,
         };
         let replacement_pair_run_sha256 = crate::store::sha256(
             format!(
@@ -13572,6 +13923,8 @@ mod tests {
         );
         let pool = engine.configured_resource_pool().unwrap().unwrap();
         let slots = engine.experimental_jev_slots.clone();
+        let residency_engine = engine.clone();
+        let active_leases = engine.native_noesis_expert_active_leases.clone();
         let registry = engine.modular_noesis_models.as_ref().unwrap().clone();
         let original = registry
             .read()
@@ -13607,6 +13960,10 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), gate.started.notified())
             .await
             .expect("native graph inference worker should enter its active section");
+        let residency = residency_engine.native_model_residency_snapshot().unwrap();
+        assert_eq!(residency.native_noesis_expert_active_snapshots, 1);
+        assert!(residency.native_noesis_expert_active_snapshot_weight_bytes > 0);
+        assert_eq!(active_leases.read().unwrap().len(), 1);
         let reservations = pool.snapshot().unwrap().reservations;
         assert_eq!(reservations.len(), 1);
         assert_eq!(reservations[0].phase, Phase::Dispatched);
@@ -13632,6 +13989,7 @@ mod tests {
                 native_candidate: Some((replacement_candidate.id.clone(), 2)),
                 native_capability: Some("path.solve".into()),
                 native_selection: None,
+                active_snapshot_lease: None,
             },
         );
 
@@ -13642,6 +14000,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.status, "cancelled");
         assert_eq!(outcome.calls, 1);
+        assert_eq!(active_leases.read().unwrap().len(), 1);
         let task_pin = store.task(&outcome.task_id).unwrap();
         let task_pin = task_pin["events"]
             .as_array()
@@ -13681,6 +14040,7 @@ mod tests {
             loop {
                 if slots.available_permits() == 1
                     && pool.snapshot().unwrap().reservations.is_empty()
+                    && active_leases.read().unwrap().is_empty()
                 {
                     break;
                 }

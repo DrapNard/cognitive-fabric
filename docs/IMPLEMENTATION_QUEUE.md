@@ -458,11 +458,16 @@ The capability-scoped Noesis LRU enforces both its 32-entry ceiling and
 `Config::native_noesis_expert_weight_budget_bytes` (512 MiB by default) using
 manifest parameter count × four bytes. It rejects a selected expert larger than
 the configured budget and evicts least-recently-used entries to admit a fitting
-expert. Eviction also removes an exact matching compatibility role alias. The
-focused config, cache, same-role multi-capability and stale-selection tests
-pass. This is estimated host-weight accounting only; in-flight `Arc` snapshots
-and the paired Solver/Critic registry have separate lifetimes, with no measured
-RSS/VRAM cap or physical memory release guarantee.
+expert. Eviction also removes an exact matching compatibility role alias.
+Live task snapshots hold exact candidate/version/artifact leases, so evicted
+weights remain in admission totals until the final lease drops; new loads are
+denied when those retained weights would exceed the budget. The authenticated
+residency view reports active snapshot count and estimated weight. Focused
+config, cache, active-lease, same-role multi-capability and stale-selection
+tests pass, including snapshot retention after caller cancellation during
+detached inference. This remains estimated host-weight accounting only; it is not a
+physical RSS/VRAM cap, and the paired Solver/Critic registry has a separate
+lifetime.
 Authenticated `/v1/native-models/residency` also exposes this cache's entry
 count, estimated weight bytes and configured budget.
 

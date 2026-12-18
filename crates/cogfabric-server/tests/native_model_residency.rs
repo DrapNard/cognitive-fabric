@@ -57,6 +57,11 @@ async fn native_residency_endpoint_is_authenticated_and_distinguishes_population
     assert_eq!(snapshot["registered_noesis_pairs"], 0);
     assert_eq!(snapshot["resident_roles"], serde_json::json!([]));
     assert_eq!(snapshot["native_noesis_expert_cache_entries"], 0);
+    assert_eq!(snapshot["native_noesis_expert_active_snapshots"], 0);
+    assert_eq!(
+        snapshot["native_noesis_expert_active_snapshot_weight_bytes"],
+        0
+    );
     assert_eq!(
         snapshot["native_noesis_expert_cache_estimated_weight_bytes"],
         0
