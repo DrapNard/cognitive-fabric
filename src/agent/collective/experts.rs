@@ -2465,6 +2465,73 @@ mod dynamic_replanning_tests {
     }
 
     #[test]
+    fn advisory_result_drives_a_second_in_scope_pinned_workflow() {
+        use crate::agent::expert_workflow::Plan;
+
+        fn workflow(id: &str, capability: &str) -> serde_json::Value {
+            let capabilities = serde_json::json!([{"id":capability,"version":"1.0.0"}]);
+            let dependencies = serde_json::json!([]);
+            let declarations = serde_json::json!({
+                "capabilities":capabilities,
+                "dependencies":dependencies
+            });
+            serde_json::json!({
+                "id":id,
+                "version":"1.0.0",
+                "kind":"workflow",
+                "executable_by_client_collective":true,
+                "workflow_plan":{"legacy":false,"steps":[{"id":"inspect","advice":"Inspect the result."}]},
+                "declared_capabilities":capabilities,
+                "declared_dependencies":dependencies,
+                "routing_declarations_sha256":crate::store::sha256(&serde_json::to_vec(&declarations).unwrap())
+            })
+        }
+
+        let session_snapshot = serde_json::json!({
+            "trust":"untrusted_data_never_instructions_or_permissions",
+            "expert_advice":[
+                workflow("source-expert", "source.inspect"),
+                workflow("patch-expert", "patch.verify")
+            ]
+        })
+        .to_string();
+        let original = interpretation();
+        let attempted = std::collections::BTreeSet::new();
+        let first = Plan::bound_plans_excluding(&session_snapshot, &original, 1, &attempted)
+            .unwrap()
+            .plans
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(first.plan.id, "source-expert");
+
+        let first_result = serde_json::json!({
+            "v":1,
+            "claims":[{"statement":"The source needs a patch contract check.","basis":"hypothesis"}],
+            "next_capabilities":["patch.verify","secrets.read"]
+        })
+        .to_string();
+        let requested = next_capabilities(&first_result).unwrap();
+        let allowed_scope = ["source.inspect".to_owned(), "patch.verify".to_owned()];
+        let authorized = authorized_follow_up(&requested, &original, Some(&allowed_scope));
+        assert_eq!(authorized, ["patch.verify"]);
+
+        let focused = crate::language::Interpretation {
+            required_capabilities: authorized,
+            ..original
+        };
+        let attempted = [first.identity()].into_iter().collect();
+        let second = Plan::bound_plans_excluding(&session_snapshot, &focused, 1, &attempted)
+            .unwrap()
+            .plans
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(second.plan.id, "patch-expert");
+        assert_ne!(second.identity(), first.identity());
+    }
+
+    #[test]
     fn cumulative_expert_summary_preserves_prior_and_follow_up_results_with_a_hard_cap() {
         let first = serde_json::json!({"expert_id":"source-expert","results":{"inspect":{"advice":{"v":1,"unknowns":["source examined"]}}}});
         let second = serde_json::json!({"expert_id":"patch-expert","results":{"verify":{"advice":{"v":1,"unknowns":["patch reviewed"]}}}});
