@@ -361,8 +361,11 @@ repository-disjoint queued job to an immutable Expert Requirement. Store checks
 the exact gap revision/checksum, job profile, stored split hashes, and exact
 registered trainer before writing the immutable binding. The ordinary approved
 training worker can then execute the job and register its candidate inactive.
-Focused Store/CLI fixtures verify the binding retry and the no-gap idle path;
-they do not execute the trainer or demonstrate competence.
+The assembler idles while exact-gap training is queued/running or while its
+candidate has no operator disposition, preventing repeated generations from
+accumulating for the same unresolved gap. Focused Store/CLI fixtures verify the
+binding retry, unresolved-work guard, and no-gap idle path; they do not execute
+the trainer or demonstrate competence.
 
 `tests/training_job_recovery_cli.rs`,
 `tests/training_job_pair_recovery_cli.rs`, and

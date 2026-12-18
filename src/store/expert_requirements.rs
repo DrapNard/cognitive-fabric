@@ -682,6 +682,43 @@ impl Store {
             })
             .collect()
     }
+
+    /// Return whether an exact current capability gap already has queued or
+    /// active training, or a completed job whose candidate has no disposition.
+    /// This prevents duplicate generations while the existing result remains
+    /// part of the active review and selection lifecycle.
+    pub fn has_open_expert_evolution_for_gap(
+        &self,
+        task_id: &str,
+        capability: &str,
+        gap_event_id: i64,
+        gap_checksum: &str,
+    ) -> Result<bool> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        uuid::Uuid::parse_str(task_id)?;
+        ensure!(
+            crate::registry::identifier(capability),
+            "Invalid capability identity"
+        );
+        let db = self.lock()?;
+        validate_current_gap_pin(&db, task_id, gap_event_id, gap_checksum, capability)?;
+        let unresolved = db.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM expert_requirements r
+                JOIN training_job_expert_requirements b ON b.requirement_id=r.id
+                JOIN training_jobs j ON j.id=b.job_id
+                LEFT JOIN native_model_candidates c ON c.job_id=j.id
+                LEFT JOIN native_model_candidate_dispositions d ON d.candidate_id=c.id
+                WHERE r.capability=?1 AND r.gap_task_id=?2 AND r.gap_event_id=?3 AND r.gap_checksum=?4
+                  AND (j.state IN ('queued','running','checkpointed','interrupted')
+                       OR (j.state='completed' AND (c.id IS NULL OR d.candidate_id IS NULL)))
+            )",
+            params![capability, task_id, gap_event_id, gap_checksum],
+            |row| row.get(0),
+        )?;
+        Ok(unresolved)
+    }
 }
 
 #[cfg(test)]

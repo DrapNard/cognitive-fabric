@@ -167,6 +167,25 @@ fn run_episode_assembler_once(
             "training_started":false,
         }));
     };
+    if store.has_open_expert_evolution_for_gap(
+        &gap_pin.task_id,
+        &gap_pin.capability,
+        gap_pin.gap_event_id,
+        &gap_pin.gap_checksum,
+    )? {
+        return Ok(json!({
+            "status":"idle",
+            "reason":"existing_gap_bound_training_or_candidate_blocks_duplicate_generation",
+            "gap_task_id":gap_pin.task_id,
+            "gap_event_id":gap_pin.gap_event_id,
+            "episode_assembly_attempted":false,
+            "queued_training_job_id":null,
+            "permissions_granted":false,
+            "candidate_created":false,
+            "model_promoted":false,
+            "training_started":false,
+        }));
+    }
     let _runner = store.training_runner(
         &spec.trainer_id,
         &spec.trainer_revision,

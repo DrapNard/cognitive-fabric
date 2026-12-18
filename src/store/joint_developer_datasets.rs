@@ -816,6 +816,14 @@ mod tests {
                 &gap.gap_checksum,
             )
             .unwrap();
+        assert!(!store
+            .has_open_expert_evolution_for_gap(
+                &task,
+                "developer.agent",
+                gap.gap_event_id,
+                &gap.gap_checksum,
+            )
+            .unwrap());
 
         let bound = store
             .bind_queued_joint_developer_job_to_requirement(
@@ -830,6 +838,14 @@ mod tests {
         assert_eq!(provenance.gap_task_id, task);
         assert_eq!(provenance.gap_event_id, gap.gap_event_id);
         assert_eq!(provenance.gap_checksum, gap.gap_checksum);
+        assert!(store
+            .has_open_expert_evolution_for_gap(
+                &task,
+                "developer.agent",
+                gap.gap_event_id,
+                &gap.gap_checksum,
+            )
+            .unwrap());
         assert_eq!(
             store
                 .joint_developer_episode_splits(&job.id)
