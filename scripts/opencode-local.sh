@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Start only the Cognitive Fabric HTTP server owned by this invocation, then
-# run OpenCode in the current project directory. The upstream inference server
-# must already be running. Installed LM Studio models can be loaded via Core.
+# Start the configured local inference service when needed, then CGF and
+# OpenCode. Installed LM Studio models can still be loaded via Core.
 
 readonly API_URL="http://127.0.0.1:8234/v1"
 readonly SERVER_URL="http://127.0.0.1:8234"
@@ -28,6 +27,7 @@ CF_BIN="${COGFABRIC_BIN:-$default_cf_bin}"
 SERVER_BIN="${COGFABRIC_SERVER_BIN:-$default_server_bin}"
 OPENCODE_BIN="${OPENCODE_BIN:-opencode}"
 SERVER_PID=""
+LLAMA_PID=""
 TMP_DIR=""
 API_KEY="${COGFABRIC_SERVER_API_KEY:-}"
 AUTO_LOAD="${COGFABRIC_OPENCODE_AUTO_LOAD:-1}"
@@ -42,6 +42,9 @@ NATIVE_ENCODER_ARTIFACTS="${COGFABRIC_NATIVE_ENCODER_ARTIFACTS:-}"
 NATIVE_DEVICE="${COGFABRIC_NATIVE_DEVICE:-cpu}"
 NATIVE_CUDA_DEVICE="${COGFABRIC_NATIVE_CUDA_DEVICE:-0}"
 NATIVE_PIPELINE_MODE="${COGFABRIC_NATIVE_PIPELINE:-0}"
+LLAMA_SERVER_BIN="${COGFABRIC_LLAMA_SERVER_BIN:-llama-server}"
+LLAMA_GPU_LAYERS="${COGFABRIC_LLAMA_GPU_LAYERS:-99}"
+LLAMA_PARALLEL="${COGFABRIC_LLAMA_PARALLEL:-1}"
 
 # LM Studio's REST load endpoint does not accept a prediction-slot count.
 # The approved on-demand policy can use the provider's `lms load --parallel`
@@ -190,6 +193,7 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cogfabric-opencode.XXXXXX")" || die 'Could
 chmod 700 "$TMP_DIR"
 umask 077
 readonly SERVER_LOG="$TMP_DIR/server.log"
+readonly LLAMA_LOG="$TMP_DIR/llama-server.log"
 readonly CHECK_LOG="$TMP_DIR/preflight.log"
 readonly CURL_CONFIG="$TMP_DIR/curl-auth.conf"
 
@@ -216,9 +220,33 @@ cleanup_server() {
     SERVER_PID=""
 }
 
+cleanup_llama() {
+    [[ -n "$LLAMA_PID" ]] || return 0
+    if kill -0 "$LLAMA_PID" 2>/dev/null; then
+        kill -INT "$LLAMA_PID" 2>/dev/null || true
+        for _ in {1..15}; do
+            kill -0 "$LLAMA_PID" 2>/dev/null || break
+            sleep 1
+        done
+        if kill -0 "$LLAMA_PID" 2>/dev/null; then
+            kill -TERM "$LLAMA_PID" 2>/dev/null || true
+            for _ in {1..5}; do
+                kill -0 "$LLAMA_PID" 2>/dev/null || break
+                sleep 1
+            done
+        fi
+        if kill -0 "$LLAMA_PID" 2>/dev/null; then
+            kill -KILL "$LLAMA_PID" 2>/dev/null || true
+        fi
+    fi
+    wait "$LLAMA_PID" 2>/dev/null || true
+    LLAMA_PID=""
+}
+
 on_exit() {
     local result=$?
     cleanup_server
+    cleanup_llama
     if [[ -n "$TMP_DIR" ]]; then
         rm -f -- "$CURL_CONFIG"
         rm -f -- "$TMP_DIR/config.json" "$TMP_DIR/diagnostics.json" "$TMP_DIR/models.json" \
@@ -232,6 +260,11 @@ on_exit() {
             printf 'Private server log: %s\n' "$SERVER_LOG" >&2
         else
             rm -f -- "$SERVER_LOG"
+        fi
+        if [[ -s "$LLAMA_LOG" ]]; then
+            printf 'Private llama-server log: %s\n' "$LLAMA_LOG" >&2
+        else
+            rm -f -- "$LLAMA_LOG"
         fi
         # Keep the protected server log for diagnosis; it contains no client key.
         rmdir "$TMP_DIR" 2>/dev/null || true
@@ -254,7 +287,10 @@ jq -e '.backend == "openai-local" and (.max_tokens | type == "number" and . >= 1
 # OpenAI-compatible providers do not have a common context-inventory API.
 configured_api_base="$(jq -r '.api_base // empty' "$TMP_DIR/config.json")"
 configured_model="$(jq -r '.model // empty' "$TMP_DIR/config.json")"
+configured_backend="$(jq -r '.backend // empty' "$TMP_DIR/config.json")"
+configured_reasoning_effort="$(jq -r '.reasoning_effort // "default"' "$TMP_DIR/config.json")"
 native_only_client="$(jq -r '.native_only_client // false' "$TMP_DIR/config.json")"
+upstream_context=''
 if [[ "$NATIVE_PIPELINE_MODE" == 1 ]]; then
     validate_native_pipeline_artifacts
     printf 'Native pipeline mode: pinned Praxis-Noesis, modality encoders and byte decoder handle OpenCode chat/tool turns with no upstream inference probe.\n'
@@ -267,7 +303,77 @@ elif [[ "$native_only_client" == true ]]; then
     fi
     printf 'Native-only client mode: reasoning-model calls are disabled; supported structured tasks use the typed worker.\n'
 fi
+
+# The workspace model is the source of truth for a managed llama.cpp process.
+# Reuse a matching endpoint; start llama-server only when the configured
+# loopback endpoint is down, and never replace an unrelated process.
+if [[ "$configured_backend" == openai-local && -z "$NATIVE_POLICY" && "$NATIVE_PIPELINE_MODE" != 1 && "$native_only_client" != true ]]; then
+    if [[ "$configured_api_base" =~ ^http://(127\.0\.0\.1|localhost):([0-9]+)/v1/?$ ]]; then
+        llama_host="${BASH_REMATCH[1]}"
+        llama_port="${BASH_REMATCH[2]}"
+        llama_models_url="${configured_api_base%/}/models"
+        llama_http_status="$(curl --noproxy '*' --silent --show-error --max-time 2 --output "$TMP_DIR/upstream-models.json" --write-out '%{http_code}' "$llama_models_url" 2>/dev/null || true)"
+        if [[ "$llama_http_status" =~ ^2[0-9][0-9]$ ]]; then
+            jq -e --arg model "$configured_model" '(.data // []) | any(.[]; .id == $model or ((.aliases // []) | index($model) != null))' "$TMP_DIR/upstream-models.json" >/dev/null 2>&1 \
+                || die "An inference service already responds at $configured_api_base but does not advertise configured model '$configured_model'. Its process was left running."
+            advertised_context="$(jq -r --arg model "$configured_model" '(.data // [])[] | select(.id == $model or ((.aliases // []) | index($model) != null)) | .meta.n_ctx // empty' "$TMP_DIR/upstream-models.json" | head -n1)"
+            if [[ "$advertised_context" =~ ^[0-9]+$ ]] && (( advertised_context < CONTEXT_LIMIT )); then
+                die "Configured model '$configured_model' reports ${advertised_context}-token context, below OpenCode's ${CONTEXT_LIMIT}-token declaration. Lower the project limit or choose a model with a larger context."
+            fi
+            upstream_context="$advertised_context"
+            printf 'Reusing configured inference model %s at %s.\n' "$configured_model" "$configured_api_base"
+        elif [[ "$llama_http_status" == 000 || -z "$llama_http_status" ]]; then
+            LLAMA_SERVER_BIN="$(resolve_executable "$LLAMA_SERVER_BIN")"
+            [[ "$LLAMA_GPU_LAYERS" =~ ^[0-9]+$ ]] || die 'COGFABRIC_LLAMA_GPU_LAYERS must be a non-negative integer.'
+            [[ "$LLAMA_PARALLEL" =~ ^[1-9][0-9]*$ ]] || die 'COGFABRIC_LLAMA_PARALLEL must be a positive integer.'
+            llama_args=(
+                --hf-repo "$configured_model" \
+                --alias "$configured_model" \
+                --n-gpu-layers "$LLAMA_GPU_LAYERS" \
+                --ctx-size "$CONTEXT_LIMIT" \
+                --flash-attn on \
+                --parallel "$LLAMA_PARALLEL" \
+                --jinja \
+                --host "$llama_host" \
+                --port "$llama_port"
+            )
+            if [[ "$configured_reasoning_effort" == none ]]; then
+                llama_args+=(--reasoning off)
+            elif [[ -n "$configured_reasoning_effort" && "$configured_reasoning_effort" != default ]]; then
+                llama_args+=(--reasoning-effort "$configured_reasoning_effort")
+            fi
+            "$LLAMA_SERVER_BIN" "${llama_args[@]}" >"$LLAMA_LOG" 2>&1 &
+            LLAMA_PID=$!
+            printf 'Starting llama-server for configured model %s at %s (PID %s).\n' "$configured_model" "$configured_api_base" "$LLAMA_PID"
+            llama_ready=0
+            for _ in {1..180}; do
+                if ! kill -0 "$LLAMA_PID" 2>/dev/null; then
+                    die "llama-server exited while loading '$configured_model'. Its private log is at $LLAMA_LOG"
+                fi
+                llama_http_status="$(curl --noproxy '*' --silent --show-error --max-time 2 --output "$TMP_DIR/upstream-models.json" --write-out '%{http_code}' "$llama_models_url" 2>/dev/null || true)"
+                if [[ "$llama_http_status" =~ ^2[0-9][0-9]$ ]] && jq -e --arg model "$configured_model" '(.data // []) | any(.[]; .id == $model or ((.aliases // []) | index($model) != null))' "$TMP_DIR/upstream-models.json" >/dev/null 2>&1; then
+                    llama_ready=1
+                    break
+                fi
+                sleep 1
+            done
+            [[ "$llama_ready" == 1 ]] || die "llama-server did not advertise configured model '$configured_model' at $configured_api_base. Its private log is at $LLAMA_LOG"
+            upstream_context="$(jq -r --arg model "$configured_model" '(.data // [])[] | select(.id == $model or ((.aliases // []) | index($model) != null)) | .meta.n_ctx // empty' "$TMP_DIR/upstream-models.json" | head -n1)"
+            if [[ "$upstream_context" =~ ^[0-9]+$ ]] && (( upstream_context < CONTEXT_LIMIT )); then
+                die "Configured model '$configured_model' reports ${upstream_context}-token context, below OpenCode's ${CONTEXT_LIMIT}-token declaration. Lower the project limit or choose a model with a larger context."
+            fi
+        else
+            die "The configured inference endpoint $configured_api_base returned HTTP $llama_http_status but is not a compatible OpenAI model endpoint. It was left running."
+        fi
+    else
+        printf 'Configured inference endpoint %s is not a loopback HTTP /v1 endpoint; it must already be running.\n' "$configured_api_base"
+    fi
+fi
+
 if [[ -z "$NATIVE_POLICY" && "$NATIVE_PIPELINE_MODE" != 1 ]]; then
+if [[ "$configured_backend" == openai-local && "$upstream_context" =~ ^[0-9]+$ ]]; then
+    printf 'Configured inference model %s reports %s tokens of context.\n' "$configured_model" "$upstream_context"
+else
 native_authority="$(jq -r '.api_base | try capture("^http://(?<authority>[^/]+)/(?:api/)?v1/?$").authority catch empty' "$TMP_DIR/config.json" 2>/dev/null || true)"
 if [[ -n "$native_authority" ]]; then
     native_api_base="http://${native_authority}/api/v1"
@@ -320,6 +426,7 @@ if [[ -n "$native_authority" ]]; then
     fi
 else
     printf 'Warning: configured API base %s does not expose the standard LM Studio /v1 path; actual loaded context is unknown. Continuing with the configured %s-token OpenCode declaration.\n' "$configured_api_base" "$CONTEXT_LIMIT" >&2
+fi
 fi
 else
     printf 'On-demand native activation is enabled under the supplied policy; the launcher will not preload models.\n'

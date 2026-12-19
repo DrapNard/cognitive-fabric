@@ -262,7 +262,7 @@ replaces project configuration.
             {"id": "medium", "settings": {"reasoningEffort": "medium"}},
             {"id": "high", "settings": {"reasoningEffort": "high"}}
           ],
-          "limit": {"context": 16384, "output": 1024}
+          "limit": {"context": 32768, "output": 1024}
         }
       }
     }
@@ -307,9 +307,16 @@ Pass ordinary OpenCode arguments through the helper as needed, for example
 `bash /path/to/cognitive-fabric/scripts/opencode-local.sh run "Summarize this project"`.
 
 The helper checks the selected private workspace has `backend: "openai-local"`,
-`max_tokens` of at least 1024, and `max_tool_calls` of at least one. The OpenCode
-provider declares a 1024-token output allowance, so it cannot exceed the saved
-server ceiling. Its context limit is 16384 in the example config; set it no
+`max_tokens` of at least 1024, and `max_tool_calls` of at least one. For a
+loopback `api_base`, it reads the model ID from that workspace's `model` field.
+If the endpoint is not already serving that model, it starts `llama-server`
+with that configured model and the OpenCode context limit, waits for the model
+to become ready, and stops only the llama process it started when OpenCode exits.
+An existing endpoint serving a different model is left untouched and causes a
+clear startup error. Install `llama-server` and have network access for the
+initial model download; set `COGFABRIC_LLAMA_SERVER_BIN` if it is not on `PATH`.
+The OpenCode provider declares a 1024-token output allowance, so it cannot exceed the saved
+server ceiling. Its context limit is 32768 in the example config; set it no
 higher than the smallest context configured for any routed model. With an
 approved native policy, the helper checks this before server startup. When the
 configured loopback endpoint exposes LM Studio's native model inventory, it
@@ -333,8 +340,8 @@ after discovery and again on exit. A supplied key must be at least 32 characters
 The helper stores its server output in a mode-600 file under a mode-700
 temporary directory and prints its path on exit for diagnosis. The log is kept
 after exit; remove it when no longer needed. The temporary curl-auth file is
-removed after the API check. The helper only signals and reaps the server PID it
-started; it does not shut down a pre-existing service.
+removed after the API check. The helper only signals and reaps the CGF and llama
+server PIDs it started; it does not shut down a pre-existing service.
 
 ## Troubleshooting
 
@@ -359,9 +366,10 @@ started; it does not shut down a pre-existing service.
   The next launcher invocation requests CPU context caching by default. Do not
   acknowledge provider stop while loading or inference is still active.
 
-- **Upstream unavailable / model missing:** start the local inference server,
-  ensure the configured model is installed (or load it manually for non-LM Studio providers), and confirm `api_base` and the exact model ID with
-  `cogfabric --home "$HOME/.local/share/cogfabric-http" config-show`.
+- **Upstream unavailable / model missing:** confirm `api_base` and the exact
+  model ID with `cogfabric --home "$HOME/.local/share/cogfabric-http" config-show`.
+  The launcher starts `llama-server` for loopback `openai-local` workspaces;
+  check its private startup log if model download or startup fails.
 - **Port 8234 responds with 401/403:** provide that server's
   `COGFABRIC_SERVER_API_KEY`; the launcher will verify `GET /v1/models` with the
   bearer key and refuse to stop the server.
