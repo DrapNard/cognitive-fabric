@@ -71,6 +71,8 @@ struct PreparedSource {
     normalized_sha256: String,
     normalized_bytes: usize,
     duplicate_of: Option<String>,
+    #[serde(default)]
+    repository_family_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -532,7 +534,7 @@ fn convert_agent_trace_episode(
                 && envelope.task_id == experience.task_id
                 && envelope.generation == trace.generation
                 && valid_token(&envelope.session_id, 128)
-                && envelope.client_tool_results_verified == false
+                && !envelope.client_tool_results_verified
                 && envelope.completion.provenance == "native_agent_completion"
                 && !envelope.request_messages.is_empty()
                 && envelope.request_messages.len() <= 64
@@ -756,7 +758,7 @@ fn validate_prepared_bundle(
             && valid_sha256(&report.manifest_sha256)
             && valid_sha256(&report.artifact_sha256)
             && valid_sha256(&report.held_out_sha256)
-            && report.reviewer.trim().len() > 0
+            && !report.reviewer.trim().is_empty()
             && report.reviewer.len() <= 100
             && report.sources_reviewed_by_operator
             && !report.independent_review_proven
@@ -830,7 +832,12 @@ fn validate_prepared_bundle(
                 && report_row.license == document.license
                 && report_row.original_sha256 == document.original_sha256
                 && report_row.normalized_sha256 == document.normalized_sha256
-                && report_row.normalized_bytes == document.body.len(),
+                && report_row.normalized_bytes == document.body.len()
+                && report_row
+                    .repository_family_id
+                    .as_deref()
+                    .zip(document.repository_family_id.as_deref())
+                    .is_none_or(|(expected, actual)| expected == actual),
             "Reference source metadata differs from the prepared report"
         );
         reconstructed_artifact.push_str(&format!(
@@ -1116,7 +1123,7 @@ mod tests {
         let experiences = (0..3)
             .map(|index| {
                 let task_id = format!("task-{index}");
-                let result = format!("[\"a\",\"b\"]");
+                let result = "[\"a\",\"b\"]".to_owned();
                 serde_json::json!({
                     "experience":{
                         "format_version":1,
@@ -1164,7 +1171,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(converted.dataset.episodes.len(), 3);
-        assert_eq!(converted.provenance.held_out_sources_included, false);
+        assert!(!converted.provenance.held_out_sources_included);
         for episode in &converted.dataset.episodes {
             assert_eq!(
                 episode.source_context[0]
@@ -1577,6 +1584,156 @@ mod tests {
             19,
             0.8,
             0.1
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn prepared_report_repository_family_ids_are_accepted_and_cross_checked() {
+        let body = "A reviewed guidance document acquired via catalog v2.";
+        let artifact = format!("## Source docs\n\n{body}\n\n");
+        let artifact_sha = hash(&artifact);
+        let manifest_sha = hash("reviewed catalog v2 manifest");
+        let original_sha = hash("original v2 source bytes");
+        let normalized_sha = hash(body);
+        let family_ref = "repo-family.0123456789abcdef01234567";
+        let context_bytes = serde_json::to_vec(&serde_json::json!({
+            "format_version": 1,
+            "manifest_sha256": manifest_sha,
+            "artifact_sha256": artifact_sha,
+            "sources": [{
+                "id": "docs",
+                "path": "docs/README.md",
+                "body": body,
+                "source": "GitHub org/docs@0123456789ab README.md",
+                "license": "MIT",
+                "original_sha256": original_sha,
+                "normalized_sha256": normalized_sha,
+                "acquisition_url_sha256": null,
+                "repository_family_id": family_ref
+            }]
+        }))
+        .unwrap();
+        let report_with_families = |reference_family: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "format_version": 2,
+                "manifest_sha256": manifest_sha,
+                "reviewer": "operator-fixture",
+                "sources_reviewed_by_operator": true,
+                "independent_review_proven": false,
+                "untrusted_data": true,
+                "permissions_granted": false,
+                "candidate_created": false,
+                "model_promoted": false,
+                "artifact_sha256": artifact_sha,
+                "artifact_bytes": artifact.len(),
+                "held_out_documents": 2,
+                "held_out_sha256": hash("held out v2 documents"),
+                "input_bytes": 120,
+                "sources": [
+                    {
+                        "id": "docs",
+                        "path": "docs/README.md",
+                        "source": "GitHub org/docs@0123456789ab README.md",
+                        "license": "MIT",
+                        "split": "reference",
+                        "original_sha256": original_sha,
+                        "normalized_sha256": normalized_sha,
+                        "normalized_bytes": body.len(),
+                        "duplicate_of": null,
+                        "repository_family_id": reference_family
+                    },
+                    {
+                        "id": "validation",
+                        "path": "validation.md",
+                        "source": "GitHub org/val@0123456789ab README.md",
+                        "license": "MIT",
+                        "split": "validation",
+                        "original_sha256": hash("validation"),
+                        "normalized_sha256": hash("validation normalized"),
+                        "normalized_bytes": 21,
+                        "duplicate_of": null,
+                        "repository_family_id": "repo-family.fedcba9876543210fedcba98"
+                    },
+                    {
+                        "id": "test",
+                        "path": "test.md",
+                        "source": "GitHub org/test@0123456789ab README.md",
+                        "license": "MIT",
+                        "split": "test",
+                        "original_sha256": hash("test"),
+                        "normalized_sha256": hash("test normalized"),
+                        "normalized_bytes": 15,
+                        "duplicate_of": null,
+                        "repository_family_id": "repo-family.abcdef0123456789abcdef01"
+                    }
+                ],
+                "cleaning": "utf8-newlines-trailing-whitespace/v1",
+                "deduplication": "normalized-document-sha256/v1",
+                "split_overlap_check": "exact-normalized-documents-and-paragraphs-at-least-32-bytes/v1",
+                "reference_context_sha256": sha256(&context_bytes)
+            }))
+            .unwrap()
+        };
+        let result = "Verified output.";
+        let export_bytes = serde_json::to_vec(&serde_json::json!({
+            "format_version": 1,
+            "bindings_sha256": "e".repeat(64),
+            "reviewer": "operator-fixture",
+            "dataset_id": "fixture-v2",
+            "experiences": [{
+                "experience": {
+                    "format_version": 1,
+                    "task_id": "task-v2",
+                    "mode": "standard",
+                    "objective": "Fix docs",
+                    "result": result,
+                    "checker": "compiled_criterion/v1",
+                    "criterion": "reviewed_result/v1",
+                    "result_sha256": hash(result),
+                    "evidence_sha256": "a".repeat(64),
+                    "episode_record_sha256": "b".repeat(64),
+                    "verification_event_sha256": "c".repeat(64)
+                },
+                "binding": {
+                    "task_id": "task-v2",
+                    "repository_id": "org/repo",
+                    "repository_url": "https://example.test/org/repo",
+                    "commit": "0123456789abcdef",
+                    "license": "MIT",
+                    "source_sha256": "d".repeat(64),
+                    "context_source_ids": ["docs"]
+                }
+            }]
+        }))
+        .unwrap();
+
+        let matching_report = report_with_families(family_ref);
+        let converted = convert(
+            &matching_report,
+            &context_bytes,
+            artifact.as_bytes(),
+            &export_bytes,
+            &sha256(&matching_report),
+            &sha256(&export_bytes),
+        )
+        .unwrap();
+        assert_eq!(
+            converted.dataset.episodes[0].source_context[0]
+                .provenance
+                .as_ref()
+                .and_then(|provenance| provenance.repository_family_id.as_deref()),
+            Some(family_ref)
+        );
+
+        let mismatched_report = report_with_families("repo-family.999999999999999999999999");
+        assert!(convert(
+            &mismatched_report,
+            &context_bytes,
+            artifact.as_bytes(),
+            &export_bytes,
+            &sha256(&mismatched_report),
+            &sha256(&export_bytes),
         )
         .is_err());
     }

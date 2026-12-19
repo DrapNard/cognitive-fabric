@@ -9,7 +9,7 @@ use burn::{
     module::Module,
     nn::{Linear, LinearConfig},
     store::ModuleRecord,
-    tensor::{activation, Bytes, Device, FloatDType, Tensor, TensorData},
+    tensor::{activation, Bytes, DType, Device, FloatDType, Tensor, TensorData},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -503,14 +503,7 @@ impl ModularNoesisModel {
             latent = self
                 .core
                 .step(observation.clone(), latent, peer_message.clone())?;
-            let query = self.query.forward(latent.clone());
-            let key = self.key.forward(latent.clone());
-            let scores = query.matmul(key.transpose()) / (self.hidden_width as f32).sqrt();
-            // Keep the masked-logit penalty representable in F16. Using
-            // -1e9 overflows to -inf; multiplying an allowed position by zero
-            // then produces NaN (0 * -inf), contaminating every row.
-            let scores = scores + (mask.ones_like() - mask.clone()) * -1.0e4;
-            let attended = activation::softmax(scores, 1).matmul(latent.clone());
+            let attended = self.attend_latent(&latent, &mask);
             latent = activation::tanh(
                 self.relational
                     .forward(Tensor::cat(vec![latent, attended], 1)),
@@ -682,11 +675,7 @@ impl ModularNoesisModel {
             latent = self
                 .core
                 .step(observation.clone(), latent, message.clone())?;
-            let query = self.query.forward(latent.clone());
-            let key = self.key.forward(latent.clone());
-            let scores = query.matmul(key.transpose()) / (self.hidden_width as f32).sqrt();
-            let scores = scores + (mask.ones_like() - mask.clone()) * -1.0e9;
-            let attended = activation::softmax(scores, 1).matmul(latent.clone());
+            let attended = self.attend_latent(&latent, &mask);
             latent = activation::tanh(
                 self.relational
                     .forward(Tensor::cat(vec![latent, attended], 1)),
@@ -715,14 +704,21 @@ impl ModularNoesisModel {
             let control_input = Tensor::cat(vec![pooled, memory.clone()], 1);
             let control = self.control_head.forward(control_input);
             let halt = activation::sigmoid(self.halt_head.forward(memory.clone()));
-            candidate_logits = logits.into_data().try_to_vec::<f32>()?;
+            candidate_logits = logits
+                .cast(FloatDType::F32)
+                .into_data()
+                .try_to_vec::<f32>()?;
             diagnosis_logits = self
                 .diagnosis_head
                 .forward(latent.clone())
+                .cast(FloatDType::F32)
                 .into_data()
                 .try_to_vec::<f32>()?;
-            control_logits = control.into_data().try_to_vec::<f32>()?;
-            halt_probability = halt.into_scalar::<f32>();
+            control_logits = control
+                .cast(FloatDType::F32)
+                .into_data()
+                .try_to_vec::<f32>()?;
+            halt_probability = halt.cast(FloatDType::F32).into_scalar::<f32>();
             steps = step;
             if halt_probability >= halt_threshold {
                 break;
@@ -730,13 +726,20 @@ impl ModularNoesisModel {
         }
 
         state.cycle = state.cycle.saturating_add(steps as u64);
-        state.latent = latent.into_data().try_to_vec::<f32>()?;
-        state.memory = memory.into_data().try_to_vec::<f32>()?;
+        state.latent = latent
+            .cast(FloatDType::F32)
+            .into_data()
+            .try_to_vec::<f32>()?;
+        state.memory = memory
+            .cast(FloatDType::F32)
+            .into_data()
+            .try_to_vec::<f32>()?;
         state.validate(manifest, self.mechanism)?;
         let latent_tensor = tensor2(state.latent.clone(), [entities, self.hidden_width], device);
         let next_peer_message = self
             .core
             .communicate(latent_tensor.mean_dim(0))?
+            .cast(FloatDType::F32)
             .into_data()
             .try_to_vec::<f32>()?;
         Ok(ModularNoesisOutput {
@@ -748,6 +751,30 @@ impl ModularNoesisModel {
             steps,
             next_peer_message,
         })
+    }
+
+    fn float_dtype_for(dtype: DType) -> FloatDType {
+        match dtype {
+            DType::F64 => FloatDType::F64,
+            DType::F32 => FloatDType::F32,
+            DType::Flex32 => FloatDType::Flex32,
+            DType::F16 => FloatDType::F16,
+            DType::BF16 => FloatDType::BF16,
+            _ => FloatDType::F32,
+        }
+    }
+
+    fn attend_latent(&self, latent: &Tensor<2>, mask: &Tensor<2>) -> Tensor<2> {
+        let output_dtype = Self::float_dtype_for(latent.dtype());
+        let query = self.query.forward(latent.clone()).cast(FloatDType::F32);
+        let key = self.key.forward(latent.clone()).cast(FloatDType::F32);
+        let mask_f32 = mask.clone().cast(FloatDType::F32);
+        let scores = query.matmul(key.transpose()) / (self.hidden_width as f32).sqrt();
+        // Keep attention scores, masking, and softmax in FP32 so F16 exp/sum
+        // and mask penalties cannot overflow or produce NaNs.
+        let scores = scores + (mask_f32.ones_like() - mask_f32) * -1.0e4;
+        let weights = activation::softmax(scores, 1).cast(output_dtype);
+        weights.matmul(latent.clone())
     }
 
     pub fn parameter_count(&self) -> usize {
@@ -1801,5 +1828,101 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn forward_training_and_infer_bounded_keep_f16_attention_finite() {
+        use burn::module::{ModuleMapper, Param};
+
+        struct CastModel(FloatDType);
+        impl ModuleMapper for CastModel {
+            fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+                let dtype = self.0;
+                let trainable = param.is_require_grad();
+                param.map(|tensor| {
+                    let tensor = tensor.cast(dtype).detach();
+                    if trainable {
+                        tensor.require_grad()
+                    } else {
+                        tensor
+                    }
+                })
+            }
+        }
+
+        let device = Device::flex();
+        device.seed(20261230);
+        let model = ModularNoesisModel::new(NoesisMechanism::Solver, 4, 2, 4, 2, 3, &device)
+            .unwrap()
+            .map(&mut CastModel(FloatDType::F16));
+        let mask_data = TensorData::new(vec![1.0f32, 0.0, 1.0, 1.0], [2, 2]);
+        let output = model
+            .forward_training(ModularNoesisTrainInput {
+                observation: Tensor::<2>::from_data(
+                    TensorData::new(vec![0.5f32; 8], [2, 4]),
+                    &device,
+                )
+                .cast(FloatDType::F16),
+                candidate_features: Tensor::<2>::from_data(
+                    TensorData::new(vec![0.25f32, -0.25, 0.5, -0.5], [2, 2]),
+                    &device,
+                )
+                .cast(FloatDType::F16),
+                attention_mask: Tensor::<2>::from_data(mask_data, &device).cast(FloatDType::F16),
+                peer_message: Tensor::<2>::from_data(
+                    TensorData::new(vec![0.1f32; 4], [2, 2]),
+                    &device,
+                )
+                .cast(FloatDType::F16),
+                latent: Tensor::<2>::zeros([2, 4], &device).cast(FloatDType::F16),
+                memory: Tensor::<2>::zeros([1, 4], &device).cast(FloatDType::F16),
+                steps: 2,
+            })
+            .unwrap();
+        assert_eq!(output.latent.dtype(), DType::F16);
+        assert_eq!(output.memory.dtype(), DType::F16);
+        assert_eq!(output.candidate_logits.dtype(), DType::F16);
+        assert_eq!(output.control_logits.dtype(), DType::F16);
+        for tensor in [
+            output.latent.clone(),
+            output.memory.clone(),
+            output.peer_message.clone(),
+            output.candidate_logits.clone(),
+            output.diagnosis_logits.clone(),
+            output.control_logits.clone(),
+            output.halt_probability.clone(),
+        ] {
+            let values = tensor
+                .cast(FloatDType::F32)
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            assert!(values.iter().all(|value| value.is_finite()));
+        }
+
+        let (f32_model, manifest, _, eval_device) = fixture();
+        let state = f32_model
+            .initial_state(&manifest, vec!["n0".into(), "n1".into()])
+            .unwrap();
+        let infer_input = ModularNoesisInput::new(vec![0.25; 6], vec![0.5, -0.5, 0.1, -0.1])
+            .with_candidate(input(0.5).candidate_hypothesis.unwrap());
+        let inferred = f32_model
+            .infer_bounded(
+                &manifest,
+                &[1, 0, 1, 1],
+                &[0.0; 4],
+                &infer_input,
+                state,
+                2,
+                1.0,
+                &eval_device,
+            )
+            .unwrap();
+        assert!(inferred
+            .candidate_logits
+            .iter()
+            .chain(&inferred.diagnosis_logits)
+            .chain(&inferred.control_logits)
+            .all(|value| value.is_finite()));
     }
 }

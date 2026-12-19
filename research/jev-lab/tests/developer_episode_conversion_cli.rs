@@ -49,7 +49,8 @@ fn fixture(root: &std::path::Path) -> (PathBuf, PathBuf, String) {
             "license":"CC0",
             "original_sha256":sha(b"original source bytes"),
             "normalized_sha256":sha(body.as_bytes()),
-            "acquisition_url_sha256":null
+            "acquisition_url_sha256":null,
+            "repository_family_id":"repo-family.docs"
         }]
     });
     let context_bytes = serde_json::to_vec(&context).unwrap();
@@ -71,9 +72,9 @@ fn fixture(root: &std::path::Path) -> (PathBuf, PathBuf, String) {
         "held_out_sha256":sha(b"held-out docs"),
         "input_bytes":100,
         "sources":[
-            {"id":"docs","path":"docs.txt","source":"https://docs.example.test/guide","license":"CC0","split":"reference","original_sha256":sha(b"original source bytes"),"normalized_sha256":sha(body.as_bytes()),"normalized_bytes":body.len(),"duplicate_of":null},
-            {"id":"validation","path":"validation.txt","source":"fixture","license":"CC0","split":"validation","original_sha256":sha(b"validation original"),"normalized_sha256":sha(b"validation normalized"),"normalized_bytes":22,"duplicate_of":null},
-            {"id":"test","path":"test.txt","source":"fixture","license":"CC0","split":"test","original_sha256":sha(b"test original"),"normalized_sha256":sha(b"test normalized"),"normalized_bytes":17,"duplicate_of":null}
+            {"id":"docs","path":"docs.txt","source":"https://docs.example.test/guide","license":"CC0","split":"reference","original_sha256":sha(b"original source bytes"),"normalized_sha256":sha(body.as_bytes()),"normalized_bytes":body.len(),"duplicate_of":null,"repository_family_id":"repo-family.docs"},
+            {"id":"validation","path":"validation.txt","source":"fixture","license":"CC0","split":"validation","original_sha256":sha(b"validation original"),"normalized_sha256":sha(b"validation normalized"),"normalized_bytes":22,"duplicate_of":null,"repository_family_id":"repo-family.validation"},
+            {"id":"test","path":"test.txt","source":"fixture","license":"CC0","split":"test","original_sha256":sha(b"test original"),"normalized_sha256":sha(b"test normalized"),"normalized_bytes":17,"duplicate_of":null,"repository_family_id":"repo-family.test"}
         ],
         "cleaning":"utf8-newlines-trailing-whitespace/v1",
         "deduplication":"normalized-document-sha256/v1",
@@ -322,7 +323,9 @@ fn store_backed_episode_assembler_once_is_idle_without_starting_training() {
             gradient_accumulation: 1,
             micro_batch_size: 1,
             dimensions: dimensions.clone(),
+            execution: Default::default(),
             parent_candidates: Vec::new(),
+            pretraining_parent: None,
         }),
         dataset_sha256: "d".repeat(64),
         train_split_sha256: "a".repeat(64),

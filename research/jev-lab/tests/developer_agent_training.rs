@@ -507,8 +507,8 @@ fn tiny_episode_trains_jointly_and_resumes_full_optimizer_checkpoint() {
     let header_end = 12 + header_size;
     let mut header: Value = serde_json::from_slice(&mismatched_checkpoint[12..header_end]).unwrap();
     let trainer_hash = header["trainer_executable_sha256"].as_str().unwrap();
-    let replacement_hash = if trainer_hash.starts_with('0') {
-        format!("1{}", &trainer_hash[1..])
+    let replacement_hash = if let Some(rest) = trainer_hash.strip_prefix('0') {
+        format!("1{rest}")
     } else {
         format!("0{}", &trainer_hash[1..])
     };
@@ -633,5 +633,306 @@ fn source_pretraining_stage_consumes_pinned_splits_and_resumes() {
         serde_json::from_slice(&fs::read(output.join("evaluation-report.json")).unwrap()).unwrap();
     assert_eq!(resumed_report["completed_updates"], 2);
     assert_eq!(resumed_report["train_source_examples"], 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn source_pretrain_artifact_warm_starts_joint_training_and_pins_resume() {
+    let root = temp_dir();
+    let source_dir = root.join("source-pretraining");
+    fs::create_dir(&source_dir).unwrap();
+    let write_split = |name: &str, split: &str, family: &str| {
+        let value = json!({
+            "format_version": 1,
+            "objective": "source-continuation/v1",
+            "split": split,
+            "examples": [{
+                "repository_family_id": family,
+                "source_id": format!("doc.{split}"),
+                "license": "MIT",
+                "normalized_source_sha256": "a".repeat(64),
+                "prefix_utf8": "fn value() -> u8 {",
+                "target_utf8": " 1 }"
+            }]
+        });
+        fs::write(source_dir.join(name), serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+    write_split("train.json", "train", "repo.train");
+    write_split("validation.json", "validation", "repo.validation");
+    write_split("test.json", "test", "repo.test");
+
+    let episode_input = root.join("episodes.json");
+    fs::write(&episode_input, serde_json::to_vec(&raw_dataset()).unwrap()).unwrap();
+    let episode_split = root.join("episode-split");
+    let prepare = Command::new(env!("CARGO_BIN_EXE_developer_episode_prepare"))
+        .args([
+            "--input",
+            episode_input.to_str().unwrap(),
+            "--output-dir",
+            episode_split.to_str().unwrap(),
+            "--seed",
+            "7",
+            "--train-fraction",
+            "0.6",
+            "--validation-fraction",
+            "0.2",
+        ])
+        .status()
+        .unwrap();
+    assert!(prepare.success());
+
+    let trainer = env!("CARGO_BIN_EXE_developer_agent_train");
+    let shared_dims = [
+        "--device",
+        "cpu",
+        "--encoder-width",
+        "8",
+        "--encoder-embedding-width",
+        "2",
+        "--encoder-hidden-width",
+        "4",
+        "--encoder-window",
+        "16",
+        "--praxis-hidden-width",
+        "4",
+        "--praxis-message-width",
+        "4",
+        "--praxis-actions",
+        "3",
+        "--noesis-candidate-width",
+        "2",
+        "--noesis-hidden-width",
+        "4",
+        "--noesis-message-width",
+        "4",
+        "--noesis-candidates",
+        "3",
+        "--decoder-conditioning-width",
+        "16",
+        "--decoder-hidden-width",
+        "4",
+        "--decoder-embedding-width",
+        "2",
+        "--seed",
+        "7",
+    ];
+
+    let pretrain_output = root.join("source-pretrain");
+    let pretrain_train = source_dir.join("train.json");
+    let pretrain_val = source_dir.join("validation.json");
+    let pretrain_test = source_dir.join("test.json");
+    let pretrain_status = Command::new(trainer)
+        .args([
+            "--train",
+            pretrain_train.to_str().unwrap(),
+            "--validation",
+            pretrain_val.to_str().unwrap(),
+            "--test",
+            pretrain_test.to_str().unwrap(),
+            "--output",
+            pretrain_output.to_str().unwrap(),
+            "--stage",
+            "source-pretrain",
+            "--steps",
+            "1",
+        ])
+        .args(shared_dims)
+        .status()
+        .unwrap();
+    assert!(pretrain_status.success());
+
+    let pretrain_cgf = pretrain_output.join("joint-developer-model.cgf");
+    let pretrain_bytes = fs::read(&pretrain_cgf).unwrap();
+    let pretrain_sha = sha(&pretrain_bytes);
+    let loaded_pretrain = cogfabric_jev_model::joint_developer::load_artifact(
+        &pretrain_bytes,
+        &cogfabric_jev_model::cpu_device(),
+    )
+    .unwrap();
+    assert_eq!(loaded_pretrain.manifest.training_stage, "source_pretrain");
+    assert_eq!(
+        loaded_pretrain.manifest.training_objective,
+        "source-continuation/v1"
+    );
+    assert!(
+        loaded_pretrain.validate_executable_candidate().is_err(),
+        "source-pretrain artifacts must stay non-executable"
+    );
+
+    let pretraining_job_id = uuid::Uuid::new_v4().to_string();
+    let joint_output = root.join("joint-warm-start");
+    let ep_train = episode_split.join("train.json");
+    let ep_val = episode_split.join("validation.json");
+    let ep_test = episode_split.join("test.json");
+    let joint_base = [
+        "--train",
+        ep_train.to_str().unwrap(),
+        "--validation",
+        ep_val.to_str().unwrap(),
+        "--test",
+        ep_test.to_str().unwrap(),
+        "--output",
+        joint_output.to_str().unwrap(),
+        "--stage",
+        "joint",
+    ]
+    .into_iter()
+    .chain(shared_dims)
+    .collect::<Vec<_>>();
+
+    // Dynamic loss scaling must be rejected with f32.
+    let dynamic_f32 = Command::new(trainer)
+        .args(&joint_base)
+        .args(["--steps", "1", "--dynamic-loss-scale"])
+        .output()
+        .unwrap();
+    assert!(!dynamic_f32.status.success());
+
+    // Pretraining warm-start runs 1 joint step cleanly and pins parent identity.
+    let warm_start_status = Command::new(trainer)
+        .args(&joint_base)
+        .args([
+            "--steps",
+            "1",
+            "--init-pretraining-artifact",
+            pretrain_cgf.to_str().unwrap(),
+            "--pretraining-job-id",
+            &pretraining_job_id,
+            "--pretraining-artifact-sha256",
+            &pretrain_sha,
+        ])
+        .status()
+        .unwrap();
+    assert!(warm_start_status.success());
+
+    let expected_pin = json!({
+        "job_id": pretraining_job_id,
+        "artifact_sha256": pretrain_sha,
+    });
+    let joint_report: Value =
+        serde_json::from_slice(&fs::read(joint_output.join("evaluation-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(joint_report["completed_updates"], 1);
+    assert_eq!(joint_report["stage"], "joint");
+    assert_eq!(joint_report["loss_scale"], Value::Null);
+    assert_eq!(joint_report["dynamic_loss_scale"], false);
+    assert_eq!(joint_report["final_loss_scale"], Value::Null);
+    assert_eq!(joint_report["loss_scale_backoffs"], 0);
+    assert_eq!(joint_report["loss_scale_growths"], 0);
+    assert_eq!(joint_report["pretraining_parent_pin"], expected_pin);
+
+    let joint_header = checkpoint_header(&joint_output.join("joint-training.checkpoint"));
+    assert_eq!(joint_header["format_version"], 3);
+    assert_eq!(joint_header["dynamic_loss_scale"], false);
+    assert_eq!(joint_header["min_loss_scale_bits"], Value::Null);
+    assert_eq!(joint_header["max_loss_scale_bits"], Value::Null);
+    assert_eq!(joint_header["loss_scale_growth_interval"], Value::Null);
+    assert_eq!(joint_header["current_loss_scale_bits"], Value::Null);
+    assert_eq!(joint_header["loss_scale_good_steps"], 0);
+    assert_eq!(joint_header["pretraining_parent_pin"], expected_pin);
+
+    let joint_cgf = joint_output.join("joint-developer-model.cgf");
+    let joint_bytes = fs::read(&joint_cgf).unwrap();
+    let loaded_joint = cogfabric_jev_model::joint_developer::load_artifact(
+        &joint_bytes,
+        &cogfabric_jev_model::cpu_device(),
+    )
+    .unwrap();
+    loaded_joint.validate_executable_candidate().unwrap();
+
+    // --init-pretraining-artifact must explicitly reject joint artifacts.
+    let joint_sha = sha(&joint_bytes);
+    let joint_as_pretrain_out = root.join("reject-joint-as-pretrain");
+    let mut reject_joint_args = joint_base.clone();
+    let out_pos = reject_joint_args
+        .iter()
+        .position(|arg| *arg == "--output")
+        .unwrap()
+        + 1;
+    reject_joint_args[out_pos] = joint_as_pretrain_out.to_str().unwrap();
+    let reject_joint = Command::new(trainer)
+        .args(&reject_joint_args)
+        .args([
+            "--steps",
+            "1",
+            "--init-pretraining-artifact",
+            joint_cgf.to_str().unwrap(),
+            "--pretraining-job-id",
+            &pretraining_job_id,
+            "--pretraining-artifact-sha256",
+            &joint_sha,
+        ])
+        .output()
+        .unwrap();
+    assert!(!reject_joint.status.success());
+
+    // Drifted job ID, drifted SHA-256, and omitted pin must all fail on --resume.
+    let other_job_id = uuid::Uuid::new_v4().to_string();
+    let drifted_job = Command::new(trainer)
+        .args(&joint_base)
+        .args([
+            "--steps",
+            "2",
+            "--resume",
+            "--pretraining-job-id",
+            &other_job_id,
+            "--pretraining-artifact-sha256",
+            &pretrain_sha,
+        ])
+        .output()
+        .unwrap();
+    assert!(!drifted_job.status.success());
+
+    let drifted_sha = if let Some(rest) = pretrain_sha.strip_prefix('0') {
+        format!("1{rest}")
+    } else {
+        format!("0{}", &pretrain_sha[1..])
+    };
+    let drifted_hash = Command::new(trainer)
+        .args(&joint_base)
+        .args([
+            "--steps",
+            "2",
+            "--resume",
+            "--pretraining-job-id",
+            &pretraining_job_id,
+            "--pretraining-artifact-sha256",
+            &drifted_sha,
+        ])
+        .output()
+        .unwrap();
+    assert!(!drifted_hash.status.success());
+
+    let omitted_pin = Command::new(trainer)
+        .args(&joint_base)
+        .args(["--steps", "2", "--resume"])
+        .output()
+        .unwrap();
+    assert!(!omitted_pin.status.success());
+
+    // Exact pin succeeds on --resume.
+    let resumed_ok = Command::new(trainer)
+        .args(&joint_base)
+        .args([
+            "--steps",
+            "2",
+            "--resume",
+            "--pretraining-job-id",
+            &pretraining_job_id,
+            "--pretraining-artifact-sha256",
+            &pretrain_sha,
+        ])
+        .status()
+        .unwrap();
+    assert!(resumed_ok.success());
+    let resumed_report: Value =
+        serde_json::from_slice(&fs::read(joint_output.join("evaluation-report.json")).unwrap())
+            .unwrap();
+    assert_eq!(resumed_report["completed_updates"], 2);
+    assert_eq!(resumed_report["pretraining_parent_pin"], expected_pin);
+    let resumed_header = checkpoint_header(&joint_output.join("joint-training.checkpoint"));
+    assert_eq!(resumed_header["completed_updates"], 2);
+    assert_eq!(resumed_header["pretraining_parent_pin"], expected_pin);
+
     fs::remove_dir_all(root).unwrap();
 }

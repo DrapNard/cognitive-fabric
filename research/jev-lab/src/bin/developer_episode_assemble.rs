@@ -468,6 +468,7 @@ fn snapshot_readiness(rows: &[CuratedExportedExperience]) -> SnapshotReadiness {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_export(
     store: &Store,
     export: CuratedExport,
@@ -506,7 +507,7 @@ fn assemble_export(
         "Assembly output directory is required outside watch mode"
     );
 
-    let eligible_count = validate_rows_against_store(&store, &export.experiences)?;
+    let eligible_count = validate_rows_against_store(store, &export.experiences)?;
     let (dataset, prepared, conversions) = convert_and_split(
         &export.experiences,
         seed,
@@ -578,7 +579,7 @@ fn assemble_export(
     }
     let queued_training_job_id = if let Some(spec) = pinned_training_spec {
         ensure!(
-            validate_rows_against_store(&store, &export.experiences)? == eligible_count,
+            validate_rows_against_store(store, &export.experiences)? == eligible_count,
             "Eligible verified experience set changed during episode assembly"
         );
         let splits = JointDeveloperEpisodeSplits {
@@ -860,6 +861,22 @@ fn convert_and_split(
 
 fn single_experience_export(row: &CuratedExportedExperience) -> Result<Value> {
     let binding = &row.binding;
+    let mut binding_json = json!({
+        "task_id": binding.task_id,
+        "repository_id": binding.repository.repository_id,
+        "repository_url": binding.repository.repository_url,
+        "commit": binding.repository.commit,
+        "license": binding.repository.license,
+        "source_sha256": binding.repository.source_sha256,
+        "context_source_ids": binding.context_source_ids,
+        "final_target_kind": binding.final_target_kind,
+        "answer_labels": null,
+        "verification_labels": null,
+        "agent_trace_labels": []
+    });
+    if let Some(final_patch_path) = &binding.final_patch_path {
+        binding_json["final_patch_path"] = json!(final_patch_path);
+    }
     Ok(json!({
         "format_version": 1,
         "bindings_sha256": row.binding_sha256,
@@ -867,18 +884,7 @@ fn single_experience_export(row: &CuratedExportedExperience) -> Result<Value> {
         "dataset_id": binding.dataset_id,
         "experiences": [{
             "experience": row.experience,
-            "binding": {
-                "task_id": binding.task_id,
-                "repository_id": binding.repository.repository_id,
-                "repository_url": binding.repository.repository_url,
-                "commit": binding.repository.commit,
-                "license": binding.repository.license,
-                "source_sha256": binding.repository.source_sha256,
-                "context_source_ids": binding.context_source_ids,
-                "answer_labels": null,
-                "verification_labels": null,
-                "agent_trace_labels": []
-            }
+            "binding": binding_json
         }]
     }))
 }
@@ -1115,6 +1121,7 @@ mod tests {
                 execution:
                     cogfabric::store::training_jobs::JointDeveloperExecutionSettings::default(),
                 parent_candidates: Vec::new(),
+                pretraining_parent: None,
             }),
             dataset_sha256: "0".repeat(64),
             train_split_sha256: "1".repeat(64),
@@ -1193,5 +1200,59 @@ mod tests {
             snapshot_readiness(&[row(1), row(2), row(3)]),
             SnapshotReadiness::Ready
         ));
+    }
+
+    #[test]
+    fn curated_patch_binding_retains_target_kind_and_patch_path_after_assembly() {
+        use cogfabric::store::developer_episode_bindings::DeveloperEpisodeTargetKind;
+
+        let patch_text = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let mut patch_row = row(1);
+        patch_row.binding.final_target_kind = DeveloperEpisodeTargetKind::Patch;
+        patch_row.binding.final_patch_path = Some("src/lib.rs".into());
+        patch_row.experience.result = patch_text.into();
+        patch_row.experience.result_sha256 = hash(patch_text.as_bytes());
+
+        let export_value = single_experience_export(&patch_row).unwrap();
+        assert_eq!(
+            export_value["experiences"][0]["binding"]["final_target_kind"],
+            "patch"
+        );
+        assert_eq!(
+            export_value["experiences"][0]["binding"]["final_patch_path"],
+            "src/lib.rs"
+        );
+
+        let text_export_value = single_experience_export(&row(2)).unwrap();
+        assert_eq!(
+            text_export_value["experiences"][0]["binding"]["final_target_kind"],
+            "text"
+        );
+        assert!(text_export_value["experiences"][0]["binding"]
+            .get("final_patch_path")
+            .is_none());
+
+        let (dataset, prepared, _) =
+            convert_and_split(&[patch_row, row(2), row(3)], 71, 0.34, 0.33).unwrap();
+        let assembled = dataset
+            .episodes
+            .iter()
+            .find(|episode| episode.repository.repository_id == "org/repo-1")
+            .unwrap();
+        assert!(assembled.steps[0].target_text.is_none());
+        assert!(assembled.steps[0].target_code.is_none());
+        let patch = assembled.steps[0].target_patch.as_ref().unwrap();
+        assert_eq!(patch.path, "src/lib.rs");
+        assert_eq!(patch.unified_diff, patch_text);
+
+        let split_episode = prepared
+            .datasets
+            .values()
+            .flat_map(|split| split.episodes.iter())
+            .find(|episode| episode.repository.repository_id == "org/repo-1")
+            .unwrap();
+        let split_patch = split_episode.steps[0].target_patch.as_ref().unwrap();
+        assert_eq!(split_patch.path, "src/lib.rs");
+        assert_eq!(split_patch.unified_diff, patch_text);
     }
 }

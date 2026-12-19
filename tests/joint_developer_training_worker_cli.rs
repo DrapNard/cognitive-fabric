@@ -296,6 +296,7 @@ fn durable_joint_worker_recovers_real_trainer_checkpoint_and_registers_inactive_
             dimensions: dimensions.clone(),
             execution: Default::default(),
             parent_candidates: Vec::new(),
+            pretraining_parent: None,
         }),
         dataset_sha256: sha256(&manifest),
         train_split_sha256: sha256(&train),

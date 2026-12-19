@@ -232,7 +232,7 @@ impl Store {
         let Some(TrainingJobConfig::SourceContinuation { .. }) = job.spec.trainer_config else {
             anyhow::bail!("Training job is not configured for source continuation")
         };
-        let row: (
+        type StoredSourceContinuationRow = (
             String,
             i64,
             String,
@@ -244,7 +244,8 @@ impl Store {
             String,
             String,
             String,
-        ) = connection.query_row(
+        );
+        let row: StoredSourceContinuationRow = connection.query_row(
             "SELECT catalog_sha256,gap_event_id,gap_checksum,train_json,validation_json,test_json,manifest_json,train_sha256,validation_sha256,test_sha256,manifest_sha256 FROM source_continuation_datasets WHERE job_id=?1",
             [job_id],
             |row| {
@@ -624,6 +625,7 @@ mod tests {
                 test_examples: 1,
                 learning_rate_micros: 300,
                 dimensions: dimensions.clone(),
+                execution: Default::default(),
             }),
             dataset_sha256: sha256(&manifest),
             train_split_sha256: sha256(&train),
@@ -843,5 +845,69 @@ mod tests {
             jobs, 0,
             "non-consenting acquisition must enqueue no training"
         );
+    }
+
+    #[test]
+    fn cuda_source_handoff_accepts_8gib_and_rejects_oversized_vram() {
+        use crate::store::training_jobs::{
+            JointDeveloperDevice, JointDeveloperExecutionSettings, JointDeveloperPrecision,
+            MAX_CUDA_VRAM_BYTES,
+        };
+
+        let (
+            store,
+            acquisition_job_id,
+            lease_token,
+            catalog_sha256,
+            gap_event_id,
+            gap_checksum,
+            mut spec,
+            splits,
+        ) = fixture();
+        let cuda_execution = JointDeveloperExecutionSettings {
+            device: JointDeveloperDevice::Cuda,
+            precision: JointDeveloperPrecision::F16Mixed,
+            activation_checkpointing: true,
+            gpu_index: 0,
+            max_vram_mib: 8192,
+            startup_reserve_mib: 2048,
+            monitor_interval_seconds: 1,
+            loss_scale_millis: 128_000,
+            dynamic_loss_scale: true,
+            min_loss_scale_millis: 1_000,
+            max_loss_scale_millis: 65_536_000,
+            loss_scale_growth_interval: 100,
+        };
+        if let Some(TrainingJobConfig::SourceContinuation { execution, .. }) =
+            spec.trainer_config.as_mut()
+        {
+            *execution = cuda_execution;
+        }
+        spec.max_cuda_vram_bytes = MAX_CUDA_VRAM_BYTES;
+        let job = store
+            .create_source_continuation_training_job_for_acquisition(
+                &acquisition_job_id,
+                &lease_token,
+                &catalog_sha256,
+                gap_event_id,
+                &gap_checksum,
+                spec.clone(),
+                splits.clone(),
+            )
+            .unwrap();
+        assert_eq!(job.spec.max_cuda_vram_bytes, MAX_CUDA_VRAM_BYTES);
+
+        spec.max_cuda_vram_bytes = MAX_CUDA_VRAM_BYTES + 1;
+        assert!(store
+            .create_source_continuation_training_job_for_acquisition(
+                &acquisition_job_id,
+                &lease_token,
+                &catalog_sha256,
+                gap_event_id,
+                &gap_checksum,
+                spec,
+                splits,
+            )
+            .is_err());
     }
 }

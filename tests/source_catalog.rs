@@ -366,7 +366,10 @@ fn queued_gap_acquisition_is_consumed_by_the_durable_worker() {
         .unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].state, "failed");
-    assert_eq!(jobs[0].error.as_deref(), Some("acquisition.failed"));
+    assert_eq!(
+        jobs[0].error.as_deref(),
+        Some("acquisition.catalog_invalid")
+    );
     assert!(!std::path::Path::new(&jobs[0].output_bundle).exists());
     assert!(f.store.candidates().unwrap().is_empty());
 }
@@ -456,6 +459,7 @@ fn discovery_bound_cli_queue_persists_exact_gap_after_explicit_approval() {
         content_snapshots: Vec::new(),
         content_request_count: 0,
         source_content_bytes: 0,
+        skipped_snapshot_count: 0,
         task_id: Some(f.task.clone()),
         gap_event_id: Some(gap.gap_event_id),
         gap_checksum: Some(gap.gap_checksum.clone()),

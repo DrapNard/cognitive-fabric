@@ -37,12 +37,14 @@ pin those exact bytes:
 
 For a current recorded capability gap, `evolution discover-gap TASK_ID
 CAPABILITY --license MIT --output gap-discovery.json` also fetches bounded README
-and license previews from GitHub at each repository's immutable commit. It writes
-their content and exact hashes into the private draft, and rechecks that the same
-gap remains current after the fetch. The previews are untrusted evidence: they do
-not index memory, approve a license, create an acquisition catalog, or enqueue
-training. The curator still validates provenance, license coverage, source
-selection and repository-family splits.
+and license previews from GitHub at each repository's immutable commit (up to
+three snapshots, skipping individual HTTP/size failures while failing closed on
+integrity errors). It writes their content, `readme_path`, query-less
+`raw_readme_url`, and exact hashes into the private draft, and rechecks that the
+same gap remains current after the fetch. The previews are untrusted evidence:
+they do not index memory, approve a license, create an acquisition catalog, or
+enqueue training. The curator still validates provenance, license coverage,
+source selection and repository-family splits.
 
 ```bash
 cogfabric evolution propose-public-catalog \
@@ -51,12 +53,14 @@ cogfabric evolution propose-public-catalog \
   --output catalog-proposal.json
 ```
 
-The proposal is a distinct schema and cannot be consumed as a catalog. Select
-repositories, then supply a fetchable content URL, exact content SHA-256,
-source/license provenance, repository-family identity, priority and one of the
-`reference`, `validation` or `test` splits for each selected source. The SPDX
-label returned by GitHub is informational; it does not attest the content's
-license.
+The proposal is a distinct schema and cannot be consumed as a catalog. For
+snapshot-backed suggestions, `propose-public-catalog` pre-populates factual
+hints (`id`, `url`, `sha256`, `source`, `repository_family_id`) while keeping
+`selected: false`, `license: null`, `split: null`, and all authority flags
+`false`. Select repositories, review and supply `license` provenance, priority,
+and one of the `reference`, `validation` or `test` splits for each selected
+source. The SPDX label returned by GitHub is informational; it does not attest
+the content's license.
 
 Finalize only after reviewing the completed proposal. The command rechecks both
 the original discovery draft and edited proposal hashes and their metadata
@@ -140,7 +144,10 @@ cogfabric serve \
 
 To assemble curated episodes too, add the operator-pinned assembler executable,
 its SHA-256, the reviewed training-template path and SHA-256, plus
-`--evolution-approve-episode-assembly`. The service cancels the worker when it
+`--evolution-approve-episode-assembly`. Optional
+`--source-pretrain-profile` / `--evolution-source-pretrain-profile` (with exact
+`--*-sha256`) can configure dimensions, bounds, and CUDA execution for
+auto-enqueued `source-pretrain` jobs. The service cancels the worker when it
 shuts down; the existing supervised child runner and durable job recovery remain
 responsible for interrupted work. This is a host-configured worker lifecycle,
 not an autonomous Arche scheduling policy or a learned competence claim.

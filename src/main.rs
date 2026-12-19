@@ -120,6 +120,7 @@ fn recent_unfulfilled_gap_for_capability(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_episode_assembler_once(
     store: &Store,
     cfg: &Config,
@@ -237,6 +238,24 @@ fn run_episode_assembler_once(
     );
     let report: Value = serde_json::from_slice(&output.stdout)
         .context("Episode assembler returned invalid JSON report")?;
+    handle_episode_assembler_report(
+        store,
+        &gap_pin,
+        report,
+        binary_sha256,
+        template_sha256,
+        output.elapsed.as_millis(),
+    )
+}
+
+fn handle_episode_assembler_report(
+    store: &Store,
+    gap_pin: &cogfabric::gaps::CapabilityGapPin,
+    report: Value,
+    binary_sha256: &str,
+    template_sha256: &str,
+    elapsed_ms: u128,
+) -> Result<Value> {
     ensure!(
         report
             .get("local_dataset_files_written")
@@ -264,10 +283,6 @@ fn run_episode_assembler_once(
                 .context("Queued episode assembly omitted its durable job id")?;
             let job = store.training_job(job_id)?;
             ensure!(
-                job.state == store::training_jobs::TrainingJobState::Queued,
-                "Episode assembly job did not remain queued for the explicit training worker"
-            );
-            ensure!(
                 matches!(
                     job.spec.trainer_config.as_ref(),
                     Some(store::training_jobs::TrainingJobConfig::JointDeveloperEpisodes { .. })
@@ -280,6 +295,31 @@ fn run_episode_assembler_once(
                     && store::sha256(&splits.validation) == job.spec.validation_split_sha256
                     && store::sha256(&splits.test) == job.spec.test_split_sha256,
                 "Durable episode split snapshots do not match the queued job pins"
+            );
+            if matches!(
+                job.state,
+                store::training_jobs::TrainingJobState::Completed
+                    | store::training_jobs::TrainingJobState::Failed
+                    | store::training_jobs::TrainingJobState::Cancelled
+            ) {
+                return Ok(json!({
+                    "status": "idle",
+                    "reason": "existing_terminal_job_for_unchanged_episode_cohort",
+                    "existing_job_id": job.id,
+                    "report": report,
+                    "gap_binding": Value::Null,
+                    "binary_sha256": binary_sha256,
+                    "template_sha256": template_sha256,
+                    "elapsed_ms": elapsed_ms,
+                    "permissions_granted": false,
+                    "candidate_created": false,
+                    "model_promoted": false,
+                    "training_started": false,
+                }));
+            }
+            ensure!(
+                job.state == store::training_jobs::TrainingJobState::Queued,
+                "Episode assembly job did not remain queued for the explicit training worker"
             );
             let current = cogfabric::gaps::prepare_for_evolution(
                 store,
@@ -328,12 +368,13 @@ fn run_episode_assembler_once(
         "gap_binding": gap_binding,
         "binary_sha256": binary_sha256,
         "template_sha256": template_sha256,
-        "elapsed_ms": output.elapsed.as_millis(),
+        "elapsed_ms": elapsed_ms,
         "permissions_granted": false,
         "training_started": false
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_joint_developer_candidate_evaluation_once(
     store: &Store,
     cfg: &Config,
@@ -2300,6 +2341,19 @@ enum Command {
             requires = "continuous_evolution"
         )]
         evolution_auto_training_profile_sha256: Option<String>,
+        /// Optional operator-pinned SourceContinuation pretraining profile.
+        #[arg(
+            long,
+            requires = "continuous_evolution",
+            requires = "evolution_source_pretrain_profile_sha256"
+        )]
+        evolution_source_pretrain_profile: Option<PathBuf>,
+        #[arg(
+            long,
+            requires = "evolution_source_pretrain_profile",
+            requires = "continuous_evolution"
+        )]
+        evolution_source_pretrain_profile_sha256: Option<String>,
         #[arg(
             long,
             requires = "continuous_evolution",
@@ -2659,6 +2713,7 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum EvolutionAction {
     /// Search GitHub's fixed public repository API and write an untrusted
     /// suggestion draft. This never approves or queues source acquisition.
@@ -2779,6 +2834,11 @@ enum EvolutionAction {
         /// Maximum recent gap events inspected per scan (1..=256).
         #[arg(long, default_value_t = 64)]
         scan_limit: usize,
+        /// Optional operator-pinned SourceContinuation pretraining profile.
+        #[arg(long, requires = "source_pretrain_profile_sha256")]
+        source_pretrain_profile: Option<PathBuf>,
+        #[arg(long, requires = "source_pretrain_profile")]
+        source_pretrain_profile_sha256: Option<String>,
     },
     /// Run approved acquisition and training workers concurrently while inference is served.
     ContinuousWorker {
@@ -2820,6 +2880,11 @@ enum EvolutionAction {
         auto_training_profile: Option<PathBuf>,
         #[arg(long, requires = "auto_training_profile")]
         auto_training_profile_sha256: Option<String>,
+        /// Optional operator-pinned SourceContinuation pretraining profile.
+        #[arg(long, requires = "source_pretrain_profile_sha256")]
+        source_pretrain_profile: Option<PathBuf>,
+        #[arg(long, requires = "source_pretrain_profile")]
+        source_pretrain_profile_sha256: Option<String>,
         /// Automatically compare one inactive developer candidate against this exact baseline.
         #[arg(
             long,
@@ -4097,6 +4162,9 @@ async fn validate_training_runner_descriptor(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
+        command.env("LD_LIBRARY_PATH", ld_library_path);
+    }
     command.process_group(0);
     cogfabric::process_limits::apply(
         &mut command,
@@ -7354,6 +7422,7 @@ fn joint_checkpoint_step(
         dimensions,
         execution,
         parent_candidates,
+        pretraining_parent,
     ) = match job.spec.trainer_config.as_ref() {
         Some(TrainingJobConfig::JointDeveloperEpisodes {
             learning_rate_micros,
@@ -7364,6 +7433,7 @@ fn joint_checkpoint_step(
             dimensions,
             execution,
             parent_candidates,
+            pretraining_parent,
             ..
         }) => (
             "joint",
@@ -7375,10 +7445,12 @@ fn joint_checkpoint_step(
             dimensions,
             execution.clone(),
             parent_candidates.as_slice(),
+            pretraining_parent.as_ref(),
         ),
         Some(TrainingJobConfig::SourceContinuation {
             learning_rate_micros,
             dimensions,
+            execution,
             ..
         }) => (
             "source_pretrain",
@@ -7388,12 +7460,79 @@ fn joint_checkpoint_step(
             262_144,
             65_536,
             dimensions,
-            Default::default(),
+            execution.clone(),
             &[] as &[NativeModelParentPin],
+            None,
         ),
         _ => anyhow::bail!("Training job is not a developer model training profile"),
     };
     execution.validate(job.spec.max_cuda_vram_bytes)?;
+    let format_version = header
+        .get("format_version")
+        .and_then(Value::as_u64)
+        .context("Joint developer checkpoint is missing format_version")?;
+    anyhow::ensure!(
+        match format_version {
+            2 => {
+                !source_pretraining && !execution.dynamic_loss_scale && pretraining_parent.is_none()
+            }
+            3 => true,
+            _ => false,
+        },
+        "Joint developer checkpoint format version is incompatible with this job"
+    );
+    if format_version == 3 {
+        anyhow::ensure!(
+            header.get("dynamic_loss_scale").and_then(Value::as_bool)
+                == Some(execution.dynamic_loss_scale),
+            "Joint developer checkpoint dynamic_loss_scale does not match the job"
+        );
+        if execution.dynamic_loss_scale {
+            anyhow::ensure!(
+                header.get("min_loss_scale_bits").and_then(Value::as_u64)
+                    == Some(u64::from(execution.min_loss_scale().to_bits()))
+                    && header.get("max_loss_scale_bits").and_then(Value::as_u64)
+                        == Some(u64::from(execution.max_loss_scale().to_bits()))
+                    && header
+                        .get("loss_scale_growth_interval")
+                        .and_then(Value::as_u64)
+                        == Some(u64::from(execution.loss_scale_growth_interval)),
+                "Joint developer checkpoint dynamic loss-scale bounds do not match the job"
+            );
+            let current_bits = header
+                .get("current_loss_scale_bits")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+                .context("Dynamic loss-scale checkpoint is missing current_loss_scale_bits")?;
+            let current_scale = f32::from_bits(current_bits);
+            anyhow::ensure!(
+                current_scale.is_finite()
+                    && (execution.min_loss_scale()..=execution.max_loss_scale())
+                        .contains(&current_scale),
+                "Dynamic loss-scale checkpoint current scale is out of bounds"
+            );
+            let good_steps = header
+                .get("loss_scale_good_steps")
+                .and_then(Value::as_u64)
+                .context("Dynamic loss-scale checkpoint is missing loss_scale_good_steps")?;
+            usize::try_from(good_steps)
+                .context("Dynamic loss-scale checkpoint loss_scale_good_steps exceeds usize")?;
+        } else {
+            anyhow::ensure!(
+                header.get("min_loss_scale_bits").is_none_or(Value::is_null)
+                    && header.get("max_loss_scale_bits").is_none_or(Value::is_null)
+                    && header
+                        .get("loss_scale_growth_interval")
+                        .is_none_or(Value::is_null)
+                    && header.get("current_loss_scale_bits").is_none_or(|value| {
+                        value.is_null()
+                            || value.as_u64() == Some(u64::from(execution.loss_scale().to_bits()))
+                    })
+                    && header.get("loss_scale_good_steps").and_then(Value::as_u64) == Some(0),
+                "Static loss-scale checkpoint contains unexpected dynamic loss-scale state"
+            );
+        }
+    }
     let expected_device = match execution.device {
         JointDeveloperDevice::Cpu => "cpu",
         JointDeveloperDevice::Cuda => "cuda",
@@ -7406,6 +7545,12 @@ fn joint_checkpoint_step(
         Some(parent) => header.get("parent_candidate_pin") == Some(&serde_json::to_value(parent)?),
         None => header
             .get("parent_candidate_pin")
+            .is_none_or(Value::is_null),
+    };
+    let pretraining_checkpoint_matches = match pretraining_parent {
+        Some(pin) => header.get("pretraining_parent_pin") == Some(&serde_json::to_value(pin)?),
+        None => header
+            .get("pretraining_parent_pin")
             .is_none_or(Value::is_null),
     };
     anyhow::ensure!(
@@ -7438,7 +7583,7 @@ fn joint_checkpoint_step(
                 == Some(u64::from(execution.loss_scale().to_bits()))
             && header.get("seed").and_then(Value::as_u64) == Some(job.spec.seed)
             && header.get("learning_rate_bits").and_then(Value::as_u64)
-                == Some(f64::from(learning_rate_micros) / 1_000_000.0).map(f64::to_bits)
+                == Some((f64::from(learning_rate_micros) / 1_000_000.0).to_bits())
             && header.get("gradient_accumulation").and_then(Value::as_u64)
                 == Some(gradient_accumulation)
             && header.get("micro_batch_size").and_then(Value::as_u64) == Some(micro_batch_size)
@@ -7451,7 +7596,8 @@ fn joint_checkpoint_step(
                 .and_then(Value::as_u64)
                 == Some(max_episode_target_bytes)
             && header.get("config") == Some(&serde_json::to_value(dimensions)?)
-            && parent_checkpoint_matches,
+            && parent_checkpoint_matches
+            && pretraining_checkpoint_matches,
         "Joint developer checkpoint does not match the immutable job pins"
     );
     let step = header
@@ -7533,7 +7679,56 @@ fn developer_execution_arguments(
     if settings.activation_checkpointing {
         args.push("--activation-checkpointing".into());
     }
+    if settings.dynamic_loss_scale {
+        args.push("--dynamic-loss-scale".into());
+        args.push("--min-loss-scale".into());
+        args.push(format!("{:.3}", settings.min_loss_scale()));
+        args.push("--max-loss-scale".into());
+        args.push(format!("{:.3}", settings.max_loss_scale()));
+        args.push("--loss-scale-growth-interval".into());
+        args.push(settings.loss_scale_growth_interval.to_string());
+    }
     Ok(args)
+}
+
+fn configure_developer_training_child_env_and_limits(
+    command: &mut tokio::process::Command,
+    device: cogfabric::store::training_jobs::JointDeveloperDevice,
+    max_wall_seconds: u32,
+) -> Result<()> {
+    command
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command.process_group(0);
+    match device {
+        cogfabric::store::training_jobs::JointDeveloperDevice::Cpu => {
+            cogfabric::process_limits::apply(
+                command,
+                Some(cogfabric::process_limits::Limits {
+                    address_space_bytes: 4 * 1024 * 1024 * 1024,
+                    cpu_seconds: u64::from(max_wall_seconds.min(3600)),
+                }),
+            )?;
+        }
+        cogfabric::store::training_jobs::JointDeveloperDevice::Cuda => {
+            for var in [
+                "CUDA_VISIBLE_DEVICES",
+                "PATH",
+                "LD_LIBRARY_PATH",
+                "CUDA_CACHE_PATH",
+                "TMPDIR",
+            ] {
+                if let Some(value) = std::env::var_os(var) {
+                    command.env(var, value);
+                }
+            }
+            cogfabric::process_limits::apply_cpu_and_no_core(command, u64::from(max_wall_seconds))?;
+        }
+    }
+    Ok(())
 }
 
 fn write_private_training_input(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -7587,6 +7782,7 @@ async fn execute_developer_model_training_job(
         dimensions,
         execution,
         parent_candidates,
+        pretraining_parent,
     ) = match job.spec.trainer_config.as_ref() {
         Some(TrainingJobConfig::JointDeveloperEpisodes {
             train_episodes,
@@ -7600,6 +7796,7 @@ async fn execute_developer_model_training_job(
             dimensions,
             execution,
             parent_candidates,
+            pretraining_parent,
             ..
         }) => (
             false,
@@ -7614,6 +7811,7 @@ async fn execute_developer_model_training_job(
             dimensions,
             execution.clone(),
             parent_candidates.as_slice(),
+            pretraining_parent.as_ref(),
         ),
         Some(TrainingJobConfig::SourceContinuation {
             train_examples,
@@ -7621,6 +7819,7 @@ async fn execute_developer_model_training_job(
             test_examples,
             learning_rate_micros,
             dimensions,
+            execution,
         }) => (
             true,
             *train_examples,
@@ -7632,8 +7831,9 @@ async fn execute_developer_model_training_job(
             1,
             1,
             dimensions,
-            Default::default(),
+            execution.clone(),
             &[] as &[NativeModelParentPin],
+            None,
         ),
         _ => anyhow::bail!("Training job is not a supported developer model profile"),
     };
@@ -7775,6 +7975,32 @@ async fn execute_developer_model_training_job(
         } else {
             None
         };
+    let pretraining_artifact_path =
+        if let Some(pin) = pretraining_parent.filter(|_| parent_artifact_needed) {
+            let parent_job = store.training_job(&pin.job_id)?;
+            let Some(TrainingJobConfig::SourceContinuation {
+                dimensions: parent_dimensions,
+                ..
+            }) = parent_job.spec.trainer_config.as_ref()
+            else {
+                anyhow::bail!("Pinned pretraining parent is not a source continuation job");
+            };
+            anyhow::ensure!(
+                parent_job.spec.architecture_id == job.spec.architecture_id
+                    && parent_job.spec.architecture_revision == job.spec.architecture_revision
+                    && parent_job.spec.trainer_id == job.spec.trainer_id
+                    && parent_job.spec.trainer_revision == job.spec.trainer_revision
+                    && parent_dimensions == dimensions,
+                "Pinned pretraining parent does not match the child job dimensions or contract"
+            );
+            let artifact = store
+                .read_completed_pretraining_artifact(pin, &cfg.home.join("training-artifacts"))?;
+            let path = run_directory.join("pretraining-parent.artifact");
+            write_private_training_input(&path, &artifact)?;
+            Some(path)
+        } else {
+            None
+        };
     let checkpoint_root = cfg.home.join("training-checkpoints");
     let resume_checkpoint = if matches!(
         job.state,
@@ -7905,23 +8131,28 @@ async fn execute_developer_model_training_job(
             &parent.artifact_sha256,
         ]);
     }
+    if let Some(pin) = pretraining_parent {
+        if let Some(artifact_path) = pretraining_artifact_path.as_ref() {
+            command.args([
+                "--init-pretraining-artifact",
+                training_path_arg(artifact_path)?,
+            ]);
+        }
+        command.args([
+            "--pretraining-job-id",
+            &pin.job_id,
+            "--pretraining-artifact-sha256",
+            &pin.artifact_sha256,
+        ]);
+    }
     if resume_checkpoint.is_some() {
         command.arg("--resume");
     }
-    command
-        .current_dir(&run_directory)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    command.process_group(0);
-    cogfabric::process_limits::apply(
+    command.current_dir(&run_directory);
+    configure_developer_training_child_env_and_limits(
         &mut command,
-        Some(cogfabric::process_limits::Limits {
-            address_space_bytes: 4 * 1024 * 1024 * 1024,
-            cpu_seconds: u64::from(job.spec.max_wall_seconds.min(3600)),
-        }),
+        execution.device,
+        job.spec.max_wall_seconds,
     )?;
     let running = if job.state == TrainingJobState::Interrupted || resume_checkpoint.is_some() {
         store.resume_training_job_with_runner(
@@ -8064,140 +8295,18 @@ async fn execute_developer_model_training_job(
             MAX_CHECKPOINT_BYTES,
         )?;
         let artifact_sha256 = format!("{:x}", Sha256::digest(&artifact_bytes));
-        let number = |name: &str| -> Result<u64> {
-            report
-                .get(name)
-                .and_then(Value::as_u64)
-                .ok_or_else(|| anyhow!("Joint developer report is missing integer field {name}"))
-        };
-        let count_fields = if source_pretraining {
-            [
-                "train_source_examples",
-                "validation_source_examples",
-                "test_source_examples",
-            ]
-        } else {
-            ["train_episodes", "validation_episodes", "test_episodes"]
-        };
-        let dataset_objective = if source_pretraining {
-            "source-continuation/v1"
-        } else {
-            cogfabric_jev_model::joint_developer::JOINT_TRAINING_OBJECTIVE
-        };
-        use cogfabric::store::training_jobs::{JointDeveloperDevice, JointDeveloperPrecision};
-        let expected_device = match execution.device {
-            JointDeveloperDevice::Cpu => "cpu",
-            JointDeveloperDevice::Cuda => "cuda",
-        };
-        let expected_precision = match execution.precision {
-            JointDeveloperPrecision::F32 => "f32",
-            JointDeveloperPrecision::F16Mixed => "f16_mixed",
-        };
-        let expected_loss_scale = match execution.precision {
-            JointDeveloperPrecision::F32 => None,
-            JointDeveloperPrecision::F16Mixed => Some(execution.loss_scale()),
-        };
-        let gpu_report_matches = match execution.device {
-            JointDeveloperDevice::Cpu => report.get("gpu_memory").is_some_and(Value::is_null),
-            JointDeveloperDevice::Cuda => report.get("gpu_memory").is_some_and(|gpu| {
-                gpu.get("gpu_index").and_then(Value::as_u64) == Some(u64::from(execution.gpu_index))
-                    && gpu.get("max_used_mib").and_then(Value::as_u64)
-                        == Some(execution.max_vram_mib)
-                    && gpu
-                        .get("peak_used_mib")
-                        .and_then(Value::as_u64)
-                        .is_some_and(|peak| peak <= execution.max_vram_mib)
-            }),
-        };
-        anyhow::ensure!(
-            report.get("trainer_revision").and_then(Value::as_str)
-                == Some(job.spec.trainer_revision.as_str())
-                && report.get("device").and_then(Value::as_str) == Some(expected_device)
-                && report.get("precision").and_then(Value::as_str) == Some(expected_precision)
-                && report
-                    .get("activation_checkpointing")
-                    .and_then(Value::as_bool)
-                    == Some(execution.activation_checkpointing)
-                && report.get("loss_scale").and_then(Value::as_f64)
-                    == expected_loss_scale.map(f64::from)
-                && gpu_report_matches
-                && report.get("stage").and_then(Value::as_str)
-                    == Some(if source_pretraining {
-                        "source_pretrain"
-                    } else {
-                        "joint"
-                    })
-                && report.get("dataset_objective").and_then(Value::as_str)
-                    == Some(dataset_objective)
-                && number(count_fields[0])? == u64::from(train_examples)
-                && number(count_fields[1])? == u64::from(validation_examples)
-                && number(count_fields[2])? == u64::from(test_examples)
-                && report.get("train_dataset_sha256").and_then(Value::as_str)
-                    == Some(job.spec.train_split_sha256.as_str())
-                && report
-                    .get("validation_dataset_sha256")
-                    .and_then(Value::as_str)
-                    == Some(job.spec.validation_split_sha256.as_str())
-                && report.get("test_dataset_sha256").and_then(Value::as_str)
-                    == Some(job.spec.test_split_sha256.as_str())
-                && report.get("model_artifact").and_then(Value::as_str)
-                    == Some("joint-developer-model.cgf")
-                && report.get("model_artifact_sha256").and_then(Value::as_str)
-                    == Some(artifact_sha256.as_str())
-                && number("optimizer_updates")? == u64::from(job.spec.max_updates)
-                && report.get("evaluator_id").and_then(Value::as_str)
-                    == Some("joint_developer.same_runner_held_out.v1")
-                && report.get("evaluator_independent").and_then(Value::as_bool) == Some(false)
-                && report
-                    .get("learned_competence_claimed")
-                    .and_then(Value::as_bool)
-                    == Some(false)
-                && report.get("held_out_examples").and_then(Value::as_u64)
-                    == Some(u64::from(test_examples))
-                && report.get("metric_name").and_then(Value::as_str) == Some("test_loss")
-                && report.get("trainer_sha256").and_then(Value::as_str)
-                    == Some(runner.sha256.as_str())
-                && (!source_pretraining
-                    || report
-                        .get("verified_agent_labels_present")
-                        .and_then(Value::as_bool)
-                        == Some(false)),
-            "Developer training report does not match the pinned dataset and objective"
-        );
-        let dataset_identity = report
-            .get("dataset_identity")
-            .context("Joint developer report has no dataset identity")?;
-        anyhow::ensure!(
-            dataset_identity.get("role").and_then(Value::as_str)
-                == Some(if source_pretraining {
-                    "pretraining"
-                } else {
-                    "expert"
-                })
-                && dataset_identity.get("seed").and_then(Value::as_u64) == Some(job.spec.seed)
-                && dataset_identity
-                    .get("dataset_sha256")
-                    .and_then(Value::as_str)
-                    == Some(job.spec.dataset_sha256.as_str())
-                && dataset_identity
-                    .get("train_split_sha256")
-                    .and_then(Value::as_str)
-                    == Some(job.spec.train_split_sha256.as_str())
-                && dataset_identity
-                    .get("validation_split_sha256")
-                    .and_then(Value::as_str)
-                    == Some(job.spec.validation_split_sha256.as_str())
-                && dataset_identity
-                    .get("test_split_sha256")
-                    .and_then(Value::as_str)
-                    == Some(job.spec.test_split_sha256.as_str()),
-            "Joint developer report dataset pins do not match the job"
-        );
-        let metric_value = report
-            .get("metric_value")
-            .and_then(Value::as_f64)
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .context("Joint developer report has an invalid held-out loss")?;
+        let metric_value = validate_developer_training_report(
+            &report,
+            &job,
+            &runner.sha256,
+            source_pretraining,
+            train_examples,
+            validation_examples,
+            test_examples,
+            &execution,
+            pretraining_parent,
+            &artifact_sha256,
+        )?;
         let loaded = cogfabric_jev_model::joint_developer::load_artifact(
             &artifact_bytes,
             &cogfabric_jev_model::cpu_device(),
@@ -8256,15 +8365,199 @@ async fn execute_developer_model_training_job(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn validate_developer_training_report(
+    report: &Value,
+    job: &cogfabric::store::training_jobs::TrainingJob,
+    runner_sha256: &str,
+    source_pretraining: bool,
+    train_examples: u32,
+    validation_examples: u32,
+    test_examples: u32,
+    execution: &cogfabric::store::training_jobs::JointDeveloperExecutionSettings,
+    pretraining_parent: Option<&cogfabric::store::training_jobs::PretrainingJobPin>,
+    artifact_sha256: &str,
+) -> Result<f64> {
+    use cogfabric::store::training_jobs::{JointDeveloperDevice, JointDeveloperPrecision};
+
+    let number = |name: &str| -> Result<u64> {
+        report
+            .get(name)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("Joint developer report is missing integer field {name}"))
+    };
+    let count_fields = if source_pretraining {
+        [
+            "train_source_examples",
+            "validation_source_examples",
+            "test_source_examples",
+        ]
+    } else {
+        ["train_episodes", "validation_episodes", "test_episodes"]
+    };
+    let dataset_objective = if source_pretraining {
+        "source-continuation/v1"
+    } else {
+        cogfabric_jev_model::joint_developer::JOINT_TRAINING_OBJECTIVE
+    };
+    let expected_device = match execution.device {
+        JointDeveloperDevice::Cpu => "cpu",
+        JointDeveloperDevice::Cuda => "cuda",
+    };
+    let expected_precision = match execution.precision {
+        JointDeveloperPrecision::F32 => "f32",
+        JointDeveloperPrecision::F16Mixed => "f16_mixed",
+    };
+    let loss_scale_matches = match execution.precision {
+        JointDeveloperPrecision::F32 => report.get("loss_scale").is_some_and(Value::is_null),
+        JointDeveloperPrecision::F16Mixed => report
+            .get("loss_scale")
+            .and_then(Value::as_f64)
+            .is_some_and(|val| (val as f32).to_bits() == execution.loss_scale().to_bits()),
+    };
+    let final_loss_scale_matches = match execution.precision {
+        JointDeveloperPrecision::F32 => report.get("final_loss_scale").is_some_and(Value::is_null),
+        JointDeveloperPrecision::F16Mixed => report
+            .get("final_loss_scale")
+            .and_then(Value::as_f64)
+            .is_some_and(|val| {
+                let final_scale = val as f32;
+                if execution.dynamic_loss_scale {
+                    final_scale.is_finite()
+                        && (execution.min_loss_scale()..=execution.max_loss_scale())
+                            .contains(&final_scale)
+                } else {
+                    final_scale.to_bits() == execution.loss_scale().to_bits()
+                }
+            }),
+    };
+    let backoffs = number("loss_scale_backoffs")?;
+    let growths = number("loss_scale_growths")?;
+    anyhow::ensure!(
+        execution.dynamic_loss_scale || (backoffs == 0 && growths == 0),
+        "Static loss-scale training must report zero loss-scale backoffs and growths"
+    );
+    let pretraining_pin_matches = match pretraining_parent {
+        Some(pin) => report.get("pretraining_parent_pin") == Some(&serde_json::to_value(pin)?),
+        None => report
+            .get("pretraining_parent_pin")
+            .is_none_or(Value::is_null),
+    };
+    let gpu_report_matches = match execution.device {
+        JointDeveloperDevice::Cpu => report.get("gpu_memory").is_some_and(Value::is_null),
+        JointDeveloperDevice::Cuda => report.get("gpu_memory").is_some_and(|gpu| {
+            gpu.get("gpu_index").and_then(Value::as_u64) == Some(u64::from(execution.gpu_index))
+                && gpu.get("max_used_mib").and_then(Value::as_u64) == Some(execution.max_vram_mib)
+                && gpu
+                    .get("peak_used_mib")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|peak| peak <= execution.max_vram_mib)
+        }),
+    };
+    anyhow::ensure!(
+        report.get("trainer_revision").and_then(Value::as_str)
+            == Some(job.spec.trainer_revision.as_str())
+            && report.get("device").and_then(Value::as_str) == Some(expected_device)
+            && report.get("precision").and_then(Value::as_str) == Some(expected_precision)
+            && report
+                .get("activation_checkpointing")
+                .and_then(Value::as_bool)
+                == Some(execution.activation_checkpointing)
+            && loss_scale_matches
+            && report.get("dynamic_loss_scale").and_then(Value::as_bool)
+                == Some(execution.dynamic_loss_scale)
+            && final_loss_scale_matches
+            && pretraining_pin_matches
+            && gpu_report_matches
+            && report.get("stage").and_then(Value::as_str)
+                == Some(if source_pretraining {
+                    "source_pretrain"
+                } else {
+                    "joint"
+                })
+            && report.get("dataset_objective").and_then(Value::as_str) == Some(dataset_objective)
+            && number(count_fields[0])? == u64::from(train_examples)
+            && number(count_fields[1])? == u64::from(validation_examples)
+            && number(count_fields[2])? == u64::from(test_examples)
+            && report.get("train_dataset_sha256").and_then(Value::as_str)
+                == Some(job.spec.train_split_sha256.as_str())
+            && report
+                .get("validation_dataset_sha256")
+                .and_then(Value::as_str)
+                == Some(job.spec.validation_split_sha256.as_str())
+            && report.get("test_dataset_sha256").and_then(Value::as_str)
+                == Some(job.spec.test_split_sha256.as_str())
+            && report.get("model_artifact").and_then(Value::as_str)
+                == Some("joint-developer-model.cgf")
+            && report.get("model_artifact_sha256").and_then(Value::as_str) == Some(artifact_sha256)
+            && number("optimizer_updates")? == u64::from(job.spec.max_updates)
+            && report.get("evaluator_id").and_then(Value::as_str)
+                == Some("joint_developer.same_runner_held_out.v1")
+            && report.get("evaluator_independent").and_then(Value::as_bool) == Some(false)
+            && report
+                .get("learned_competence_claimed")
+                .and_then(Value::as_bool)
+                == Some(false)
+            && report.get("held_out_examples").and_then(Value::as_u64)
+                == Some(u64::from(test_examples))
+            && report.get("metric_name").and_then(Value::as_str) == Some("test_loss")
+            && report.get("trainer_sha256").and_then(Value::as_str) == Some(runner_sha256)
+            && (!source_pretraining
+                || report
+                    .get("verified_agent_labels_present")
+                    .and_then(Value::as_bool)
+                    == Some(false)),
+        "Developer training report does not match the pinned dataset and objective"
+    );
+    let dataset_identity = report
+        .get("dataset_identity")
+        .context("Joint developer report has no dataset identity")?;
+    anyhow::ensure!(
+        dataset_identity.get("role").and_then(Value::as_str)
+            == Some(if source_pretraining {
+                "pretraining"
+            } else {
+                "expert"
+            })
+            && dataset_identity.get("seed").and_then(Value::as_u64) == Some(job.spec.seed)
+            && dataset_identity
+                .get("dataset_sha256")
+                .and_then(Value::as_str)
+                == Some(job.spec.dataset_sha256.as_str())
+            && dataset_identity
+                .get("train_split_sha256")
+                .and_then(Value::as_str)
+                == Some(job.spec.train_split_sha256.as_str())
+            && dataset_identity
+                .get("validation_split_sha256")
+                .and_then(Value::as_str)
+                == Some(job.spec.validation_split_sha256.as_str())
+            && dataset_identity
+                .get("test_split_sha256")
+                .and_then(Value::as_str)
+                == Some(job.spec.test_split_sha256.as_str()),
+        "Joint developer report dataset pins do not match the job"
+    );
+    report
+        .get("metric_value")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .context("Joint developer report has an invalid held-out loss")
+}
+
 #[cfg(test)]
 mod joint_developer_training_job_tests {
-    use super::{developer_execution_arguments, joint_checkpoint_step};
+    use super::{
+        configure_developer_training_child_env_and_limits, developer_execution_arguments,
+        joint_checkpoint_step, validate_developer_training_report,
+    };
     use cogfabric::store::native_candidates::NativeModelParentPin;
     use cogfabric::store::training_jobs::{
         joint_developer_parameter_count, JointDeveloperDevice, JointDeveloperExecutionSettings,
-        JointDeveloperPrecision, TrainingJob, TrainingJobConfig, TrainingJobSpec, TrainingJobState,
-        JOINT_DEVELOPER_ARCHITECTURE_ID, JOINT_DEVELOPER_ARCHITECTURE_REVISION,
-        JOINT_DEVELOPER_TRAINER_ID, JOINT_DEVELOPER_TRAINER_REVISION,
+        JointDeveloperPrecision, PretrainingJobPin, TrainingJob, TrainingJobConfig,
+        TrainingJobSpec, TrainingJobState, JOINT_DEVELOPER_ARCHITECTURE_ID,
+        JOINT_DEVELOPER_ARCHITECTURE_REVISION, JOINT_DEVELOPER_TRAINER_ID,
+        JOINT_DEVELOPER_TRAINER_REVISION, MAX_CUDA_VRAM_BYTES,
     };
     use cogfabric_jev_model::joint_developer::JointDeveloperDimensions;
     use serde_json::{json, Value};
@@ -8281,6 +8574,10 @@ mod joint_developer_training_job_tests {
         assert!(cpu
             .windows(2)
             .any(|pair| pair == ["--loss-scale", "128.000"]));
+        assert!(!cpu.contains(&"--dynamic-loss-scale".to_string()));
+        assert!(!cpu.contains(&"--min-loss-scale".to_string()));
+        assert!(!cpu.contains(&"--max-loss-scale".to_string()));
+        assert!(!cpu.contains(&"--loss-scale-growth-interval".to_string()));
 
         let cuda = JointDeveloperExecutionSettings {
             device: JointDeveloperDevice::Cuda,
@@ -8291,6 +8588,7 @@ mod joint_developer_training_job_tests {
             startup_reserve_mib: 1024,
             monitor_interval_seconds: 2,
             loss_scale_millis: 1000,
+            ..Default::default()
         };
         let args = developer_execution_arguments(&cuda, 4096 * 1024 * 1024).unwrap();
         assert!(args.windows(2).any(|pair| pair == ["--device", "cuda"]));
@@ -8302,7 +8600,38 @@ mod joint_developer_training_job_tests {
             .windows(2)
             .any(|pair| pair == ["--max-vram-mib", "4096"]));
         assert!(args.contains(&"--activation-checkpointing".to_string()));
+        assert!(!args.contains(&"--dynamic-loss-scale".to_string()));
         assert!(developer_execution_arguments(&cuda, 2048 * 1024 * 1024).is_err());
+
+        let dynamic_cuda = JointDeveloperExecutionSettings {
+            device: JointDeveloperDevice::Cuda,
+            precision: JointDeveloperPrecision::F16Mixed,
+            activation_checkpointing: true,
+            gpu_index: 0,
+            max_vram_mib: 8192,
+            startup_reserve_mib: 2048,
+            monitor_interval_seconds: 1,
+            loss_scale_millis: 128_000,
+            dynamic_loss_scale: true,
+            min_loss_scale_millis: 2_000,
+            max_loss_scale_millis: 32_768_000,
+            loss_scale_growth_interval: 250,
+        };
+        let dynamic_args =
+            developer_execution_arguments(&dynamic_cuda, MAX_CUDA_VRAM_BYTES).unwrap();
+        assert!(dynamic_args.contains(&"--dynamic-loss-scale".to_string()));
+        assert!(dynamic_args
+            .windows(2)
+            .any(|pair| pair == ["--loss-scale", "128.000"]));
+        assert!(dynamic_args
+            .windows(2)
+            .any(|pair| pair == ["--min-loss-scale", "2.000"]));
+        assert!(dynamic_args
+            .windows(2)
+            .any(|pair| pair == ["--max-loss-scale", "32768.000"]));
+        assert!(dynamic_args
+            .windows(2)
+            .any(|pair| pair == ["--loss-scale-growth-interval", "250"]));
     }
 
     fn job() -> TrainingJob {
@@ -8343,6 +8672,7 @@ mod joint_developer_training_job_tests {
                 dimensions,
                 execution: Default::default(),
                 parent_candidates: Vec::new(),
+                pretraining_parent: None,
             }),
             dataset_sha256: "d".repeat(64),
             train_split_sha256: "a".repeat(64),
@@ -8389,19 +8719,52 @@ mod joint_developer_training_job_tests {
             test_examples: 1,
             learning_rate_micros: 1_000,
             dimensions,
+            execution: Default::default(),
         });
         job.spec.max_updates = 1;
         job.spec.validate().unwrap();
         job
     }
 
+    fn dynamic_header_fields(
+        execution: &JointDeveloperExecutionSettings,
+        current_scale: Option<f32>,
+        good_steps: usize,
+    ) -> (
+        bool,
+        Option<u32>,
+        Option<u32>,
+        Option<u32>,
+        Option<u32>,
+        usize,
+    ) {
+        if execution.dynamic_loss_scale {
+            (
+                true,
+                Some(execution.min_loss_scale().to_bits()),
+                Some(execution.max_loss_scale().to_bits()),
+                Some(execution.loss_scale_growth_interval),
+                Some(current_scale.unwrap_or(execution.loss_scale()).to_bits()),
+                good_steps,
+            )
+        } else {
+            (false, None, None, None, None, 0)
+        }
+    }
+
     fn source_checkpoint(job: &TrainingJob, step: u32) -> Vec<u8> {
         let model = b"source-pretraining model parameters";
         let optimizer = b"source-pretraining Adam moments";
-        let dimensions = match job.spec.trainer_config.as_ref().unwrap() {
-            TrainingJobConfig::SourceContinuation { dimensions, .. } => dimensions,
+        let (dimensions, execution) = match job.spec.trainer_config.as_ref().unwrap() {
+            TrainingJobConfig::SourceContinuation {
+                dimensions,
+                execution,
+                ..
+            } => (dimensions, execution),
             _ => unreachable!(),
         };
+        let (dynamic, min_bits, max_bits, interval, current_bits, good_steps) =
+            dynamic_header_fields(execution, None, 0);
         let header = json!({
             "format_version":3,
             "trainer_revision":job.spec.trainer_revision,
@@ -8411,21 +8774,28 @@ mod joint_developer_training_job_tests {
             "test_sha256":job.spec.test_split_sha256,
             "config":dimensions,
             "stage":"source_pretrain",
-            "device":"cpu",
-            "precision":"f32",
-            "activation_checkpointing":false,
-            "gpu_index":0,
-            "max_vram_mib":8192,
-            "startup_reserve_mib":2048,
-            "monitor_interval_seconds":1,
+            "device":match execution.device { JointDeveloperDevice::Cpu => "cpu", JointDeveloperDevice::Cuda => "cuda" },
+            "precision":match execution.precision { JointDeveloperPrecision::F32 => "f32", JointDeveloperPrecision::F16Mixed => "f16_mixed" },
+            "activation_checkpointing":execution.activation_checkpointing,
+            "gpu_index":execution.gpu_index,
+            "max_vram_mib":execution.max_vram_mib,
+            "startup_reserve_mib":execution.startup_reserve_mib,
+            "monitor_interval_seconds":execution.monitor_interval_seconds,
             "seed":job.spec.seed,
             "learning_rate_bits":0.001f64.to_bits(),
-            "loss_scale_bits":128.0f32.to_bits(),
+            "loss_scale_bits":execution.loss_scale().to_bits(),
+            "dynamic_loss_scale":dynamic,
+            "min_loss_scale_bits":min_bits,
+            "max_loss_scale_bits":max_bits,
+            "loss_scale_growth_interval":interval,
+            "current_loss_scale_bits":current_bits,
+            "loss_scale_good_steps":good_steps,
             "gradient_accumulation":1,
             "micro_batch_size":1,
             "max_episode_context_bytes":262144,
             "max_episode_target_bytes":65536,
             "parent_candidate_pin":null,
+            "pretraining_parent_pin":null,
             "completed_updates":step,
             "model_sha256":cogfabric::store::sha256(model),
             "optimizer_sha256":cogfabric::store::sha256(optimizer),
@@ -8445,20 +8815,24 @@ mod joint_developer_training_job_tests {
     fn checkpoint(job: &TrainingJob, step: u32) -> Vec<u8> {
         let model = b"complete model parameters";
         let optimizer = b"complete Adam moments";
-        let (dimensions, execution) = match job.spec.trainer_config.as_ref().unwrap() {
-            TrainingJobConfig::JointDeveloperEpisodes {
-                dimensions,
-                execution,
-                ..
-            } => (dimensions, execution),
-            _ => unreachable!(),
-        };
-        let parent_candidate_pin = match job.spec.trainer_config.as_ref().unwrap() {
-            TrainingJobConfig::JointDeveloperEpisodes {
-                parent_candidates, ..
-            } => parent_candidates.first(),
-            _ => unreachable!(),
-        };
+        let (dimensions, execution, parent_candidate_pin, pretraining_parent_pin) =
+            match job.spec.trainer_config.as_ref().unwrap() {
+                TrainingJobConfig::JointDeveloperEpisodes {
+                    dimensions,
+                    execution,
+                    parent_candidates,
+                    pretraining_parent,
+                    ..
+                } => (
+                    dimensions,
+                    execution,
+                    parent_candidates.first(),
+                    pretraining_parent.as_ref(),
+                ),
+                _ => unreachable!(),
+            };
+        let (dynamic, min_bits, max_bits, interval, current_bits, good_steps) =
+            dynamic_header_fields(execution, None, 0);
         let header = json!({
             "format_version":3,
             "trainer_revision":job.spec.trainer_revision,
@@ -8478,11 +8852,18 @@ mod joint_developer_training_job_tests {
             "seed":job.spec.seed,
             "learning_rate_bits":0.001f64.to_bits(),
             "loss_scale_bits":execution.loss_scale().to_bits(),
+            "dynamic_loss_scale":dynamic,
+            "min_loss_scale_bits":min_bits,
+            "max_loss_scale_bits":max_bits,
+            "loss_scale_growth_interval":interval,
+            "current_loss_scale_bits":current_bits,
+            "loss_scale_good_steps":good_steps,
             "gradient_accumulation":1,
             "micro_batch_size":1,
             "max_episode_context_bytes":128,
             "max_episode_target_bytes":64,
             "parent_candidate_pin":parent_candidate_pin,
+            "pretraining_parent_pin":pretraining_parent_pin,
             "completed_updates":step,
             "model_sha256":cogfabric::store::sha256(model),
             "optimizer_sha256":cogfabric::store::sha256(optimizer),
@@ -8537,6 +8918,7 @@ mod joint_developer_training_job_tests {
             startup_reserve_mib: 1024,
             monitor_interval_seconds: 2,
             loss_scale_millis: 1000,
+            ..Default::default()
         };
         let bytes = checkpoint(&job, 1);
         assert_eq!(
@@ -8606,6 +8988,245 @@ mod joint_developer_training_job_tests {
             .remove("trainer_executable_sha256");
         let legacy_bytes = encode_checkpoint_header(&bytes, legacy);
         assert!(joint_checkpoint_step(&job, &"f".repeat(64), &legacy_bytes).is_err());
+    }
+
+    #[test]
+    fn cuda_source_continuation_dynamic_loss_scale_and_pretraining_pin_checkpoint_validation() {
+        let mut src_job = source_pretraining_job();
+        src_job.spec.max_cuda_vram_bytes = MAX_CUDA_VRAM_BYTES;
+        if let Some(TrainingJobConfig::SourceContinuation { execution, .. }) =
+            src_job.spec.trainer_config.as_mut()
+        {
+            *execution = JointDeveloperExecutionSettings {
+                device: JointDeveloperDevice::Cuda,
+                precision: JointDeveloperPrecision::F16Mixed,
+                activation_checkpointing: true,
+                gpu_index: 0,
+                max_vram_mib: 8192,
+                startup_reserve_mib: 2048,
+                monitor_interval_seconds: 1,
+                loss_scale_millis: 128_000,
+                dynamic_loss_scale: true,
+                min_loss_scale_millis: 2_000,
+                max_loss_scale_millis: 65_536_000,
+                loss_scale_growth_interval: 50,
+            };
+        }
+        src_job.spec.validate().unwrap();
+        let src_bytes = source_checkpoint(&src_job, 1);
+        assert_eq!(
+            joint_checkpoint_step(&src_job, &"f".repeat(64), &src_bytes).unwrap(),
+            1
+        );
+
+        let header_len = u32::from_be_bytes(src_bytes[8..12].try_into().unwrap()) as usize;
+        let base_header: Value = serde_json::from_slice(&src_bytes[12..12 + header_len]).unwrap();
+
+        let mut in_bounds = base_header.clone();
+        in_bounds["current_loss_scale_bits"] = json!(64.0f32.to_bits());
+        in_bounds["loss_scale_good_steps"] = json!(17);
+        assert_eq!(
+            joint_checkpoint_step(
+                &src_job,
+                &"f".repeat(64),
+                &encode_checkpoint_header(&src_bytes, in_bounds),
+            )
+            .unwrap(),
+            1
+        );
+
+        let mut out_of_bounds = base_header.clone();
+        out_of_bounds["current_loss_scale_bits"] = json!(1.0f32.to_bits());
+        assert!(joint_checkpoint_step(
+            &src_job,
+            &"f".repeat(64),
+            &encode_checkpoint_header(&src_bytes, out_of_bounds),
+        )
+        .is_err());
+
+        let mut nan_scale = base_header.clone();
+        nan_scale["current_loss_scale_bits"] = json!(f32::NAN.to_bits());
+        assert!(joint_checkpoint_step(
+            &src_job,
+            &"f".repeat(64),
+            &encode_checkpoint_header(&src_bytes, nan_scale),
+        )
+        .is_err());
+
+        let mut child_job = job();
+        let pretraining_pin = PretrainingJobPin {
+            job_id: uuid::Uuid::new_v4().to_string(),
+            artifact_sha256: "7".repeat(64),
+        };
+        if let Some(TrainingJobConfig::JointDeveloperEpisodes {
+            pretraining_parent, ..
+        }) = child_job.spec.trainer_config.as_mut()
+        {
+            *pretraining_parent = Some(pretraining_pin);
+        }
+        let child_bytes = checkpoint(&child_job, 1);
+        assert_eq!(
+            joint_checkpoint_step(&child_job, &"f".repeat(64), &child_bytes).unwrap(),
+            1
+        );
+
+        let mut tampered_pin = child_job.clone();
+        if let Some(TrainingJobConfig::JointDeveloperEpisodes {
+            pretraining_parent, ..
+        }) = tampered_pin.spec.trainer_config.as_mut()
+        {
+            pretraining_parent.as_mut().unwrap().artifact_sha256 = "6".repeat(64);
+        }
+        assert!(joint_checkpoint_step(&tampered_pin, &"f".repeat(64), &child_bytes).is_err());
+    }
+
+    #[test]
+    fn developer_report_validation_checks_dynamic_loss_scale_float_bits_and_pretraining_pin() {
+        let mut child_job = job();
+        child_job.spec.max_cuda_vram_bytes = MAX_CUDA_VRAM_BYTES;
+        let execution = JointDeveloperExecutionSettings {
+            device: JointDeveloperDevice::Cuda,
+            precision: JointDeveloperPrecision::F16Mixed,
+            activation_checkpointing: true,
+            gpu_index: 0,
+            max_vram_mib: 8192,
+            startup_reserve_mib: 2048,
+            monitor_interval_seconds: 1,
+            loss_scale_millis: 1_100,
+            dynamic_loss_scale: true,
+            min_loss_scale_millis: 1_000,
+            max_loss_scale_millis: 65_536_000,
+            loss_scale_growth_interval: 100,
+        };
+        let pin = PretrainingJobPin {
+            job_id: uuid::Uuid::new_v4().to_string(),
+            artifact_sha256: "5".repeat(64),
+        };
+        let artifact_sha = "4".repeat(64);
+        let runner_sha = "f".repeat(64);
+        let valid_report = json!({
+            "trainer_revision": child_job.spec.trainer_revision,
+            "device": "cuda",
+            "precision": "f16_mixed",
+            "activation_checkpointing": true,
+            "loss_scale": execution.loss_scale(),
+            "dynamic_loss_scale": true,
+            "final_loss_scale": 256.0,
+            "loss_scale_backoffs": 1,
+            "loss_scale_growths": 2,
+            "pretraining_parent_pin": pin,
+            "gpu_memory": {
+                "gpu_index": 0,
+                "max_used_mib": 8192,
+                "peak_used_mib": 2048
+            },
+            "stage": "joint",
+            "dataset_objective": cogfabric_jev_model::joint_developer::JOINT_TRAINING_OBJECTIVE,
+            "train_episodes": 1,
+            "validation_episodes": 1,
+            "test_episodes": 1,
+            "train_dataset_sha256": child_job.spec.train_split_sha256,
+            "validation_dataset_sha256": child_job.spec.validation_split_sha256,
+            "test_dataset_sha256": child_job.spec.test_split_sha256,
+            "model_artifact": "joint-developer-model.cgf",
+            "model_artifact_sha256": artifact_sha,
+            "optimizer_updates": 2,
+            "evaluator_id": "joint_developer.same_runner_held_out.v1",
+            "evaluator_independent": false,
+            "learned_competence_claimed": false,
+            "held_out_examples": 1,
+            "metric_name": "test_loss",
+            "trainer_sha256": runner_sha,
+            "metric_value": 0.25,
+            "dataset_identity": {
+                "role": "expert",
+                "seed": child_job.spec.seed,
+                "dataset_sha256": child_job.spec.dataset_sha256,
+                "train_split_sha256": child_job.spec.train_split_sha256,
+                "validation_split_sha256": child_job.spec.validation_split_sha256,
+                "test_split_sha256": child_job.spec.test_split_sha256
+            }
+        });
+        assert_eq!(
+            validate_developer_training_report(
+                &valid_report,
+                &child_job,
+                &runner_sha,
+                false,
+                1,
+                1,
+                1,
+                &execution,
+                Some(&pin),
+                &artifact_sha,
+            )
+            .unwrap(),
+            0.25
+        );
+
+        let mut out_of_range = valid_report.clone();
+        out_of_range["final_loss_scale"] = json!(0.5);
+        assert!(validate_developer_training_report(
+            &out_of_range,
+            &child_job,
+            &runner_sha,
+            false,
+            1,
+            1,
+            1,
+            &execution,
+            Some(&pin),
+            &artifact_sha,
+        )
+        .is_err());
+
+        let mut wrong_pin = valid_report;
+        wrong_pin["pretraining_parent_pin"] = Value::Null;
+        assert!(validate_developer_training_report(
+            &wrong_pin,
+            &child_job,
+            &runner_sha,
+            false,
+            1,
+            1,
+            1,
+            &execution,
+            Some(&pin),
+            &artifact_sha,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cuda_child_env_forwards_allowlist_and_drops_unrelated_secrets() {
+        let mut command = tokio::process::Command::new("/bin/true");
+        std::env::set_var("CGF_UNRELATED_SECRET", "do-not-leak");
+        configure_developer_training_child_env_and_limits(
+            &mut command,
+            JointDeveloperDevice::Cuda,
+            7200,
+        )
+        .unwrap();
+        let envs: std::collections::BTreeMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_os_string())))
+            .collect();
+        assert!(!envs.contains_key("CGF_UNRELATED_SECRET"));
+        for key in envs.keys() {
+            assert!(
+                matches!(
+                    key.as_str(),
+                    "CUDA_VISIBLE_DEVICES"
+                        | "PATH"
+                        | "LD_LIBRARY_PATH"
+                        | "CUDA_CACHE_PATH"
+                        | "TMPDIR"
+                ),
+                "unexpected env var forwarded to CUDA child: {key}"
+            );
+        }
+        std::env::remove_var("CGF_UNRELATED_SECRET");
     }
 
     fn encode_checkpoint_header(original: &[u8], header: Value) -> Vec<u8> {
@@ -10724,6 +11345,7 @@ fn enqueue_recent_auto_gap_acquisitions(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_evolution_acquisition_worker(
     store: &Store,
     cfg: &Config,
@@ -10733,6 +11355,7 @@ async fn run_evolution_acquisition_worker(
     max_jobs: Option<u32>,
     auto_catalog: Option<(&Path, &str, &str, usize)>,
     discover_only: bool,
+    source_pretraining_profile: Option<&cogfabric::evolution::catalog::SourcePretrainingJobProfile>,
 ) -> Result<Value> {
     anyhow::ensure!(
         (250..=60_000).contains(&poll_interval_ms),
@@ -10742,6 +11365,9 @@ async fn run_evolution_acquisition_worker(
         max_jobs.is_none_or(|limit| (1..=256).contains(&limit)),
         "Worker max-jobs must be from 1 to 256"
     );
+    if let Some(profile) = source_pretraining_profile {
+        profile.validate()?;
+    }
     let mut attempted = 0u32;
     let mut completed = 0u32;
     let mut failed = 0u32;
@@ -10783,8 +11409,12 @@ async fn run_evolution_acquisition_worker(
             }
         }
         if let Some(job) =
-            cogfabric::evolution::catalog::execute_next_gap_acquisition_job(store, worker_id)
-                .await?
+            cogfabric::evolution::catalog::execute_next_gap_acquisition_job_with_profile(
+                store,
+                worker_id,
+                source_pretraining_profile,
+            )
+            .await?
         {
             attempted += 1;
             if job.state == "succeeded" {
@@ -10956,6 +11586,7 @@ mod native_candidate_registration_profile_tests {
                 dimensions: tiny_dimensions(),
                 execution: Default::default(),
                 parent_candidates: Vec::new(),
+                pretraining_parent: None,
             },
         ];
 
@@ -10978,6 +11609,7 @@ mod native_candidate_registration_profile_tests {
             test_examples: 4,
             learning_rate_micros: 1_000,
             dimensions: tiny_dimensions(),
+            execution: Default::default(),
         };
 
         assert!(!supported(Some(&pair)));
@@ -11087,6 +11719,50 @@ fn load_pinned_auto_gap_training_profile(
     Ok((profile, actual_sha256))
 }
 
+fn load_pinned_source_pretraining_profile(
+    path: &Path,
+    expected_sha256: &str,
+) -> Result<cogfabric::evolution::catalog::SourcePretrainingJobProfile> {
+    anyhow::ensure!(
+        expected_sha256.len() == 64
+            && expected_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "Source pretraining profile SHA-256 pin is invalid"
+    );
+    let bytes =
+        security::read_regular_bytes(path, cogfabric::store::training_jobs::MAX_JOB_SPEC_BYTES)?;
+    anyhow::ensure!(
+        store::sha256(&bytes) == expected_sha256,
+        "Source pretraining profile does not match its SHA-256 pin"
+    );
+    let parsed =
+        cogfabric::strict_json::value(&bytes, cogfabric::store::training_jobs::MAX_JOB_SPEC_BYTES)?;
+    let profile: cogfabric::evolution::catalog::SourcePretrainingJobProfile =
+        serde_json::from_value(parsed)?;
+    profile.validate()?;
+    Ok(profile)
+}
+
+fn continuous_tick_error_report(stage: &str, error: &anyhow::Error) -> Value {
+    let mut message = error.to_string();
+    if message.len() > 512 {
+        let mut end = 512;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+    }
+    json!({
+        "status": "error",
+        "stage": stage,
+        "error": message,
+        "permissions_granted": false,
+        "candidate_created": false,
+        "model_promoted": false,
+    })
+}
+
 fn auto_public_discovery_policy(
     enabled: bool,
     allowed_spdx_ids: &[String],
@@ -11125,6 +11801,18 @@ mod auto_public_discovery_policy_tests {
     }
 }
 
+type JointDeveloperEvaluatorPin<'a> = (
+    &'a Path,
+    &'a str,
+    &'a str,
+    &'a Path,
+    &'a str,
+    &'a Path,
+    &'a str,
+    bool,
+);
+
+#[allow(clippy::too_many_arguments)]
 async fn run_continuous_evolution_worker(
     store: &Store,
     cfg: &Config,
@@ -11141,12 +11829,67 @@ async fn run_continuous_evolution_worker(
         usize,
     )>,
     episode_assembler: Option<(&Path, &str, &Path, &str, u64, f64, f64)>,
-    joint_developer_evaluator: Option<(&Path, &str, &str, &Path, &str, &Path, &str, bool)>,
+    joint_developer_evaluator: Option<JointDeveloperEvaluatorPin<'_>>,
+    source_pretraining_profile: Option<&cogfabric::evolution::catalog::SourcePretrainingJobProfile>,
+) -> Result<Value> {
+    run_continuous_evolution_worker_bounded(
+        store,
+        cfg,
+        worker_id,
+        poll_interval_ms,
+        once,
+        auto_catalog,
+        auto_public_discovery,
+        public_discovery_index_skill,
+        acquisition_approved,
+        auto_training_profile,
+        episode_assembler,
+        joint_developer_evaluator,
+        source_pretraining_profile,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_continuous_evolution_worker_bounded(
+    store: &Store,
+    cfg: &Config,
+    worker_id: &str,
+    poll_interval_ms: u64,
+    once: bool,
+    auto_catalog: Option<(&Path, &str, &str, usize)>,
+    auto_public_discovery: Option<(&cogfabric::evolution::web_discovery::DiscoveryPolicy, usize)>,
+    public_discovery_index_skill: Option<&str>,
+    acquisition_approved: bool,
+    auto_training_profile: Option<(
+        &cogfabric::store::training_jobs::TrainingJobSpec,
+        &str,
+        usize,
+    )>,
+    episode_assembler: Option<(&Path, &str, &Path, &str, u64, f64, f64)>,
+    joint_developer_evaluator: Option<JointDeveloperEvaluatorPin<'_>>,
+    source_pretraining_profile: Option<&cogfabric::evolution::catalog::SourcePretrainingJobProfile>,
+    max_ticks: Option<u32>,
 ) -> Result<Value> {
     anyhow::ensure!(
         (250..=60_000).contains(&poll_interval_ms),
         "Continuous worker poll interval must be from 250 to 60000 milliseconds"
     );
+    if let Some(profile) = source_pretraining_profile {
+        profile.validate()?;
+    }
+    if auto_public_discovery.is_some() {
+        anyhow::ensure!(
+            public_discovery_index_skill.is_none() || acquisition_approved,
+            "Immediate retrieval indexing requires --approve-acquisition"
+        );
+    } else {
+        anyhow::ensure!(
+            public_discovery_index_skill.is_none(),
+            "Immediate public discovery indexing requires public gap discovery"
+        );
+    }
     let demand_directory = store
         .training_demand_directory()
         .ok_or_else(|| anyhow!("Continuous evolution requires a file-backed Store"))?;
@@ -11186,56 +11929,72 @@ async fn run_continuous_evolution_worker(
         let pending_retrieval = if let (Some((policy, scan_limit)), Some(skill)) =
             (auto_public_discovery, public_discovery_index_skill)
         {
-            anyhow::ensure!(
+            match cogfabric::evolution::web_discovery::index_pending_public_gap_draft_once(
+                store,
+                &public_discovery_root,
+                skill,
+                policy,
+                scan_limit,
                 acquisition_approved,
-                "Immediate retrieval indexing requires --approve-acquisition"
-            );
-            Some(
-                cogfabric::evolution::web_discovery::index_pending_public_gap_draft_once(
-                    store,
-                    &public_discovery_root,
-                    skill,
-                    policy,
-                    scan_limit,
-                    acquisition_approved,
-                )?,
-            )
+            ) {
+                Ok(report) => Some(report),
+                Err(error) if once => return Err(error),
+                Err(error) => Some(continuous_tick_error_report(
+                    "pending_public_discovery_indexing",
+                    &error,
+                )),
+            }
         } else {
             None
         };
         let public_discovery = if let Some((policy, scan_limit)) = auto_public_discovery {
-            let mut discovery =
-                cogfabric::evolution::web_discovery::discover_recent_public_gap_sources_once(
-                    store,
-                    &public_discovery_root,
-                    policy,
-                    scan_limit,
-                )
-                .await?;
-            if let Some(skill) = public_discovery_index_skill {
-                let indexing =
-                    cogfabric::evolution::web_discovery::index_pending_public_gap_draft_once(
-                        store,
-                        &public_discovery_root,
-                        skill,
-                        policy,
-                        scan_limit,
-                        acquisition_approved,
-                    )?;
-                let indexing = match pending_retrieval.as_ref() {
-                    Some(pending) if indexing["indexed"] != true && pending["indexed"] == true => {
-                        pending.clone()
+            match cogfabric::evolution::web_discovery::discover_recent_public_gap_sources_once(
+                store,
+                &public_discovery_root,
+                policy,
+                scan_limit,
+            )
+            .await
+            {
+                Ok(mut discovery) => {
+                    if let Some(skill) = public_discovery_index_skill {
+                        let indexing = match cogfabric::evolution::web_discovery::index_pending_public_gap_draft_once(
+                            store,
+                            &public_discovery_root,
+                            skill,
+                            policy,
+                            scan_limit,
+                            acquisition_approved,
+                        ) {
+                            Ok(indexing) => match pending_retrieval.as_ref() {
+                                Some(pending)
+                                    if indexing["indexed"] != true
+                                        && pending["indexed"] == true =>
+                                {
+                                    pending.clone()
+                                }
+                                _ => indexing,
+                            },
+                            Err(error) if once => return Err(error),
+                            Err(error) => continuous_tick_error_report(
+                                "public_discovery_indexing",
+                                &error,
+                            ),
+                        };
+                        discovery["retrieval_indexing"] = indexing;
                     }
-                    _ => indexing,
-                };
-                discovery["retrieval_indexing"] = indexing;
+                    Some(discovery)
+                }
+                Err(error) if once => return Err(error),
+                Err(error) => {
+                    let mut report = continuous_tick_error_report("public_discovery", &error);
+                    if let Some(pending) = pending_retrieval {
+                        report["pending_retrieval"] = pending;
+                    }
+                    Some(report)
+                }
             }
-            Some(discovery)
         } else {
-            anyhow::ensure!(
-                public_discovery_index_skill.is_none(),
-                "Immediate public discovery indexing requires public gap discovery"
-            );
             None
         };
         let episode_assembly = if let Some((
@@ -11249,7 +12008,7 @@ async fn run_continuous_evolution_worker(
         )) = episode_assembler
         {
             episode_assembly_attempted = episode_assembly_attempted.saturating_add(1);
-            Some(run_episode_assembler_once(
+            match run_episode_assembler_once(
                 store,
                 cfg,
                 binary,
@@ -11259,21 +12018,26 @@ async fn run_continuous_evolution_worker(
                 seed,
                 train_fraction,
                 validation_fraction,
-            )?)
+            ) {
+                Ok(report) => Some(report),
+                Err(error) if once => return Err(error),
+                Err(error) => Some(continuous_tick_error_report("episode_assembly", &error)),
+            }
         } else {
             None
         };
-        let auto_training =
-            if let Some((profile, profile_sha256, scan_limit)) = auto_training_profile {
-                Some(enqueue_recent_auto_gap_training_jobs(
-                    store,
-                    profile,
-                    profile_sha256,
-                    scan_limit,
-                )?)
-            } else {
-                None
-            };
+        let auto_training = if let Some((profile, profile_sha256, scan_limit)) =
+            auto_training_profile
+        {
+            match enqueue_recent_auto_gap_training_jobs(store, profile, profile_sha256, scan_limit)
+            {
+                Ok(report) => Some(report),
+                Err(error) if once => return Err(error),
+                Err(error) => Some(continuous_tick_error_report("auto_training", &error)),
+            }
+        } else {
+            None
+        };
         let (acquisition, training) = tokio::join!(
             run_evolution_acquisition_worker(
                 store,
@@ -11284,11 +12048,25 @@ async fn run_continuous_evolution_worker(
                 Some(1),
                 auto_catalog,
                 false,
+                source_pretraining_profile,
             ),
             run_training_job_worker(store, cfg, poll_interval_ms, true, Some(1)),
         );
-        let acquisition = acquisition.context("Continuous acquisition worker failed")?;
-        let training = training.context("Continuous training worker failed")?;
+        let acquisition = match acquisition {
+            Ok(report) => report,
+            Err(error) if once => {
+                return Err(error).context("Continuous acquisition worker failed")
+            }
+            Err(error) => continuous_tick_error_report("acquisition", &error),
+        };
+        let training = match training {
+            Ok(report) => report,
+            Err(error) if once => return Err(error).context("Continuous training worker failed"),
+            Err(error) => {
+                training_errors = training_errors.saturating_add(1);
+                continuous_tick_error_report("training", &error)
+            }
+        };
         let candidate_evaluation = if let Some((
             evaluator,
             evaluator_sha256,
@@ -11310,27 +12088,37 @@ async fn run_continuous_evolution_worker(
             let test_suite_sha256 = test_suite_sha256.to_owned();
             let suite_manifest = suite_manifest.to_path_buf();
             let suite_manifest_sha256 = suite_manifest_sha256.to_owned();
-            let dispose_failed_candidate = dispose_failed_candidate;
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    let store =
-                        Store::open_existing_with_limit(&database_path, maximum_database_bytes)?;
-                    run_joint_developer_candidate_evaluation_once(
-                        &store,
-                        &cfg,
-                        &evaluator,
-                        &evaluator_sha256,
-                        &baseline_id,
-                        &test_suite,
-                        &test_suite_sha256,
-                        &suite_manifest,
-                        &suite_manifest_sha256,
-                        dispose_failed_candidate,
-                    )
-                })
-                .await
-                .context("Joint developer evaluation worker panicked")??,
-            )
+            let join = tokio::task::spawn_blocking(move || {
+                let store =
+                    Store::open_existing_with_limit(&database_path, maximum_database_bytes)?;
+                run_joint_developer_candidate_evaluation_once(
+                    &store,
+                    &cfg,
+                    &evaluator,
+                    &evaluator_sha256,
+                    &baseline_id,
+                    &test_suite,
+                    &test_suite_sha256,
+                    &suite_manifest,
+                    &suite_manifest_sha256,
+                    dispose_failed_candidate,
+                )
+            })
+            .await;
+            match join {
+                Ok(Ok(report)) => Some(report),
+                Ok(Err(error)) if once => return Err(error),
+                Ok(Err(error)) => {
+                    Some(continuous_tick_error_report("candidate_evaluation", &error))
+                }
+                Err(error) if once => {
+                    return Err(error).context("Joint developer evaluation worker panicked")
+                }
+                Err(error) => Some(continuous_tick_error_report(
+                    "candidate_evaluation",
+                    &anyhow::Error::from(error),
+                )),
+            }
         } else {
             None
         };
@@ -11398,7 +12186,7 @@ async fn run_continuous_evolution_worker(
             .get("interrupted")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if once || interrupted {
+        if once || interrupted || max_ticks.is_some_and(|limit| ticks >= limit) {
             return Ok(json!({
                 "ticks": ticks,
                 "acquisition_attempted": acquisition_attempted,
@@ -11756,6 +12544,8 @@ async fn run_cli() -> Result<()> {
                 auto_catalog_sha256,
                 auto_skill,
                 scan_limit,
+                source_pretrain_profile,
+                source_pretrain_profile_sha256,
             },
     } = &cli.command
     {
@@ -11772,6 +12562,11 @@ async fn run_cli() -> Result<()> {
             (None, None, None) => None,
             _ => anyhow::bail!("Automatic scan requires --auto-catalog, --auto-catalog-sha256, and --auto-skill together"),
         };
+        let source_profile = match (source_pretrain_profile, source_pretrain_profile_sha256) {
+            (Some(path), Some(hash)) => Some(load_pinned_source_pretraining_profile(path, hash)?),
+            (None, None) => None,
+            _ => anyhow::bail!("Source pretraining profile requires --source-pretrain-profile and --source-pretrain-profile-sha256 together"),
+        };
         return output(
             run_evolution_acquisition_worker(
                 &store,
@@ -11782,6 +12577,7 @@ async fn run_cli() -> Result<()> {
                 *max_jobs,
                 auto,
                 *discover_only,
+                source_profile.as_ref(),
             )
             .await?,
             cli.json,
@@ -11803,6 +12599,8 @@ async fn run_cli() -> Result<()> {
                 index_public_discovery_skill,
                 auto_training_profile,
                 auto_training_profile_sha256,
+                source_pretrain_profile,
+                source_pretrain_profile_sha256,
                 joint_developer_evaluator,
                 joint_developer_evaluator_sha256,
                 joint_developer_baseline_candidate_id,
@@ -11861,6 +12659,11 @@ async fn run_cli() -> Result<()> {
             (Some(path), Some(hash)) => Some(load_pinned_auto_gap_training_profile(path, hash)?),
             (None, None) => None,
             _ => anyhow::bail!("Automatic gap training requires --auto-training-profile and --auto-training-profile-sha256 together"),
+        };
+        let source_profile = match (source_pretrain_profile, source_pretrain_profile_sha256) {
+            (Some(path), Some(hash)) => Some(load_pinned_source_pretraining_profile(path, hash)?),
+            (None, None) => None,
+            _ => anyhow::bail!("Source pretraining profile requires --source-pretrain-profile and --source-pretrain-profile-sha256 together"),
         };
         let assembler = match (
             episode_assembler,
@@ -11937,6 +12740,7 @@ async fn run_cli() -> Result<()> {
                     .map(|(profile, hash)| (profile, hash.as_str(), *scan_limit)),
                 assembler,
                 candidate_evaluator,
+                source_profile.as_ref(),
             )
             .await?,
             cli.json,
@@ -14688,6 +15492,8 @@ async fn run_cli() -> Result<()> {
             evolution_index_public_discovery_skill,
             evolution_auto_training_profile,
             evolution_auto_training_profile_sha256,
+            evolution_source_pretrain_profile,
+            evolution_source_pretrain_profile_sha256,
             evolution_episode_assembler,
             evolution_episode_assembler_sha256,
             evolution_episode_training_template,
@@ -14765,6 +15571,18 @@ async fn run_cli() -> Result<()> {
                     }
                     (None, None) => None,
                     _ => bail!("Automatic gap training requires profile and SHA-256 pin together"),
+                };
+                let source_profile = match (
+                    evolution_source_pretrain_profile,
+                    evolution_source_pretrain_profile_sha256,
+                ) {
+                    (Some(path), Some(hash)) => {
+                        Some(load_pinned_source_pretraining_profile(&path, &hash)?)
+                    }
+                    (None, None) => None,
+                    _ => bail!(
+                        "Source pretraining profile requires profile and SHA-256 pin together"
+                    ),
                 };
                 let assembler = match (
                     evolution_episode_assembler,
@@ -14886,6 +15704,7 @@ async fn run_cli() -> Result<()> {
                         auto_training,
                         assembler,
                         candidate_evaluator,
+                        source_profile.as_ref(),
                     )
                     .await
                 };
@@ -16860,6 +17679,7 @@ mod continuous_evolution_serve_tests {
                 dimensions: dimensions.clone(),
                 execution: Default::default(),
                 parent_candidates: Vec::new(),
+                pretraining_parent: None,
             }),
             dataset_sha256: store::sha256(b"joint-manifest"),
             train_split_sha256: store::sha256(b"joint-train"),
@@ -16938,6 +17758,7 @@ mod continuous_evolution_serve_tests {
                 dimensions: dimensions.clone(),
                 execution: Default::default(),
                 parent_candidates: Vec::new(),
+                pretraining_parent: None,
             }),
             dataset_sha256: store::sha256(b"manifest"),
             train_split_sha256: store::sha256(b"train"),
@@ -17183,6 +18004,7 @@ mod continuous_evolution_serve_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await?;
             let _ = tick_tx.send(report);
@@ -17221,5 +18043,381 @@ mod continuous_evolution_serve_tests {
             .is_empty());
         assert!(fs::symlink_metadata(cfg.socket()).is_err());
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn episode_assembler_returns_idle_for_existing_terminal_job_on_unchanged_cohort() {
+        use cogfabric::store::joint_developer_datasets::JointDeveloperEpisodeSplits;
+        use cogfabric::store::training_jobs::{
+            joint_developer_parameter_count, TrainingJobConfig, TrainingJobSpec, TrainingResult,
+            JOINT_DEVELOPER_ARCHITECTURE_ID, JOINT_DEVELOPER_ARCHITECTURE_REVISION,
+            JOINT_DEVELOPER_TRAINER_ID, JOINT_DEVELOPER_TRAINER_REVISION,
+        };
+        use cogfabric_jev_model::joint_developer::JointDeveloperDimensions;
+        use serde_json::json;
+
+        let home = std::env::temp_dir().join(format!(
+            "cogfabric-episode-terminal-idle-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = Config {
+            home: home.clone(),
+            backend: "demo".into(),
+            ..Default::default()
+        };
+        cfg.prepare().unwrap();
+        let store = Store::open(&cfg.db()).unwrap();
+        store::bootstrap(&store).unwrap();
+        let task = store
+            .create_task("Assemble developer agent episodes", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                json!({"format_version":1,"missing":["developer.agent"]}),
+            )
+            .unwrap();
+        let gap_pin = super::recent_unfulfilled_gap_for_capability(&store, "developer.agent")
+            .unwrap()
+            .unwrap();
+
+        let split_bytes = |repo: &str| {
+            serde_json::to_vec(&json!({
+                "schema_version":3,
+                "episodes":[{"repository":{"repository_id":repo},"episode_id":format!("ep.{repo}")}]
+            }))
+            .unwrap()
+        };
+        let train = split_bytes("repo.train");
+        let validation = split_bytes("repo.val");
+        let test = split_bytes("repo.test");
+        let manifest = serde_json::to_vec(&json!({
+            "format_version":1,
+            "train_sha256":store::sha256(&train),
+            "validation_sha256":store::sha256(&validation),
+            "test_sha256":store::sha256(&test),
+            "episode_counts":{"train":1,"validation":1,"test":1},
+            "repository_counts":{"train":1,"validation":1,"test":1},
+            "repository_assignments":{
+                "repo.train":"train",
+                "repo.val":"validation",
+                "repo.test":"test"
+            }
+        }))
+        .unwrap();
+        let dimensions = JointDeveloperDimensions {
+            encoder_width: 4,
+            encoder_embedding_width: 2,
+            encoder_hidden_width: 4,
+            encoder_window: 16,
+            praxis_hidden_width: 4,
+            praxis_message_width: 1,
+            praxis_actions: 2,
+            noesis_candidate_width: 1,
+            noesis_hidden_width: 4,
+            noesis_message_width: 1,
+            noesis_candidates: 2,
+            decoder_conditioning_width: 4,
+            decoder_hidden_width: 4,
+            decoder_embedding_width: 2,
+        };
+        let spec = TrainingJobSpec {
+            format_version: 2,
+            capability: "developer.agent".into(),
+            role: "expert".into(),
+            architecture_id: JOINT_DEVELOPER_ARCHITECTURE_ID.into(),
+            architecture_revision: JOINT_DEVELOPER_ARCHITECTURE_REVISION.into(),
+            trainer_id: JOINT_DEVELOPER_TRAINER_ID.into(),
+            trainer_revision: JOINT_DEVELOPER_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::JointDeveloperEpisodes {
+                train_episodes: 1,
+                validation_episodes: 1,
+                test_episodes: 1,
+                learning_rate_micros: 1_000,
+                max_episode_context_bytes: 4096,
+                max_episode_target_bytes: 1024,
+                gradient_accumulation: 1,
+                micro_batch_size: 1,
+                dimensions: dimensions.clone(),
+                execution: Default::default(),
+                parent_candidates: Vec::new(),
+                pretraining_parent: None,
+            }),
+            dataset_sha256: store::sha256(&manifest),
+            train_split_sha256: store::sha256(&train),
+            validation_split_sha256: store::sha256(&validation),
+            test_split_sha256: store::sha256(&test),
+            source: "fixture".into(),
+            license: "MIT".into(),
+            seed: 7,
+            max_epochs: 1,
+            max_updates: 1,
+            max_trainable_parameters: joint_developer_parameter_count(&dimensions).unwrap() as u32,
+            max_wall_seconds: 30,
+            max_cuda_vram_bytes: 0,
+        };
+        let (job, _) = store
+            .create_joint_developer_training_job_with_episode_splits(
+                spec,
+                JointDeveloperEpisodeSplits {
+                    train,
+                    validation,
+                    test,
+                    manifest,
+                },
+            )
+            .unwrap();
+        let running = store
+            .start_training_job(&job.id, job.revision, &home.join("ckpt"))
+            .unwrap();
+        let checkpointed = store
+            .checkpoint_training_job(&job.id, running.revision, 1, b"ckpt", &home.join("ckpt"))
+            .unwrap();
+        let resumed = store
+            .start_training_job(&job.id, checkpointed.revision, &home.join("ckpt"))
+            .unwrap();
+        let artifact = b"artifact";
+        let eval = serde_json::to_vec(&json!({
+            "evaluator_id":"heldout.v1",
+            "held_out_examples":1,
+            "metric_name":"test_loss",
+            "metric_value":0.5
+        }))
+        .unwrap();
+        let completed = store
+            .finish_training_job(
+                &job.id,
+                resumed.revision,
+                TrainingResult {
+                    artifact_sha256: store::sha256(artifact),
+                    artifact_bytes: artifact.len() as u64,
+                    evaluation_sha256: store::sha256(&eval),
+                    evaluation_bytes: eval.len() as u64,
+                    evaluator_id: "heldout.v1".into(),
+                    held_out_examples: 1,
+                    metric_name: "test_loss".into(),
+                    metric_value: 0.5,
+                },
+                artifact,
+                &eval,
+                &home.join("training-artifacts"),
+            )
+            .unwrap();
+        assert_eq!(
+            completed.state,
+            cogfabric::store::training_jobs::TrainingJobState::Completed
+        );
+
+        let assembler_report = json!({
+            "status": "queued",
+            "local_dataset_files_written": false,
+            "permissions_granted": false,
+            "candidate_created": false,
+            "model_promoted": false,
+            "assembly": {
+                "queued_training_job_id": job.id
+            }
+        });
+        let result = super::handle_episode_assembler_report(
+            &store,
+            &gap_pin,
+            assembler_report,
+            &"a".repeat(64),
+            &"b".repeat(64),
+            12,
+        )
+        .unwrap();
+        assert_eq!(result["status"], "idle");
+        assert_eq!(
+            result["reason"],
+            "existing_terminal_job_for_unchanged_episode_cohort"
+        );
+        assert_eq!(result["existing_job_id"], job.id);
+        assert_eq!(result["permissions_granted"], false);
+        assert_eq!(result["candidate_created"], false);
+        assert_eq!(result["model_promoted"], false);
+
+        drop(store);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn continuous_worker_daemon_survives_transient_tick_error_while_once_fails_closed() {
+        let home = std::env::temp_dir().join(format!(
+            "cogfabric-continuous-resilience-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = Config {
+            home: home.clone(),
+            backend: "demo".into(),
+            ..Default::default()
+        };
+        cfg.prepare().unwrap();
+        let store = Store::open(&cfg.db()).unwrap();
+        store::bootstrap(&store).unwrap();
+
+        let missing_eval = home.join("missing-evaluator");
+        let missing_suite = home.join("missing-suite.json");
+        let missing_manifest = home.join("missing-manifest.json");
+        let evaluator_sha = "a".repeat(64);
+        let suite_sha = "b".repeat(64);
+        let manifest_sha = "c".repeat(64);
+        let baseline_id = uuid::Uuid::new_v4().to_string();
+        let evaluator_cfg = Some((
+            missing_eval.as_path(),
+            evaluator_sha.as_str(),
+            baseline_id.as_str(),
+            missing_suite.as_path(),
+            suite_sha.as_str(),
+            missing_manifest.as_path(),
+            manifest_sha.as_str(),
+            false,
+        ));
+
+        // --once remains strictly fail-closed.
+        assert!(super::run_continuous_evolution_worker_bounded(
+            &store,
+            &cfg,
+            "evolution.once.fail",
+            250,
+            true,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+            evaluator_cfg,
+            None,
+            None,
+        )
+        .await
+        .is_err());
+
+        // Daemon mode (!once) records structured error entries and continues ticking.
+        let daemon_report = super::run_continuous_evolution_worker_bounded(
+            &store,
+            &cfg,
+            "evolution.daemon.resilient",
+            250,
+            false,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+            evaluator_cfg,
+            None,
+            Some(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(daemon_report["ticks"], 2);
+        let eval_reports = daemon_report["joint_developer_evaluation_reports"]
+            .as_array()
+            .unwrap();
+        assert_eq!(eval_reports.len(), 2);
+        for entry in eval_reports {
+            assert_eq!(entry["status"], "error");
+            assert_eq!(entry["stage"], "candidate_evaluation");
+            assert_eq!(entry["permissions_granted"], false);
+            assert_eq!(entry["candidate_created"], false);
+            assert_eq!(entry["model_promoted"], false);
+        }
+
+        drop(store);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn source_pretrain_profile_cli_and_hash_pinning_are_enforced() {
+        let root = std::env::temp_dir().join(format!(
+            "cogfabric-source-pretrain-cli-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        let profile = cogfabric::evolution::catalog::SourcePretrainingJobProfile::default();
+        let profile_bytes = serde_json::to_vec(&profile).unwrap();
+        let profile_path = root.join("source-profile.json");
+        fs::write(&profile_path, &profile_bytes).unwrap();
+        let profile_sha = store::sha256(&profile_bytes);
+
+        let loaded =
+            super::load_pinned_source_pretraining_profile(&profile_path, &profile_sha).unwrap();
+        assert_eq!(loaded, profile);
+        assert!(
+            super::load_pinned_source_pretraining_profile(&profile_path, &"0".repeat(64)).is_err()
+        );
+
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let hash = "a".repeat(64);
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "evolution",
+                    "acquisition-worker",
+                    "--source-pretrain-profile",
+                    "profile.json",
+                ])
+                .is_err());
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "evolution",
+                    "acquisition-worker",
+                    "--source-pretrain-profile",
+                    "profile.json",
+                    "--source-pretrain-profile-sha256",
+                    &hash,
+                ])
+                .is_ok());
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "evolution",
+                    "continuous-worker",
+                    "--source-pretrain-profile-sha256",
+                    &hash,
+                ])
+                .is_err());
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "evolution",
+                    "continuous-worker",
+                    "--source-pretrain-profile",
+                    "profile.json",
+                    "--source-pretrain-profile-sha256",
+                    &hash,
+                ])
+                .is_ok());
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "serve",
+                    "--continuous-evolution",
+                    "--evolution-approve-acquisition",
+                    "--evolution-approve-training",
+                    "--evolution-source-pretrain-profile",
+                    "profile.json",
+                ])
+                .is_err());
+                assert!(Cli::try_parse_from([
+                    "cogfabric",
+                    "serve",
+                    "--continuous-evolution",
+                    "--evolution-approve-acquisition",
+                    "--evolution-approve-training",
+                    "--evolution-source-pretrain-profile",
+                    "profile.json",
+                    "--evolution-source-pretrain-profile-sha256",
+                    &hash,
+                ])
+                .is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 }

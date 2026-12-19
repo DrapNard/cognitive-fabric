@@ -7,10 +7,18 @@ use crate::{
     evolution::{acquisition, preparation},
     gaps::{self, Preparation},
     security,
-    store::{sha256, Store},
+    store::{
+        sha256,
+        training_jobs::{
+            joint_developer_parameter_count, JointDeveloperExecutionSettings,
+            JOINT_DEVELOPER_MAX_PARAMETERS, MAX_CUDA_VRAM_BYTES,
+        },
+        Store,
+    },
 };
 use anyhow::{bail, ensure, Context, Result};
-use serde::Deserialize;
+use cogfabric_jev_model::joint_developer::{JointDeveloperConfig, JointDeveloperDimensions};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -274,6 +282,71 @@ pub fn discover<'a>(
 /// split. The caller must provide a new private output directory. Network fetch,
 /// preparation and immediate reference indexing reuse the existing validators;
 /// no candidate or model is created or promoted.
+/// Operator-pinned profile for automatic `SourceContinuation` pretraining jobs
+/// enqueued by reviewed gap acquisitions.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourcePretrainingJobProfile {
+    pub dimensions: JointDeveloperDimensions,
+    pub learning_rate_micros: u32,
+    pub seed: u64,
+    pub max_updates: u32,
+    pub max_wall_seconds: u32,
+    pub max_cuda_vram_bytes: u64,
+    #[serde(default)]
+    pub execution: JointDeveloperExecutionSettings,
+}
+
+impl Default for SourcePretrainingJobProfile {
+    fn default() -> Self {
+        Self {
+            dimensions: JointDeveloperDimensions {
+                encoder_width: 16,
+                encoder_embedding_width: 16,
+                encoder_hidden_width: 32,
+                encoder_window: 64,
+                praxis_hidden_width: 32,
+                praxis_message_width: 16,
+                praxis_actions: 8,
+                noesis_candidate_width: 2,
+                noesis_hidden_width: 32,
+                noesis_message_width: 16,
+                noesis_candidates: 8,
+                decoder_conditioning_width: 64,
+                decoder_hidden_width: 32,
+                decoder_embedding_width: 16,
+            },
+            learning_rate_micros: 300,
+            seed: 20261216,
+            max_updates: 8,
+            max_wall_seconds: 900,
+            max_cuda_vram_bytes: 0,
+            execution: JointDeveloperExecutionSettings::default(),
+        }
+    }
+}
+
+impl SourcePretrainingJobProfile {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=50_000).contains(&self.learning_rate_micros)
+                && (1..=20_000).contains(&self.max_updates)
+                && (1..=86_400).contains(&self.max_wall_seconds)
+                && self.max_cuda_vram_bytes <= MAX_CUDA_VRAM_BYTES,
+            "Source pretraining profile resource budget exceeds supported bounds"
+        );
+        self.execution.validate(self.max_cuda_vram_bytes)?;
+        JointDeveloperConfig::from(self.dimensions.clone()).validate()?;
+        let expected_parameters = joint_developer_parameter_count(&self.dimensions)?;
+        ensure!(
+            expected_parameters <= JOINT_DEVELOPER_MAX_PARAMETERS as u64
+                && expected_parameters <= u64::from(u32::MAX),
+            "Source pretraining profile parameter capacity exceeds the durable checkpoint limit"
+        );
+        Ok(())
+    }
+}
+
 pub async fn acquire_gap_v2(
     store: &Store,
     task: &str,
@@ -295,6 +368,7 @@ pub async fn acquire_gap_v2(
         expected_sha256,
         output_bundle,
         skill,
+        None,
     )
     .await
 }
@@ -317,6 +391,7 @@ pub(crate) async fn acquire_gap_v2_for_evolution(
     expected_sha256: &str,
     output_bundle: &Path,
     skill: &str,
+    source_pretraining_profile: Option<&SourcePretrainingJobProfile>,
 ) -> Result<Value> {
     acquire_gap_v2_inner(
         store,
@@ -328,20 +403,81 @@ pub(crate) async fn acquire_gap_v2_for_evolution(
         expected_sha256,
         output_bundle,
         skill,
+        source_pretraining_profile,
     )
     .await
 }
 
-/// Claim and execute one durable acquisition request. The job contains the
-/// only catalog/output paths consumed by this worker; no model-provided values
-/// enter the acquisition boundary. Crashed claims are recovered by the Store
-/// lease protocol, and failures retain only a bounded stable reason code.
-pub async fn execute_next_gap_acquisition_job(
+fn sanitize_acquisition_error_reason(error: &anyhow::Error) -> &'static str {
+    for cause in error.chain() {
+        let message = cause.to_string();
+        if message.contains("Source hostname")
+            || message.contains("Source request failed")
+            || message.contains("Source returned an unsuccessful HTTP status")
+            || message.contains("Acquisition deadline exhausted")
+            || message.contains("Could not initialize bounded source client")
+            || message.contains("Source response")
+            || message.contains("Unsupported source charset")
+            || message.contains("Encoded source responses")
+            || message.contains("Unsupported source response framing")
+            || message.contains("Ambiguous source response framing")
+            || message.contains("Source document")
+            || message.contains("Downloaded source hash mismatch")
+            || message.contains("Source URL")
+        {
+            return "acquisition.network_failed";
+        }
+        if message.contains("Reviewed catalog hash mismatch")
+            || message.contains("Catalog must use")
+            || message.contains("Automatic acquisition requires")
+            || message.contains("Automatic source pretraining requires")
+            || message.contains("Version-2 source is missing")
+            || message.contains("Duplicate content is assigned across reviewed source splits")
+            || message.contains("Catalog gap selection must contain")
+            || message.contains("Repository family is assigned across acquisition splits")
+            || message.contains("Catalog lacks")
+            || message.contains("Invalid or duplicate catalog")
+            || message.contains("Catalog source")
+            || message.contains("Catalog provenance")
+            || message.contains("Catalog priority")
+            || message.contains("Catalog discovery lineage")
+            || message.contains("Catalog-derived acquisition plan")
+            || message.contains("Invalid catalog digest")
+        {
+            return "acquisition.catalog_invalid";
+        }
+        if message.contains("Source preparation")
+            || message.contains("Source manifest")
+            || message.contains("Source path")
+            || message.contains("Source is")
+            || message.contains("Source contains")
+            || message.contains("Normalized source")
+            || message.contains("Prepared RAG")
+            || message.contains("Reference, validation and test sources")
+            || message.contains("Exact paragraph overlap")
+            || message.contains("Duplicate content crosses")
+            || message.contains("Selected source does not match")
+            || message.contains("Preparation")
+            || message.contains("Source continuation")
+        {
+            return "acquisition.preparation_failed";
+        }
+    }
+    "acquisition.failed"
+}
+
+/// Claim and execute one durable acquisition request using an optional pinned
+/// `SourcePretrainingJobProfile`. Failures retain only a bounded static reason tag.
+pub async fn execute_next_gap_acquisition_job_with_profile(
     store: &Store,
     worker_id: &str,
+    source_pretraining_profile: Option<&SourcePretrainingJobProfile>,
 ) -> Result<Option<crate::store::evolution_acquisition_jobs::EvolutionAcquisitionJob>> {
     use crate::store::evolution_acquisition_jobs::MAX_LEASE_SECONDS;
 
+    if let Some(profile) = source_pretraining_profile {
+        profile.validate()?;
+    }
     let Some(job) = store.claim_evolution_acquisition_job(worker_id, MAX_LEASE_SECONDS)? else {
         return Ok(None);
     };
@@ -359,6 +495,7 @@ pub async fn execute_next_gap_acquisition_job(
         &job.catalog_sha256,
         Path::new(&job.output_bundle),
         &job.skill,
+        source_pretraining_profile,
     )
     .await;
     match acquired {
@@ -367,12 +504,23 @@ pub async fn execute_next_gap_acquisition_job(
             lease_token,
             report,
         )?)),
-        Err(_) => Ok(Some(store.fail_evolution_acquisition_job(
+        Err(error) => Ok(Some(store.fail_evolution_acquisition_job(
             &job.id,
             lease_token,
-            "acquisition.failed",
+            sanitize_acquisition_error_reason(&error),
         )?)),
     }
+}
+
+/// Claim and execute one durable acquisition request. The job contains the
+/// only catalog/output paths consumed by this worker; no model-provided values
+/// enter the acquisition boundary. Crashed claims are recovered by the Store
+/// lease protocol, and failures retain only a bounded stable reason code.
+pub async fn execute_next_gap_acquisition_job(
+    store: &Store,
+    worker_id: &str,
+) -> Result<Option<crate::store::evolution_acquisition_jobs::EvolutionAcquisitionJob>> {
+    execute_next_gap_acquisition_job_with_profile(store, worker_id, None).await
 }
 
 /// Return capabilities named by an exact reviewed catalog that explicitly
@@ -432,6 +580,7 @@ async fn acquire_gap_v2_inner(
     expected_sha256: &str,
     output_bundle: &Path,
     skill: &str,
+    source_pretraining_profile: Option<&SourcePretrainingJobProfile>,
 ) -> Result<Value> {
     ensure_new_output_target(output_bundle)?;
     let staging = private_staging_sibling(output_bundle)?;
@@ -446,6 +595,7 @@ async fn acquire_gap_v2_inner(
             expected_sha256,
             &staging,
             skill,
+            source_pretraining_profile,
         )
         .await?;
         publish_staged_directory(&staging, output_bundle)?;
@@ -469,6 +619,7 @@ async fn acquire_gap_v2_staged(
     expected_sha256: &str,
     output_bundle: &Path,
     skill: &str,
+    source_pretraining_profile: Option<&SourcePretrainingJobProfile>,
 ) -> Result<Value> {
     if !acquisition::valid_sha256(expected_sha256)
         || !crate::registry::identifier(capability)
@@ -667,6 +818,7 @@ async fn acquire_gap_v2_staged(
             &gap.gap_checksum,
             &output_bundle.join("source-pretraining"),
             &source_pretraining_report,
+            source_pretraining_profile,
         )?),
         (true, None) => Some(json!({
             "state":"not_enqueued",
@@ -740,11 +892,22 @@ fn enqueue_source_pretraining(
     gap_checksum: &str,
     source_directory: &Path,
     preparation_report: &Value,
+    source_pretraining_profile: Option<&SourcePretrainingJobProfile>,
 ) -> Result<Value> {
     use crate::store::{
         source_pretraining_datasets::SourceContinuationTrainingSplits,
         training_jobs::{joint_developer_parameter_count, TrainingJobConfig, TrainingJobSpec},
     };
+
+    let owned_default;
+    let profile = match source_pretraining_profile {
+        Some(profile) => profile,
+        None => {
+            owned_default = SourcePretrainingJobProfile::default();
+            &owned_default
+        }
+    };
+    profile.validate()?;
 
     let read = |name: &str, limit: usize| -> Result<Vec<u8>> {
         security::read_regular_bytes(&source_directory.join(name), limit)
@@ -766,22 +929,7 @@ fn enqueue_source_pretraining(
         )
         .context("Source continuation count exceeds u32")
     };
-    let dimensions = cogfabric_jev_model::joint_developer::JointDeveloperDimensions {
-        encoder_width: 16,
-        encoder_embedding_width: 16,
-        encoder_hidden_width: 32,
-        encoder_window: 64,
-        praxis_hidden_width: 32,
-        praxis_message_width: 16,
-        praxis_actions: 8,
-        noesis_candidate_width: 2,
-        noesis_hidden_width: 32,
-        noesis_message_width: 16,
-        noesis_candidates: 8,
-        decoder_conditioning_width: 64,
-        decoder_hidden_width: 32,
-        decoder_embedding_width: 16,
-    };
+    let dimensions = profile.dimensions.clone();
     let parameter_count = joint_developer_parameter_count(&dimensions)?;
     let source = format!("catalog:{catalog_sha256}");
     let license = format!("see-source-manifest-sha256:{}", sha256(&splits.manifest));
@@ -804,8 +952,9 @@ fn enqueue_source_pretraining(
             train_examples: examples("reference")?,
             validation_examples: examples("validation")?,
             test_examples: examples("test")?,
-            learning_rate_micros: 300,
+            learning_rate_micros: profile.learning_rate_micros,
             dimensions,
+            execution: profile.execution.clone(),
         }),
         dataset_sha256: sha256(&splits.manifest),
         train_split_sha256: sha256(&splits.train),
@@ -813,12 +962,12 @@ fn enqueue_source_pretraining(
         test_split_sha256: sha256(&splits.test),
         source,
         license,
-        seed: 20261216,
+        seed: profile.seed,
         max_epochs: 1,
-        max_updates: 8,
+        max_updates: profile.max_updates,
         max_trainable_parameters: u32::try_from(parameter_count)?,
-        max_wall_seconds: 900,
-        max_cuda_vram_bytes: 0,
+        max_wall_seconds: profile.max_wall_seconds,
+        max_cuda_vram_bytes: profile.max_cuda_vram_bytes,
     };
     let job = store.create_source_continuation_training_job_for_acquisition(
         acquisition_job_id,
@@ -1260,6 +1409,7 @@ mod tests {
             &gap_checksum,
             &source_dir,
             &preparation_report,
+            None,
         )
         .unwrap();
         let job_id = training["job_id"].as_str().unwrap();
@@ -1403,5 +1553,230 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("source text alone provides neither"));
+    }
+
+    #[test]
+    fn source_pretraining_profile_allows_cuda_and_preserves_legacy_defaults() {
+        use crate::store::training_jobs::{
+            JointDeveloperDevice, JointDeveloperPrecision, TrainingJobConfig,
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("cgf-source-profile-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let store = Store::open(&root.join("fabric.sqlite3")).unwrap();
+        store
+            .ensure_skill("docs.s1", "Docs", &["rust".into()])
+            .unwrap();
+        let task = store.create_task("Learn rust docs", "standard").unwrap();
+        let gap_event_id = store
+            .event_with_id(
+                &task,
+                "capability_gap",
+                "praxis",
+                json!({"format_version":1,"missing":["rust.docs"]}),
+            )
+            .unwrap() as i64;
+        let gap_pin = crate::gaps::recent_capability_gap_pins(&store, 8)
+            .unwrap()
+            .into_iter()
+            .find(|pin| pin.task_id == task && pin.gap_event_id == gap_event_id)
+            .unwrap();
+        let catalog_path = root.join("catalog.json");
+        fs::write(&catalog_path, b"{}").unwrap();
+        let catalog_sha256 = sha256(b"{}");
+        let output_bundle = root.join("acquisition-output");
+
+        let acquisition = store
+            .create_evolution_acquisition_job(
+                crate::store::evolution_acquisition_jobs::EvolutionAcquisitionJobSpec {
+                    task_id: task.clone(),
+                    capability: "rust.docs".into(),
+                    gap_event_id,
+                    gap_checksum: gap_pin.gap_checksum.clone(),
+                    catalog_path: catalog_path.to_string_lossy().into_owned(),
+                    catalog_sha256: catalog_sha256.clone(),
+                    output_bundle: output_bundle.to_string_lossy().into_owned(),
+                    skill: "docs.s1".into(),
+                },
+            )
+            .unwrap();
+        let claimed = store
+            .claim_evolution_acquisition_job("test.cuda.worker", 300)
+            .unwrap()
+            .unwrap();
+        let lease_token = claimed.lease_token.unwrap();
+
+        let prepared = root.join("prepared");
+        fs::create_dir(&prepared).unwrap();
+        let source_rows = [
+            ("reference", "reference", "fn alpha() { let x = 1; }"),
+            ("validation", "validation", "fn beta() { let y = 2; }"),
+            ("test", "test", "fn gamma() { let z = 3; }"),
+        ];
+        let reference_bytes = serde_json::to_vec(&json!({
+            "format_version":1,
+            "sources":[{"id":"reference","body":source_rows[0].2}]
+        }))
+        .unwrap();
+        let held_out_bytes = serde_json::to_vec(&json!({
+            "validation":source_rows[1].2,
+            "test":source_rows[2].2
+        }))
+        .unwrap();
+        fs::write(prepared.join("reference-context.json"), &reference_bytes).unwrap();
+        fs::write(prepared.join("held-out.json"), &held_out_bytes).unwrap();
+        let acquisition_report = json!({
+            "untrusted_data":true,
+            "catalog_binding":{
+                "task_id":task,
+                "capability":"rust.docs",
+                "gap_event_id":gap_event_id,
+                "gap_checksum":gap_pin.gap_checksum,
+                "automatic_training_approved":true,
+                "catalog_sha256":catalog_sha256
+            }
+        });
+        let report = json!({
+            "format_version":3,
+            "untrusted_data":true,
+            "candidate_created":false,
+            "model_promoted":false,
+            "reference_context_sha256":sha256(&reference_bytes),
+            "held_out_sha256":sha256(&held_out_bytes),
+            "sources":source_rows.iter().map(|(id, split, body)| json!({
+                "id":id,
+                "split":split,
+                "license":"CC0-1.0",
+                "normalized_sha256":sha256(body.as_bytes()),
+                "duplicate_of":null,
+                "repository_family_id":format!("family.{split}")
+            })).collect::<Vec<_>>(),
+            "acquisition":{"report_json":acquisition_report.to_string()}
+        });
+        fs::write(
+            prepared.join("report.json"),
+            serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        let families = BTreeMap::from([
+            ("reference".to_owned(), "family.reference".to_owned()),
+            ("validation".to_owned(), "family.validation".to_owned()),
+            ("test".to_owned(), "family.test".to_owned()),
+        ]);
+        let source_dir = root.join("source-pretraining");
+        let preparation_report = crate::evolution::source_pretraining::prepare(
+            &prepared,
+            &source_dir,
+            &families,
+            &acquisition.task_id,
+            &acquisition.capability,
+            gap_event_id,
+            &gap_pin.gap_checksum,
+            true,
+            &catalog_sha256,
+        )
+        .unwrap();
+
+        let default_profile = SourcePretrainingJobProfile::default();
+        default_profile.validate().unwrap();
+        assert_eq!(default_profile.max_updates, 8);
+        assert_eq!(default_profile.max_cuda_vram_bytes, 0);
+        assert_eq!(default_profile.dimensions.encoder_width, 16);
+
+        let cuda_profile = SourcePretrainingJobProfile {
+            learning_rate_micros: 400,
+            seed: 99,
+            max_updates: 12,
+            max_wall_seconds: 1200,
+            max_cuda_vram_bytes: MAX_CUDA_VRAM_BYTES,
+            execution: JointDeveloperExecutionSettings {
+                device: JointDeveloperDevice::Cuda,
+                precision: JointDeveloperPrecision::F16Mixed,
+                activation_checkpointing: true,
+                gpu_index: 0,
+                max_vram_mib: 8192,
+                startup_reserve_mib: 2048,
+                monitor_interval_seconds: 1,
+                loss_scale_millis: 128_000,
+                dynamic_loss_scale: true,
+                min_loss_scale_millis: 1_000,
+                max_loss_scale_millis: 65_536_000,
+                loss_scale_growth_interval: 100,
+            },
+            ..SourcePretrainingJobProfile::default()
+        };
+        cuda_profile.validate().unwrap();
+
+        let training = enqueue_source_pretraining(
+            &store,
+            &acquisition.id,
+            &lease_token,
+            &catalog_sha256,
+            gap_event_id,
+            &gap_pin.gap_checksum,
+            &source_dir,
+            &preparation_report,
+            Some(&cuda_profile),
+        )
+        .unwrap();
+        let job = store
+            .training_job(training["job_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(job.spec.max_cuda_vram_bytes, MAX_CUDA_VRAM_BYTES);
+        assert_eq!(job.spec.max_updates, 12);
+        assert_eq!(job.spec.max_wall_seconds, 1200);
+        assert_eq!(job.spec.seed, 99);
+        match job.spec.trainer_config.as_ref().unwrap() {
+            TrainingJobConfig::SourceContinuation {
+                learning_rate_micros,
+                execution,
+                ..
+            } => {
+                assert_eq!(*learning_rate_micros, 400);
+                assert_eq!(execution, &cuda_profile.execution);
+            }
+            _ => unreachable!(),
+        }
+
+        let mut invalid_profile = cuda_profile;
+        invalid_profile.max_cuda_vram_bytes = MAX_CUDA_VRAM_BYTES + 1;
+        assert!(invalid_profile.validate().is_err());
+
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn acquisition_error_sanitization_returns_bounded_static_tags() {
+        let net = anyhow::anyhow!("Source request failed: https://secret.example/token=abc");
+        assert_eq!(
+            sanitize_acquisition_error_reason(&net),
+            "acquisition.network_failed"
+        );
+        let cat = anyhow::anyhow!("Reviewed catalog hash mismatch");
+        assert_eq!(
+            sanitize_acquisition_error_reason(&cat),
+            "acquisition.catalog_invalid"
+        );
+        let prep = anyhow::anyhow!("Source preparation deadline exhausted");
+        assert_eq!(
+            sanitize_acquisition_error_reason(&prep),
+            "acquisition.preparation_failed"
+        );
+        let empty =
+            anyhow::anyhow!("Reviewed catalog has no exact match for the recorded capability gap");
+        assert_eq!(
+            sanitize_acquisition_error_reason(&empty),
+            "acquisition.failed"
+        );
+        for tag in [
+            "acquisition.network_failed",
+            "acquisition.catalog_invalid",
+            "acquisition.preparation_failed",
+            "acquisition.failed",
+        ] {
+            assert!(crate::registry::identifier(tag));
+        }
     }
 }

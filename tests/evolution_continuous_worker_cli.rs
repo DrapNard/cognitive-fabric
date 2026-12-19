@@ -131,6 +131,7 @@ fn pinned_episode_assembler_joins_continuous_worker_without_training() {
             dimensions: dimensions.clone(),
             execution: Default::default(),
             parent_candidates: Vec::new(),
+            pretraining_parent: None,
         }),
         dataset_sha256: "d".repeat(64),
         train_split_sha256: "a".repeat(64),
@@ -309,5 +310,120 @@ fn live_gap_discovery_writes_only_an_untrusted_hash_pinned_preview() {
         .is_empty());
     let metadata = fs::metadata(&output_path).unwrap();
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn source_pretrain_profile_cli_validates_hash_pin_and_cuda_8gib_bounds_before_loop() {
+    use cogfabric::evolution::catalog::SourcePretrainingJobProfile;
+    use cogfabric::store::training_jobs::{
+        JointDeveloperDevice, JointDeveloperExecutionSettings, JointDeveloperPrecision,
+        MAX_CUDA_VRAM_BYTES,
+    };
+
+    let home = std::env::temp_dir().join(format!("cgf-source-profile-cli-{}", Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+
+    let profile = SourcePretrainingJobProfile {
+        learning_rate_micros: 400,
+        seed: 20261217,
+        max_updates: 16,
+        max_wall_seconds: 1800,
+        max_cuda_vram_bytes: MAX_CUDA_VRAM_BYTES,
+        execution: JointDeveloperExecutionSettings {
+            device: JointDeveloperDevice::Cuda,
+            precision: JointDeveloperPrecision::F16Mixed,
+            activation_checkpointing: true,
+            gpu_index: 0,
+            max_vram_mib: 8192,
+            startup_reserve_mib: 2048,
+            monitor_interval_seconds: 1,
+            loss_scale_millis: 128_000,
+            dynamic_loss_scale: true,
+            min_loss_scale_millis: 1_000,
+            max_loss_scale_millis: 65_536_000,
+            loss_scale_growth_interval: 100,
+        },
+        ..SourcePretrainingJobProfile::default()
+    };
+    let profile_path = home.join("source-pretrain-profile.json");
+    let profile_bytes = serde_json::to_vec(&profile).unwrap();
+    fs::write(&profile_path, &profile_bytes).unwrap();
+    let profile_sha = store::sha256(&profile_bytes);
+
+    let missing_hash = run(
+        &home,
+        &[
+            "evolution",
+            "continuous-worker",
+            "--once",
+            "--approve-acquisition",
+            "--approve-training",
+            "--source-pretrain-profile",
+            profile_path.to_str().unwrap(),
+        ],
+    );
+    assert!(!missing_hash.status.success());
+
+    let wrong_hash = run(
+        &home,
+        &[
+            "evolution",
+            "continuous-worker",
+            "--once",
+            "--approve-acquisition",
+            "--approve-training",
+            "--source-pretrain-profile",
+            profile_path.to_str().unwrap(),
+            "--source-pretrain-profile-sha256",
+            &"0".repeat(64),
+        ],
+    );
+    assert!(!wrong_hash.status.success());
+    assert!(String::from_utf8_lossy(&wrong_hash.stderr).contains("does not match its SHA-256 pin"));
+
+    let mut invalid_profile = profile;
+    invalid_profile.max_cuda_vram_bytes = MAX_CUDA_VRAM_BYTES + 1;
+    let invalid_path = home.join("invalid-source-profile.json");
+    let invalid_bytes = serde_json::to_vec(&invalid_profile).unwrap();
+    fs::write(&invalid_path, &invalid_bytes).unwrap();
+    let invalid_sha = store::sha256(&invalid_bytes);
+    let rejected_invalid = run(
+        &home,
+        &[
+            "evolution",
+            "acquisition-worker",
+            "--once",
+            "--source-pretrain-profile",
+            invalid_path.to_str().unwrap(),
+            "--source-pretrain-profile-sha256",
+            &invalid_sha,
+        ],
+    );
+    assert!(!rejected_invalid.status.success());
+
+    let valid = run(
+        &home,
+        &[
+            "evolution",
+            "continuous-worker",
+            "--once",
+            "--approve-acquisition",
+            "--approve-training",
+            "--source-pretrain-profile",
+            profile_path.to_str().unwrap(),
+            "--source-pretrain-profile-sha256",
+            &profile_sha,
+        ],
+    );
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    let report: Value = serde_json::from_slice(&valid.stdout).unwrap();
+    assert_eq!(report["ticks"], 1);
+    assert_eq!(report["permissions_granted"], false);
+
     fs::remove_dir_all(home).unwrap();
 }

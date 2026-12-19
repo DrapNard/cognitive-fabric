@@ -1096,8 +1096,22 @@ fn cli_runs_durable_training_job_checkpoint_and_artifact_handoff() {
     let events = require_success(run(&home, &["training-job", "events", id]));
     assert_eq!(events.as_array().unwrap().len(), 5);
 
+    let mut valid_8gib: Value = serde_json::from_slice(&fs::read(&spec).unwrap()).unwrap();
+    valid_8gib["max_cuda_vram_bytes"] = serde_json::json!(8_589_934_592u64);
+    valid_8gib["seed"] = serde_json::json!(18);
+    let spec_8gib = home.join("job-8gib.json");
+    fs::write(&spec_8gib, valid_8gib.to_string()).unwrap();
+    let accepted_8gib = require_success(run(
+        &home,
+        &["training-job", "create", spec_8gib.to_str().unwrap()],
+    ));
+    assert_eq!(
+        accepted_8gib["spec"]["max_cuda_vram_bytes"],
+        serde_json::json!(8_589_934_592u64)
+    );
+
     let mut invalid: Value = serde_json::from_slice(&fs::read(&spec).unwrap()).unwrap();
-    invalid["max_cuda_vram_bytes"] = serde_json::json!(4294967297u64);
+    invalid["max_cuda_vram_bytes"] = serde_json::json!(8_589_934_593u64);
     fs::write(&spec, invalid.to_string()).unwrap();
     let rejected = run(&home, &["training-job", "create", spec.to_str().unwrap()]);
     assert!(!rejected.status.success());

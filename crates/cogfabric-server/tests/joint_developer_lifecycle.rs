@@ -123,6 +123,7 @@ fn complete_candidate(
             micro_batch_size: 1,
             dimensions: dimensions.clone(),
             execution: Default::default(),
+            pretraining_parent: None,
         }),
         dataset_sha256: dataset_sha.clone(),
         train_split_sha256: train_sha.clone(),
@@ -418,12 +419,9 @@ async fn selected_joint_developer_candidate_reloads_and_unloads_through_http() {
         .await
         .unwrap();
     assert_eq!(unloaded.status(), reqwest::StatusCode::OK);
-    assert_eq!(
-        engine
-            .joint_developer_runtime_identity("developer.agent")
-            .is_err(),
-        true
-    );
+    assert!(engine
+        .joint_developer_runtime_identity("developer.agent")
+        .is_err());
 
     let reloaded = client
         .post(format!("{base}/v1/jev/developer/reload"))

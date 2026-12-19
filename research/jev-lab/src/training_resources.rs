@@ -12,6 +12,7 @@ use serde::Serialize;
 use std::{
     env,
     io::{self, Read},
+    path::Path,
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -141,7 +142,7 @@ impl CudaVramMonitor {
     where
         F: FnMut(u32) -> Result<CudaMemorySnapshot> + Send + 'static,
     {
-        let initial_snapshot = admission.admit_with(|index| query(index))?;
+        let initial_snapshot = admission.admit_with(&mut query)?;
         let interval = interval.max(MIN_POLL_INTERVAL);
         let stop = Arc::new(AtomicBool::new(false));
         let exceeded = Arc::new(AtomicBool::new(false));
@@ -275,9 +276,11 @@ pub fn query_cuda_memory(gpu_index: u32) -> Result<CudaMemorySnapshot> {
         "--query-gpu=memory.total,memory.used,memory.free",
         "--format=csv,noheader,nounits",
     ];
-    let (status, stdout, stderr) =
-        run_bounded_command(Command::new("nvidia-smi").args(args), COMMAND_TIMEOUT)
-            .context("Run nvidia-smi; physical CUDA admission requires NVIDIA driver tools")?;
+    let (status, stdout, stderr) = run_bounded_command(
+        Command::new(nvidia_smi_executable()).args(args),
+        COMMAND_TIMEOUT,
+    )
+    .context("Run nvidia-smi; physical CUDA admission requires NVIDIA driver tools")?;
     ensure!(
         status.success(),
         "nvidia-smi exited with status {}: {}",
@@ -286,6 +289,15 @@ pub fn query_cuda_memory(gpu_index: u32) -> Result<CudaMemorySnapshot> {
     );
     let stdout = String::from_utf8(stdout).context("nvidia-smi output is not UTF-8")?;
     parse_nvidia_smi_memory(&stdout)
+}
+
+fn nvidia_smi_executable() -> &'static str {
+    const SYSTEM_PATH: &str = "/usr/bin/nvidia-smi";
+    if Path::new(SYSTEM_PATH).is_file() {
+        SYSTEM_PATH
+    } else {
+        "nvidia-smi"
+    }
 }
 
 /// Run a short metadata command without `Command::output`, which has no
@@ -771,5 +783,15 @@ mod tests {
             Duration::from_secs(1),
         );
         assert!(result.unwrap_err().to_string().contains("output exceeded"));
+    }
+
+    #[test]
+    fn nvidia_smi_selector_prefers_system_binary_when_present() {
+        let selected = nvidia_smi_executable();
+        if Path::new("/usr/bin/nvidia-smi").is_file() {
+            assert_eq!(selected, "/usr/bin/nvidia-smi");
+        } else {
+            assert_eq!(selected, "nvidia-smi");
+        }
     }
 }

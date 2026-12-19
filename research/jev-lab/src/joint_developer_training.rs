@@ -7,11 +7,8 @@
 use anyhow::{ensure, Context, Result};
 use burn::{
     module::Module,
-    nn::{
-        loss::{BinaryCrossEntropyLossConfig, CrossEntropyLossConfig},
-        Linear, LinearConfig,
-    },
-    tensor::{Device, FloatDType, Int, Tensor, TensorData},
+    nn::{loss::CrossEntropyLossConfig, Linear, LinearConfig},
+    tensor::{DType, Device, FloatDType, Int, Tensor, TensorData},
 };
 use cogfabric_jev_model::{
     modality_encoder::OrderedByteSequenceEncoder,
@@ -763,9 +760,6 @@ impl JointDeveloperModel {
         let control_loss = CrossEntropyLossConfig::new().init(device);
         let byte_loss = CrossEntropyLossConfig::new().init(device);
         let episode_outcome_loss = CrossEntropyLossConfig::new().init(device);
-        let verification_loss = BinaryCrossEntropyLossConfig::new()
-            .with_logits(true)
-            .init(device);
 
         let mut praxis_state = self.praxis.core.initial_state(1, device)?;
         let mut noesis_latent = Tensor::zeros([1, self.config.noesis_hidden_width], device);
@@ -848,12 +842,10 @@ impl JointDeveloperModel {
             final_joint = Some(joint.clone());
             let decoder_condition = self.joint_to_decoder.forward(joint.clone());
             if let Some(verified) = turn.verification_succeeded {
-                verifier_losses.push(verification_loss.forward(
-                    self.verifier.forward(joint.clone()).cast(FloatDType::F32),
-                    Tensor::<2, Int>::from_data(
-                        TensorData::new(vec![if verified { 1i32 } else { 0 }], [1, 1]),
-                        device,
-                    ),
+                verifier_losses.push(binary_cross_entropy_with_logits_f32(
+                    self.verifier.forward(joint.clone()),
+                    verified,
+                    device,
                 ));
             }
             let mut previous = NATIVE_DECODER_BOS as i32;
@@ -1236,6 +1228,7 @@ fn frozen_encoder_encode(
     }
     let values = encoder
         .forward_bytes(input, device)?
+        .cast(FloatDType::F32)
         .into_data()
         .try_to_vec::<f32>()?;
     ensure!(
@@ -1374,6 +1367,23 @@ fn validate_episode(episode: &DeveloperEpisode, config: &JointModelConfig) -> Re
     Ok(())
 }
 
+fn binary_cross_entropy_with_logits_f32(
+    logits: Tensor<2>,
+    verified: bool,
+    device: &Device,
+) -> Tensor<1> {
+    let logits_f32 = logits.cast(FloatDType::F32);
+    assert_eq!(logits_f32.dtype(), DType::F32);
+    let target = Tensor::<2>::from_data(
+        TensorData::new(vec![if verified { 1.0f32 } else { 0.0 }], [1, 1]),
+        device,
+    )
+    .cast(FloatDType::F32);
+    assert_eq!(target.dtype(), DType::F32);
+    ((target.neg() + 1.0) * logits_f32.clone() - burn::tensor::activation::log_sigmoid(logits_f32))
+        .mean()
+}
+
 fn mean(losses: Vec<Tensor<1>>) -> Tensor<1> {
     let count = losses.len() as f32;
     let mut iter = losses.into_iter();
@@ -1383,7 +1393,7 @@ fn mean(losses: Vec<Tensor<1>>) -> Tensor<1> {
 
 fn mean_or_zero(losses: Vec<Tensor<1>>, device: &Device) -> Tensor<1> {
     if losses.is_empty() {
-        Tensor::zeros([1], device)
+        Tensor::<1>::zeros([1], device).cast(FloatDType::F32)
     } else {
         mean(losses)
     }
@@ -2135,5 +2145,119 @@ mod tests {
         assert!(!GradientsParams::from_module(&mut gradients, &model.praxis).is_empty());
         assert!(!GradientsParams::from_module(&mut gradients, &model.noesis).is_empty());
         assert!(!GradientsParams::from_module(&mut gradients, &model.decoder).is_empty());
+    }
+
+    #[test]
+    fn f16_configured_flex_produces_f32_losses_and_frozen_encoder_cache() {
+        const CHILD_ENV: &str = "CGF_JEV_LAB_ISOLATED_F16_EPISODE_TEST";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD_ENV, "1")
+                .args([
+                    "f16_configured_flex_produces_f32_losses_and_frozen_encoder_cache",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated F16 Flex test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let mut device = cpu_device();
+        device.configure(FloatDType::F16).unwrap();
+        let device = device.autodiff();
+        device.seed(20261229);
+
+        let model = JointDeveloperModel::new(config(), &device).unwrap();
+        let mut verified_episode = episode();
+        for turn in &mut verified_episode.turns {
+            turn.verification_succeeded = Some(true);
+        }
+        let prepared_verified = prepare_developer_episode(&verified_episode, &config()).unwrap();
+        let verified_losses = model
+            .forward_prepared_episode(&prepared_verified, &device)
+            .unwrap();
+        for tensor in [
+            verified_losses.total.clone(),
+            verified_losses.praxis_action.clone(),
+            verified_losses.noesis_candidate.clone(),
+            verified_losses.noesis_control.clone(),
+            verified_losses.decoder_bytes.clone(),
+            verified_losses.verification.clone(),
+            verified_losses.episode_outcome.clone(),
+        ] {
+            assert_eq!(tensor.dtype(), DType::F32);
+            assert!(tensor.into_scalar::<f32>().is_finite());
+        }
+        let verified_grads = GradientsParams::from_grads(verified_losses.total.backward(), &model);
+        assert!(!verified_grads.is_empty());
+
+        let mut sparse_episode = episode();
+        for turn in &mut sparse_episode.turns {
+            turn.praxis_action = None;
+            turn.noesis_candidate_features = None;
+            turn.noesis_candidate_label = None;
+            turn.noesis_control_label = None;
+            turn.verification_succeeded = None;
+        }
+        let prepared_sparse = prepare_developer_episode(&sparse_episode, &config()).unwrap();
+        let sparse_losses = model
+            .forward_prepared_episode(&prepared_sparse, &device)
+            .unwrap();
+        for tensor in [
+            sparse_losses.total.clone(),
+            sparse_losses.praxis_action.clone(),
+            sparse_losses.noesis_candidate.clone(),
+            sparse_losses.noesis_control.clone(),
+            sparse_losses.decoder_bytes.clone(),
+            sparse_losses.verification.clone(),
+            sparse_losses.episode_outcome.clone(),
+        ] {
+            assert_eq!(tensor.dtype(), DType::F32);
+            assert!(tensor.into_scalar::<f32>().is_finite());
+        }
+
+        let frozen_model = model.set_trainability(ModuleTrainability {
+            encoder: false,
+            ..ModuleTrainability::ALL
+        });
+        let encoder_sha = frozen_model.encoder_artifact_sha256().unwrap();
+        let mut cache = FrozenEncoderRepresentationCache::new(64 * 1024);
+        let first_cached = frozen_model
+            .forward_prepared_episode_cached(&prepared_verified, &device, &encoder_sha, &mut cache)
+            .unwrap();
+        assert_eq!(first_cached.total.dtype(), DType::F32);
+        let second_cached = frozen_model
+            .forward_prepared_episode_cached(&prepared_verified, &device, &encoder_sha, &mut cache)
+            .unwrap();
+        assert_eq!(second_cached.total.dtype(), DType::F32);
+        assert!(
+            (first_cached.total.into_scalar::<f32>() - second_cached.total.into_scalar::<f32>())
+                .abs()
+                <= 1e-5
+        );
+        let direct = frozen_encoder_encode(
+            &frozen_model.encoder,
+            b"direct F16 cache probe",
+            "fixture/repo",
+            &encoder_sha,
+            &mut cache,
+            config().encoder_width,
+            &device,
+        )
+        .unwrap();
+        assert_eq!(direct.dims(), [1, config().encoder_width]);
+        assert!(direct
+            .cast(FloatDType::F32)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap()
+            .iter()
+            .all(|value| value.is_finite()));
     }
 }

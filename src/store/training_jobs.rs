@@ -18,7 +18,7 @@ pub const MAX_CHECKPOINT_BYTES: usize = 64_000_000;
 pub const MAX_CHECKPOINT_TOTAL_BYTES: u64 = 1_000_000_000;
 pub const MAX_JOB_SPEC_BYTES: usize = 16_384;
 pub const MAX_JOB_RESULT_BYTES: usize = 16_384;
-pub const MAX_CUDA_VRAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const MAX_CUDA_VRAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const MAX_JOB_REVISIONS: u32 = 1_000;
 pub const MAX_TRAINER_BINARY_BYTES: usize = 512_000_000;
 pub const MAX_TRAINER_REGISTRY_BYTES: u64 = 1_000_000_000;
@@ -207,6 +207,10 @@ pub enum TrainingJobConfig {
         /// Empty preserves the existing from-scratch training behavior.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         parent_candidates: Vec<super::native_candidates::NativeModelParentPin>,
+        /// Optional completed source-pretraining job whose artifact initializes this run.
+        /// Mutually exclusive with `parent_candidates`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pretraining_parent: Option<PretrainingJobPin>,
     },
     SourceContinuation {
         train_examples: u32,
@@ -214,7 +218,20 @@ pub enum TrainingJobConfig {
         test_examples: u32,
         learning_rate_micros: u32,
         dimensions: cogfabric_jev_model::joint_developer::JointDeveloperDimensions,
+        /// Execution details are immutable and included in checkpoint identity.
+        /// Missing legacy values deserialize to the original CPU/F32 profile.
+        #[serde(default, skip_serializing_if = "is_legacy_cpu_f32_execution")]
+        execution: JointDeveloperExecutionSettings,
     },
+}
+
+/// Exact completed source-continuation pretraining job pin for warm-start
+/// initialization of downstream `JointDeveloperEpisodes` training.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PretrainingJobPin {
+    pub job_id: String,
+    pub artifact_sha256: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -250,9 +267,26 @@ pub struct JointDeveloperExecutionSettings {
     pub startup_reserve_mib: u64,
     #[serde(default = "default_monitor_interval_seconds")]
     pub monitor_interval_seconds: u32,
-    /// Fixed loss scale represented in thousandths to keep job specs Eq and exact.
+    /// Fixed or initial loss scale represented in thousandths to keep job specs Eq and exact.
     #[serde(default = "default_loss_scale_millis")]
     pub loss_scale_millis: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic_loss_scale: bool,
+    #[serde(
+        default = "default_min_loss_scale_millis",
+        skip_serializing_if = "is_default_min_loss_scale_millis"
+    )]
+    pub min_loss_scale_millis: u32,
+    #[serde(
+        default = "default_max_loss_scale_millis",
+        skip_serializing_if = "is_default_max_loss_scale_millis"
+    )]
+    pub max_loss_scale_millis: u32,
+    #[serde(
+        default = "default_loss_scale_growth_interval",
+        skip_serializing_if = "is_default_loss_scale_growth_interval"
+    )]
+    pub loss_scale_growth_interval: u32,
 }
 
 fn default_startup_reserve_mib() -> u64 {
@@ -272,6 +306,30 @@ fn default_loss_scale_millis() -> u32 {
     128_000
 }
 
+fn default_min_loss_scale_millis() -> u32 {
+    1_000
+}
+
+fn is_default_min_loss_scale_millis(value: &u32) -> bool {
+    *value == default_min_loss_scale_millis()
+}
+
+fn default_max_loss_scale_millis() -> u32 {
+    65_536_000
+}
+
+fn is_default_max_loss_scale_millis(value: &u32) -> bool {
+    *value == default_max_loss_scale_millis()
+}
+
+fn default_loss_scale_growth_interval() -> u32 {
+    100
+}
+
+fn is_default_loss_scale_growth_interval(value: &u32) -> bool {
+    *value == default_loss_scale_growth_interval()
+}
+
 impl Default for JointDeveloperExecutionSettings {
     fn default() -> Self {
         Self {
@@ -283,6 +341,10 @@ impl Default for JointDeveloperExecutionSettings {
             startup_reserve_mib: default_startup_reserve_mib(),
             monitor_interval_seconds: default_monitor_interval_seconds(),
             loss_scale_millis: default_loss_scale_millis(),
+            dynamic_loss_scale: false,
+            min_loss_scale_millis: default_min_loss_scale_millis(),
+            max_loss_scale_millis: default_max_loss_scale_millis(),
+            loss_scale_growth_interval: default_loss_scale_growth_interval(),
         }
     }
 }
@@ -297,9 +359,19 @@ impl JointDeveloperExecutionSettings {
             self.gpu_index <= 15
                 && (1..=8192).contains(&self.max_vram_mib)
                 && (1..=60).contains(&self.monitor_interval_seconds)
-                && (1_000..=65_536_000).contains(&self.loss_scale_millis),
+                && (1_000..=65_536_000).contains(&self.loss_scale_millis)
+                && (1_000..=self.loss_scale_millis).contains(&self.min_loss_scale_millis)
+                && (self.loss_scale_millis..=65_536_000).contains(&self.max_loss_scale_millis)
+                && (1..=10_000).contains(&self.loss_scale_growth_interval),
             "Joint developer execution settings exceed supported bounds"
         );
+        if self.dynamic_loss_scale {
+            ensure!(
+                self.device == JointDeveloperDevice::Cuda
+                    && self.precision == JointDeveloperPrecision::F16Mixed,
+                "Dynamic loss scaling requires CUDA execution with F16 mixed precision"
+            );
+        }
         match self.device {
             JointDeveloperDevice::Cpu => ensure!(
                 max_cuda_vram_bytes == 0
@@ -311,15 +383,15 @@ impl JointDeveloperExecutionSettings {
                 ensure!(
                     max_cuda_vram_bytes > 0
                         && max_cuda_vram_bytes <= MAX_CUDA_VRAM_BYTES
-                        && max_cuda_vram_bytes % MIB == 0,
+                        && max_cuda_vram_bytes.is_multiple_of(MIB),
                     "CUDA joint developer jobs require an exact MiB ceiling within the durable worker limit"
                 );
                 let ceiling_mib = max_cuda_vram_bytes / MIB;
                 ensure!(
                     ceiling_mib == self.max_vram_mib
                         && self.max_vram_mib <= MAX_CUDA_VRAM_BYTES / MIB
-                        &&
-                    self.startup_reserve_mib > 0 && self.startup_reserve_mib < ceiling_mib,
+                        && self.startup_reserve_mib > 0
+                        && self.startup_reserve_mib < ceiling_mib,
                     "CUDA startup reserve must be positive and below the VRAM ceiling"
                 );
             }
@@ -333,6 +405,14 @@ impl JointDeveloperExecutionSettings {
 
     pub fn loss_scale(&self) -> f32 {
         self.loss_scale_millis as f32 / 1000.0
+    }
+
+    pub fn min_loss_scale(&self) -> f32 {
+        self.min_loss_scale_millis as f32 / 1000.0
+    }
+
+    pub fn max_loss_scale(&self) -> f32 {
+        self.max_loss_scale_millis as f32 / 1000.0
     }
 }
 
@@ -811,6 +891,7 @@ impl TrainingJobSpec {
                     dimensions,
                     execution,
                     parent_candidates,
+                    pretraining_parent,
                 }),
             ) => {
                 ensure!(
@@ -862,6 +943,18 @@ impl TrainingJobSpec {
                         "Invalid or duplicate joint developer parent candidate pin"
                     );
                 }
+                if let Some(pin) = pretraining_parent {
+                    ensure!(
+                        parent_candidates.is_empty(),
+                        "Joint developer training cannot pin both parent_candidates and pretraining_parent"
+                    );
+                    ensure!(
+                        uuid::Uuid::parse_str(&pin.job_id)
+                            .is_ok_and(|parsed| parsed.to_string() == pin.job_id)
+                            && is_sha256(&pin.artifact_sha256),
+                        "Invalid joint developer pretraining parent job pin"
+                    );
+                }
             }
             (
                 2,
@@ -871,6 +964,7 @@ impl TrainingJobSpec {
                     test_examples,
                     learning_rate_micros,
                     dimensions,
+                    execution,
                 }),
             ) => {
                 ensure!(
@@ -891,10 +985,7 @@ impl TrainingJobSpec {
                         && self.max_epochs == 1,
                     "Source continuation example counts or training limits exceed supported bounds"
                 );
-                ensure!(
-                    self.max_cuda_vram_bytes == 0,
-                    "Durable source continuation currently requires CPU execution"
-                );
+                execution.validate(self.max_cuda_vram_bytes)?;
                 cogfabric_jev_model::joint_developer::JointDeveloperConfig::from(
                     dimensions.clone(),
                 )
@@ -1226,6 +1317,7 @@ impl Store {
         let timestamp = now();
         if let Some(TrainingJobConfig::JointDeveloperEpisodes {
             parent_candidates,
+            pretraining_parent,
             dimensions,
             ..
         }) = spec.trainer_config.as_ref()
@@ -1286,6 +1378,9 @@ impl Store {
                     &parent_dimensions == dimensions,
                     "Joint developer parent dimensions are incompatible with the child job"
                 );
+            }
+            if let Some(pin) = pretraining_parent {
+                validate_pretraining_parent_tx(&tx, &spec, dimensions, pin)?;
             }
         }
         tx.execute(
@@ -1358,6 +1453,14 @@ impl Store {
         let count: u64 =
             tx.query_row("SELECT count(*) FROM training_jobs", [], |row| row.get(0))?;
         ensure!(count < MAX_TRAINING_JOBS, "Training job capacity exhausted");
+        if let Some(TrainingJobConfig::JointDeveloperEpisodes {
+            dimensions,
+            pretraining_parent: Some(pin),
+            ..
+        }) = requirement.spec.trainer_config.as_ref()
+        {
+            validate_pretraining_parent_tx(&tx, &requirement.spec, dimensions, pin)?;
+        }
         let timestamp = now();
         tx.execute(
             "INSERT INTO training_jobs(id,format_version,spec_json,spec_sha256,state,revision,created,updated) VALUES(?1,1,?2,?3,'queued',0,?4,?4)",
@@ -1980,6 +2083,39 @@ impl Store {
         Ok(bytes)
     }
 
+    /// Revalidate a pinned completed source-continuation job and read its
+    /// hash-verified artifact bytes from content-addressed training storage.
+    pub fn read_completed_pretraining_artifact(
+        &self,
+        pin: &PretrainingJobPin,
+        artifact_root: &Path,
+    ) -> Result<Vec<u8>> {
+        crate::security::authorize("human-cli", "training.job.manage")?;
+        ensure!(
+            uuid::Uuid::parse_str(&pin.job_id).is_ok_and(|parsed| parsed.to_string() == pin.job_id)
+                && is_sha256(&pin.artifact_sha256),
+            "Invalid joint developer pretraining parent job pin"
+        );
+        let job = self.training_job(&pin.job_id)?;
+        ensure!(
+            job.state == TrainingJobState::Completed
+                && job.spec.format_version == 2
+                && job.spec.role == "pretraining"
+                && job.spec.capability == SOURCE_CONTINUATION_CAPABILITY
+                && matches!(
+                    job.spec.trainer_config.as_ref(),
+                    Some(TrainingJobConfig::SourceContinuation { .. })
+                ),
+            "Pinned pretraining parent is not a completed source continuation job"
+        );
+        let bytes = self.read_training_job_blob(&job, "artifact", artifact_root)?;
+        ensure!(
+            sha256(&bytes) == pin.artifact_sha256,
+            "Pretraining parent artifact hash does not match the pin"
+        );
+        Ok(bytes)
+    }
+
     pub fn finish_training_job(
         &self,
         id: &str,
@@ -2574,6 +2710,60 @@ fn allowed_transition(from: &TrainingJobState, to: &TrainingJobState) -> bool {
     )
 }
 
+pub(crate) fn validate_pretraining_parent_tx(
+    tx: &rusqlite::Transaction<'_>,
+    spec: &TrainingJobSpec,
+    dimensions: &cogfabric_jev_model::joint_developer::JointDeveloperDimensions,
+    pin: &PretrainingJobPin,
+) -> Result<()> {
+    ensure!(
+        uuid::Uuid::parse_str(&pin.job_id).is_ok_and(|parsed| parsed.to_string() == pin.job_id)
+            && is_sha256(&pin.artifact_sha256),
+        "Invalid joint developer pretraining parent job pin"
+    );
+    let parent_job = read_job(tx, &pin.job_id)?
+        .ok_or_else(|| anyhow::anyhow!("Unknown pretraining parent training job"))?;
+    ensure!(
+        parent_job.state == TrainingJobState::Completed,
+        "Pretraining parent training job must be completed"
+    );
+    ensure!(
+        parent_job.spec.format_version == 2
+            && parent_job.spec.role == "pretraining"
+            && parent_job.spec.capability == SOURCE_CONTINUATION_CAPABILITY
+            && parent_job.spec.architecture_id == spec.architecture_id
+            && parent_job.spec.architecture_revision == spec.architecture_revision
+            && parent_job.spec.trainer_id == spec.trainer_id
+            && parent_job.spec.trainer_revision == spec.trainer_revision,
+        "Pretraining parent job does not match the child architecture or trainer contract"
+    );
+    let Some(TrainingJobConfig::SourceContinuation {
+        dimensions: parent_dims,
+        ..
+    }) = parent_job.spec.trainer_config.as_ref()
+    else {
+        bail!("Pretraining parent job is not a source continuation run")
+    };
+    ensure!(
+        parent_dims == dimensions,
+        "Pretraining parent dimensions are incompatible with the child job"
+    );
+    let result_bytes = parent_job
+        .result_json
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Completed pretraining parent job has no result"))?
+        .as_bytes();
+    let result = crate::strict_json::value(result_bytes, MAX_JOB_RESULT_BYTES)?;
+    ensure!(
+        result
+            .get("artifact_sha256")
+            .and_then(serde_json::Value::as_str)
+            == Some(pin.artifact_sha256.as_str()),
+        "Pretraining parent artifact hash does not match the completed job result"
+    );
+    Ok(())
+}
+
 fn is_sha256(value: &str) -> bool {
     value.len() == 64
         && value
@@ -3016,6 +3206,7 @@ mod tests {
             dimensions,
             execution: JointDeveloperExecutionSettings::default(),
             parent_candidates: Vec::new(),
+            pretraining_parent: None,
         });
         let store = Store::in_memory().unwrap();
         let created = store.create_training_job(legacy_spec).unwrap();
@@ -4818,6 +5009,333 @@ mod tests {
             crate::store::CURRENT_SCHEMA_VERSION
         );
         drop(migrated);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn tiny_joint_dimensions() -> cogfabric_jev_model::joint_developer::JointDeveloperDimensions {
+        cogfabric_jev_model::joint_developer::JointDeveloperDimensions {
+            encoder_width: 4,
+            encoder_embedding_width: 2,
+            encoder_hidden_width: 4,
+            encoder_window: 16,
+            praxis_hidden_width: 4,
+            praxis_message_width: 1,
+            praxis_actions: 2,
+            noesis_candidate_width: 1,
+            noesis_hidden_width: 4,
+            noesis_message_width: 1,
+            noesis_candidates: 2,
+            decoder_conditioning_width: 4,
+            decoder_hidden_width: 4,
+            decoder_embedding_width: 2,
+        }
+    }
+
+    fn source_continuation_spec(
+        dimensions: cogfabric_jev_model::joint_developer::JointDeveloperDimensions,
+        execution: JointDeveloperExecutionSettings,
+        max_cuda_vram_bytes: u64,
+    ) -> TrainingJobSpec {
+        TrainingJobSpec {
+            format_version: 2,
+            capability: SOURCE_CONTINUATION_CAPABILITY.into(),
+            role: "pretraining".into(),
+            architecture_id: JOINT_DEVELOPER_ARCHITECTURE_ID.into(),
+            architecture_revision: JOINT_DEVELOPER_ARCHITECTURE_REVISION.into(),
+            trainer_id: JOINT_DEVELOPER_TRAINER_ID.into(),
+            trainer_revision: JOINT_DEVELOPER_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::SourceContinuation {
+                train_examples: 2,
+                validation_examples: 1,
+                test_examples: 1,
+                learning_rate_micros: 1_000,
+                dimensions: dimensions.clone(),
+                execution,
+            }),
+            max_epochs: 1,
+            max_updates: 1,
+            max_cuda_vram_bytes,
+            max_trainable_parameters: joint_developer_parameter_count(&dimensions).unwrap() as u32,
+            ..spec()
+        }
+    }
+
+    #[test]
+    fn legacy_source_continuation_without_execution_keeps_its_immutable_digest() {
+        let dimensions = tiny_joint_dimensions();
+        let legacy =
+            source_continuation_spec(dimensions, JointDeveloperExecutionSettings::default(), 0);
+        let store = Store::in_memory().unwrap();
+        let created = store.create_training_job(legacy).unwrap();
+        let old_json = serde_json::to_string(&created.spec).unwrap();
+        assert!(!old_json.contains("\"execution\""));
+        let old_digest = sha256(old_json.as_bytes());
+        assert_eq!(created.spec_sha256, old_digest);
+        let reparsed: TrainingJobSpec = serde_json::from_str(&old_json).unwrap();
+        assert_eq!(reparsed, created.spec);
+    }
+
+    #[test]
+    fn cuda_8gib_and_dynamic_loss_scale_bounds_are_validated_strictly() {
+        assert_eq!(MAX_CUDA_VRAM_BYTES, 8 * 1024 * 1024 * 1024);
+        let dimensions = tiny_joint_dimensions();
+        let valid_cuda = JointDeveloperExecutionSettings {
+            device: JointDeveloperDevice::Cuda,
+            precision: JointDeveloperPrecision::F16Mixed,
+            activation_checkpointing: true,
+            gpu_index: 0,
+            max_vram_mib: 8192,
+            startup_reserve_mib: 2048,
+            monitor_interval_seconds: 1,
+            loss_scale_millis: 128_000,
+            dynamic_loss_scale: true,
+            min_loss_scale_millis: 1_000,
+            max_loss_scale_millis: 65_536_000,
+            loss_scale_growth_interval: 100,
+        };
+        assert_eq!(valid_cuda.min_loss_scale(), 1.0);
+        assert_eq!(valid_cuda.max_loss_scale(), 65_536.0);
+        let cuda_source =
+            source_continuation_spec(dimensions.clone(), valid_cuda.clone(), MAX_CUDA_VRAM_BYTES);
+        cuda_source.validate().unwrap();
+
+        // Dynamic loss scaling requires CUDA + F16Mixed.
+        let cpu_dynamic = JointDeveloperExecutionSettings {
+            dynamic_loss_scale: true,
+            ..Default::default()
+        };
+        assert!(cpu_dynamic.validate(0).is_err());
+
+        let mut cuda_f32_dynamic = valid_cuda.clone();
+        cuda_f32_dynamic.precision = JointDeveloperPrecision::F32;
+        assert!(cuda_f32_dynamic.validate(MAX_CUDA_VRAM_BYTES).is_err());
+
+        // Out-of-bounds min/max/growth interval are rejected.
+        for bad in [
+            JointDeveloperExecutionSettings {
+                min_loss_scale_millis: 999,
+                ..valid_cuda.clone()
+            },
+            JointDeveloperExecutionSettings {
+                min_loss_scale_millis: 256_000,
+                ..valid_cuda.clone()
+            },
+            JointDeveloperExecutionSettings {
+                max_loss_scale_millis: 64_000,
+                ..valid_cuda.clone()
+            },
+            JointDeveloperExecutionSettings {
+                max_loss_scale_millis: 65_536_001,
+                ..valid_cuda.clone()
+            },
+            JointDeveloperExecutionSettings {
+                loss_scale_growth_interval: 0,
+                ..valid_cuda.clone()
+            },
+            JointDeveloperExecutionSettings {
+                loss_scale_growth_interval: 10_001,
+                ..valid_cuda.clone()
+            },
+        ] {
+            assert!(bad.validate(MAX_CUDA_VRAM_BYTES).is_err());
+        }
+
+        // 8 GiB + 1 byte is rejected.
+        assert!(
+            source_continuation_spec(dimensions, valid_cuda, MAX_CUDA_VRAM_BYTES + 1)
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pretraining_parent_pin_requires_completed_matching_source_job_and_verified_artifact() {
+        let root = std::env::temp_dir().join(format!("cgf-pretrain-pin-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let artifact_root = root.join("training-artifacts");
+        let store = Store::open(&root.join("fabric.sqlite3")).unwrap();
+        let dimensions = tiny_joint_dimensions();
+
+        let source_job = store
+            .create_training_job(source_continuation_spec(
+                dimensions.clone(),
+                JointDeveloperExecutionSettings::default(),
+                0,
+            ))
+            .unwrap();
+        let child_spec = |pin: Option<PretrainingJobPin>| TrainingJobSpec {
+            format_version: 2,
+            capability: "developer.agent".into(),
+            role: "expert".into(),
+            architecture_id: JOINT_DEVELOPER_ARCHITECTURE_ID.into(),
+            architecture_revision: JOINT_DEVELOPER_ARCHITECTURE_REVISION.into(),
+            trainer_id: JOINT_DEVELOPER_TRAINER_ID.into(),
+            trainer_revision: JOINT_DEVELOPER_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::JointDeveloperEpisodes {
+                train_episodes: 1,
+                validation_episodes: 1,
+                test_episodes: 1,
+                learning_rate_micros: 1_000,
+                max_episode_context_bytes: 1024,
+                max_episode_target_bytes: 256,
+                gradient_accumulation: 1,
+                micro_batch_size: 1,
+                dimensions: dimensions.clone(),
+                execution: JointDeveloperExecutionSettings::default(),
+                parent_candidates: Vec::new(),
+                pretraining_parent: pin,
+            }),
+            max_epochs: 1,
+            max_updates: 1,
+            max_cuda_vram_bytes: 0,
+            max_trainable_parameters: joint_developer_parameter_count(&dimensions).unwrap() as u32,
+            ..spec()
+        };
+
+        let (result, artifact, evaluation) = result_fixture();
+        let uncompleted_pin = PretrainingJobPin {
+            job_id: source_job.id.clone(),
+            artifact_sha256: result.artifact_sha256.clone(),
+        };
+        assert!(store
+            .create_training_job(child_spec(Some(uncompleted_pin.clone())))
+            .is_err());
+
+        let running = store
+            .start_training_job(&source_job.id, source_job.revision, &root.join("ckpt"))
+            .unwrap();
+        let checkpoint = b"checkpoint bytes";
+        let checkpointed = store
+            .checkpoint_training_job(
+                &source_job.id,
+                running.revision,
+                1,
+                checkpoint,
+                &root.join("ckpt"),
+            )
+            .unwrap();
+        let resumed = store
+            .start_training_job(&source_job.id, checkpointed.revision, &root.join("ckpt"))
+            .unwrap();
+        let completed = store
+            .finish_training_job(
+                &source_job.id,
+                resumed.revision,
+                result.clone(),
+                &artifact,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+
+        let valid_pin = PretrainingJobPin {
+            job_id: completed.id.clone(),
+            artifact_sha256: result.artifact_sha256.clone(),
+        };
+        let created_child = store
+            .create_training_job(child_spec(Some(valid_pin.clone())))
+            .unwrap();
+        assert!(serde_json::to_string(&created_child.spec)
+            .unwrap()
+            .contains("pretraining_parent"));
+        assert_eq!(
+            store
+                .read_completed_pretraining_artifact(&valid_pin, &artifact_root)
+                .unwrap(),
+            artifact
+        );
+
+        // Wrong artifact hash, wrong dimensions, and mutual exclusion with parent_candidates fail.
+        assert!(store
+            .create_training_job(child_spec(Some(PretrainingJobPin {
+                job_id: completed.id.clone(),
+                artifact_sha256: "0".repeat(64),
+            })))
+            .is_err());
+        let mut wrong_dims_spec = child_spec(Some(valid_pin.clone()));
+        let mut other_dims = dimensions.clone();
+        other_dims.encoder_width = 8;
+        wrong_dims_spec.max_trainable_parameters =
+            joint_developer_parameter_count(&other_dims).unwrap() as u32;
+        if let Some(TrainingJobConfig::JointDeveloperEpisodes { dimensions, .. }) =
+            wrong_dims_spec.trainer_config.as_mut()
+        {
+            *dimensions = other_dims;
+        }
+        assert!(store.create_training_job(wrong_dims_spec).is_err());
+
+        let mut both_parents = child_spec(Some(valid_pin.clone()));
+        if let Some(TrainingJobConfig::JointDeveloperEpisodes {
+            parent_candidates, ..
+        }) = both_parents.trainer_config.as_mut()
+        {
+            parent_candidates.push(crate::store::native_candidates::NativeModelParentPin {
+                id: uuid::Uuid::new_v4().to_string(),
+                version: 1,
+                artifact_sha256: "a".repeat(64),
+            });
+        }
+        assert!(both_parents.validate().is_err());
+
+        // Non-SourceContinuation completed job is rejected as pretraining_parent.
+        let legacy_job = store
+            .create_training_job(TrainingJobSpec {
+                max_cuda_vram_bytes: 0,
+                ..spec()
+            })
+            .unwrap();
+        let legacy_running = store
+            .start_training_job(&legacy_job.id, legacy_job.revision, &root.join("ckpt"))
+            .unwrap();
+        let legacy_ckpt = store
+            .checkpoint_training_job(
+                &legacy_job.id,
+                legacy_running.revision,
+                1,
+                b"legacy ckpt",
+                &root.join("ckpt"),
+            )
+            .unwrap();
+        let legacy_resumed = store
+            .start_training_job(&legacy_job.id, legacy_ckpt.revision, &root.join("ckpt"))
+            .unwrap();
+        let legacy_completed = store
+            .finish_training_job(
+                &legacy_job.id,
+                legacy_resumed.revision,
+                result.clone(),
+                &artifact,
+                &evaluation,
+                &artifact_root,
+            )
+            .unwrap();
+        assert!(store
+            .create_training_job(child_spec(Some(PretrainingJobPin {
+                job_id: legacy_completed.id.clone(),
+                artifact_sha256: result.artifact_sha256.clone(),
+            })))
+            .is_err());
+        assert!(store
+            .read_completed_pretraining_artifact(
+                &PretrainingJobPin {
+                    job_id: legacy_completed.id,
+                    artifact_sha256: result.artifact_sha256.clone(),
+                },
+                &artifact_root,
+            )
+            .is_err());
+
+        // Corrupted artifact on disk fails read_completed_pretraining_artifact.
+        let blob_path = artifact_root
+            .join(&completed.id)
+            .join(format!("{}.artifact", result.artifact_sha256));
+        fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&blob_path, b"corrupted bytes").unwrap();
+        assert!(store
+            .read_completed_pretraining_artifact(&valid_pin, &artifact_root)
+            .is_err());
+
+        drop(store);
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -3964,6 +3964,7 @@ mod tests {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn completed_joint_developer_job_with_seed(
         store: &Store,
         artifact_root: &std::path::Path,
@@ -4001,6 +4002,7 @@ mod tests {
                 dimensions,
                 execution: Default::default(),
                 parent_candidates,
+                pretraining_parent: None,
             }),
             dataset_sha256: hash(b"joint dataset"),
             train_split_sha256: hash(b"joint train"),

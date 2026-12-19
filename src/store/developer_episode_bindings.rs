@@ -118,7 +118,13 @@ pub struct DeveloperEpisodeBindingDraftRequest {
     pub task_id: String,
     pub acquisition_job_id: String,
     pub reviewer: String,
-    pub dataset_id: String,
+    /// Optional dataset identity; omitted values are deterministically derived
+    /// from the exact completed task/acquisition pair.
+    #[serde(default)]
+    pub dataset_id: Option<String>,
+    /// Optional exact source subset; an empty selection infers every pinned
+    /// reference source carrying the bound repository license.
+    #[serde(default)]
     pub context_source_ids: Vec<String>,
     /// Optional curator override. When omitted, the repository identity is
     /// copied from an opted-in client trace as an untrusted claim; final
@@ -170,8 +176,10 @@ impl Store {
         ensure!(
             !request.reviewer.trim().is_empty()
                 && request.reviewer.len() <= 100
-                && valid_token(&request.dataset_id, 128)
-                && (1..=MAX_CONTEXT_SOURCES).contains(&request.context_source_ids.len()),
+                && request
+                    .dataset_id
+                    .as_ref()
+                    .is_none_or(|dataset_id| valid_token(dataset_id, 128)),
             "Developer episode draft reviewer, dataset or source selection is invalid"
         );
         let mut selected_ids = BTreeSet::new();
@@ -179,7 +187,8 @@ impl Store {
             request
                 .context_source_ids
                 .iter()
-                .all(|id| valid_token(id, 64) && selected_ids.insert(id.clone())),
+                .all(|id| valid_token(id, 64) && selected_ids.insert(id.clone()))
+                && request.context_source_ids.len() <= MAX_CONTEXT_SOURCES,
             "Developer episode draft source IDs are invalid or duplicated"
         );
         let experience = self
@@ -252,13 +261,17 @@ impl Store {
             .and_then(Value::as_str)
             .context("Successful acquisition has no reference context digest")?
             .to_owned();
-        let binding = CuratedDeveloperEpisodeBinding {
+        let dataset_id = request.dataset_id.unwrap_or_else(|| {
+            let identity = format!("{}:{}", request.task_id, request.acquisition_job_id);
+            format!("developer-agent-{}", &sha256(identity.as_bytes())[..24])
+        });
+        let mut binding = CuratedDeveloperEpisodeBinding {
             format_version: 1,
             task_id: request.task_id,
             acquisition_task_id: acquisition.0,
             acquisition_job_id: request.acquisition_job_id,
             reviewer: request.reviewer,
-            dataset_id: request.dataset_id,
+            dataset_id,
             catalog_sha256: acquisition.3,
             gap_event_id: acquisition.1,
             gap_checksum: acquisition.2,
@@ -269,8 +282,21 @@ impl Store {
             final_target_kind: request.final_target_kind,
             final_patch_path: request.final_patch_path,
         };
-        validate_binding(&binding)?;
         let (_, _, _, _, _, _, _, _, _, sources) = validate_current_acquisition(self, &binding)?;
+        if binding.context_source_ids.is_empty() {
+            let mut inferred = sources
+                .iter()
+                .filter(|source| source.license == binding.repository.license)
+                .map(|source| source.id.clone())
+                .collect::<Vec<_>>();
+            inferred.sort();
+            ensure!(
+                (1..=MAX_CONTEXT_SOURCES).contains(&inferred.len()),
+                "Pinned acquisition has no bounded reference-source set matching the repository license; select sources explicitly"
+            );
+            binding.context_source_ids = inferred;
+        }
+        validate_binding(&binding)?;
         ensure!(
             selected_ids.iter().all(|selected| {
                 sources.iter().any(|source| {
@@ -1048,6 +1074,22 @@ mod tests {
     }
 
     fn fixture(with_trace: bool) -> Fixture {
+        fixture_with_sources(
+            with_trace,
+            &[(
+                "repo-docs",
+                "docs/guide.txt",
+                "Reference documentation selected by a curator.",
+                "MIT",
+                "repo-family.abc",
+            )],
+        )
+    }
+
+    fn fixture_with_sources(
+        with_trace: bool,
+        custom_sources: &[(&str, &str, &str, &str, &str)],
+    ) -> Fixture {
         let store = Store::in_memory().unwrap();
         let directory =
             std::env::temp_dir().join(format!("cgf-curated-episode-{}", uuid::Uuid::new_v4()));
@@ -1091,21 +1133,39 @@ mod tests {
         let gap_event_id = tx.last_insert_rowid();
         let output_bundle = directory.join("bundle");
         std::fs::create_dir_all(output_bundle.join("prepared")).unwrap();
-        let body = "Reference documentation selected by a curator.";
-        let source_hash = sha256(body.as_bytes());
-        let source = json!({
-            "id":"repo-docs",
-            "path":"docs/guide.txt",
-            "body":body,
-            "source":"https://example.com/repo",
-            "license":"MIT",
-            "original_sha256":source_hash,
-            "normalized_sha256":source_hash,
-            "acquisition_url_sha256":null,
-            "repository_family_id":"repo-family.abc"
-        });
+        let primary_body = custom_sources[0].2;
+        let source_hash = sha256(primary_body.as_bytes());
+        let context_sources = custom_sources
+            .iter()
+            .map(|(id, path, body, license, family)| {
+                let hash = sha256(body.as_bytes());
+                json!({
+                    "id":id,
+                    "path":path,
+                    "body":body,
+                    "source":"https://example.com/repo",
+                    "license":license,
+                    "original_sha256":hash,
+                    "normalized_sha256":hash,
+                    "acquisition_url_sha256":null,
+                    "repository_family_id":family
+                })
+            })
+            .collect::<Vec<_>>();
+        let report_sources = custom_sources
+            .iter()
+            .map(|(id, path, body, license, family)| {
+                let hash = sha256(body.as_bytes());
+                json!({
+                    "id":id,"path":path,"source":"https://example.com/repo",
+                    "license":license,"split":"reference","original_sha256":hash,
+                    "normalized_sha256":hash,"normalized_bytes":body.len(),"duplicate_of":null,
+                    "repository_family_id":family
+                })
+            })
+            .collect::<Vec<_>>();
         let context_bytes =
-            serde_json::to_vec(&json!({"format_version":1,"sources":[source]})).unwrap();
+            serde_json::to_vec(&json!({"format_version":1,"sources":context_sources})).unwrap();
         let context_sha = sha256(&context_bytes);
         let artifact_bytes = b"Reviewed reference preparation fixture.";
         let acquisition_report_json = serde_json::to_string(&json!({
@@ -1141,12 +1201,7 @@ mod tests {
                 "plan_json":plan_json,
                 "report_json":acquisition_report_json
             },
-            "sources":[{
-                "id":"repo-docs","path":"docs/guide.txt","source":"https://example.com/repo",
-                "license":"MIT","split":"reference","original_sha256":source_hash,
-                "normalized_sha256":source_hash,"normalized_bytes":body.len(),"duplicate_of":null,
-                "repository_family_id":"repo-family.abc"
-            }]
+            "sources":report_sources
         }))
         .unwrap();
         let report_sha = sha256(&report_bytes);
@@ -1304,7 +1359,7 @@ mod tests {
                 task_id: binding.task_id.clone(),
                 acquisition_job_id: binding.acquisition_job_id.clone(),
                 reviewer: binding.reviewer.clone(),
-                dataset_id: binding.dataset_id.clone(),
+                dataset_id: Some(binding.dataset_id.clone()),
                 context_source_ids: binding.context_source_ids.clone(),
                 repository: None,
                 final_target_kind: binding.final_target_kind,
@@ -1330,7 +1385,7 @@ mod tests {
                 task_id: binding.task_id.clone(),
                 acquisition_job_id: binding.acquisition_job_id.clone(),
                 reviewer: binding.reviewer.clone(),
-                dataset_id: binding.dataset_id.clone(),
+                dataset_id: Some(binding.dataset_id.clone()),
                 context_source_ids: binding.context_source_ids.clone(),
                 repository: Some(binding.repository.clone()),
                 final_target_kind: binding.final_target_kind,
@@ -1350,7 +1405,7 @@ mod tests {
                 task_id: binding.task_id.clone(),
                 acquisition_job_id: binding.acquisition_job_id.clone(),
                 reviewer: binding.reviewer.clone(),
-                dataset_id: binding.dataset_id.clone(),
+                dataset_id: Some(binding.dataset_id.clone()),
                 context_source_ids: binding.context_source_ids.clone(),
                 repository: Some(binding.repository.clone()),
                 final_target_kind: binding.final_target_kind,
@@ -1420,5 +1475,84 @@ mod tests {
             .store
             .revoke_curated_developer_episode_binding(&stored.id, "curator-1", "stale_source")
             .is_ok());
+    }
+
+    #[test]
+    fn binding_proposal_derives_dataset_id_and_infers_sorted_matching_license_sources() {
+        let zeta_body = "Reference documentation selected by a curator.";
+        let alpha_body = "Additional MIT compiler reference documentation.";
+        let apache_body = "Apache-2.0 documentation that must not be selected for an MIT repo.";
+        let fixture = fixture_with_sources(
+            true,
+            &[
+                (
+                    "zeta-mit",
+                    "docs/zeta.txt",
+                    zeta_body,
+                    "MIT",
+                    "repo-family.zeta",
+                ),
+                (
+                    "beta-apache",
+                    "docs/beta.txt",
+                    apache_body,
+                    "Apache-2.0",
+                    "repo-family.beta",
+                ),
+                (
+                    "alpha-mit",
+                    "docs/alpha.txt",
+                    alpha_body,
+                    "MIT",
+                    "repo-family.alpha",
+                ),
+            ],
+        );
+
+        let request = DeveloperEpisodeBindingDraftRequest {
+            task_id: fixture.binding.task_id.clone(),
+            acquisition_job_id: fixture.binding.acquisition_job_id.clone(),
+            reviewer: fixture.binding.reviewer.clone(),
+            dataset_id: None,
+            context_source_ids: Vec::new(),
+            repository: None,
+            final_target_kind: DeveloperEpisodeTargetKind::Text,
+            final_patch_path: None,
+        };
+        let first = fixture
+            .store
+            .propose_curated_developer_episode_binding(request.clone())
+            .unwrap();
+        let second = fixture
+            .store
+            .propose_curated_developer_episode_binding(request)
+            .unwrap();
+        let identity = format!(
+            "{}:{}",
+            fixture.binding.task_id, fixture.binding.acquisition_job_id
+        );
+        let expected_dataset_id = format!("developer-agent-{}", &sha256(identity.as_bytes())[..24]);
+        assert_eq!(first, second);
+        assert_eq!(first.dataset_id, expected_dataset_id);
+        assert_eq!(
+            first.context_source_ids,
+            vec!["alpha-mit".to_owned(), "zeta-mit".to_owned()]
+        );
+
+        let mut incompatible_repo = fixture.binding.repository.clone();
+        incompatible_repo.license = "BSD-3-Clause".into();
+        let refused = fixture.store.propose_curated_developer_episode_binding(
+            DeveloperEpisodeBindingDraftRequest {
+                task_id: fixture.binding.task_id.clone(),
+                acquisition_job_id: fixture.binding.acquisition_job_id.clone(),
+                reviewer: fixture.binding.reviewer.clone(),
+                dataset_id: None,
+                context_source_ids: Vec::new(),
+                repository: Some(incompatible_repo),
+                final_target_kind: DeveloperEpisodeTargetKind::Text,
+                final_patch_path: None,
+            },
+        );
+        assert!(refused.is_err());
     }
 }

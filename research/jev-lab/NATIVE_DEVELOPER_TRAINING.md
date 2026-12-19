@@ -47,15 +47,22 @@ parameters in the selected compute dtype, then keeps an FP32 master copy for
 optimizer updates/checkpoints. The forward/backward pass computes in F16; each
 microbatch gradient is cast to FP32 before accumulation, and Adam state is
 FP32. Updated master weights are cast back to F16 after every optimizer step.
-The configurable loss scale is fixed for the run; non-finite gradients abort
-before the update, and dynamic loss scaling is not implemented. A tiny joint
-F16 CUDA fixture passed one update with loss scale 1, but a larger tiny episode
-failed finite checks at scales 1 and 128. Use the F32 launch commands below for
-staged training until larger F16 episodes pass bounded validation. Checkpoints
-store the FP32 master model and optimizer state. Format v3 also pins the exact
-trainer executable SHA-256, so resume rejects replaced binaries even if their
-declared revision is unchanged. The ceiling remains monitored rather than
-allocator-enforced.
+By default `--loss-scale` is fixed for the run; adding `--dynamic-loss-scale`
+(with `--min-loss-scale`, `--max-loss-scale`, and `--loss-scale-growth-interval`)
+enables bounded dynamic loss scaling in `f16-mixed` mode, backing off and
+retrying the current update deterministically on non-finite loss or gradients
+before Adam can step (failing closed if still non-finite at `--min-loss-scale`).
+`Fp32MasterAdam` keeps Adam moments in FP32 across `--resume` even on
+F16-configured devices, and the episode loss path uses pure-F32 BCE-with-logits,
+`mean_or_zero`, and `frozen_encoder_encode`. Live CUDA F16 runs with these
+fixes have not yet been executed; verify on your target hardware before relying on
+`f16-mixed` over `f32`. Checkpoints store the FP32 master model and optimizer state.
+Format v3 also pins the exact trainer executable SHA-256, so resume rejects replaced
+binaries even if their declared revision is unchanged. The ceiling remains monitored
+rather than allocator-enforced.
+To warm-start `--stage joint` from a non-executable `source_pretrain` `.cgf`
+artifact, pass `--init-pretraining-artifact`, `--pretraining-job-id`, and
+`--pretraining-artifact-sha256` (pinned into checkpoints and resumes).
 
 After held-out evaluation, each stage also writes `joint-developer-model.cgf`,
 a model-only artifact separate from the resumable optimizer checkpoint. Its

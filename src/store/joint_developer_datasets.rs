@@ -223,7 +223,8 @@ fn existing_job_with_exact_dataset(
         "An ambiguous or conflicting training job already uses this exact specification hash"
     );
     let job_id = &rows[0].0;
-    let existing: Option<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = tx
+    type EpisodeSplitBytesRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+    let existing: Option<EpisodeSplitBytesRow> = tx
         .query_row(
             "SELECT train_json,validation_json,test_json,manifest_json FROM joint_developer_episode_datasets WHERE job_id=?1",
             [job_id],
@@ -278,6 +279,14 @@ impl Store {
             count < training_jobs::MAX_TRAINING_JOBS,
             "Training job capacity exhausted"
         );
+        if let Some(TrainingJobConfig::JointDeveloperEpisodes {
+            dimensions,
+            pretraining_parent: Some(pin),
+            ..
+        }) = spec.trainer_config.as_ref()
+        {
+            training_jobs::validate_pretraining_parent_tx(&tx, &spec, dimensions, pin)?;
+        }
         let job_id = uuid::Uuid::new_v4().to_string();
         let timestamp = super::now();
         tx.execute(
@@ -408,6 +417,14 @@ impl Store {
                 count < training_jobs::MAX_TRAINING_JOBS,
                 "Training job capacity exhausted"
             );
+            if let Some(TrainingJobConfig::JointDeveloperEpisodes {
+                dimensions,
+                pretraining_parent: Some(pin),
+                ..
+            }) = spec.trainer_config.as_ref()
+            {
+                training_jobs::validate_pretraining_parent_tx(&tx, &spec, dimensions, pin)?;
+            }
             let job_id = uuid::Uuid::new_v4().to_string();
             let timestamp = super::now();
             tx.execute(
@@ -493,7 +510,17 @@ impl Store {
             "Training job is not configured for joint developer episodes"
         );
         let db = self.lock()?;
-        let row: (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, String, String, String, String) = db
+        type StoredEpisodeSplitRow = (
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            String,
+            String,
+            String,
+            String,
+        );
+        let row: StoredEpisodeSplitRow = db
             .query_row(
                 "SELECT train_json,validation_json,test_json,manifest_json,train_sha256,validation_sha256,test_sha256,manifest_sha256 FROM joint_developer_episode_datasets WHERE job_id=?1",
                 [job_id],
@@ -665,6 +692,7 @@ mod tests {
                 dimensions: dimensions.clone(),
                 execution: Default::default(),
                 parent_candidates: Vec::new(),
+                pretraining_parent: None,
             }),
             dataset_sha256: sha256(&splits.manifest),
             train_split_sha256: sha256(&splits.train),
@@ -710,7 +738,10 @@ mod tests {
         }
     }
 
-    fn store_with_job(path: &PathBuf, splits: &JointDeveloperEpisodeSplits) -> (Store, String) {
+    fn store_with_job(
+        path: &std::path::Path,
+        splits: &JointDeveloperEpisodeSplits,
+    ) -> (Store, String) {
         let store = Store::open(path).unwrap();
         let job = store.create_training_job(create_spec(splits)).unwrap();
         (store, job.id)
@@ -1048,5 +1079,134 @@ mod tests {
         dimensions.encoder_hidden_width = 2048;
         spec.max_trainable_parameters = joint_developer_parameter_count(dimensions).unwrap() as u32;
         assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn episode_splits_job_creation_validates_pretraining_parent_pin() {
+        use crate::store::training_jobs::{
+            PretrainingJobPin, TrainingResult, SOURCE_CONTINUATION_CAPABILITY,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "cgf-joint-dev-pretrain-pin-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&root).unwrap();
+        let store = Store::open(&root.join("fabric.sqlite3")).unwrap();
+        let splits = fixture();
+        let dimensions = dimension_fixture();
+        let source_spec = TrainingJobSpec {
+            format_version: 2,
+            capability: SOURCE_CONTINUATION_CAPABILITY.into(),
+            role: "pretraining".into(),
+            architecture_id: JOINT_DEVELOPER_ARCHITECTURE_ID.into(),
+            architecture_revision: JOINT_DEVELOPER_ARCHITECTURE_REVISION.into(),
+            trainer_id: JOINT_DEVELOPER_TRAINER_ID.into(),
+            trainer_revision: JOINT_DEVELOPER_TRAINER_REVISION.into(),
+            trainer_config: Some(TrainingJobConfig::SourceContinuation {
+                train_examples: 1,
+                validation_examples: 1,
+                test_examples: 1,
+                learning_rate_micros: 300,
+                dimensions: dimensions.clone(),
+                execution: Default::default(),
+            }),
+            dataset_sha256: sha256(b"src-manifest"),
+            train_split_sha256: sha256(b"src-train"),
+            validation_split_sha256: sha256(b"src-val"),
+            test_split_sha256: sha256(b"src-test"),
+            source: "authored-fixture".into(),
+            license: "MIT".into(),
+            seed: 7,
+            max_epochs: 1,
+            max_updates: 1,
+            max_trainable_parameters: joint_developer_parameter_count(&dimensions).unwrap() as u32,
+            max_wall_seconds: 60,
+            max_cuda_vram_bytes: 0,
+        };
+        let source_job = store.create_training_job(source_spec).unwrap();
+        let artifact = b"pretraining weights";
+        let evaluation = serde_json::to_vec(&json!({
+            "evaluator_id": "heldout.fixed.v1",
+            "held_out_examples": 1,
+            "metric_name": "test_loss",
+            "metric_value": 0.42
+        }))
+        .unwrap();
+        let result = TrainingResult {
+            artifact_sha256: sha256(artifact),
+            artifact_bytes: artifact.len() as u64,
+            evaluation_sha256: sha256(&evaluation),
+            evaluation_bytes: evaluation.len() as u64,
+            evaluator_id: "heldout.fixed.v1".into(),
+            held_out_examples: 1,
+            metric_name: "test_loss".into(),
+            metric_value: 0.42,
+        };
+
+        let mut bad_spec = create_spec(&splits);
+        if let Some(TrainingJobConfig::JointDeveloperEpisodes {
+            pretraining_parent, ..
+        }) = bad_spec.trainer_config.as_mut()
+        {
+            *pretraining_parent = Some(PretrainingJobPin {
+                job_id: source_job.id.clone(),
+                artifact_sha256: result.artifact_sha256.clone(),
+            });
+        }
+        assert!(store
+            .create_joint_developer_training_job_with_episode_splits(
+                bad_spec.clone(),
+                splits.clone()
+            )
+            .is_err());
+
+        let running = store
+            .start_training_job(&source_job.id, source_job.revision, &root.join("ckpt"))
+            .unwrap();
+        let checkpointed = store
+            .checkpoint_training_job(
+                &source_job.id,
+                running.revision,
+                1,
+                b"ckpt",
+                &root.join("ckpt"),
+            )
+            .unwrap();
+        let resumed = store
+            .start_training_job(&source_job.id, checkpointed.revision, &root.join("ckpt"))
+            .unwrap();
+        store
+            .finish_training_job(
+                &source_job.id,
+                resumed.revision,
+                result,
+                artifact,
+                &evaluation,
+                &root.join("artifacts"),
+            )
+            .unwrap();
+
+        let (created, _) = store
+            .create_joint_developer_training_job_with_episode_splits(bad_spec, splits.clone())
+            .unwrap();
+        assert_eq!(created.state, TrainingJobState::Queued);
+
+        let mut wrong_hash_spec = create_spec(&splits);
+        if let Some(TrainingJobConfig::JointDeveloperEpisodes {
+            pretraining_parent, ..
+        }) = wrong_hash_spec.trainer_config.as_mut()
+        {
+            *pretraining_parent = Some(PretrainingJobPin {
+                job_id: source_job.id,
+                artifact_sha256: "f".repeat(64),
+            });
+        }
+        assert!(store
+            .create_joint_developer_training_job_with_episode_splits(wrong_hash_spec, splits)
+            .is_err());
+
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 }

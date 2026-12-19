@@ -13,6 +13,8 @@ use tokio::process::Command;
 const MIN_ADDRESS_SPACE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ADDRESS_SPACE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 const MAX_CPU_SECONDS: u64 = 3_600;
+/// Maximum cumulative CPU-second limit for CUDA-enabled training subprocesses.
+pub const MAX_TRAINING_CPU_SECONDS: u64 = 86_400;
 
 /// Kernel-enforced limits for a managed worker process on Linux.
 ///
@@ -80,6 +82,40 @@ pub fn apply(command: &mut Command, limits: Option<Limits>) -> Result<()> {
         unsafe {
             command.as_std_mut().pre_exec(move || {
                 apply_one_limit(libc::RLIMIT_AS as libc::c_int, address_space)?;
+                apply_one_limit(libc::RLIMIT_CPU as libc::c_int, cpu_seconds)?;
+                apply_one_limit(libc::RLIMIT_CORE as libc::c_int, 0)
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = command;
+        bail!("managed worker kernel limits are supported only on Linux")
+    }
+}
+
+/// Apply `RLIMIT_CPU` (`1..=MAX_TRAINING_CPU_SECONDS`) and `RLIMIT_CORE = 0` to
+/// a training subprocess without constraining virtual address space (`RLIMIT_AS`),
+/// allowing CUDA Unified Virtual Addressing (UVA) reservations to succeed.
+pub fn apply_cpu_and_no_core(command: &mut Command, cpu_seconds: u64) -> Result<()> {
+    if !(1..=MAX_TRAINING_CPU_SECONDS).contains(&cpu_seconds) {
+        bail!("training CPU limit must be between 1 and {MAX_TRAINING_CPU_SECONDS} seconds");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        let cpu_seconds = libc::rlim_t::try_from(cpu_seconds)
+            .map_err(|_| anyhow::anyhow!("training CPU limit does not fit rlim_t"))?;
+
+        // SAFETY: The closure only invokes async-signal-safe libc resource-limit
+        // calls and reads errno through `last_os_error`; it takes no locks,
+        // allocates no memory, and does not access parent-owned mutable state.
+        unsafe {
+            command.as_std_mut().pre_exec(move || {
                 apply_one_limit(libc::RLIMIT_CPU as libc::c_int, cpu_seconds)?;
                 apply_one_limit(libc::RLIMIT_CORE as libc::c_int, 0)
             });
@@ -188,6 +224,23 @@ mod tests {
                     std::io::Error::last_os_error().raw_os_error(),
                     Some(libc::ENOMEM)
                 );
+            }
+            "cpu_no_as" => {
+                let expected_as_cur: libc::rlim_t = std::env::var("COGFABRIC_EXPECTED_AS_CUR")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let expected_as_max: libc::rlim_t = std::env::var("COGFABRIC_EXPECTED_AS_MAX")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let address = current(libc::RLIMIT_AS as _);
+                let cpu = current(libc::RLIMIT_CPU as _);
+                assert_eq!(address.rlim_cur, expected_as_cur);
+                assert_eq!(address.rlim_max, expected_as_max);
+                assert_eq!(current(libc::RLIMIT_CORE as _).rlim_max, 0);
+                assert!(cpu.rlim_cur <= 10);
+                assert_eq!(cpu.rlim_cur, cpu.rlim_max);
             }
             "cpu" => {
                 let mut accumulator = 0u64;
@@ -301,5 +354,67 @@ mod tests {
             r#"{"address_space_bytes":536870912,"cpu_seconds":10,"shell":true}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn cpu_and_no_core_bounds_validate_before_spawn() {
+        for invalid in [0, MAX_TRAINING_CPU_SECONDS + 1] {
+            assert!(apply_cpu_and_no_core(&mut Command::new("/not/executed"), invalid).is_err());
+        }
+        for valid in [1, MAX_TRAINING_CPU_SECONDS] {
+            assert!(apply_cpu_and_no_core(&mut Command::new("/not/executed"), valid).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn cpu_and_no_core_preserves_address_space_and_enforces_cpu_and_core_limits() {
+        let address = current(libc::RLIMIT_AS as _);
+        let cpu = current(libc::RLIMIT_CPU as _);
+        let core = current(libc::RLIMIT_CORE as _);
+
+        let mut command = child("cpu_no_as");
+        command
+            .env("COGFABRIC_EXPECTED_AS_CUR", address.rlim_cur.to_string())
+            .env("COGFABRIC_EXPECTED_AS_MAX", address.rlim_max.to_string());
+        apply_cpu_and_no_core(&mut command, 10).unwrap();
+        let mut child_proc = command.spawn().unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), child_proc.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success());
+
+        let after_address = current(libc::RLIMIT_AS as _);
+        let after_cpu = current(libc::RLIMIT_CPU as _);
+        let after_core = current(libc::RLIMIT_CORE as _);
+        assert_eq!(
+            (address.rlim_cur, address.rlim_max),
+            (after_address.rlim_cur, after_address.rlim_max)
+        );
+        assert_eq!(
+            (cpu.rlim_cur, cpu.rlim_max),
+            (after_cpu.rlim_cur, after_cpu.rlim_max)
+        );
+        assert_eq!(
+            (core.rlim_cur, core.rlim_max),
+            (after_core.rlim_cur, after_core.rlim_max)
+        );
+
+        let mut busy = child("cpu");
+        apply_cpu_and_no_core(&mut busy, 1).unwrap();
+        let mut busy_child = busy.spawn().unwrap();
+        let busy_status =
+            match tokio::time::timeout(Duration::from_secs(10), busy_child.wait()).await {
+                Ok(status) => status.unwrap(),
+                Err(_) => {
+                    busy_child.kill().await.unwrap();
+                    let _ = busy_child.wait().await;
+                    panic!("CPU limit failed to terminate child");
+                }
+            };
+        assert!(matches!(
+            busy_status.signal(),
+            Some(libc::SIGKILL | libc::SIGXCPU)
+        ));
     }
 }

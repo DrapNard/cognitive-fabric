@@ -30,8 +30,10 @@ const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 const MAX_TOTAL_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_DRAFT_BYTES: usize = 512 * 1024;
 const MAX_README_BYTES: usize = 48 * 1024;
+const MAX_README_METADATA_BYTES: usize = 96 * 1024;
 const MAX_LICENSE_BYTES: usize = 16 * 1024;
-const MAX_CONTENT_SNAPSHOTS: usize = 2;
+const MAX_CONTENT_SNAPSHOTS: usize = 3;
+const MAX_SNAPSHOT_ATTEMPTS: usize = 6;
 const MAX_TOTAL_SNAPSHOT_BYTES: usize =
     MAX_CONTENT_SNAPSHOTS * (MAX_README_BYTES + MAX_LICENSE_BYTES);
 const MAX_RETAINED_PUBLIC_DISCOVERY_DRAFTS: usize = 128;
@@ -117,6 +119,8 @@ pub struct PublicSourceDiscoveryDraft {
     pub content_request_count: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub source_content_bytes: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_snapshot_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,7 +152,22 @@ pub struct PublicRepositoryContentSnapshot {
     pub license_endpoint: String,
     pub license_sha256: String,
     pub license_content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readme_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_readme_url: Option<String>,
 }
+
+#[derive(Debug)]
+struct SnapshotIntegrityError(String);
+
+impl std::fmt::Display for SnapshotIntegrityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SnapshotIntegrityError {}
 
 /// A curator-editable bridge from untrusted repository metadata to the
 /// existing reviewed catalog contract. It is intentionally not a catalog:
@@ -321,12 +340,15 @@ impl GitHubSearchTransport {
         suggestion: &PublicRepositorySuggestion,
         deadline: tokio::time::Instant,
     ) -> Result<PublicRepositoryContentSnapshot> {
-        ensure!(
-            valid_repository_name(&suggestion.repository)
-                && valid_branch(&suggestion.default_branch)
-                && KNOWN_SPDX_IDS.contains(&suggestion.license_spdx_id.as_str()),
-            "Public repository snapshot has invalid discovery metadata"
-        );
+        if !(valid_repository_name(&suggestion.repository)
+            && valid_branch(&suggestion.default_branch)
+            && KNOWN_SPDX_IDS.contains(&suggestion.license_spdx_id.as_str()))
+        {
+            return Err(SnapshotIntegrityError(
+                "Public repository snapshot has invalid discovery metadata".into(),
+            )
+            .into());
+        }
         let commit_url = github_repository_url(
             &suggestion.repository,
             &["commits", suggestion.default_branch.as_str()],
@@ -340,16 +362,54 @@ impl GitHubSearchTransport {
                 deadline,
             )
             .await?;
-        let commit_value = crate::strict_json::value(&commit_bytes, 32 * 1024)?;
+        let commit_value =
+            crate::strict_json::value(&commit_bytes, 32 * 1024).map_err(|error| {
+                SnapshotIntegrityError(format!("GitHub commit response is invalid JSON: {error}"))
+            })?;
         let commit_sha = commit_value
             .get("sha")
             .and_then(serde_json::Value::as_str)
             .filter(|value| valid_git_sha(value))
-            .context("GitHub commit response has no valid immutable SHA")?
+            .ok_or_else(|| {
+                SnapshotIntegrityError("GitHub commit response has no valid immutable SHA".into())
+            })?
             .to_owned();
 
         let readme_url =
             github_repository_url(&suggestion.repository, &["readme"], Some(&commit_sha))?;
+        let readme_meta_bytes = self
+            .get_bounded(
+                &readme_url,
+                "application/vnd.github+json",
+                MAX_README_METADATA_BYTES,
+                deadline,
+            )
+            .await?;
+        let readme_meta_value =
+            crate::strict_json::value(&readme_meta_bytes, MAX_README_METADATA_BYTES).map_err(
+                |error| {
+                    SnapshotIntegrityError(format!(
+                        "GitHub README metadata response is invalid JSON: {error}"
+                    ))
+                },
+            )?;
+        let readme_path = readme_meta_value
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| valid_readme_path(path))
+            .ok_or_else(|| {
+                SnapshotIntegrityError(
+                    "GitHub README metadata response has no valid relative path".into(),
+                )
+            })?
+            .to_owned();
+        let raw_readme_url =
+            build_raw_readme_url(&suggestion.repository, &commit_sha, &readme_path).map_err(
+                |error| {
+                    SnapshotIntegrityError(format!("GitHub raw README URL is invalid: {error}"))
+                },
+            )?;
+
         let readme_bytes = self
             .get_bounded(
                 &readme_url,
@@ -381,6 +441,8 @@ impl GitHubSearchTransport {
             license_endpoint: license_url.to_string(),
             license_sha256: format!("{:x}", Sha256::digest(&license_bytes)),
             license_content,
+            readme_path: Some(readme_path),
+            raw_readme_url: Some(raw_readme_url),
         })
     }
 
@@ -695,16 +757,18 @@ impl Drop for PublicDiscoveryDirectoryLock {
     }
 }
 
+type NextUnretainedGapDraft = (
+    Option<(crate::gaps::CapabilityGapPin, std::path::PathBuf)>,
+    usize,
+    usize,
+);
+
 fn next_unretained_gap_draft(
     store: &crate::store::Store,
     output_root: &Path,
     policy: &DiscoveryPolicy,
     pins: &[crate::gaps::CapabilityGapPin],
-) -> Result<(
-    Option<(crate::gaps::CapabilityGapPin, std::path::PathBuf)>,
-    usize,
-    usize,
-)> {
+) -> Result<NextUnretainedGapDraft> {
     policy.validate()?;
     let mut already_retained = 0usize;
     let mut skipped = 0usize;
@@ -957,12 +1021,12 @@ fn ingest_discovery_readmes_bytes_for_retrieval(
         crate::registry::identifier(skill),
         "Public discovery retrieval skill identifier is invalid"
     );
-    let actual_sha256 = sha256_bytes(&bytes);
+    let actual_sha256 = sha256_bytes(bytes);
     ensure!(
         actual_sha256 == expected_draft_sha256,
         "Public discovery draft exact-byte hash mismatch"
     );
-    let draft = verify_draft_bytes(&bytes)?;
+    let draft = verify_draft_bytes(bytes)?;
     ensure!(
         draft.allowed_spdx_ids == expected_allowed_spdx_ids,
         "Public discovery draft does not match the current SPDX allowlist"
@@ -1279,24 +1343,34 @@ where
     let mut draft = discover_until(capability, policy, transport, deadline).await?;
     let mut snapshots = Vec::new();
     let mut content_bytes = 0usize;
-    let candidates = draft
-        .suggestions
-        .iter()
-        .take(MAX_CONTENT_SNAPSHOTS)
-        .collect::<Vec<_>>();
-    for suggestion in candidates {
-        let snapshot = tokio::time::timeout_at(deadline, transport.snapshot(suggestion, deadline))
-            .await
-            .context("Public source snapshot deadline exhausted")??;
+    let mut skipped_snapshot_count = 0usize;
+    for suggestion in draft.suggestions.iter().take(MAX_SNAPSHOT_ATTEMPTS) {
+        if snapshots.len() == MAX_CONTENT_SNAPSHOTS || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let snapshot =
+            match tokio::time::timeout_at(deadline, transport.snapshot(suggestion, deadline)).await
+            {
+                Ok(Ok(snapshot)) => snapshot,
+                Ok(Err(error)) => {
+                    if error.downcast_ref::<SnapshotIntegrityError>().is_some() {
+                        return Err(error);
+                    }
+                    skipped_snapshot_count += 1;
+                    continue;
+                }
+                Err(_elapsed) => break,
+            };
         validate_snapshot(&snapshot, suggestion)?;
-        content_bytes = content_bytes
+        let next_bytes = content_bytes
             .checked_add(snapshot.readme_content.len())
             .and_then(|total| total.checked_add(snapshot.license_content.len()))
             .context("Public source snapshot byte count overflow")?;
-        ensure!(
-            content_bytes <= MAX_TOTAL_SNAPSHOT_BYTES,
-            "Public source snapshots exceed their aggregate byte bound"
-        );
+        if next_bytes > MAX_TOTAL_SNAPSHOT_BYTES {
+            skipped_snapshot_count += 1;
+            continue;
+        }
+        content_bytes = next_bytes;
         snapshots.push(snapshot);
     }
     ensure!(
@@ -1304,8 +1378,19 @@ where
         "Public discovery produced no repository content snapshots"
     );
     draft.format_version = 2;
-    draft.content_request_count = snapshots.len() * 3;
+    draft.content_request_count = snapshots
+        .iter()
+        .map(|snapshot| {
+            if snapshot.raw_readme_url.is_some() {
+                4
+            } else {
+                3
+            }
+        })
+        .sum::<usize>()
+        + skipped_snapshot_count;
     draft.source_content_bytes = content_bytes;
+    draft.skipped_snapshot_count = skipped_snapshot_count;
     draft.content_snapshots = snapshots;
     draft.result_sha256 = draft_digest(&draft)?;
     validate_draft(&draft)?;
@@ -1382,6 +1467,7 @@ async fn discover_until<T: RepositorySearchTransport>(
         content_snapshots: Vec::new(),
         content_request_count: 0,
         source_content_bytes: 0,
+        skipped_snapshot_count: 0,
         task_id: None,
         gap_event_id: None,
         gap_checksum: None,
@@ -1434,8 +1520,10 @@ pub fn write_draft_new(path: &Path, draft: &PublicSourceDiscoveryDraft) -> Resul
 }
 
 /// Turn a hash-pinned, validated discovery draft into a private curator
-/// worksheet. No fetchable source URL, content hash, repository-family split,
-/// license attestation, or acquisition/training approval is inferred.
+/// worksheet. When a suggestion has a snapshot with a validated raw README URL,
+/// factual non-authoritative hints (`id`, `url`, `sha256`, `source`, and
+/// `repository_family_id`) are pre-populated; `selected`, `license`, `split`,
+/// and all authority flags remain unset until explicit curator review.
 pub fn create_catalog_proposal(
     draft_path: &Path,
     expected_draft_sha256: &str,
@@ -1455,24 +1543,39 @@ pub fn create_catalog_proposal(
         .context("Public discovery draft must use the strict versioned schema")?;
     validate_draft(&draft)?;
 
-    let proposal = PublicCatalogProposal {
-        proposal_format: "cogfabric.public-source-catalog-proposal".into(),
-        format_version: 1,
-        draft_sha256: expected_draft_sha256.to_owned(),
-        draft_result_sha256: draft.result_sha256.clone(),
-        capability: draft.capability.clone(),
-        review_status: "pending".into(),
-        suggestions: draft
-            .suggestions
-            .iter()
-            .map(|suggestion| PublicCatalogProposalSuggestion {
-                repository: suggestion.repository.clone(),
-                repository_url: suggestion.url.clone(),
-                default_branch: suggestion.default_branch.clone(),
-                discovered_license_spdx_id: suggestion.license_spdx_id.clone(),
-                description: suggestion.description.clone(),
-                selected: false,
-                catalog_entry: PublicCatalogProposalEntry {
+    let mut used_ids = BTreeSet::new();
+    let suggestions = draft
+        .suggestions
+        .iter()
+        .map(|suggestion| {
+            let snapshot = draft
+                .content_snapshots
+                .iter()
+                .find(|snapshot| snapshot.repository == suggestion.repository)
+                .filter(|snapshot| snapshot.raw_readme_url.is_some());
+            let catalog_entry = if let Some(snapshot) = snapshot {
+                let raw_url = snapshot
+                    .raw_readme_url
+                    .as_ref()
+                    .expect("filtered for raw_readme_url");
+                PublicCatalogProposalEntry {
+                    id: Some(unique_catalog_entry_id(
+                        &suggestion.repository,
+                        &mut used_ids,
+                    )),
+                    url: Some(raw_url.clone()),
+                    sha256: Some(snapshot.readme_sha256.clone()),
+                    source: Some(bounded_factual_source(snapshot)),
+                    license: None,
+                    capabilities: vec![draft.capability.clone()],
+                    priority: 100,
+                    split: None,
+                    repository_family_id: Some(github_repository_family_id(
+                        &suggestion.repository,
+                    )?),
+                }
+            } else {
+                PublicCatalogProposalEntry {
                     id: None,
                     url: None,
                     sha256: None,
@@ -1482,9 +1585,28 @@ pub fn create_catalog_proposal(
                     priority: 100,
                     split: None,
                     repository_family_id: None,
-                },
+                }
+            };
+            Ok(PublicCatalogProposalSuggestion {
+                repository: suggestion.repository.clone(),
+                repository_url: suggestion.url.clone(),
+                default_branch: suggestion.default_branch.clone(),
+                discovered_license_spdx_id: suggestion.license_spdx_id.clone(),
+                description: suggestion.description.clone(),
+                selected: false,
+                catalog_entry,
             })
-            .collect(),
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let proposal = PublicCatalogProposal {
+        proposal_format: "cogfabric.public-source-catalog-proposal".into(),
+        format_version: 1,
+        draft_sha256: expected_draft_sha256.to_owned(),
+        draft_result_sha256: draft.result_sha256.clone(),
+        capability: draft.capability.clone(),
+        review_status: "pending".into(),
+        suggestions,
         authority: PublicCatalogProposalAuthority {
             catalog_reviewed: false,
             automatic_acquisition_approved: false,
@@ -1954,10 +2076,15 @@ fn validate_draft(draft: &PublicSourceDiscoveryDraft) -> Result<()> {
                     draft.content_snapshots.is_empty()
                         && draft.content_request_count == 0
                         && draft.source_content_bytes == 0
+                        && draft.skipped_snapshot_count == 0
                 }
                 2 => {
                     !draft.content_snapshots.is_empty()
-                        && draft.content_request_count == draft.content_snapshots.len() * 3
+                        && draft.content_snapshots.len() + draft.skipped_snapshot_count
+                            <= draft.suggestions.len().min(MAX_SNAPSHOT_ATTEMPTS)
+                        && draft.content_request_count >= draft.content_snapshots.len() * 3
+                        && draft.content_request_count
+                            <= (draft.content_snapshots.len() + draft.skipped_snapshot_count) * 4
                         && snapshots_valid
                 }
                 _ => false,
@@ -1982,6 +2109,47 @@ fn validate_snapshot(
         &["license"],
         Some(&snapshot.commit_sha),
     )?;
+    if let Some(readme_path) = &snapshot.readme_path {
+        ensure!(
+            valid_readme_path(readme_path),
+            "Public repository README path is invalid"
+        );
+    }
+    if let Some(raw_readme_url) = &snapshot.raw_readme_url {
+        let parsed = acquisition::parse_source_url(raw_readme_url)?;
+        let expected_prefix = format!(
+            "https://raw.githubusercontent.com/{}/{}/",
+            snapshot.repository, snapshot.commit_sha
+        );
+        let tail_segments = parsed
+            .path_segments()
+            .map(|parts| parts.skip(3).collect::<Vec<_>>())
+            .unwrap_or_default();
+        ensure!(
+            parsed.as_str() == raw_readme_url
+                && raw_readme_url.starts_with(&expected_prefix)
+                && raw_readme_url.len() > expected_prefix.len()
+                && !tail_segments.is_empty()
+                && tail_segments.iter().all(|segment| {
+                    !segment.is_empty()
+                        && !matches!(*segment, "." | "..")
+                        && !segment.eq_ignore_ascii_case("%2e")
+                        && !segment.eq_ignore_ascii_case("%2e%2e")
+                }),
+            "Public repository raw README URL is invalid"
+        );
+        if let Some(readme_path) = &snapshot.readme_path {
+            ensure!(
+                raw_readme_url
+                    == &build_raw_readme_url(
+                        &snapshot.repository,
+                        &snapshot.commit_sha,
+                        readme_path
+                    )?,
+                "Public repository raw README URL does not match its relative README path"
+            );
+        }
+    }
     ensure!(
         valid_git_sha(&snapshot.commit_sha)
             && snapshot.repository == suggestion.repository
@@ -1999,6 +2167,125 @@ fn validate_snapshot(
         "Public repository content snapshot is invalid or its hashes do not match"
     );
     Ok(())
+}
+
+fn valid_readme_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 256
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('?')
+        && !path.contains('#')
+        && !path.chars().any(|character| character.is_control())
+        && path
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn build_raw_readme_url(repository: &str, commit_sha: &str, readme_path: &str) -> Result<String> {
+    ensure!(
+        valid_repository_name(repository)
+            && valid_git_sha(commit_sha)
+            && valid_readme_path(readme_path),
+        "Invalid GitHub README path or repository reference"
+    );
+    let mut url = reqwest::Url::parse("https://raw.githubusercontent.com/")?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Raw GitHub URL cannot accept path segments"))?;
+        segments.pop_if_empty();
+        for segment in repository.split('/') {
+            segments.push(segment);
+        }
+        segments.push(commit_sha);
+        for segment in readme_path.split('/') {
+            segments.push(segment);
+        }
+    }
+    let raw_url = url.to_string();
+    let parsed = acquisition::parse_source_url(&raw_url)?;
+    let expected_prefix = format!("https://raw.githubusercontent.com/{repository}/{commit_sha}/");
+    ensure!(
+        parsed.as_str() == raw_url && raw_url.starts_with(&expected_prefix),
+        "Constructed raw GitHub README URL failed validation"
+    );
+    Ok(raw_url)
+}
+
+fn unique_catalog_entry_id(repository: &str, used: &mut BTreeSet<String>) -> String {
+    let (owner, repo) = repository.split_once('/').unwrap_or((repository, "repo"));
+    let sanitize = |part: &str| -> String {
+        part.bytes()
+            .map(|byte| {
+                let lower = byte.to_ascii_lowercase();
+                if lower.is_ascii_lowercase()
+                    || lower.is_ascii_digit()
+                    || matches!(lower, b'.' | b'-' | b'_')
+                {
+                    lower as char
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    };
+    let base = format!("github.{}.{}.readme", sanitize(owner), sanitize(repo));
+    let initial = if base.len() <= 64 {
+        base
+    } else {
+        let hash = &sha256_bytes(repository.as_bytes())[..8];
+        let prefix_len = 64 - 1 - hash.len();
+        format!("{}.{}", &base[..prefix_len], hash)
+    };
+    if used.insert(initial.clone()) {
+        return initial;
+    }
+    for suffix in 2usize.. {
+        let tag = format!("-{suffix}");
+        let head_limit = 64usize.saturating_sub(tag.len());
+        let candidate = format!("{}{}", &initial[..initial.len().min(head_limit)], tag);
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded suffix range always yields a unique identifier")
+}
+
+fn bounded_factual_source(snapshot: &PublicRepositoryContentSnapshot) -> String {
+    let short_sha = &snapshot.commit_sha[..snapshot.commit_sha.len().min(12)];
+    let raw = match snapshot.readme_path.as_deref() {
+        Some(path) => format!("GitHub {}@{} {}", snapshot.repository, short_sha, path),
+        None => format!("GitHub {}@{} README", snapshot.repository, short_sha),
+    };
+    truncate_utf8(&raw, 100)
+}
+
+fn truncate_utf8(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+fn github_repository_family_id(repository: &str) -> Result<String> {
+    let (owner, repo) = repository
+        .split_once('/')
+        .filter(|_| valid_repository_name(repository))
+        .context("Invalid GitHub repository name for family identity")?;
+    let normalized = format!(
+        "github.com/{}/{}",
+        owner.to_ascii_lowercase(),
+        repo.trim_end_matches(".git").to_ascii_lowercase()
+    );
+    Ok(format!(
+        "repo-family.{}",
+        &sha256_bytes(normalized.as_bytes())[..24]
+    ))
 }
 
 fn github_repository_url(
@@ -2264,6 +2551,15 @@ mod tests {
         license_spdx_id: &str,
         contents: &str,
     ) -> PublicRepositoryContentSnapshot {
+        fixture_snapshot_with_readme(repository, license_spdx_id, None, contents)
+    }
+
+    fn fixture_snapshot_with_readme(
+        repository: &str,
+        license_spdx_id: &str,
+        readme_path: Option<&str>,
+        contents: &str,
+    ) -> PublicRepositoryContentSnapshot {
         let suggestion = PublicRepositorySuggestion {
             repository: repository.into(),
             url: format!("https://github.com/{repository}"),
@@ -2281,6 +2577,8 @@ mod tests {
             .unwrap()
             .to_string();
         let license_content = format!("{license_spdx_id} license text fixture");
+        let raw_readme_url =
+            readme_path.map(|path| build_raw_readme_url(repository, &commit_sha, path).unwrap());
         let snapshot = PublicRepositoryContentSnapshot {
             repository: repository.into(),
             commit_sha,
@@ -2291,9 +2589,54 @@ mod tests {
             license_endpoint,
             license_sha256: sha256_bytes(license_content.as_bytes()),
             license_content,
+            readme_path: readme_path.map(str::to_owned),
+            raw_readme_url,
         };
         validate_snapshot(&snapshot, &suggestion).unwrap();
         snapshot
+    }
+
+    struct ResultFixtureTransport {
+        responses: Mutex<VecDeque<Vec<u8>>>,
+        outcomes: Mutex<VecDeque<Result<PublicRepositoryContentSnapshot>>>,
+    }
+
+    impl RepositorySearchTransport for ResultFixtureTransport {
+        fn search<'a>(
+            &'a self,
+            _query: &'a str,
+            per_page: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + 'a>> {
+            Box::pin(async move {
+                ensure!(per_page <= MAX_RESULTS, "test received excessive limit");
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .context("fixture response exhausted")
+            })
+        }
+    }
+
+    impl RepositorySnapshotTransport for ResultFixtureTransport {
+        fn snapshot<'a>(
+            &'a self,
+            _suggestion: &'a PublicRepositorySuggestion,
+            deadline: tokio::time::Instant,
+        ) -> Pin<Box<dyn Future<Output = Result<PublicRepositoryContentSnapshot>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "test snapshot deadline exhausted"
+                );
+                self.outcomes
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .context("fixture snapshot outcome exhausted")?
+            })
+        }
     }
 
     #[tokio::test]
@@ -2399,6 +2742,7 @@ mod tests {
             [
                 fixture_snapshot("org/parser-a", "MIT", "# parser A\n"),
                 fixture_snapshot("org/parser-b", "MIT", "# parser B\n"),
+                fixture_snapshot("org/parser-c", "MIT", "# parser C\n"),
             ],
         );
         let deadline = tokio::time::Instant::now() + DISCOVERY_DEADLINE;
@@ -2415,8 +2759,9 @@ mod tests {
         .unwrap();
 
         assert_eq!(draft.format_version, 2);
-        assert_eq!(draft.content_snapshots.len(), 2);
-        assert_eq!(draft.content_request_count, 6);
+        assert_eq!(draft.content_snapshots.len(), 3);
+        assert_eq!(draft.content_request_count, 9);
+        assert_eq!(draft.skipped_snapshot_count, 0);
         assert_eq!(
             draft.source_content_bytes,
             draft
@@ -3006,6 +3351,378 @@ mod tests {
             queued.catalog_sha256,
             format!("{:x}", Sha256::digest(&catalog_bytes))
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn source_discovery_collects_three_snapshots_with_readme_path_and_raw_url() {
+        let response = br#"{"items":[
+            {"full_name":"OrgOne/Repo-A","license":{"spdx_id":"MIT"},"default_branch":"main"},
+            {"full_name":"org-two/repo-b","license":{"spdx_id":"MIT"},"default_branch":"main"},
+            {"full_name":"org-three/repo-c","license":{"spdx_id":"MIT"},"default_branch":"main"}
+        ]}"#
+        .to_vec();
+        let fixture = FixtureTransport::with_snapshots(
+            [response],
+            [
+                fixture_snapshot_with_readme("OrgOne/Repo-A", "MIT", Some("README.md"), "# A\n"),
+                fixture_snapshot_with_readme(
+                    "org-two/repo-b",
+                    "MIT",
+                    Some("docs/My Readme.md"),
+                    "# B\n",
+                ),
+                fixture_snapshot_with_readme(
+                    "org-three/repo-c",
+                    "MIT",
+                    Some("guide/README.rst"),
+                    "# C\n",
+                ),
+            ],
+        );
+        let draft = discover_sources_with_transport(
+            "rust.compiler",
+            &DiscoveryPolicy {
+                allowed_spdx_ids: vec!["MIT".into()],
+                max_results: 3,
+            },
+            &fixture,
+            tokio::time::Instant::now() + DISCOVERY_DEADLINE,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(draft.content_snapshots.len(), 3);
+        assert_eq!(draft.content_request_count, 12);
+        assert_eq!(
+            draft.content_snapshots[0].raw_readme_url.as_deref(),
+            Some(
+                format!(
+                    "https://raw.githubusercontent.com/OrgOne/Repo-A/{}/README.md",
+                    "a".repeat(40)
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            draft.content_snapshots[1].raw_readme_url.as_deref(),
+            Some(
+                format!(
+                    "https://raw.githubusercontent.com/org-two/repo-b/{}/docs/My%20Readme.md",
+                    "a".repeat(40)
+                )
+                .as_str()
+            )
+        );
+        validate_draft(&draft).unwrap();
+
+        // Bad readme_path and bad raw_readme_url must fail validation.
+        assert!(build_raw_readme_url("org/repo", &"a".repeat(40), "../secret.md").is_err());
+        assert!(build_raw_readme_url("org/repo", &"a".repeat(40), "/README.md").is_err());
+        assert!(build_raw_readme_url("org/repo", &"a".repeat(40), "README.md?raw=1").is_err());
+
+        let mut bad_url_draft = draft.clone();
+        bad_url_draft.content_snapshots[0].raw_readme_url = Some(format!(
+            "https://raw.githubusercontent.com/OrgOne/Repo-A/{}/README.md?token=evil",
+            "a".repeat(40)
+        ));
+        bad_url_draft.result_sha256 = draft_digest(&bad_url_draft).unwrap();
+        assert!(validate_draft(&bad_url_draft).is_err());
+
+        let mut wrong_repo_draft = draft.clone();
+        wrong_repo_draft.content_snapshots[0].raw_readme_url = Some(format!(
+            "https://raw.githubusercontent.com/other/repo/{}/README.md",
+            "a".repeat(40)
+        ));
+        wrong_repo_draft.result_sha256 = draft_digest(&wrong_repo_draft).unwrap();
+        assert!(validate_draft(&wrong_repo_draft).is_err());
+    }
+
+    #[tokio::test]
+    async fn source_discovery_skips_failing_repo_and_fails_closed_on_integrity_or_all_failures() {
+        let four_items = br#"{"items":[
+            {"full_name":"org/repo-1","license":{"spdx_id":"MIT"},"default_branch":"main"},
+            {"full_name":"org/repo-2-missing","license":{"spdx_id":"MIT"},"default_branch":"main"},
+            {"full_name":"org/repo-3","license":{"spdx_id":"MIT"},"default_branch":"main"},
+            {"full_name":"org/repo-4","license":{"spdx_id":"MIT"},"default_branch":"main"}
+        ]}"#
+        .to_vec();
+        let skip_transport = ResultFixtureTransport {
+            responses: Mutex::new(VecDeque::from([four_items])),
+            outcomes: Mutex::new(VecDeque::from([
+                Ok(fixture_snapshot_with_readme(
+                    "org/repo-1",
+                    "MIT",
+                    Some("README.md"),
+                    "# repo 1\n",
+                )),
+                Err(anyhow::anyhow!(
+                    "Public repository content returned HTTP 404"
+                )),
+                Ok(fixture_snapshot_with_readme(
+                    "org/repo-3",
+                    "MIT",
+                    Some("README.md"),
+                    "# repo 3\n",
+                )),
+                Ok(fixture_snapshot_with_readme(
+                    "org/repo-4",
+                    "MIT",
+                    Some("README.md"),
+                    "# repo 4\n",
+                )),
+            ])),
+        };
+        let draft = discover_sources_with_transport(
+            "rust.compiler",
+            &DiscoveryPolicy {
+                allowed_spdx_ids: vec!["MIT".into()],
+                max_results: 4,
+            },
+            &skip_transport,
+            tokio::time::Instant::now() + DISCOVERY_DEADLINE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(draft.skipped_snapshot_count, 1);
+        assert_eq!(draft.content_snapshots.len(), 3);
+        assert_eq!(
+            draft
+                .content_snapshots
+                .iter()
+                .map(|snapshot| snapshot.repository.as_str())
+                .collect::<Vec<_>>(),
+            ["org/repo-1", "org/repo-3", "org/repo-4"]
+        );
+        validate_draft(&draft).unwrap();
+
+        // When every attempted repo fails, discovery must fail closed.
+        let two_items = br#"{"items":[
+            {"full_name":"org/missing-1","license":{"spdx_id":"MIT"},"default_branch":"main"},
+            {"full_name":"org/missing-2","license":{"spdx_id":"MIT"},"default_branch":"main"}
+        ]}"#
+        .to_vec();
+        let all_fail = ResultFixtureTransport {
+            responses: Mutex::new(VecDeque::from([two_items.clone()])),
+            outcomes: Mutex::new(VecDeque::from([
+                Err(anyhow::anyhow!("HTTP 404")),
+                Err(anyhow::anyhow!("oversized")),
+            ])),
+        };
+        assert!(discover_sources_with_transport(
+            "rust.compiler",
+            &DiscoveryPolicy {
+                allowed_spdx_ids: vec!["MIT".into()],
+                max_results: 2,
+            },
+            &all_fail,
+            tokio::time::Instant::now() + DISCOVERY_DEADLINE,
+        )
+        .await
+        .is_err());
+
+        // Integrity errors from transport must fail closed immediately even after one success.
+        let integrity_fail = ResultFixtureTransport {
+            responses: Mutex::new(VecDeque::from([two_items])),
+            outcomes: Mutex::new(VecDeque::from([
+                Ok(fixture_snapshot_with_readme(
+                    "org/missing-1",
+                    "MIT",
+                    Some("README.md"),
+                    "# valid first\n",
+                )),
+                Err(SnapshotIntegrityError(
+                    "GitHub commit response has no valid immutable SHA".into(),
+                )
+                .into()),
+            ])),
+        };
+        assert!(discover_sources_with_transport(
+            "rust.compiler",
+            &DiscoveryPolicy {
+                allowed_spdx_ids: vec!["MIT".into()],
+                max_results: 2,
+            },
+            &integrity_fail,
+            tokio::time::Instant::now() + DISCOVERY_DEADLINE,
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn create_catalog_proposal_prepopulates_factual_hints_without_authority_or_license_and_finalizes(
+    ) {
+        let store = crate::store::Store::in_memory().unwrap();
+        crate::store::bootstrap(&store).unwrap();
+        let task = store
+            .create_task("Acquire compiler references", "standard")
+            .unwrap();
+        store
+            .event(
+                &task,
+                "capability_gap",
+                "praxis",
+                serde_json::json!({"missing":["rust.compiler"]}),
+            )
+            .unwrap();
+        let response = br#"{"items":[
+            {"full_name":"MixedOrg/Parser.A","license":{"spdx_id":"MIT"},"default_branch":"main"},
+            {"full_name":"mixedorg.parser/b","license":{"spdx_id":"MIT"},"default_branch":"main"},
+            {"full_name":"mixedorg/parser.b","license":{"spdx_id":"MIT"},"default_branch":"main"},
+            {"full_name":"org/no-snapshot","license":{"spdx_id":"MIT"},"default_branch":"main"}
+        ]}"#
+        .to_vec();
+        let fixture = FixtureTransport::with_snapshots(
+            [response],
+            [
+                fixture_snapshot_with_readme(
+                    "MixedOrg/Parser.A",
+                    "MIT",
+                    Some("README.md"),
+                    "# Parser A documentation\n",
+                ),
+                fixture_snapshot_with_readme(
+                    "mixedorg.parser/b",
+                    "MIT",
+                    Some("docs/README.md"),
+                    "# Parser B-1 documentation\n",
+                ),
+                fixture_snapshot_with_readme(
+                    "mixedorg/parser.b",
+                    "MIT",
+                    Some("README.md"),
+                    "# Parser B-2 documentation\n",
+                ),
+            ],
+        );
+        let draft = discover_sources_for_gap_with_transport(
+            &store,
+            &task,
+            "rust.compiler",
+            &DiscoveryPolicy {
+                allowed_spdx_ids: vec!["MIT".into()],
+                max_results: 4,
+            },
+            &fixture,
+            tokio::time::Instant::now() + DISCOVERY_DEADLINE,
+        )
+        .await
+        .unwrap();
+
+        let directory = std::env::temp_dir().join(format!(
+            "cgf-proposal-prepopulate-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let draft_path = directory.join("draft.json");
+        let proposal_path = directory.join("proposal.json");
+        let catalog_path = directory.join("catalog.json");
+        let draft_sha256 = write_draft_new(&draft_path, &draft).unwrap();
+
+        create_catalog_proposal(&draft_path, &draft_sha256, &proposal_path).unwrap();
+        let proposal_bytes = fs::read(&proposal_path).unwrap();
+        let mut proposal: PublicCatalogProposal = serde_json::from_slice(&proposal_bytes).unwrap();
+        assert!(!proposal.authority.catalog_reviewed);
+        assert!(!proposal.authority.automatic_acquisition_approved);
+        assert!(!proposal.authority.automatic_training_approved);
+
+        // First three suggestions have snapshots -> pre-populated factual hints,
+        // but selected=false, license=None, split=None.
+        let mut seen_ids = BTreeSet::new();
+        for (index, suggestion) in proposal.suggestions[..3].iter().enumerate() {
+            assert!(!suggestion.selected);
+            assert!(suggestion.catalog_entry.license.is_none());
+            assert!(suggestion.catalog_entry.split.is_none());
+            let id = suggestion.catalog_entry.id.as_deref().unwrap();
+            assert!(
+                crate::registry::identifier(id) && id.len() <= 64 && seen_ids.insert(id.to_owned())
+            );
+            assert_eq!(
+                suggestion.catalog_entry.url.as_deref(),
+                draft.content_snapshots[index].raw_readme_url.as_deref()
+            );
+            assert_eq!(
+                suggestion.catalog_entry.sha256.as_deref(),
+                Some(draft.content_snapshots[index].readme_sha256.as_str())
+            );
+            let source = suggestion.catalog_entry.source.as_deref().unwrap();
+            assert!(source.len() <= 100 && source.starts_with("GitHub "));
+        }
+        let expected_family_0 = format!(
+            "repo-family.{}",
+            &sha256_bytes(b"github.com/mixedorg/parser.a")[..24]
+        );
+        assert_eq!(
+            proposal.suggestions[0]
+                .catalog_entry
+                .repository_family_id
+                .as_deref(),
+            Some(expected_family_0.as_str())
+        );
+
+        // Fourth suggestion has no snapshot -> all catalog_entry fields stay None.
+        let unsnapshotted = &proposal.suggestions[3];
+        assert!(!unsnapshotted.selected);
+        assert!(unsnapshotted.catalog_entry.id.is_none());
+        assert!(unsnapshotted.catalog_entry.url.is_none());
+        assert!(unsnapshotted.catalog_entry.sha256.is_none());
+        assert!(unsnapshotted.catalog_entry.source.is_none());
+        assert!(unsnapshotted.catalog_entry.license.is_none());
+        assert!(unsnapshotted.catalog_entry.split.is_none());
+        assert!(unsnapshotted.catalog_entry.repository_family_id.is_none());
+
+        // Finalizing before curator fills license/split/selected must fail.
+        let raw_proposal_sha = sha256_bytes(&proposal_bytes);
+        assert!(finalize_catalog_proposal(
+            &draft_path,
+            &draft_sha256,
+            &proposal_path,
+            &raw_proposal_sha,
+            "curator",
+            true,
+            false,
+            &catalog_path
+        )
+        .is_err());
+
+        // Curator only sets selected, license, and split on the 3 snapshot-backed entries.
+        let splits = [
+            acquisition::SourceSplit::Reference,
+            acquisition::SourceSplit::Validation,
+            acquisition::SourceSplit::Test,
+        ];
+        for (suggestion, split) in proposal.suggestions[..3].iter_mut().zip(splits) {
+            suggestion.selected = true;
+            suggestion.catalog_entry.license = Some("MIT".into());
+            suggestion.catalog_entry.split = Some(split);
+        }
+        let edited_path = directory.join("edited-proposal.json");
+        let mut edited_bytes = serde_json::to_vec_pretty(&proposal).unwrap();
+        edited_bytes.push(b'\n');
+        fs::write(&edited_path, &edited_bytes).unwrap();
+        let edited_sha = sha256_bytes(&edited_bytes);
+
+        let report = finalize_catalog_proposal(
+            &draft_path,
+            &draft_sha256,
+            &edited_path,
+            &edited_sha,
+            "curator",
+            true,
+            false,
+            &catalog_path,
+        )
+        .unwrap();
+        assert_eq!(report["sources"], 3);
+        let catalog_bytes = fs::read(&catalog_path).unwrap();
+        let capabilities = crate::evolution::catalog::automatic_catalog_capabilities(
+            &catalog_path,
+            &sha256_bytes(&catalog_bytes),
+        )
+        .unwrap();
+        assert_eq!(capabilities, BTreeSet::from(["rust.compiler".to_owned()]));
         fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -1,5 +1,15 @@
 # Current Rust implementation
 
+## GitHub discovery, durable CUDA, and F16 pipeline updates — 2026-12-18
+
+`src/evolution/web_discovery.rs` now captures up to three immutable-commit README/license snapshots per gap discovery, records `readme_path` and query-less `raw.githubusercontent.com` URLs compatible with `acquisition.rs`, skips per-repo HTTP/size failures (`skipped_snapshot_count`) while failing closed on integrity errors, and pre-populates factual hints (`id`, `url`, `sha256`, `source`, `repository_family_id`) in `create_catalog_proposal` while keeping `selected=false`, `license=None`, `split=None`, and all authority flags `false`.
+
+`src/store/developer_episode_bindings.rs` supports optional deterministic `dataset_id` derivation and license-matched `context_source_ids` inference in `propose-binding`. `research/jev-lab/src/developer_episode_conversion.rs` accepts and cross-checks `PreparedSource.repository_family_id`, and `developer_episode_assemble.rs` preserves `final_target_kind` and `final_patch_path` for curated targets.
+
+Durable training (`src/store/training_jobs.rs`, `src/process_limits.rs`, `src/evolution/catalog.rs`, `src/main.rs`) now supports CUDA execution up to 8 GiB (`MAX_CUDA_VRAM_BYTES`), `apply_cpu_and_no_core` (omitting `RLIMIT_AS` for CUDA UVA) with a minimal CUDA env allowlist, `SourceContinuation` execution settings and SHA-256-pinned `--source-pretrain-profile` / `--evolution-source-pretrain-profile` profiles, and `PretrainingJobPin` (`--init-pretraining-artifact`) warm-starting `JointDeveloperEpisodes` from completed non-executable `SourceContinuation` jobs while keeping `source-pretrain` artifacts excluded from `native_model_candidates`. The continuous worker handles terminal jobs on unchanged cohorts without crashing post-disposal, logs non-fatal tick errors in `!once` daemon mode, and uses sanitized acquisition error tags.
+
+`research/jev-lab` and `cogfabric-jev-model` fix Burn 0.22 F16 numerical/dtype issues (pure-F32 BCE-with-logits, F32 `mean_or_zero`, F32 `frozen_encoder_encode`, F32 attention softmax, `Fp32MasterAdam` preserving FP32 moments on `--resume` on F16-configured devices) and add bounded `DynamicLossScaler` (`--dynamic-loss-scale`) with retry-before-step and `/usr/bin/nvidia-smi` preference. Verification covered formatting, compilation (including `--features cuda`), and CPU/Flex unit and integration tests; **no live or GPU training run was executed**.
+
 ## Native candidate derivation lineage — 2026-12-17
 
 Store schema v50 records append-only parent links for native candidates. Durable
